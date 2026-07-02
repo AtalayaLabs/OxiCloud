@@ -82,6 +82,9 @@ beforeEach(() => {
 	// true — without this reset the "sends a magic link" test
 	// can't reach `sendMagicLink()`.
 	setAuthMatrix({});
+	// `setAuthMatrix` spreads the previous `auth`, so a test that flips
+	// the verification policy would leak it into the next one.
+	serverConfig.auth = { ...serverConfig.auth, require_verified_email: false };
 	// `/api/auth/status` is retired — `initialized` now lives on
 	// `serverConfig.initialized`. Reset to the "setup complete" default
 	// each test; the setup-wizard tests flip to `false` locally.
@@ -208,6 +211,55 @@ it('registers a new account', async () => {
 	await waitFor(() => expect(auth.register).toHaveBeenCalled());
 });
 
+// Fill and submit the register form; `username` may be '' (optional).
+async function submitRegistration(username: string, email: string, password: string) {
+	await screen.findByTestId('login-form');
+	await fireEvent.click(screen.getByTestId('login-to-register-btn'));
+	await fireEvent.input(screen.getByTestId('login-register-username-input'), {
+		target: { value: username }
+	});
+	await fireEvent.input(screen.getByTestId('login-register-email-input'), {
+		target: { value: email }
+	});
+	await fireEvent.input(screen.getByTestId('login-register-password-input'), {
+		target: { value: password }
+	});
+	await fireEvent.input(screen.getByTestId('login-register-confirm-input'), {
+		target: { value: password }
+	});
+	await fireEvent.click(screen.getByTestId('login-register-submit-btn'));
+	await screen.findByTestId('login-form', {}, { timeout: 1000 });
+}
+
+// Regression pin: after register the login form came up with an empty
+// identifier, so the user had to retype the name they just chose. It
+// is now prefilled — with the username, or with the email when the
+// optional username was left blank (login dispatches on `@`). Also pins
+// the highlighted "confirm your email first" line: shown only for a
+// password signup on a server with `require_verified_email`, where the
+// first login is refused until the address is confirmed.
+it('prefills the username after register and flags required email confirmation', async () => {
+	serverConfig.auth = { ...serverConfig.auth, require_verified_email: true };
+	m(auth.register).mockResolvedValue(undefined);
+	render(LoginPage);
+	await submitRegistration('newbie', 'newbie@x.test', 'TestPassword1!');
+	expect((screen.getByTestId('login-username-input') as HTMLInputElement).value).toBe('newbie');
+	expect(screen.getByTestId('login-post-register-verify-hint').textContent).toContain(
+		'Confirm your email'
+	);
+});
+
+it('prefills the email when no username was chosen, without the confirmation hint', async () => {
+	m(auth.register).mockResolvedValue(undefined);
+	render(LoginPage);
+	await submitRegistration('', 'anon@x.test', 'TestPassword1!');
+	expect((screen.getByTestId('login-username-input') as HTMLInputElement).value).toBe(
+		'anon@x.test'
+	);
+	expect(screen.getByTestId('login-post-register-notice')).toBeTruthy();
+	expect(screen.queryByTestId('login-post-register-verify-hint')).toBeNull();
+});
+
 // Register-link visibility gate. The login page must hide the
 // "Create one" button when the server advertises
 // `/api/config.auth.registration.enabled: false` — the same signal
@@ -328,6 +380,35 @@ it('creates the first administrator in setup mode', async () => {
 	await waitFor(() =>
 		expect(auth.setupAdmin).toHaveBeenCalledWith('admin@x.test', 'TestPassword1!')
 	);
+});
+
+// Regression pin: after a successful admin setup the page used to sit on
+// the dead setup form for a fixed timeout (2 s, later 7 s) with the
+// spinner already gone, and the success line vanished with the form.
+// Now it swaps straight to the login form, keeps the success line as a
+// dismissible notice there, and prefills the `admin` username. A revert
+// to the timeout leaves the setup form up and fails the first wait.
+it('hands off from admin setup to the login form with username prefilled', async () => {
+	serverConfig.initialized = false;
+	m(auth.setupAdmin).mockResolvedValue(undefined);
+	render(LoginPage);
+	await screen.findByTestId('login-setup-form');
+	await fireEvent.input(screen.getByTestId('login-setup-email-input'), {
+		target: { value: 'admin@x.test' }
+	});
+	await fireEvent.input(screen.getByTestId('login-setup-password-input'), {
+		target: { value: 'TestPassword1!' }
+	});
+	await fireEvent.input(screen.getByTestId('login-setup-confirm-input'), {
+		target: { value: 'TestPassword1!' }
+	});
+	await fireEvent.click(screen.getByTestId('login-setup-submit-btn'));
+	await screen.findByTestId('login-form', {}, { timeout: 1000 });
+	expect(screen.queryByTestId('login-setup-form')).toBeNull();
+	expect(screen.getByTestId('login-post-register-notice').textContent).toContain(
+		'Administrator created'
+	);
+	expect((screen.getByTestId('login-username-input') as HTMLInputElement).value).toBe('admin');
 });
 
 it('renders an SSO sign-in link when an OIDC provider is configured', async () => {
