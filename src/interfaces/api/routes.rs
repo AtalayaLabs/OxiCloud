@@ -506,6 +506,16 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
         GatedRouter::new()
     };
 
+    let links_router =
+        if app_state.core.config.features.links_mode == crate::common::config::LinksMode::Auto {
+            use crate::interfaces::api::handlers::link_handler;
+            GatedRouter::new()
+                .route("/", post(link_handler::create_link))
+                .with_state(app_state.clone())
+        } else {
+            GatedRouter::new()
+        };
+
     // Create routes for ReBAC grants (/api/grants).
     // State is Arc<AppState> so that the new list_shared_with_me handler can
     // access file/folder services. Existing handlers still extract
@@ -641,6 +651,7 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
         .nest("/search", search_router.policy(SCOPELESS))
         .nest("/shares", share_router.policy(SHARING))
         .nest("/grants", grants_router.policy(SHARING))
+        .nest("/links", links_router.policy(SHARING))
         .nest("/favorites", favorites_router.policy(FILES))
         .nest("/recent", recent_router.policy(FILES))
         .nest("/notifications", notifications_router.policy(ACCOUNT));
