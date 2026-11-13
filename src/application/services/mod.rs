@@ -41,6 +41,7 @@ pub mod registration_policy;
 pub mod scope_policy;
 pub mod scope_table;
 pub mod search_service;
+pub mod share_mount_service;
 pub mod share_service;
 pub mod storage_settings_service;
 pub mod storage_usage_service;
