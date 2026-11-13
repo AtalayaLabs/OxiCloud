@@ -694,6 +694,7 @@ test-api:
     ./tests/api/run.sh
     ./tests/webdav/run.sh
     ./tests/webdav-drive-root/run.sh
+    ./tests/links/run.sh
     ./tests/oidc/run.sh
     ./tests/oidc/run-sso-only.sh
     if which litmus >/dev/null 2>/dev/null
