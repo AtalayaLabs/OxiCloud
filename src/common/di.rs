@@ -4874,6 +4874,11 @@ impl AppState {
         Ok(has_admin)
     }
 
+    /// NC drive picker and `user~<drive>` logins; links replace them in `auto` mode.
+    pub fn nc_drive_markers(&self) -> bool {
+        self.core.config.features.links_mode == crate::common::config::LinksMode::Off
+    }
+
     /// Drive-aware RFC 4331 quota resolution — shared by the native and
     /// NextCloud-compatible WebDAV PROPFIND handlers so both surfaces
     /// report the same numbers for the same drive.
