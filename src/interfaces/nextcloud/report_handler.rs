@@ -267,6 +267,7 @@ async fn handle_filter_files(
                 // meaningful here (see `AppState::resolve_webdav_quota`).
                 None,
                 dead,
+                folder.mount.as_ref().is_some_and(|m| m.target_id.is_some()),
             )
             .map_err(|e| AppError::internal_error(format!("XML write error: {}", e)))?;
         }
@@ -439,6 +440,7 @@ async fn handle_search(
                 // meaningful here (see `AppState::resolve_webdav_quota`).
                 None,
                 dead,
+                folder.mount.as_ref().is_some_and(|m| m.target_id.is_some()),
             )
             .map_err(|e| AppError::internal_error(format!("XML write error: {}", e)))?;
         }
@@ -599,6 +601,7 @@ async fn handle_sync_collection(
                 // favorites/search REPORT handlers above).
                 None,
                 dead,
+                sf.mount.as_ref().is_some_and(|m| m.target_id.is_some()),
             )
             .map_err(|e| AppError::internal_error(format!("XML write error: {}", e)))?;
         }
