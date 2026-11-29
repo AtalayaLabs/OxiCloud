@@ -1873,7 +1873,16 @@
     "sso_disconnect_confirm_message": "You'll only be able to sign in with your password or OPAQUE credential after this.",
     "sso_disconnect_confirm_button": "Disconnect",
     "sso_unlinked_success": "Single sign-on disconnected.",
-    "sso_unlink_no_alt_auth": "Set a password first — otherwise you would be locked out."
+    "sso_unlink_no_alt_auth": "Set a password first — otherwise you would be locked out.",
+    "col_device": "Device",
+    "col_access": "Access",
+    "disable": "Disable",
+    "enable": "Enable",
+    "disabled": "Disabled",
+    "expired": "Expired",
+    "delete_title": "Delete",
+    "scopes_none": "Nothing",
+    "origin_client": "client"
   },
   "upload": {
     "uploading": "Uploading...",
@@ -2106,7 +2115,8 @@
     "scopes": "Access",
     "title": "Device verification",
     "unauthorized": "You must be logged in to authorize a device. Please log in first.",
-    "unknown": "Unknown"
+    "unknown": "Unknown",
+    "scopes_none": "Nothing — this request grants no access."
   },
   "errors_loadFailed": "Failed to load items",
   "expiryBucket": {
@@ -2301,5 +2311,28 @@
       "body": "Please try again in a moment."
     },
     "go_home": "Go home"
+  },
+  "scopes": {
+    "files": "Files",
+    "files_help": "Files and folders, including photos and music — they are views over the same files.",
+    "calendar": "Calendars",
+    "calendar_help": "Calendars, events and tasks over CalDAV.",
+    "contacts": "Contacts",
+    "contacts_help": "Address books and contacts over CardDAV.",
+    "faces": "People in photos",
+    "faces_help": "Recognised people and their names in your photos.",
+    "sharing": "Sharing",
+    "sharing_help": "Shares and who has access. Read-only access is enough to see who a file is shared with.",
+    "account": "Your profile",
+    "account_help": "Your name, email address and preferences.",
+    "admin": "Administration",
+    "admin_help": "Server administration. Never granted to an app password or a device.",
+    "security": "Credentials",
+    "security_help": "Creating and revoking credentials. Never granted to an app password, so one cannot create another.",
+    "access_ro": "Read only",
+    "access_rw": "Read and write",
+    "access_none": "No access",
+    "not_granted": "Not granted",
+    "none_available": "No areas are available for this credential type."
   }
 }

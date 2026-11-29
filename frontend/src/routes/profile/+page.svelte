@@ -10,12 +10,14 @@
 	import {
 		changePassword,
 		createAppPassword,
-		isAutoAppPassword,
 		listAppPasswords,
 		deleteAppPassword,
+		updateAppPassword,
 		updateAvatar,
 		updateProfile
 	} from '$lib/api/endpoints/profile';
+	import { describeLastSeen } from '$lib/utils/deviceIdentity';
+	import { summariseScopes } from '$lib/utils/scopeAreas';
 	// Phase-4 cleanup: the two types we need come from the generated
 	// SDK directly, NOT re-exported through the wrapper. Pass-through
 	// re-exports hide drift — if the backend DTO shape changes, the
@@ -81,11 +83,12 @@
 	let avatarImgFailed = $state(false);
 
 	let appPasswords = $state<AppPasswordSummaryDto[]>([]);
+	/** Credential id whose toggle is in flight, so only that row's button disables. */
+	let busyPw = $state<string | null>(null);
 	let appPwLoadFailed = $state(false);
 	let generated = $state<{ label: string; password: string } | null>(null);
 	let newLabel = $state('');
 	let creatingPw = $state(false);
-	let autoExpanded = $state(false);
 
 	const isOidc = $derived(session.me?.full.federation_kind === 'oidc');
 	const isLocal = $derived(!session.me?.full.federation_kind);
@@ -164,9 +167,6 @@
 	const initials = $derived(
 		(session.user?.username || session.user?.email || '?').slice(0, 2).toUpperCase()
 	);
-
-	const userPasswords = $derived(appPasswords.filter((p) => !isAutoAppPassword(p)));
-	const autoPasswords = $derived(appPasswords.filter((p) => isAutoAppPassword(p)));
 
 	/** Relative time (e.g. "3 days ago"); "Never" when absent. */
 	const timeAgo = (value: string | null | undefined): string =>
@@ -416,6 +416,26 @@
 			errorToast(err);
 		} finally {
 			creatingPw = false;
+		}
+	}
+
+	/**
+	 * Pause or resume a credential, keeping its secret.
+	 *
+	 * Distinct from delete on purpose: re-enabling restores the SAME
+	 * secret, so a paused client resumes without re-pairing. It is
+	 * therefore not a leak response — anyone holding the old secret
+	 * regains access on enable. Delete, or a rotate, is the leak response.
+	 */
+	async function togglePw(p: AppPasswordSummaryDto) {
+		busyPw = p.id;
+		try {
+			await updateAppPassword(p.id, { enabled: p.status !== 'active' });
+			await loadAppPasswords();
+		} catch (err) {
+			errorToast(err);
+		} finally {
+			busyPw = null;
 		}
 	}
 
@@ -935,13 +955,28 @@
 					</div>
 				{/if}
 
-				{#if userPasswords.length === 0}
+				<!--
+					ONE table, replacing the former "App Passwords" / "Client
+					Sessions" split. That split was never a server concept: it was
+					`AUTO_LABELS.includes(pw.label)` — an exact match on
+					['Nextcloud', 'Nextcloud (OIDC)'] — so a user who named a
+					credential exactly `Nextcloud` was filed under machine sessions,
+					and the label could never be improved without breaking the
+					sniffing. `origin` is a stored column now.
+					Merging also closes a hole: the auto section had NO status
+					column, and it is where credentials accumulate one per pairing —
+					so a disabled or expired client session was indistinguishable
+					from a working one exactly where it mattered most.
+				-->
+				{#if appPasswords.length === 0}
 					<p class="muted">{t('profile.no_app_passwords', 'No app passwords yet.')}</p>
 				{:else}
 					<table class="pw-table">
 						<thead>
 							<tr>
 								<th>{t('profile.col_label', 'Label')}</th>
+								<th>{t('profile.col_device', 'Device')}</th>
+								<th>{t('profile.col_access', 'Access')}</th>
 								<th>{t('profile.col_created', 'Created')}</th>
 								<th>{t('profile.col_last_used', 'Last Used')}</th>
 								<th>{t('profile.col_status', 'Status')}</th>
@@ -949,89 +984,79 @@
 							</tr>
 						</thead>
 						<tbody>
-							{#each userPasswords as p (p.id)}
+							{#each appPasswords as p (p.id)}
 								<tr>
-									<td>{p.label}</td>
+									<td>
+										{p.label}
+										<!--
+											The prefix is in the DTO and was shown nowhere. It is
+											what disambiguates several identically labelled rows,
+											which a user must be able to do before deleting one.
+										-->
+										<small class="pw-table__prefix">{p.prefix}</small>
+										{#if p.origin !== 'user'}
+											<span class="badge badge--count">{t('profile.origin_client', 'client')}</span>
+										{/if}
+									</td>
+									<td>
+										{#if describeLastSeen(p.last_used_ua, p.last_used_ip)}
+											<span title={p.last_used_ua ?? ''}
+												>{describeLastSeen(p.last_used_ua, p.last_used_ip)}</span
+											>
+										{:else}
+											<span class="muted">{t('profile.never', 'Never')}</span>
+										{/if}
+									</td>
+									<td>
+										<!--
+											null means the credential reaches NOTHING, which is a
+											real state and was the symptom of the `all` bug — so it
+											is said plainly rather than rendered as a blank cell.
+										-->
+										{summariseScopes(p.scopes) ?? t('profile.scopes_none', 'Nothing')}
+									</td>
 									<td>{formatDate(p.created_at)}</td>
 									<td>{p.last_used_at ? timeAgo(p.last_used_at) : t('profile.never', 'Never')}</td>
 									<td>
 										{#if p.status === 'active'}
 											<span class="badge badge--active">{t('profile.active', 'Active')}</span>
+										{:else if p.status === 'disabled'}
+											<span class="badge badge--revoked">{t('profile.disabled', 'Disabled')}</span>
 										{:else}
-											<span class="badge badge--revoked">{t('profile.revoked', 'Revoked')}</span>
+											<span class="badge badge--revoked">{t('profile.expired', 'Expired')}</span>
 										{/if}
 									</td>
-									<td>
-										{#if p.status === 'active'}
-											<ConfirmButton
-												icon="trash-alt"
-												variant="icon"
-												data-testid={`profile-app-pw-revoke-${p.id}`}
-												title={t('profile.revoke_title', 'Revoke')}
-												onconfirm={() => revokePw(p)}
-											/>
+									<td class="pw-table__actions">
+										<!--
+											Enable/disable is a plain button: it is reversible and
+											keeps the secret, so it needs no confirmation. Delete
+											is a ConfirmButton because it is permanent now — a
+											second DELETE answers 404.
+										-->
+										{#if p.status !== 'expired'}
+											<button
+												class="pw-table__btn"
+												data-testid={`profile-app-pw-toggle-${p.id}`}
+												disabled={busyPw === p.id}
+												onclick={() => togglePw(p)}
+											>
+												{p.status === 'active'
+													? t('profile.disable', 'Disable')
+													: t('profile.enable', 'Enable')}
+											</button>
 										{/if}
+										<ConfirmButton
+											icon="trash-alt"
+											variant="icon"
+											data-testid={`profile-app-pw-revoke-${p.id}`}
+											title={t('profile.delete_title', 'Delete')}
+											onconfirm={() => revokePw(p)}
+										/>
 									</td>
 								</tr>
 							{/each}
 						</tbody>
 					</table>
-				{/if}
-
-				{#if autoPasswords.length > 0}
-					<div class="app-pw-auto">
-						<button
-							class="app-pw-auto__toggle"
-							data-testid="profile-app-pw-auto-toggle-btn"
-							onclick={() => (autoExpanded = !autoExpanded)}
-						>
-							<Icon name={autoExpanded ? 'chevron-down' : 'chevron-right'} />
-							<span>{t('profile.client_sessions', 'Client sessions')}</span>
-							<span class="badge badge--count">{autoPasswords.length}</span>
-						</button>
-						{#if autoExpanded}
-							<p class="muted">
-								{t(
-									'profile.client_sessions_desc',
-									'Auto-generated when you connect a Nextcloud-compatible client.'
-								)}
-							</p>
-							<table class="pw-table">
-								<thead>
-									<tr>
-										<th>{t('profile.col_client', 'Client')}</th>
-										<th>{t('profile.col_created', 'Created')}</th>
-										<th>{t('profile.col_last_used', 'Last Used')}</th>
-										<th></th>
-									</tr>
-								</thead>
-								<tbody>
-									{#each autoPasswords as p (p.id)}
-										<tr>
-											<td>{p.label}</td>
-											<td>{formatDate(p.created_at)}</td>
-											<td
-												>{p.last_used_at
-													? timeAgo(p.last_used_at)
-													: t('profile.never', 'Never')}</td
-											>
-											<td>
-												{#if p.status === 'active'}
-													<ConfirmButton
-														icon="trash-alt"
-														variant="icon"
-														data-testid={`profile-app-pw-auto-revoke-${p.id}`}
-														title={t('profile.revoke_title', 'Revoke')}
-														onconfirm={() => revokePw(p)}
-													/>
-												{/if}
-											</td>
-										</tr>
-									{/each}
-								</tbody>
-							</table>
-						{/if}
-					</div>
 				{/if}
 			</div>
 		{/if}

@@ -6,6 +6,7 @@ import {
 	createAppPassword as sdkCreateAppPassword,
 	listAppPasswords as sdkListAppPasswords,
 	deleteAppPassword as sdkDeleteAppPassword,
+	updateAppPassword as sdkUpdateAppPassword,
 	updateProfile as sdkUpdateProfile,
 	updateUserImage as sdkUpdateUserImage
 } from '../generated/openapi/sdk.gen';
@@ -192,6 +193,36 @@ export async function createAppPassword(label: string): Promise<string> {
 		};
 		const msg = err.data?.error || err.data?.message;
 		throw new Error(msg || `create app password failed: ${err.response?.status ?? 0}`, {
+			cause: e
+		});
+	}
+}
+
+/**
+ * Change what a credential may do: enable/disable, scopes, or deadline.
+ *
+ * Only the fields passed are applied — the server leaves the rest alone,
+ * so a caller toggling `enabled` need not restate scopes.
+ *
+ * Returns the credential as it now stands rather than as requested: the
+ * server narrows a scope request by the app-password ceiling, so echoing
+ * the request back would tell a user they granted something they did not.
+ */
+export async function updateAppPassword(
+	id: string,
+	patch: { enabled?: boolean; scopes?: string; expires_at?: string | null }
+): Promise<AppPasswordSummaryDto> {
+	try {
+		// `throwOnError: true` makes the SDK return the parsed body
+		// directly rather than a `{ data }` envelope.
+		return await sdkUpdateAppPassword({
+			path: { id },
+			body: patch,
+			throwOnError: true
+		});
+	} catch (e) {
+		const err = e as { response?: { status?: number } };
+		throw new Error(`update app password failed: ${err.response?.status ?? 0}`, {
 			cause: e
 		});
 	}
