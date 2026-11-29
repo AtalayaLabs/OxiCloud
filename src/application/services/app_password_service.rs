@@ -930,25 +930,10 @@ impl AppPasswordService {
             ));
         }
 
-        // Determine the password form and prefix for DB lookup.
-        // oxicloud- format: use raw password, prefix = first 17 chars
-        // NC format: normalize (strip dashes/whitespace, uppercase), prefix = first 8 chars
-        let (verify_password, prefix) = if password.starts_with(TOKEN_PREFIX) {
-            let pfx = password
-                .get(..TOKEN_PREFIX.len() + 8)
-                .unwrap_or(password)
-                .to_string();
-            (password.to_string(), pfx)
-        } else {
-            let norm = nc_normalize_password(password);
-            match nc_token_prefix(&norm) {
-                Ok(pfx) => (norm, pfx),
-                Err(_) => {
-                    return Err(DomainError::unauthorized(
-                        "Invalid username or app password",
-                    ));
-                }
-            }
+        let Some((verify_password, prefix)) = resolve_secret_form(password) else {
+            return Err(DomainError::unauthorized(
+                "Invalid username or app password",
+            ));
         };
 
         // Use prefix-based lookup for efficiency (fewer Argon2id attempts)
@@ -1074,20 +1059,23 @@ impl AppPasswordService {
 
     /// Revoke an app password by matching the raw password value.
     /// Scoped to the authenticated user (fixes I3 — no global prefix search).
-    pub async fn revoke_by_password(
+    pub async fn delete_by_password(
         &self,
         user_id: Uuid,
         password: &str,
-    ) -> Result<(), DomainError> {
-        let normalized = nc_normalize_password(password);
-        let prefix = match nc_token_prefix(&normalized) {
-            Ok(pfx) => pfx,
-            Err(_) => return Ok(()),
+    ) -> Result<bool, DomainError> {
+        // Both formats. This path handled ONLY the NextCloud one, so an
+        // `oxicloud-`-prefixed secret normalised to prefix `OXICLOUD`,
+        // matched no row, and the caller reported success having deleted
+        // nothing — a user-created credential could not be logged out at
+        // all. (#900 side finding.)
+        let Some((verify_password, prefix)) = resolve_secret_form(password) else {
+            return Ok(false);
         };
 
-        // `_any`, not the authentication lookup: a user revoking a client
-        // must be able to remove a credential that has gone quiet, been
-        // disabled or passed its deadline. Filtering those out here would
+        // `_any`, not the authentication lookup: a user logging a client
+        // out must be able to remove a credential that has gone quiet,
+        // been disabled or passed its deadline. Filtering those out would
         // mean the stalest credentials — the ones most worth removing —
         // were the only ones that could not be.
         let candidates = self.repo.get_by_user_prefix_any(user_id, &prefix).await?;
@@ -1095,18 +1083,52 @@ impl AppPasswordService {
         for ap in candidates {
             if let Ok(true) = self
                 .hasher
-                .verify_password(&normalized, &ap.password_hash)
+                .verify_password(&verify_password, &ap.password_hash)
                 .await
             {
-                self.repo.revoke(ap.id, user_id).await?;
+                // A DELETE, not a revoke: a client discarding its own
+                // credential on logout has nothing to reuse it for, since
+                // `create_nc` mints afresh on every login flow. Keeping the
+                // row would also accumulate forever — a
+                // disabled-and-previously-used credential matches neither
+                // janitor rule.
+                if !self.repo.delete_by_user_and_id(ap.id, user_id).await? {
+                    // Lost a race with another logout or a delete; the
+                    // credential is gone either way, which is what the
+                    // caller asked for.
+                    return Ok(true);
+                }
                 self.invalidate_auth_cache_for_user(user_id);
 
-                // Invalidate cache for this user
-                break;
+                tracing::info!(
+                    target: "audit",
+                    event = "app_password.deleted",
+                    reason = "client_logout",
+                    caller_id = %user_id,
+                    target_id = %ap.id,
+                    prefix = %ap.prefix,
+                    origin = %ap.origin.as_str(),
+                    "👮🏻‍♂️ App password deleted by its own client on logout",
+                );
+                return Ok(true);
             }
         }
 
-        Ok(())
+        // **Returns false rather than Ok(()).** This path used to answer
+        // success unconditionally, so a logout that matched nothing told
+        // the client its token was dead while it kept working — the
+        // dangerous direction for a logout, and a violation of the rule
+        // that skipped work must never report success. The caller decides
+        // what to do with `false`; it must not claim success.
+        tracing::info!(
+            target: "audit",
+            event = "app_password.delete_missed",
+            reason = "no_matching_credential",
+            caller_id = %user_id,
+            prefix = %prefix,
+            "👮🏻‍♂️ Client logout matched no app password; nothing was deleted",
+        );
+        Ok(false)
     }
 
     /// List app passwords for a user (simple summary for NC UI).
@@ -1136,6 +1158,35 @@ impl AppPasswordService {
 // ============================================================================
 // Nextcloud app password helpers (module-private)
 // ============================================================================
+
+/// Resolve a presented secret into `(value_to_verify, prefix_to_look_up)`.
+///
+/// Two credential formats exist and they are keyed differently:
+///
+/// - `oxicloud-…` is verified as issued, with a 17-char prefix;
+/// - NextCloud `XXXXX-XXXXX-…` is NORMALISED first — dashes stripped,
+///   upper-cased, because a client may send it either way — and keyed on
+///   the first 8 characters of that.
+///
+/// Shared rather than inlined per caller, and that is not tidiness: the OCS
+/// logout path had only the NextCloud branch, so it normalised an
+/// `oxicloud-` secret to prefix `OXICLOUD`, matched no row, and reported
+/// success having revoked nothing. A user-created credential could not be
+/// logged out at all.
+fn resolve_secret_form(password: &str) -> Option<(String, String)> {
+    if password.starts_with(TOKEN_PREFIX) {
+        let prefix = password
+            .get(..TOKEN_PREFIX.len() + 8)
+            .unwrap_or(password)
+            .to_string();
+        return Some((password.to_string(), prefix));
+    }
+
+    let normalized = nc_normalize_password(password);
+    nc_token_prefix(&normalized)
+        .ok()
+        .map(|prefix| (normalized, prefix))
+}
 
 /// Generate a Nextcloud-format app password: `XXXXX-XXXXX-XXXXX-XXXXX-XXXXX`
 /// using rejection sampling to avoid modulo bias.

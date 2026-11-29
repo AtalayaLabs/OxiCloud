@@ -112,6 +112,9 @@ Content-Type: application/json
 HTTP 200
 [Captures]
 ap2_id: jsonpath "$.id"
+# Captured so step 8 can log this credential out through the OCS
+# endpoint a real client uses, and then prove it stopped working.
+ap2_password: jsonpath "$.password"
 [Asserts]
 jsonpath "$.scopes" == "oxicloud:files:rw"
 # Explicit `expires_in_days` → non-null wire field, ISO-8601 string.
@@ -277,12 +280,75 @@ HTTP 400
 
 
 # ─────────────────────────────────────────────────────────────
-# Teardown — revoke ap2 so the suite's shared DB leaves no
-# dangling rows. Per `feedback_hurl_teardown_shared_db` memory:
-# Hurl files share state across the whole run, every created
-# row has to be revoked or deleted explicitly.
+# Step 8 — OCS client logout: `DELETE /ocs/v2.php/core/apppassword`.
+#
+# This is what a NextCloud client calls when you log out, and
+# the ONLY lifecycle action a client can trigger. It had NO test
+# anywhere, which is how two bugs lived in it:
+#
+#   1. it resolved only the NextCloud token format, so an
+#      `oxicloud-`-prefixed secret normalised to prefix
+#      `OXICLOUD`, matched no row, and nothing was deleted;
+#   2. it reported success unconditionally — prefix-resolution
+#      failure, no-match, and a swallowed error all returned
+#      `ocs_ok(200)`.
+#
+# Together those meant a logout told the client its token was
+# dead while the token kept working. The assertion that catches
+# it is NOT the 200 below — the broken version returned 200 too.
+# It is the 401 after it: the credential must actually stop
+# working.
+#
+# `ap2` is an `oxicloud-` credential, which is precisely the
+# format that silently failed.
 # ─────────────────────────────────────────────────────────────
-DELETE {{base_url}}/api/auth/app-passwords/{{ap2_id}}
+GET {{base_url}}/api/folders
+[BasicAuth]
+{{admin_username}}: {{ap2_password}}
+
+HTTP 200
+
+
+DELETE {{base_url}}/ocs/v2.php/core/apppassword
+OCS-APIRequest: true
+[BasicAuth]
+{{admin_username}}: {{ap2_password}}
+
+HTTP 200
+
+
+# The load-bearing half: the credential is GONE, not merely
+# reported gone. Pre-fix this answered 200.
+GET {{base_url}}/api/folders
+[BasicAuth]
+{{admin_username}}: {{ap2_password}}
+
+HTTP 401
+
+
+# And it is a hard delete, so the row is absent from the list
+# rather than sitting there disabled.
+GET {{base_url}}/api/auth/app-passwords
 Authorization: Bearer {{admin_token}}
 
 HTTP 200
+[Asserts]
+jsonpath "$.app_passwords[?(@.id=='{{ap2_id}}')]" count == 0
+
+
+# ─────────────────────────────────────────────────────────────
+# Teardown — nothing left to remove: ap1 was deleted in step 6
+# and ap2 by the client logout above. Per
+# `feedback_hurl_teardown_shared_db`, every row this file
+# creates is accounted for.
+#
+# Asserting the list is empty IS the teardown check: a row that
+# escaped would show up here rather than breaking a later file
+# with a confusing count.
+# ─────────────────────────────────────────────────────────────
+GET {{base_url}}/api/auth/app-passwords
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.app_passwords" count == 0
