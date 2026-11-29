@@ -267,7 +267,7 @@
 		if (k === 'other' && !isImage(f)) {
 			void canEditWithWopi(f.name).then((v) => {
 				canEdit = v;
-				if (v && file === f && open) wopiOpen = true;
+				if (v && file === f && open && !readOnly) wopiOpen = true;
 			});
 		} else {
 			void canEditWithWopi(f.name).then((v) => (canEdit = v));
