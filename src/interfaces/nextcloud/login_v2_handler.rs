@@ -37,14 +37,46 @@ struct DrivePickerTemplate {
 // name, so user renames of the home folder don't silently break the
 // picker UX.
 
-pub async fn handle_login_initiate(State(state): State<Arc<AppState>>) -> Response {
+pub async fn handle_login_initiate(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     let nextcloud = match state.nextcloud.as_ref() {
         Some(nextcloud) => nextcloud,
         None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
 
     let base_url = state.core.config.base_url();
-    let flow = match nextcloud.login_flow.initiate(&base_url) {
+    // **The only request in this flow that comes from the CLIENT.** Every
+    // later one comes from the browser it launches, so this is the sole
+    // chance to learn what is actually pairing — `mirall`,
+    // `Nextcloud-android`, `DAVx5`. Scope preselection and the credential
+    // label both depend on it.
+    let client_ua = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+
+    // Observability for the one assumption this feature rests on: that the
+    // client sends its own agent on THIS request. Its DAV requests
+    // certainly carry `mirall/…`, and this is the same HTTP stack, but
+    // "same stack" is an inference — so the first real pairing answers it
+    // instead of us guessing.
+    //
+    // Being wrong costs nothing either way: an unrecognised agent falls
+    // back to the full app-password ceiling, which is the behaviour before
+    // this feature existed. It would make the preselection a no-op, not a
+    // bug — which is exactly why it needs to be visible rather than
+    // silent.
+    tracing::debug!(
+        target: "oxicloud::nextcloud",
+        event = "nc_login_flow.client_identified",
+        user_agent = client_ua.unwrap_or("<none>"),
+        recognised = crate::application::services::nextcloud_client_profile::profile_for(client_ua)
+            .is_some(),
+        "Login Flow v2 initiate — client identification"
+    );
+
+    let flow = match nextcloud.login_flow.initiate(&base_url, client_ua) {
         Ok(flow) => flow,
         Err(_) => {
             tracing::warn!("Login Flow v2: too many pending flows, rejecting");

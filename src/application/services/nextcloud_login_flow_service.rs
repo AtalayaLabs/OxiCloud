@@ -44,6 +44,21 @@ struct PendingFlow {
     /// provenance (`"Nextcloud"` vs `"Nextcloud (OIDC)"`) across the
     /// picker round-trip. Consumed by `take_pending_app_password_label`.
     pending_app_password_label: Option<String>,
+    /// The CLIENT's user agent, captured on `POST /index.php/login/v2`.
+    ///
+    /// **The only point at which it is visible.** Every later request in
+    /// this flow comes from the BROWSER the client launched, so the grant
+    /// page sees Safari or Firefox and never `mirall`. Scope preselection
+    /// and the credential's label both need the client, so the value is
+    /// captured here and carried on the flow.
+    ///
+    /// Without this, both features read the browser's agent, classify every
+    /// pairing as unrecognised, fall back to the full ceiling — and appear
+    /// to work while doing nothing, because nothing errors.
+    ///
+    /// `None` when the client sent no `User-Agent`, which is legitimate:
+    /// the fallback is the full ceiling and a generic label.
+    client_user_agent: Option<String>,
     completed: Option<LoginResult>,
 }
 
@@ -75,7 +90,16 @@ impl NextcloudLoginFlowService {
         Self::new(Duration::from_secs(600))
     }
 
-    pub fn initiate(&self, base_url: &str) -> Result<LoginFlowInfo, LoginFlowError> {
+    /// Open a pending flow.
+    ///
+    /// `client_user_agent` is the CLIENT's, from the request that called
+    /// this — see [`PendingFlow::client_user_agent`] for why it cannot be
+    /// read later. Truncated like every other stored agent.
+    pub fn initiate(
+        &self,
+        base_url: &str,
+        client_user_agent: Option<&str>,
+    ) -> Result<LoginFlowInfo, LoginFlowError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut state, self.ttl);
 
@@ -96,6 +120,8 @@ impl NextcloudLoginFlowService {
                 poll_token: poll_token.clone(),
                 pending_user_id: None,
                 pending_app_password_label: None,
+                client_user_agent: client_user_agent
+                    .map(crate::domain::entities::app_password::AppPassword::truncate_user_agent),
                 completed: None,
             },
         );
@@ -109,6 +135,20 @@ impl NextcloudLoginFlowService {
                 flow_token
             ),
         })
+    }
+
+    /// The client's user agent for a pending flow, if it sent one.
+    ///
+    /// Read rather than taken: the grant page needs it to preselect scopes,
+    /// and the mint needs it again for the label, so a consuming accessor
+    /// would make the order of those two load-bearing.
+    pub fn client_user_agent(&self, flow_token: &str) -> Option<String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        prune_expired(&mut state, self.ttl);
+        state
+            .flows
+            .get(flow_token)
+            .and_then(|f| f.client_user_agent.clone())
     }
 
     pub fn flow_exists(&self, flow_token: &str) -> bool {
@@ -255,7 +295,7 @@ mod tests {
     #[test]
     fn test_initiate_returns_valid_tokens() {
         let svc = service();
-        let info = svc.initiate("https://cloud.example.com").unwrap();
+        let info = svc.initiate("https://cloud.example.com", None).unwrap();
 
         assert!(!info.poll_token.is_empty());
         assert!(
@@ -271,7 +311,7 @@ mod tests {
     #[test]
     fn test_flow_exists_after_initiate() {
         let svc = service();
-        let info = svc.initiate("https://cloud.example.com").unwrap();
+        let info = svc.initiate("https://cloud.example.com", None).unwrap();
 
         // Extract flow token from login URL.
         let flow_token = info.login_url.rsplit('/').next().unwrap();
@@ -287,14 +327,14 @@ mod tests {
     #[test]
     fn test_poll_returns_none_before_completion() {
         let svc = service();
-        let info = svc.initiate("https://cloud.example.com").unwrap();
+        let info = svc.initiate("https://cloud.example.com", None).unwrap();
         assert!(svc.poll(&info.poll_token).is_none());
     }
 
     #[test]
     fn test_complete_and_poll_full_sequence() {
         let svc = service();
-        let info = svc.initiate("https://cloud.example.com").unwrap();
+        let info = svc.initiate("https://cloud.example.com", None).unwrap();
         let flow_token = info.login_url.rsplit('/').next().unwrap();
 
         // Complete the flow.
@@ -325,7 +365,7 @@ mod tests {
     #[test]
     fn test_expired_flows_are_pruned() {
         let svc = NextcloudLoginFlowService::new(Duration::from_millis(1));
-        let info = svc.initiate("https://cloud.example.com").unwrap();
+        let info = svc.initiate("https://cloud.example.com", None).unwrap();
         let flow_token = info.login_url.rsplit('/').next().unwrap();
 
         // Wait for expiry.
@@ -338,7 +378,7 @@ mod tests {
     #[test]
     fn test_mark_awaiting_drive_then_take_pending_user() {
         let svc = service();
-        let info = svc.initiate("https://cloud.example.com").unwrap();
+        let info = svc.initiate("https://cloud.example.com", None).unwrap();
         let flow_token = info.login_url.rsplit('/').next().unwrap();
         let uid = Uuid::new_v4();
 
@@ -358,7 +398,7 @@ mod tests {
     #[test]
     fn test_take_pending_user_without_mark_returns_none() {
         let svc = service();
-        let info = svc.initiate("https://cloud.example.com").unwrap();
+        let info = svc.initiate("https://cloud.example.com", None).unwrap();
         let flow_token = info.login_url.rsplit('/').next().unwrap();
         // Flow exists but mark_awaiting_drive was never called.
         assert_eq!(svc.take_pending_user(flow_token), None);
@@ -368,9 +408,9 @@ mod tests {
     fn test_max_pending_flows_cap() {
         let svc = NextcloudLoginFlowService::new(Duration::from_secs(600));
         for _ in 0..MAX_PENDING_FLOWS {
-            svc.initiate("https://cloud.example.com").unwrap();
+            svc.initiate("https://cloud.example.com", None).unwrap();
         }
         // The next initiate should fail
-        assert!(svc.initiate("https://cloud.example.com").is_err());
+        assert!(svc.initiate("https://cloud.example.com", None).is_err());
     }
 }
