@@ -108,17 +108,24 @@ it('renders and saves the profile form', async () => {
 it('generates an app password', async () => {
 	m(profile.createAppPassword).mockResolvedValue({ id: 'ap1', secret: 'xyz', label: 'tok' });
 	render(ProfilePage);
-	await screen.findByTestId('profile-app-pw-label-input');
-	await fireEvent.input(screen.getByTestId('profile-app-pw-label-input'), {
+
+	// Creation is a dialog now: [Add] opens it, the label and the scope
+	// picker live inside, and a second button commits. Driving it through
+	// the dialog is also what pins that the commit button is REACHABLE
+	// when `/api/config` has not loaded — the ceiling is empty here, and an
+	// earlier version disabled the button on an empty selection, which made
+	// the dialog unusable in exactly this state.
+	await fireEvent.click(await screen.findByTestId('profile-app-pw-generate-btn'));
+	await fireEvent.input(await screen.findByTestId('profile-app-pw-label-input'), {
 		target: { value: 'tok' }
 	});
-	await fireEvent.click(screen.getByTestId('profile-app-pw-generate-btn'));
+	await fireEvent.click(screen.getByTestId('profile-app-pw-dialog-save'));
 	await waitFor(() =>
-		// Second argument is `undefined` because `/api/config` is not
-		// loaded in this harness, so the ceiling is empty and the picker
-		// selects nothing. That is the "I did not choose" case: the wrapper
-		// omits `scopes` and the server applies its own default, rather than
-		// this client inventing one.
+		// Second argument is `undefined` because the ceiling is empty in this
+		// harness, so the picker selects nothing. That is the "no ceiling
+		// known" case, NOT "the user chose nothing": the wrapper omits
+		// `scopes` and the server applies its own default rather than this
+		// client inventing one.
 		expect(profile.createAppPassword).toHaveBeenCalledWith('tok', undefined)
 	);
 });

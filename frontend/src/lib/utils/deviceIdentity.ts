@@ -88,19 +88,20 @@ export function identifyDevice(ua: string | null | undefined): DeviceIdentity {
 }
 
 /**
- * One line describing where a credential was last seen.
+ * The device half of a "last seen" cell: a recognisable name, or the raw
+ * agent when we do not recognise it, or `null` when there is nothing.
  *
- * Both halves are samples rather than logs: the server writes them only
- * when the auth cache misses, so at most once per cache TTL per
- * credential. Two addresses inside one window leave one unrecorded, which
- * is why this is phrased as "last seen" and never as a history.
+ * The caller composes the rest of the line (when, and from where), because
+ * relative-time formatting is theirs. Keeping only this half here is what
+ * lets the credential list and the planned session list render the same
+ * device label over two different entities.
+ *
+ * Remember what this value is: a SAMPLE. The server records it only when
+ * the auth cache misses, so at most once per cache TTL per credential —
+ * two devices inside one window leave one unrecorded. It answers "what was
+ * this last seen as", never "what has used this".
  */
-export function describeLastSeen(
-	ua: string | null | undefined,
-	ip: string | null | undefined
-): string | null {
+export function deviceLabel(ua: string | null | undefined): string | null {
 	const { name, raw } = identifyDevice(ua);
-	const device = name ?? raw;
-	if (device && ip) return `${device} · ${ip}`;
-	return device ?? ip ?? null;
+	return name ?? raw;
 }

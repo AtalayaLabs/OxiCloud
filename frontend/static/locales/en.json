@@ -1789,7 +1789,7 @@
     "unlimited": "Unlimited",
     "app_passwords": "App Passwords",
     "app_pw_desc": "Generate passwords for WebDAV, CalDAV, and CardDAV clients. Each password is shown only once.",
-    "app_pw_label_placeholder": "Label (e.g. Thunderbird, macOS)",
+    "app_pw_label_placeholder": "e.g. Thunderbird, my phone",
     "generate": "Generate",
     "generating": "Generating…",
     "new_password_for": "New password for",
@@ -1874,7 +1874,6 @@
     "sso_disconnect_confirm_button": "Disconnect",
     "sso_unlinked_success": "Single sign-on disconnected.",
     "sso_unlink_no_alt_auth": "Set a password first — otherwise you would be locked out.",
-    "col_device": "Device",
     "col_access": "Access",
     "disable": "Disable",
     "enable": "Enable",
@@ -1885,7 +1884,12 @@
     "origin_client": "client",
     "scopes_edit_title": "Access for this app password",
     "scopes_edit": "Scopes",
-    "app_pw_scopes": "Access this password grants"
+    "app_pw_scopes": "Access this password grants",
+    "add": "Add",
+    "app_pw_new_title": "New app password",
+    "app_pw_label": "Label",
+    "app_pw_label_required": "Give the password a label.",
+    "from_ip": "from"
   },
   "upload": {
     "uploading": "Uploading...",

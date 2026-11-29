@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { describeLastSeen, identifyDevice } from './deviceIdentity';
+import { deviceLabel, identifyDevice } from './deviceIdentity';
 
 describe('identifyDevice', () => {
 	/**
@@ -71,22 +71,25 @@ describe('identifyDevice', () => {
 	});
 });
 
-describe('describeLastSeen', () => {
-	it('combines device and address when both are known', () => {
-		expect(describeLastSeen('curl/8.4.0', '203.0.113.7')).toBe('curl · 203.0.113.7');
+describe('deviceLabel', () => {
+	it('gives the recognisable name when there is one', () => {
+		expect(deviceLabel('curl/8.4.0')).toBe('curl');
 	});
 
+	/**
+	 * Falls back to the RAW agent rather than to null, so an unrecognised
+	 * client still shows something a user can match against. Returning null
+	 * here would make a working credential look like it had never been
+	 * used.
+	 */
 	it('falls back to the raw agent when unrecognised', () => {
-		expect(describeLastSeen('Weird/1.0', '203.0.113.7')).toBe('Weird/1.0 · 203.0.113.7');
+		expect(deviceLabel('Weird/1.0')).toBe('Weird/1.0');
 	});
 
-	it('uses whichever half exists', () => {
-		expect(describeLastSeen('curl/8.4.0', null)).toBe('curl');
-		expect(describeLastSeen(null, '203.0.113.7')).toBe('203.0.113.7');
-	});
-
-	/** Never used: both columns are null until the first uncached verification. */
-	it('returns null when neither is known', () => {
-		expect(describeLastSeen(null, null)).toBeNull();
+	/** Null only when there is genuinely nothing — never used yet. */
+	it('returns null for no agent', () => {
+		expect(deviceLabel(null)).toBeNull();
+		expect(deviceLabel(undefined)).toBeNull();
+		expect(deviceLabel('   ')).toBeNull();
 	});
 });

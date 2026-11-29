@@ -16,7 +16,7 @@
 		updateAvatar,
 		updateProfile
 	} from '$lib/api/endpoints/profile';
-	import { describeLastSeen } from '$lib/utils/deviceIdentity';
+	import { deviceLabel } from '$lib/utils/deviceIdentity';
 	import {
 		ceilingByArea,
 		parseScopes,
@@ -103,30 +103,43 @@
 	 */
 	const scopeCeiling = $derived(ceilingByArea(serverConfig.auth.credential_scopes?.app_password));
 
-	/** Scopes for the credential about to be created. */
-	let createScopes = $state<ParsedScope[]>([]);
-	let createScopesOpen = $state(false);
-
-	/** The credential whose scopes are being edited, and the working value. */
-	let scopeEditFor = $state<AppPasswordSummaryDto | null>(null);
-	let scopeEditValue = $state<ParsedScope[]>([]);
-	let scopeEditBusy = $state(false);
-
 	/**
-	 * Default the create form to the full ceiling, so leaving the picker
-	 * untouched produces what the server would have chosen anyway.
-	 * Narrowing is then a deliberate act rather than an accident of a
-	 * collapsed section defaulting to empty.
+	 * The open dialog, or `null`. One model for both jobs, because the only
+	 * difference is whether a label is being chosen — a discriminated union
+	 * rather than a pile of booleans, so "editing while also creating"
+	 * cannot be represented.
 	 */
-	$effect(() => {
-		if (createScopes.length === 0 && scopeCeiling.size > 0) {
-			createScopes = [...scopeCeiling].map(([area, access]) => ({ area, access }));
-		}
-	});
+	type CredentialDialog = { mode: 'create' } | { mode: 'edit'; pw: AppPasswordSummaryDto };
+
+	let dialog = $state<CredentialDialog | null>(null);
+	let dialogScopes = $state<ParsedScope[]>([]);
+	let dialogBusy = $state(false);
+
+	/** Every area the ceiling permits, which is what a new credential gets. */
+	function fullCeiling(): ParsedScope[] {
+		return [...scopeCeiling].map(([area, access]) => ({ area, access }));
+	}
+
+	function openCreateDialog() {
+		newLabel = '';
+		// Pre-filled with the ceiling so the common case is open-and-confirm,
+		// and narrowing is a deliberate act rather than something a user has
+		// to do before the dialog is usable at all.
+		dialogScopes = fullCeiling();
+		dialog = { mode: 'create' };
+	}
+
+	function openScopeEditor(pw: AppPasswordSummaryDto) {
+		dialogScopes = parseScopes(pw.scopes);
+		dialog = { mode: 'edit', pw };
+	}
+
+	function closeDialog() {
+		dialog = null;
+	}
 	let appPwLoadFailed = $state(false);
 	let generated = $state<{ label: string; password: string } | null>(null);
 	let newLabel = $state('');
-	let creatingPw = $state(false);
 
 	const isOidc = $derived(session.me?.full.federation_kind === 'oidc');
 	const isLocal = $derived(!session.me?.full.federation_kind);
@@ -438,33 +451,6 @@
 		}
 	}
 
-	async function createPw() {
-		const label = newLabel.trim();
-		if (!label) {
-			ui.notify(t('profile.error_label_required', 'Enter a label.'), 'error');
-			return;
-		}
-		creatingPw = true;
-		try {
-			// `undefined`, not an empty string, when nothing is selected: the
-			// wrapper then OMITS `scopes` and the server applies its own
-			// default. An empty string would be a request for no access at
-			// all, which the server rejects — and the two cases are different
-			// intentions that must not collapse into one value.
-			const password = await createAppPassword(
-				label,
-				createScopes.length > 0 ? toScopeString(createScopes) : undefined
-			);
-			generated = { label, password };
-			newLabel = '';
-			await loadAppPasswords();
-		} catch (err) {
-			errorToast(err);
-		} finally {
-			creatingPw = false;
-		}
-	}
-
 	/**
 	 * Pause or resume a credential, keeping its secret.
 	 *
@@ -473,30 +459,41 @@
 	 * therefore not a leak response — anyone holding the old secret
 	 * regains access on enable. Delete, or a rotate, is the leak response.
 	 */
-	function openScopeEditor(p: AppPasswordSummaryDto) {
-		scopeEditFor = p;
-		scopeEditValue = parseScopes(p.scopes);
-	}
-
 	/**
-	 * Save edited scopes.
+	 * Create or re-scope, depending on the dialog.
 	 *
-	 * The response is what the server ACTUALLY granted after applying the
-	 * ceiling, so the list is refetched rather than patched optimistically
-	 * — a request the ceiling narrowed must not leave the UI claiming the
-	 * wider set.
+	 * Both branches refetch rather than patching optimistically: the server
+	 * returns what it ACTUALLY granted once the ceiling applied, and a
+	 * request it narrowed must not leave the UI claiming the wider set.
 	 */
-	async function saveScopes() {
-		if (!scopeEditFor) return;
-		scopeEditBusy = true;
+	async function saveDialog() {
+		if (!dialog) return;
+		dialogBusy = true;
 		try {
-			await updateAppPassword(scopeEditFor.id, { scopes: toScopeString(scopeEditValue) });
-			scopeEditFor = null;
+			if (dialog.mode === 'create') {
+				const label = newLabel.trim();
+				if (!label) {
+					ui.notify(t('profile.app_pw_label_required', 'Give the password a label.'), 'error');
+					return;
+				}
+				// `undefined` when nothing is selected, so the wrapper omits
+				// `scopes` and the server chooses. An empty string would be a
+				// request for no access at all, which it rejects.
+				const password = await createAppPassword(
+					label,
+					dialogScopes.length > 0 ? toScopeString(dialogScopes) : undefined
+				);
+				generated = { label, password };
+				newLabel = '';
+			} else {
+				await updateAppPassword(dialog.pw.id, { scopes: toScopeString(dialogScopes) });
+			}
+			dialog = null;
 			await loadAppPasswords();
 		} catch (err) {
 			errorToast(err);
 		} finally {
-			scopeEditBusy = false;
+			dialogBusy = false;
 		}
 	}
 
@@ -985,47 +982,15 @@
 				</p>
 
 				<div class="app-pw-create">
-					<input
-						data-testid="profile-app-pw-label-input"
-						bind:value={newLabel}
-						maxlength="128"
-						placeholder={t('profile.app_pw_label_placeholder', 'Label (e.g. Thunderbird, macOS)')}
-					/>
-					<!--
-						Disabled when the picker is OPEN and nothing is ticked: that
-						is a user asking for a credential that reaches nothing, which
-						the server rejects outright. Closed-and-empty means something
-						different — "I did not choose" — and the server default
-						applies, which is why the two cases must not collapse into
-						one value.
-					-->
 					<button
 						class="btn btn-primary"
 						data-testid="profile-app-pw-generate-btn"
-						disabled={creatingPw || (createScopesOpen && createScopes.length === 0)}
-						onclick={createPw}
+						onclick={openCreateDialog}
 					>
-						<Icon name="user-plus" />
-						{t('profile.generate', 'Generate')}
+						<Icon name="plus" />
+						{t('profile.add', 'Add')}
 					</button>
 				</div>
-
-				<!--
-					Collapsed, and pre-filled with the full ceiling, so the common
-					case stays one click and behaves exactly as before. Narrowing
-					is then a deliberate act rather than a side-effect of a
-					collapsed section defaulting to empty.
-
-					Same ScopePicker as the editor modal and the device-consent
-					screen: the eight areas are described once, in
-					`scopeAreas.ts`, not once per surface.
-				-->
-				<details class="app-pw-scopes" bind:open={createScopesOpen}>
-					<summary data-testid="profile-app-pw-scopes-toggle">
-						{t('profile.app_pw_scopes', 'Access this password grants')}
-					</summary>
-					<ScopePicker grantable={scopeCeiling} bind:value={createScopes} />
-				</details>
 
 				{#if generated}
 					<div class="generated">
@@ -1073,7 +1038,6 @@
 						<thead>
 							<tr>
 								<th>{t('profile.col_label', 'Label')}</th>
-								<th>{t('profile.col_device', 'Device')}</th>
 								<th>{t('profile.col_access', 'Access')}</th>
 								<th>{t('profile.col_created', 'Created')}</th>
 								<th>{t('profile.col_last_used', 'Last Used')}</th>
@@ -1096,15 +1060,7 @@
 											<span class="badge badge--count">{t('profile.origin_client', 'client')}</span>
 										{/if}
 									</td>
-									<td>
-										{#if describeLastSeen(p.last_used_ua, p.last_used_ip)}
-											<span title={p.last_used_ua ?? ''}
-												>{describeLastSeen(p.last_used_ua, p.last_used_ip)}</span
-											>
-										{:else}
-											<span class="muted">{t('profile.never', 'Never')}</span>
-										{/if}
-									</td>
+
 									<td>
 										<!--
 											null means the credential reaches NOTHING, which is a
@@ -1114,7 +1070,31 @@
 										{summariseScopes(p.scopes) ?? t('profile.scopes_none', 'Nothing')}
 									</td>
 									<td>{formatDate(p.created_at)}</td>
-									<td>{p.last_used_at ? timeAgo(p.last_used_at) : t('profile.never', 'Never')}</td>
+									<!--
+										When, from where, and as what — one cell, because all
+										three are written by the SAME touch and splitting them
+										across columns implied they were independent. They are a
+										sample taken on an auth-cache miss, not a history.
+									-->
+									<td>
+										{#if p.last_used_at}
+											<span>
+												{timeAgo(p.last_used_at)}{p.last_used_ip
+													? ` ${t('profile.from_ip', 'from')} ${p.last_used_ip}`
+													: ''}
+											</span>
+											{#if deviceLabel(p.last_used_ua)}
+												<!-- `title` carries the full agent; the cell shows the
+												     recognisable short form. Client-controlled text,
+												     escaped by Svelte. -->
+												<small class="pw-table__device" title={p.last_used_ua ?? ''}>
+													{deviceLabel(p.last_used_ua)}
+												</small>
+											{/if}
+										{:else}
+											<span class="muted">{t('profile.never', 'Never')}</span>
+										{/if}
+									</td>
 									<td>
 										{#if p.status === 'active'}
 											<span class="badge badge--active">{t('profile.active', 'Active')}</span>
@@ -1289,37 +1269,60 @@
 </div>
 
 <!--
-	Scope editor. The SAME `ScopePicker` the create form and the
-	device-consent screen use — which is the whole reason it is a component
-	rather than markup in three places.
+	ONE dialog for creating and for editing, because the only difference is
+	whether a label is being chosen — the access half is identical, and two
+	dialogs would be two places to keep the footer, the ceiling wiring and
+	the narrowing behaviour in step.
 
-	`grantable` is the server's ceiling, so an area an app password cannot
-	hold is never offered. A request above it would come back narrowed and
-	the user would have been told they granted something they did not.
+	`ScopePicker` here is the same component the device-consent screen uses
+	and that the NextCloud grant step will use: the eight areas are
+	described once, in `scopeAreas.ts`.
 -->
 <Modal
-	open={scopeEditFor !== null}
-	title={t('profile.scopes_edit_title', 'Access for this app password')}
-	onclose={() => (scopeEditFor = null)}
+	open={dialog !== null}
+	title={dialog?.mode === 'create'
+		? t('profile.app_pw_new_title', 'New app password')
+		: t('profile.scopes_edit_title', 'Access for this app password')}
+	onclose={closeDialog}
 >
-	{#if scopeEditFor}
-		<p class="muted">
-			{scopeEditFor.label} · {scopeEditFor.prefix}
-		</p>
-		<ScopePicker grantable={scopeCeiling} bind:value={scopeEditValue} />
+	{#if dialog?.mode === 'create'}
+		<label class="app-pw-dialog__label">
+			<span>{t('profile.app_pw_label', 'Label')}</span>
+			<input
+				data-testid="profile-app-pw-label-input"
+				bind:value={newLabel}
+				maxlength="128"
+				placeholder={t('profile.app_pw_label_placeholder', 'e.g. Thunderbird, my phone')}
+			/>
+		</label>
+	{:else if dialog}
+		<p class="muted">{dialog.pw.label} · {dialog.pw.prefix}</p>
 	{/if}
 
+	<ScopePicker grantable={scopeCeiling} bind:value={dialogScopes} />
+
 	{#snippet footer()}
-		<button class="btn" onclick={() => (scopeEditFor = null)}>
+		<button class="btn" data-testid="profile-app-pw-dialog-cancel" onclick={closeDialog}>
 			{t('common.cancel', 'Cancel')}
 		</button>
+		<!--
+			Blocked on an empty selection ONLY when the ceiling is known.
+			Those are two different states and conflating them made the dialog
+			unusable before `/api/config` landed:
+
+			  • ceiling known, nothing ticked → the user asked for a credential
+			    that reaches nothing, which the server rejects. Block it.
+			  • ceiling unknown (config not loaded) → the picker has nothing to
+			    offer, so an empty selection is not a choice. Allow it; the
+			    request omits `scopes` and the server applies its default.
+		-->
 		<button
 			class="btn btn-primary"
-			data-testid="profile-app-pw-scopes-save"
-			disabled={scopeEditBusy}
-			onclick={saveScopes}
+			data-testid="profile-app-pw-dialog-save"
+			disabled={dialogBusy || (scopeCeiling.size > 0 && dialogScopes.length === 0)}
+			onclick={saveDialog}
 		>
-			{t('common.save', 'Save')}
+			{dialog?.mode === 'create' ? t('profile.generate', 'Generate') : t('common.save', 'Save')}
 		</button>
 	{/snippet}
 </Modal>
@@ -1591,11 +1594,24 @@
 		display: flex;
 		gap: 0.5rem;
 		flex-wrap: wrap;
+		/* Right-aligned: the primary action sits where one is looked for,
+		   and the card's text stays left-anchored. */
+		justify-content: flex-end;
 	}
 
-	.app-pw-create input {
-		flex: 1;
-		min-width: 12rem;
+	.pw-table__device {
+		display: block;
+		color: var(--text-secondary);
+		font-size: 0.75rem;
+	}
+
+	/* The dialog's label field. The row's old `input` rule went with the
+	   inline create form it styled. */
+	.app-pw-dialog__label {
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+		margin-bottom: var(--space-3);
 	}
 
 	.generated {
