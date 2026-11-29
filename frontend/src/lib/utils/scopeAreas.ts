@@ -205,17 +205,49 @@ export function toScopeString(scopes: ParsedScope[]): string {
 	return scopes.map(({ area, access }) => `oxicloud:${area}:${access}`).join(',');
 }
 
+/** Areas sharing one access level, for a compact summary. */
+export interface ScopeGroup {
+	access: ScopeAccessDto;
+	/** `pencil-alt` / `eye` — the SAME icons the picker uses. */
+	icon: string;
+	/** Area names, in reading order. */
+	areas: string[];
+}
+
 /**
- * Short human summary of a scope string, for a table cell.
+ * Group a scope string by access level, for a table cell.
  *
- * Returns `null` for an empty set rather than a word like "none", so a
- * caller can decide how to render "this credential can reach nothing" —
- * which is a real state, and the symptom of the `all` bug.
+ * Listing areas without their level — "Files, Calendars, Contacts,
+ * Sharing" — reads as full access to all four, which is wrong whenever any
+ * of them is read-only. Annotating each name individually is heavy and
+ * repeats the level three or four times; grouping states it once per level.
+ *
+ * Read-write first, so the cell leads with what the credential can CHANGE.
+ * At most two groups, and one in the common cases (everything writable, or
+ * everything read-only).
+ *
+ * Icons rather than words keep it to one line, and they are the picker's
+ * icons on purpose: the user has just seen them on the switch, so the
+ * column is readable without a legend.
+ *
+ * Returns an empty array for an empty set rather than a group labelled
+ * "none", so the caller decides how to say "this credential reaches
+ * nothing" — a real state, and the symptom of the `all` bug.
  */
-export function summariseScopes(raw: string | null | undefined): string | null {
+export function groupScopesByAccess(raw: string | null | undefined): ScopeGroup[] {
 	const parsed = parseScopes(raw);
-	if (parsed.length === 0) return null;
-	return parsed.map(({ area }) => scopeAreaDef(area).label()).join(', ');
+	const groups: ScopeGroup[] = [];
+
+	for (const access of ['rw', 'ro'] as ScopeAccessDto[]) {
+		const areas = parsed
+			.filter((s) => s.access === access)
+			.map(({ area }) => scopeAreaDef(area).label());
+		if (areas.length > 0) {
+			groups.push({ access, icon: access === 'rw' ? 'pencil-alt' : 'eye', areas });
+		}
+	}
+
+	return groups;
 }
 
 /** Index the `/api/config` ceiling by area, for the picker. */

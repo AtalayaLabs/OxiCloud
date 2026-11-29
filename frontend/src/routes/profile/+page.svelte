@@ -25,7 +25,7 @@
 	} from '$lib/utils/scopeAreas';
 	import ScopePicker from '$lib/components/ScopePicker.svelte';
 	import Modal from '$lib/components/Modal.svelte';
-	import { summariseScopes } from '$lib/utils/scopeAreas';
+	import { accessLabel, groupScopesByAccess } from '$lib/utils/scopeAreas';
 	// Phase-4 cleanup: the two types we need come from the generated
 	// SDK directly, NOT re-exported through the wrapper. Pass-through
 	// re-exports hide drift — if the backend DTO shape changes, the
@@ -1079,11 +1079,31 @@
 
 									<td>
 										<!--
-											null means the credential reaches NOTHING, which is a
-											real state and was the symptom of the `all` bug — so it
-											is said plainly rather than rendered as a blank cell.
+											Grouped by LEVEL, not a flat list of names. A flat
+											"Files, Calendars, Contacts, Sharing" reads as full
+											access to all four, which is wrong whenever one of them
+											is read-only — and this is the cell a user consults
+											before deciding a credential is safe to leave enabled.
+											Annotating every name repeats the level three or four
+											times; one marker per level says it once.
+
+											The icons are the picker's own (`pencil-alt` / `eye`),
+											so the column needs no legend — the user has just seen
+											them on the switch.
+
+											An empty set means the credential reaches NOTHING,
+											which is a real state and was the symptom of the `all`
+											bug, so it is said plainly rather than left blank.
 										-->
-										{summariseScopes(p.scopes) ?? t('profile.scopes_none', 'Nothing')}
+										{#each groupScopesByAccess(p.scopes) as group (group.access)}
+											<span class="pw-table__scopes" title={accessLabel(group.access)}>
+												<Icon name={group.icon} />
+												{group.areas.join(', ')}
+											</span>
+										{/each}
+										{#if groupScopesByAccess(p.scopes).length === 0}
+											<span class="muted">{t('profile.scopes_none', 'Nothing')}</span>
+										{/if}
 									</td>
 									<td>{formatDate(p.created_at)}</td>
 									<!--
@@ -1655,6 +1675,14 @@
 	}
 
 	/* Secondary lines under the timestamp: device, then address. */
+	/* One line per level, so a mixed credential reads as two short lines
+	   rather than one long one. */
+	.pw-table__scopes {
+		display: flex;
+		align-items: baseline;
+		gap: 0.3rem;
+	}
+
 	.pw-table__sub {
 		display: block;
 		color: var(--text-secondary);

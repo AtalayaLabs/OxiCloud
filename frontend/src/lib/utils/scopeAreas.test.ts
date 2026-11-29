@@ -3,7 +3,7 @@ import {
 	SCOPE_AREAS,
 	ceilingByArea,
 	parseScopes,
-	summariseScopes,
+	groupScopesByAccess,
 	toScopeString
 } from './scopeAreas';
 
@@ -78,19 +78,46 @@ describe('toScopeString', () => {
 	});
 });
 
-describe('summariseScopes', () => {
+describe('groupScopesByAccess', () => {
 	/**
-	 * `null` rather than a word, so the caller decides how to say "this
-	 * credential reaches nothing" — a real state, and the symptom of the
-	 * `all` bug, which must not look like a blank cell.
+	 * The point of grouping: a flat list of names reads as full access to
+	 * all of them. The default set is three writable areas plus a
+	 * read-only one, and that difference has to survive into the summary —
+	 * it is what a user checks before leaving a credential enabled.
 	 */
-	it('returns null for an empty set', () => {
-		expect(summariseScopes('')).toBeNull();
-		expect(summariseScopes('all')).toBeNull();
+	it('separates read-write from read-only, write first', () => {
+		const groups = groupScopesByAccess(
+			'oxicloud:files:rw,oxicloud:calendar:rw,oxicloud:sharing:ro'
+		);
+		expect(groups).toHaveLength(2);
+		expect(groups[0].access).toBe('rw');
+		expect(groups[0].areas).toHaveLength(2);
+		expect(groups[1].access).toBe('ro');
+		expect(groups[1].areas).toHaveLength(1);
 	});
 
-	it('names the granted areas', () => {
-		expect(summariseScopes('oxicloud:files:rw')).toBeTruthy();
+	/** One group when every area shares a level — the common cases. */
+	it('collapses to one group when the level is uniform', () => {
+		expect(groupScopesByAccess('oxicloud:files:rw,oxicloud:calendar:rw')).toHaveLength(1);
+		expect(groupScopesByAccess('oxicloud:files:ro,oxicloud:sharing:ro')).toHaveLength(1);
+	});
+
+	/** Icons are the picker's, so the column needs no legend. */
+	it('uses the picker icons per level', () => {
+		const [rw] = groupScopesByAccess('oxicloud:files:rw');
+		const [ro] = groupScopesByAccess('oxicloud:files:ro');
+		expect(rw.icon).toBe('pencil-alt');
+		expect(ro.icon).toBe('eye');
+	});
+
+	/**
+	 * Empty rather than a group labelled "none", so the caller decides how
+	 * to say "this credential reaches nothing" — a real state, and the
+	 * symptom of the `all` bug, which must not look like a blank cell.
+	 */
+	it('returns nothing for an empty set', () => {
+		expect(groupScopesByAccess('')).toEqual([]);
+		expect(groupScopesByAccess('all')).toEqual([]);
 	});
 });
 
