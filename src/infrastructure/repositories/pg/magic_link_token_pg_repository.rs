@@ -5,6 +5,7 @@
 //! enum cast in the INSERT statement).
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -130,6 +131,37 @@ impl MagicLinkTokenRepository for MagicLinkTokenPgRepository {
         .map_err(|e| DomainError::internal_error("MagicLinkToken", format!("mark_used: {}", e)))?;
 
         Ok(result.rows_affected() == 1)
+    }
+
+    async fn latest_pending_login_issued_at(
+        &self,
+        user_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, DomainError> {
+        // Served by `idx_magic_link_tokens_user_status`. A user has a
+        // handful of rows at most, so the MAX is over a tiny set.
+        let latest: Option<DateTime<Utc>> = sqlx::query_scalar(
+            r#"
+            SELECT MAX(issued_at)
+              FROM auth.magic_link_tokens
+             WHERE user_id       = $1
+               AND status        = 'pending'::auth.magic_link_status
+               AND resource_type IS NULL
+               AND expires_at    > $2
+            "#,
+        )
+        .bind(user_id)
+        .bind(now)
+        .fetch_one(self.pool.as_ref())
+        .await
+        .map_err(|e| {
+            DomainError::internal_error(
+                "MagicLinkToken",
+                format!("latest_pending_login_issued_at: {}", e),
+            )
+        })?;
+
+        Ok(latest)
     }
 
     async fn delete_expired(&self) -> Result<u64, DomainError> {

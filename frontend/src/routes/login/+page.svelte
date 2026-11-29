@@ -236,7 +236,7 @@
 				emailNotVerified = { email: username };
 				error = t(
 					'auth.email_not_verified',
-					'Your email is not verified. We sent a verification link to your inbox — click it, then sign in again. If it did not arrive, submit the form again.'
+					'Your email is not verified. We sent a verification link to your inbox — click it, then sign in again. If it has not arrived after a few minutes, submit the form again.'
 				);
 			} else if (err instanceof ApiError && err.errorType === 'PasswordLoginDisabled') {
 				error = t(

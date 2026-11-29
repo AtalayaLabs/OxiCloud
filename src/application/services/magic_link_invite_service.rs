@@ -642,10 +642,15 @@ impl MagicLinkInviteService {
         Ok(())
     }
 
-    /// Mint + email a magic-link for **email verification**, called
-    /// only after another authentication factor has already proven the
-    /// caller's identity (currently: the login handler after a
-    /// successful password check).
+    /// Mint + email a magic-link for **email verification**. Two callers:
+    /// the login handler after a successful password check, and the
+    /// register handler right after creating a password account on a
+    /// `require_verified_email` deployment (the registrant just chose
+    /// the password, and the mail goes to the address being verified).
+    ///
+    /// Skipped while a login-via-email link issued less than
+    /// [`VERIFICATION_RESEND_COOLDOWN`] ago is still pending, so the
+    /// login that follows a registration does not mail a second link.
     ///
     /// Contract: the caller MUST have validated the user's identity via
     /// an independent factor before invoking this. The method does NOT
@@ -685,6 +690,30 @@ impl MagicLinkInviteService {
                 user_id = %user.id(),
                 username = %user.display_for_audit(),
                 "🔗 verify-link suppressed: account deactivated",
+            );
+            return Ok(());
+        }
+
+        // One mail per fresh link. Registration mails the link, and the
+        // login attempt that usually follows within seconds lands here
+        // again; a second mail would bury the first and its token would
+        // supersede nothing (both stay valid), so it is pure noise. Any
+        // pending login-via-email token counts — redeeming one stamps
+        // the address verified just the same.
+        let now = chrono::Utc::now();
+        let latest = self
+            .magic_link_repo
+            .latest_pending_login_issued_at(user.id(), now)
+            .await?;
+        if verification_resend_suppressed(latest, now) {
+            tracing::info!(
+                target: "audit",
+                event = "auth.magic_link_send",
+                reason = "recently_sent",
+                user_id = %user.id(),
+                username = %user.display_for_audit(),
+                "verify-link suppressed: a link was sent less than {} s ago",
+                VERIFICATION_RESEND_COOLDOWN.num_seconds(),
             );
             return Ok(());
         }
@@ -1232,9 +1261,48 @@ impl From<ResourceKind> for MagicLinkResourceKind {
     }
 }
 
+/// How long after a login-via-email link was mailed a verification
+/// send is skipped. Long enough to cover "register, then sign in
+/// straight away"; short enough that resubmitting the login form still
+/// works as the resend when a mail got lost. Capped by the token TTL in
+/// effect: an expired link is never counted (see the repository query).
+pub const VERIFICATION_RESEND_COOLDOWN: chrono::Duration = chrono::Duration::minutes(2);
+
+/// True when a pending link issued at `latest_issued` is recent enough
+/// that a new verification mail would only duplicate it.
+fn verification_resend_suppressed(
+    latest_issued: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    latest_issued.is_some_and(|issued| now - issued < VERIFICATION_RESEND_COOLDOWN)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Regression pin: registering a password account on a
+    // `require_verified_email` deployment mails a link, and the login
+    // attempt that follows used to mail a second one. These pin the
+    // window decision; the wire behaviour is pinned in
+    // `tests/api/auth_email_verified_required.hurl`.
+    #[test]
+    fn verification_resend_is_suppressed_only_inside_the_cooldown() {
+        let now = chrono::Utc::now();
+        assert!(!verification_resend_suppressed(None, now));
+        assert!(verification_resend_suppressed(
+            Some(now - chrono::Duration::seconds(5)),
+            now
+        ));
+        assert!(!verification_resend_suppressed(
+            Some(now - VERIFICATION_RESEND_COOLDOWN),
+            now
+        ));
+        assert!(!verification_resend_suppressed(
+            Some(now - VERIFICATION_RESEND_COOLDOWN - chrono::Duration::seconds(1)),
+            now
+        ));
+    }
     use crate::domain::entities::user::{User, UserRole};
 
     fn user(password: Option<&str>, oidc: Option<(&str, &str)>) -> User {

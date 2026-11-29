@@ -19,7 +19,9 @@
 #   2. The Owner is exempt — the instance cannot lock itself out
 #   3. An admin-CREATED account is verified by fiat, so it passes
 #   4. Recovery: verify by magic link, then the login works
-#   5. Teardown
+#   5. Registration mails the link itself, and the login right after
+#      does not mail a second one
+#   6. Teardown
 #
 # Why 2 and 3 matter as much as 1: a policy that refuses everyone
 # would satisfy 1 on its own. These pin that the exemption is
@@ -121,8 +123,10 @@ jsonpath "$.error_type" == "EmailNotVerified"
 #     unverified user. The mock SMTP (`OXICLOUD_SMTP_MOCK=true`)
 #     captures the mail so the link can be followed here.
 #
-#     NOTE on what this does NOT exercise. The refused login in
-#     step 2 ALSO auto-sends a verification link — the handler
+#     NOTE on what this does NOT exercise. The registration in
+#     step 2 already mailed a verification link (step 5 pins that
+#     path), and the refused login ALSO auto-sends one once the
+#     resend cooldown has passed — the handler
 #     reasons that a caller who proved the password can safely be
 #     mailed one, bypassing the anti-enum-fronted
 #     `magic-link/send`. But it generates the browser-binding
@@ -190,7 +194,85 @@ recovered_id: jsonpath "$.user.full.user.id"
 
 
 # ─────────────────────────────────────────────────────────────
-# 5 — Teardown. Both fixtures, so a hand-run repeat starts clean
+# 5 — Registration mails the verification link ITSELF, browser-
+#     bound to the registering browser, and the login that
+#     follows straight away does NOT mail a second one.
+#
+#     Regression pin. A password signup used to get no mail at
+#     all: the only send was the login piggyback, whose link lacks
+#     the challenge cookie and so always took the cross-browser
+#     prompt. Then, once register did mail, the immediate login
+#     mailed a second link that buried the first. Three things a
+#     revert would break:
+#       - no `oxicloud_magic_request` cookie on the register
+#         response → the capture below fails;
+#       - no mail at register → the inbox lookup 404s;
+#       - a second mail from the login → the last captured mail
+#         no longer carries the register link.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/auth/register
+Content-Type: application/json
+{
+  "username": "verify-on-register",
+  "email": "verify-on-register@example.com",
+  "password": "VerifyOnRegister1!"
+}
+
+HTTP 200
+[Captures]
+reg_cookie: header "set-cookie" regex "oxicloud_magic_request=([^;]+)"
+
+GET {{base_url}}/api/admin/smtp/test/captured?to=verify-on-register@example.com
+Authorization: Bearer {{owner_token}}
+
+HTTP 200
+[Captures]
+reg_verify_url: jsonpath "$.text_body" regex "(https?://[^\\s]+/magic/v1/[A-Za-z0-9_-]+)"
+
+# The user tries to sign in at once, as the login page invites them to.
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "verify-on-register", "password": "VerifyOnRegister1!" }
+
+HTTP 403
+[Asserts]
+jsonpath "$.error_type" == "EmailNotVerified"
+
+# Still the register mail: the refused login was inside the resend
+# cooldown, so it sent nothing new.
+GET {{base_url}}/api/admin/smtp/test/captured?to=verify-on-register@example.com
+Authorization: Bearer {{owner_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.text_body" contains "{{reg_verify_url}}"
+
+# Same browser (the register cookie) → a clean 302, no cross-browser
+# prompt, and the address is now verified.
+#
+# `[Cookies]`, not a raw `Cookie:` header: by this point the jar holds
+# the session cookies from step 3, and Hurl sends a raw header as a
+# SECOND `Cookie` line beside the jar's. The server reads the first
+# line only, as a single HTTP/1.1 header is all a browser sends, so the
+# challenge went unseen and the redeem took the cross-browser prompt.
+# `[Cookies]` merges into the jar's one line.
+GET {{reg_verify_url}}
+[Cookies]
+oxicloud_magic_request: {{reg_cookie}}
+
+HTTP 302
+
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "verify-on-register", "password": "VerifyOnRegister1!" }
+
+HTTP 200
+[Captures]
+reg_verified_id: jsonpath "$.user.full.user.id"
+
+
+# ─────────────────────────────────────────────────────────────
+# 6 — Teardown. All fixtures, so a hand-run repeat starts clean
 #     rather than colliding on the username.
 # ─────────────────────────────────────────────────────────────
 DELETE {{base_url}}/api/admin/users/{{fiat_id}}
@@ -199,6 +281,11 @@ Authorization: Bearer {{owner_token}}
 HTTP 200
 
 DELETE {{base_url}}/api/admin/users/{{recovered_id}}
+Authorization: Bearer {{owner_token}}
+
+HTTP 200
+
+DELETE {{base_url}}/api/admin/users/{{reg_verified_id}}
 Authorization: Bearer {{owner_token}}
 
 HTTP 200
