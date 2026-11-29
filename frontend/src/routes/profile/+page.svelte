@@ -1071,25 +1071,24 @@
 									</td>
 									<td>{formatDate(p.created_at)}</td>
 									<!--
-										When, from where, and as what — one cell, because all
-										three are written by the SAME touch and splitting them
-										across columns implied they were independent. They are a
-										sample taken on an auth-cache miss, not a history.
+										Three lines — when, as what, from where — in one cell,
+										because all three are written by the SAME touch. Separate
+										columns implied they were independent measurements; they
+										are one sample taken on an auth-cache miss, not a history.
 									-->
 									<td>
 										{#if p.last_used_at}
-											<span>
-												{timeAgo(p.last_used_at)}{p.last_used_ip
-													? ` ${t('profile.from_ip', 'from')} ${p.last_used_ip}`
-													: ''}
-											</span>
+											<span>{timeAgo(p.last_used_at)}</span>
 											{#if deviceLabel(p.last_used_ua)}
-												<!-- `title` carries the full agent; the cell shows the
+												<!-- `title` carries the full agent; the line shows the
 												     recognisable short form. Client-controlled text,
-												     escaped by Svelte. -->
-												<small class="pw-table__device" title={p.last_used_ua ?? ''}>
+												     escaped by Svelte on interpolation. -->
+												<small class="pw-table__sub" title={p.last_used_ua ?? ''}>
 													{deviceLabel(p.last_used_ua)}
 												</small>
+											{/if}
+											{#if p.last_used_ip}
+												<small class="pw-table__sub">{p.last_used_ip}</small>
 											{/if}
 										{:else}
 											<span class="muted">{t('profile.never', 'Never')}</span>
@@ -1599,7 +1598,8 @@
 		justify-content: flex-end;
 	}
 
-	.pw-table__device {
+	/* Secondary lines under the timestamp: device, then address. */
+	.pw-table__sub {
 		display: block;
 		color: var(--text-secondary);
 		font-size: 0.75rem;

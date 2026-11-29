@@ -1888,8 +1888,7 @@
     "add": "Add",
     "app_pw_new_title": "New app password",
     "app_pw_label": "Label",
-    "app_pw_label_required": "Give the password a label.",
-    "from_ip": "from"
+    "app_pw_label_required": "Give the password a label."
   },
   "upload": {
     "uploading": "Uploading...",
