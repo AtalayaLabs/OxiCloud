@@ -12,7 +12,7 @@
 		createAppPassword,
 		isAutoAppPassword,
 		listAppPasswords,
-		revokeAppPassword,
+		deleteAppPassword,
 		updateAvatar,
 		updateProfile
 	} from '$lib/api/endpoints/profile';
@@ -421,7 +421,7 @@
 
 	async function revokePw(p: AppPasswordSummaryDto) {
 		try {
-			await revokeAppPassword(p.id);
+			await deleteAppPassword(p.id);
 			generated = null;
 			await loadAppPasswords();
 		} catch (err) {
@@ -955,14 +955,14 @@
 									<td>{formatDate(p.created_at)}</td>
 									<td>{p.last_used_at ? timeAgo(p.last_used_at) : t('profile.never', 'Never')}</td>
 									<td>
-										{#if p.active !== false}
+										{#if p.status === 'active'}
 											<span class="badge badge--active">{t('profile.active', 'Active')}</span>
 										{:else}
 											<span class="badge badge--revoked">{t('profile.revoked', 'Revoked')}</span>
 										{/if}
 									</td>
 									<td>
-										{#if p.active !== false}
+										{#if p.status === 'active'}
 											<ConfirmButton
 												icon="trash-alt"
 												variant="icon"
@@ -1016,7 +1016,7 @@
 													: t('profile.never', 'Never')}</td
 											>
 											<td>
-												{#if p.active !== false}
+												{#if p.status === 'active'}
 													<ConfirmButton
 														icon="trash-alt"
 														variant="icon"

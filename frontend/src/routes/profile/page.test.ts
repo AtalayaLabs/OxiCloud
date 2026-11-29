@@ -71,7 +71,7 @@ vi.mock('$lib/api/endpoints/profile', () => ({
 	createAppPassword: vi.fn(),
 	isAutoAppPassword: () => false,
 	listAppPasswords: vi.fn(),
-	revokeAppPassword: vi.fn(),
+	deleteAppPassword: vi.fn(),
 	updateAvatar: vi.fn(),
 	updateProfile: vi.fn()
 }));
@@ -149,15 +149,25 @@ it('changes the password when the confirmation matches', async () => {
 	await waitFor(() => expect(profile.changePassword).toHaveBeenCalled());
 });
 
-it('revokes an existing app password on the second click', async () => {
+it('deletes an existing app password on the second click', async () => {
+	// `status` is explicit here because the page now tests
+	// `p.status === 'active'`. The previous check was
+	// `p.active !== false`, which rendered the button for a fixture that
+	// declared no state at all — so this fixture passed by omission. A
+	// total enum cannot be satisfied by absence, which is the point of it.
 	m(profile.listAppPasswords).mockResolvedValue([
-		{ id: 'ap1', label: 'CLI token', created_at: '2024-01-01T00:00:00Z' }
+		{
+			id: 'ap1',
+			label: 'CLI token',
+			created_at: '2024-01-01T00:00:00Z',
+			status: 'active'
+		}
 	]);
-	m(profile.revokeAppPassword).mockResolvedValue(undefined);
+	m(profile.deleteAppPassword).mockResolvedValue(undefined);
 	render(ProfilePage);
 	const revoke = await screen.findByTestId('profile-app-pw-revoke-ap1');
 	await fireEvent.click(revoke);
-	expect(profile.revokeAppPassword).not.toHaveBeenCalled();
+	expect(profile.deleteAppPassword).not.toHaveBeenCalled();
 	await fireEvent.click(revoke);
-	await waitFor(() => expect(profile.revokeAppPassword).toHaveBeenCalledWith('ap1'));
+	await waitFor(() => expect(profile.deleteAppPassword).toHaveBeenCalledWith('ap1'));
 });

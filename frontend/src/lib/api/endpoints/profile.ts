@@ -5,7 +5,7 @@ import {
 	changePassword as sdkChangePassword,
 	createAppPassword as sdkCreateAppPassword,
 	listAppPasswords as sdkListAppPasswords,
-	revokeAppPassword as sdkRevokeAppPassword,
+	deleteAppPassword as sdkDeleteAppPassword,
 	updateProfile as sdkUpdateProfile,
 	updateUserImage as sdkUpdateUserImage
 } from '../generated/openapi/sdk.gen';
@@ -197,15 +197,19 @@ export async function createAppPassword(label: string): Promise<string> {
 	}
 }
 
-export async function revokeAppPassword(id: string): Promise<void> {
-	// Phase 4 — SDK call. Server returns `AppPasswordRevokeResponseDto`
-	// (`{status: "revoked", id}`); the wrapper ignores it because the
-	// Svelte page just re-fetches the list after a successful revoke.
+export async function deleteAppPassword(id: string): Promise<void> {
+	// Renamed from `revokeAppPassword` with the semantics: DELETE is now a
+	// hard delete, because `active` became the user-facing enable/disable
+	// toggle. The practical difference for callers is that it is no longer
+	// idempotent — a second call answers 404.
+	//
+	// Server returns `AppPasswordRevokeResponseDto` (`{status: "deleted",
+	// id}`); the wrapper ignores it because the page re-fetches the list.
 	try {
-		await sdkRevokeAppPassword({ path: { id }, throwOnError: true });
+		await sdkDeleteAppPassword({ path: { id }, throwOnError: true });
 	} catch (e) {
 		const err = e as { response?: { status?: number } };
-		throw new Error(`revoke app password failed: ${err.response?.status ?? 0}`, {
+		throw new Error(`delete app password failed: ${err.response?.status ?? 0}`, {
 			cause: e
 		});
 	}

@@ -304,6 +304,16 @@ export type AppPasswordListResponseDto = {
 };
 
 /**
+ * How a credential came to exist, on the wire.
+ *
+ * The frontend previously inferred this by matching the label against
+ * `['Nextcloud', 'Nextcloud (OIDC)']`, which misfiled a user who chose
+ * that name and made the label impossible to improve. It is a stored
+ * column now; this is its serialisation.
+ */
+export type AppPasswordOriginDto = 'user' | 'nextcloud' | 'unknown';
+
+/**
  * Response for revoke endpoint.
  */
 export type AppPasswordRevokeResponseDto = {
@@ -312,20 +322,58 @@ export type AppPasswordRevokeResponseDto = {
 };
 
 /**
+ * What state a credential is in, as one total value.
+ *
+ * Replaces the previous `active: bool`, which was DERIVED as
+ * `ap.active && !ap.is_expired()` and so reported an expired-but-enabled
+ * credential as "revoked" — a state the user never chose. Three named
+ * states cannot express that, and cannot express the meaningless
+ * combinations a second boolean would have allowed.
+ */
+export type AppPasswordStatus = 'active' | 'disabled' | 'expired';
+
+/**
  * Summary of an app password (list view — never includes the plain-text password).
  */
 export type AppPasswordSummaryDto = {
-    active: boolean;
     created_at: string;
+    /**
+     * An explicit deadline the user asked for. Normally null: a credential
+     * dies by going quiet, not by a date.
+     */
     expires_at?: string | null;
     id: string;
     label: string;
     last_used_at?: string | null;
     /**
+     * Source address at the last uncached verification.
+     *
+     * A sample rather than a log — written only when the Basic-auth cache
+     * misses, so at most once per TTL per credential. Of limited use for
+     * identifying a device, since everything behind one NAT reports the
+     * same address.
+     */
+    last_used_ip?: string | null;
+    /**
+     * User agent at the last uncached verification.
+     *
+     * **Client-controlled, so untrusted text.** This is the field that
+     * actually distinguishes devices, because NextCloud clients send
+     * recognisable agents.
+     */
+    last_used_ua?: string | null;
+    origin: AppPasswordOriginDto;
+    /**
      * First 8 chars of the token for identification.
+     *
+     * Load-bearing in the UI, not decoration: every credential minted by
+     * a NextCloud pairing used to carry the identical label, so this plus
+     * the device fields are what let a user tell which of several rows is
+     * which before disabling or deleting one.
      */
     prefix: string;
     scopes: string;
+    status: AppPasswordStatus;
 };
 
 export type AppearanceDto = {
@@ -6372,6 +6420,35 @@ export type UpdateAddressBookRequest = {
     name?: string | null;
 };
 
+/**
+ * PATCH /api/auth/app-passwords/{id} — change what a credential may do.
+ *
+ * Every field is optional and only the present ones are applied, so a
+ * client can toggle `enabled` without restating the scopes it does not
+ * want to change. An empty body is a no-op rather than an error.
+ */
+export type UpdateAppPasswordRequestDto = {
+    /**
+     * Turn the credential on or off. Disabling is a deliberate pause and
+     * the janitor never collects a row for being disabled.
+     */
+    enabled?: boolean | null;
+    /**
+     * Set (`Some`) or clear (`Some(None)`) the explicit deadline.
+     *
+     * Double option on purpose: omitting the field leaves the deadline
+     * alone, while sending `null` removes it. One level could not tell
+     * those apart, and "leave it" is the common case.
+     */
+    expires_at?: string | null;
+    /**
+     * Replace the scope string. Narrowed by the app-password ceiling
+     * exactly as at mint, so this cannot widen a credential into `admin`
+     * or `security`, and a request asking for more is reported narrowed.
+     */
+    scopes?: string | null;
+};
+
 export type UpdateCalendarRequest = {
     color?: string | null;
     description?: string | null;
@@ -9641,7 +9718,7 @@ export type CreateAppPasswordResponses = {
 
 export type CreateAppPasswordResponse = CreateAppPasswordResponses[keyof CreateAppPasswordResponses];
 
-export type RevokeAppPasswordData = {
+export type DeleteAppPasswordData = {
     body?: never;
     path: {
         /**
@@ -9653,7 +9730,83 @@ export type RevokeAppPasswordData = {
     url: '/api/auth/app-passwords/{id}';
 };
 
-export type RevokeAppPasswordErrors = {
+export type DeleteAppPasswordErrors = {
+    /**
+     * `id` is not a valid UUID
+     */
+    400: ApiErrorBody;
+    /**
+     * Caller is not signed in
+     */
+    401: ApiErrorBody;
+    /**
+     * No app password with this id for the caller — including one already deleted
+     */
+    404: ApiErrorBody;
+};
+
+export type DeleteAppPasswordError = DeleteAppPasswordErrors[keyof DeleteAppPasswordErrors];
+
+export type DeleteAppPasswordResponses = {
+    /**
+     * App password deleted — subsequent Basic-Auth with it returns 401
+     */
+    200: AppPasswordRevokeResponseDto;
+};
+
+export type DeleteAppPasswordResponse = DeleteAppPasswordResponses[keyof DeleteAppPasswordResponses];
+
+export type UpdateAppPasswordData = {
+    body: UpdateAppPasswordRequestDto;
+    path: {
+        /**
+         * App-password UUID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/auth/app-passwords/{id}';
+};
+
+export type UpdateAppPasswordErrors = {
+    /**
+     * `id` is not a valid UUID, or a scope is unknown/reserved/malformed
+     */
+    400: ApiErrorBody;
+    /**
+     * Caller is not signed in
+     */
+    401: ApiErrorBody;
+    /**
+     * No app password with this id for the caller
+     */
+    404: ApiErrorBody;
+};
+
+export type UpdateAppPasswordError = UpdateAppPasswordErrors[keyof UpdateAppPasswordErrors];
+
+export type UpdateAppPasswordResponses = {
+    /**
+     * Updated — `scopes` is what was actually granted after the ceiling applied
+     */
+    200: AppPasswordSummaryDto;
+};
+
+export type UpdateAppPasswordResponse = UpdateAppPasswordResponses[keyof UpdateAppPasswordResponses];
+
+export type RotateAppPasswordData = {
+    body?: never;
+    path: {
+        /**
+         * App-password UUID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/auth/app-passwords/{id}/rotate';
+};
+
+export type RotateAppPasswordErrors = {
     /**
      * `id` is not a valid UUID
      */
@@ -9668,16 +9821,16 @@ export type RevokeAppPasswordErrors = {
     404: ApiErrorBody;
 };
 
-export type RevokeAppPasswordError = RevokeAppPasswordErrors[keyof RevokeAppPasswordErrors];
+export type RotateAppPasswordError = RotateAppPasswordErrors[keyof RotateAppPasswordErrors];
 
-export type RevokeAppPasswordResponses = {
+export type RotateAppPasswordResponses = {
     /**
-     * App password revoked — subsequent Basic-Auth with it returns 401
+     * Rotated — `password` is plain-text and shown exactly ONCE
      */
-    200: AppPasswordRevokeResponseDto;
+    200: AppPasswordCreatedResponseDto;
 };
 
-export type RevokeAppPasswordResponse = RevokeAppPasswordResponses[keyof RevokeAppPasswordResponses];
+export type RotateAppPasswordResponse = RotateAppPasswordResponses[keyof RotateAppPasswordResponses];
 
 export type ChangePasswordData = {
     body: ChangePasswordDto;

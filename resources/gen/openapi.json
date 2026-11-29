@@ -5573,8 +5573,9 @@
         "tags": [
           "app-passwords"
         ],
-        "summary": "DELETE /api/auth/app-passwords/:id — Revoke an app password.",
-        "operationId": "revoke_app_password",
+        "summary": "DELETE /api/auth/app-passwords/:id — permanently delete an app password.",
+        "description": "**This used to be a soft revoke** that set `active = FALSE`. It is now a\nhard delete, because `active` became the user-facing enable/disable\ntoggle (`PATCH … {\"enabled\": false}`) and one column cannot mean both\n\"the user paused this\" and \"this is gone\".\n\nThe visible consequence: it is no longer idempotent. A second DELETE\nanswers 404 where the soft revoke answered 200 indefinitely.",
+        "operationId": "delete_app_password",
         "parameters": [
           {
             "name": "id",
@@ -5588,11 +5589,169 @@
         ],
         "responses": {
           "200": {
-            "description": "App password revoked — subsequent Basic-Auth with it returns 401",
+            "description": "App password deleted — subsequent Basic-Auth with it returns 401",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AppPasswordRevokeResponseDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`id` is not a valid UUID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Caller is not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No app password with this id for the caller — including one already deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "security:rw"
+          ]
+        }
+      },
+      "patch": {
+        "tags": [
+          "app-passwords"
+        ],
+        "summary": "PATCH /api/auth/app-passwords/:id — change what a credential may do.",
+        "description": "Enable or disable it, replace its scopes, or set/clear its deadline.\nOnly the fields present in the body are applied, so a client toggling\n`enabled` need not restate scopes it is not changing.\n\nScopes are narrowed by the app-password ceiling exactly as at mint, so\nthis cannot widen a credential into `admin` or `security`; the response\nreports what was actually granted.",
+        "operationId": "update_app_password",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "App-password UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateAppPasswordRequestDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated — `scopes` is what was actually granted after the ceiling applied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppPasswordSummaryDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`id` is not a valid UUID, or a scope is unknown/reserved/malformed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Caller is not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No app password with this id for the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "security:rw"
+          ]
+        }
+      }
+    },
+    "/api/auth/app-passwords/{id}/rotate": {
+      "post": {
+        "tags": [
+          "app-passwords"
+        ],
+        "summary": "POST /api/auth/app-passwords/:id/rotate — issue a new secret.",
+        "description": "The credential keeps its id, label, scopes, creation time and place in\nthe list; only the secret changes. The old one stops working\nimmediately, not within the auth-cache TTL — a rotate is the response to\na leak and cannot leave a window in which the compromised secret still\nauthenticates.\n\nThe plain-text secret is returned **once**. The client must be re-paired\nwith it; that is the difference from `PATCH … {\"enabled\": …}`, which\nkeeps the existing secret working.",
+        "operationId": "rotate_app_password",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "App-password UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rotated — `password` is plain-text and shown exactly ONCE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppPasswordCreatedResponseDto"
                 }
               }
             }
@@ -17989,6 +18148,15 @@
           }
         }
       },
+      "AppPasswordOriginDto": {
+        "type": "string",
+        "description": "How a credential came to exist, on the wire.\n\nThe frontend previously inferred this by matching the label against\n`['Nextcloud', 'Nextcloud (OIDC)']`, which misfiled a user who chose\nthat name and made the label impossible to improve. It is a stored\ncolumn now; this is its serialisation.",
+        "enum": [
+          "user",
+          "nextcloud",
+          "unknown"
+        ]
+      },
       "AppPasswordRevokeResponseDto": {
         "type": "object",
         "description": "Response for revoke endpoint.",
@@ -18005,6 +18173,15 @@
           }
         }
       },
+      "AppPasswordStatus": {
+        "type": "string",
+        "description": "What state a credential is in, as one total value.\n\nReplaces the previous `active: bool`, which was DERIVED as\n`ap.active && !ap.is_expired()` and so reported an expired-but-enabled\ncredential as \"revoked\" — a state the user never chose. Three named\nstates cannot express that, and cannot express the meaningless\ncombinations a second boolean would have allowed.",
+        "enum": [
+          "active",
+          "disabled",
+          "expired"
+        ]
+      },
       "AppPasswordSummaryDto": {
         "type": "object",
         "description": "Summary of an app password (list view — never includes the plain-text password).",
@@ -18014,12 +18191,10 @@
           "prefix",
           "scopes",
           "created_at",
-          "active"
+          "status",
+          "origin"
         ],
         "properties": {
-          "active": {
-            "type": "boolean"
-          },
           "created_at": {
             "type": "string"
           },
@@ -18027,7 +18202,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "An explicit deadline the user asked for. Normally null: a credential\ndies by going quiet, not by a date."
           },
           "id": {
             "type": "string"
@@ -18041,12 +18217,32 @@
               "null"
             ]
           },
+          "last_used_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Source address at the last uncached verification.\n\nA sample rather than a log — written only when the Basic-auth cache\nmisses, so at most once per TTL per credential. Of limited use for\nidentifying a device, since everything behind one NAT reports the\nsame address."
+          },
+          "last_used_ua": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "User agent at the last uncached verification.\n\n**Client-controlled, so untrusted text.** This is the field that\nactually distinguishes devices, because NextCloud clients send\nrecognisable agents."
+          },
+          "origin": {
+            "$ref": "#/components/schemas/AppPasswordOriginDto"
+          },
           "prefix": {
             "type": "string",
-            "description": "First 8 chars of the token for identification."
+            "description": "First 8 chars of the token for identification.\n\nLoad-bearing in the UI, not decoration: every credential minted by\na NextCloud pairing used to carry the identical label, so this plus\nthe device fields are what let a user tell which of several rows is\nwhich before disabling or deleting one."
           },
           "scopes": {
             "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/AppPasswordStatus"
           }
         }
       },
@@ -25976,6 +26172,33 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "UpdateAppPasswordRequestDto": {
+        "type": "object",
+        "description": "PATCH /api/auth/app-passwords/{id} — change what a credential may do.\n\nEvery field is optional and only the present ones are applied, so a\nclient can toggle `enabled` without restating the scopes it does not\nwant to change. An empty body is a no-op rather than an error.",
+        "properties": {
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Turn the credential on or off. Disabling is a deliberate pause and\nthe janitor never collects a row for being disabled."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Set (`Some`) or clear (`Some(None)`) the explicit deadline.\n\nDouble option on purpose: omitting the field leaves the deadline\nalone, while sending `null` removes it. One level could not tell\nthose apart, and \"leave it\" is the common case."
+          },
+          "scopes": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Replace the scope string. Narrowed by the app-password ceiling\nexactly as at mint, so this cannot widen a credential into `admin`\nor `security`, and a request asking for more is reported narrowed."
           }
         }
       },

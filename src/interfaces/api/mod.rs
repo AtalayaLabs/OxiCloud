@@ -408,7 +408,9 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
         // plaintext secret is returned ONCE at creation and never again.
         handlers::app_password_handler::create_app_password,
         handlers::app_password_handler::list_app_passwords,
-        handlers::app_password_handler::revoke_app_password,
+        handlers::app_password_handler::delete_app_password,
+        handlers::app_password_handler::update_app_password,
+        handlers::app_password_handler::rotate_app_password,
     ),
     components(
         // ── DO NOT delete a registration just because a linter calls it
@@ -538,6 +540,12 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
             crate::application::dtos::app_password_dto::AppPasswordInstructions,
             crate::application::dtos::app_password_dto::AppPasswordSummaryDto,
             crate::application::dtos::app_password_dto::AppPasswordListResponseDto,
+            crate::application::dtos::app_password_dto::UpdateAppPasswordRequestDto,
+            // Registered explicitly: an enum that is not listed here
+            // serialises as a bare `string` in the spec, so the TS SDK
+            // gets no union type and the drift is invisible.
+            crate::application::dtos::app_password_dto::AppPasswordStatus,
+            crate::application::dtos::app_password_dto::AppPasswordOriginDto,
             crate::application::dtos::app_password_dto::AppPasswordRevokeResponseDto,
             // Public server-config discovery — `GET /api/config`.
             ServerConfigDto,
