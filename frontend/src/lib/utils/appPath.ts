@@ -48,3 +48,60 @@ export function withBase(path: string): string {
 	}
 	return base + path;
 }
+
+/**
+ * Validate a post-login (or post-anything) return-to target.
+ *
+ * Returns a same-origin `path?query#hash` string, or `null` when the
+ * candidate is not safe to navigate to.
+ *
+ * **Parsed, not pattern-matched.** The two call sites this replaces both
+ * used `raw.startsWith('/')`, which accepts `//evil.com` — a
+ * protocol-relative URL, and therefore cross-origin. Browsers also
+ * normalise backslashes in some contexts, so `/\evil.com` and `/\/evil.com`
+ * are candidates too. Enumerating those tricks is a losing game; resolving
+ * the candidate against our own origin and comparing origins is not.
+ *
+ * Why it matters more than a usual open redirect: this value can carry a
+ * CONTINUATION. A NextCloud pairing passes
+ * `?redirect=/nextcloud/grant?flow=<token>`, so a target that escapes
+ * same-origin would not merely send the user elsewhere — it would hand the
+ * destination a pairing it can complete.
+ *
+ * Query and fragment are preserved deliberately: the pairing continuation
+ * lives in the query string, so stripping it would break the feature this
+ * exists to make safe.
+ */
+export function safeRedirectTarget(raw: string | null | undefined): string | null {
+	if (!raw) return null;
+
+	let decoded: string;
+	try {
+		decoded = decodeURIComponent(raw);
+	} catch {
+		// A malformed escape is not a path we are willing to guess at.
+		return null;
+	}
+
+	// Must be root-relative to begin with: an absolute URL that happens to
+	// be same-origin is still not something a caller should be handing us,
+	// and allowing it widens the surface for no gain.
+	if (!decoded.startsWith('/')) return null;
+
+	// Backslashes never appear in a legitimate in-app path and are a known
+	// normalisation trick. Reject rather than rewrite.
+	if (decoded.includes('\\')) return null;
+
+	let url: URL;
+	try {
+		url = new URL(decoded, window.location.origin);
+	} catch {
+		return null;
+	}
+
+	// The check that actually holds: whatever the candidate claimed, where
+	// does it RESOLVE to? `//evil.com` resolves to evil.com's origin.
+	if (url.origin !== window.location.origin) return null;
+
+	return `${url.pathname}${url.search}${url.hash}`;
+}

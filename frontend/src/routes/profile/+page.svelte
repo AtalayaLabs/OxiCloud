@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { errorMessage, errorToast } from '$lib/utils/errors';
-	import { resolveDynamic } from '$lib/utils/appPath';
+	import { resolveDynamic, safeRedirectTarget } from '$lib/utils/appPath';
 	import { relativeTimeAgo } from '$lib/utils/time';
 	import { onMount, tick } from 'svelte';
 	import { goto } from '$app/navigation';
@@ -222,16 +222,12 @@
 	 * standard SPA landing point — when absent or when the value
 	 * isn't a same-origin path (`startsWith('/')`).
 	 */
-	const nextAfterChange = $derived.by(() => {
-		const raw = page.url.searchParams.get('next');
-		if (!raw) return '/files';
-		try {
-			const decoded = decodeURIComponent(raw);
-			return decoded.startsWith('/') ? decoded : '/files';
-		} catch {
-			return '/files';
-		}
-	});
+	const nextAfterChange = $derived.by(
+		// Same validator as the login page. The hand-rolled
+		// `startsWith('/')` here accepted `//evil.com`, which is
+		// cross-origin — one shared check rather than two that drift.
+		() => safeRedirectTarget(page.url.searchParams.get('next')) ?? '/files'
+	);
 
 	const storagePct = $derived.by(() => {
 		const full = session.me?.full;

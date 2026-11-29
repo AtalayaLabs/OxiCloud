@@ -4,7 +4,7 @@
 	import '$lib/styles/ported/auth.css';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import { resolveDynamic } from '$lib/utils/appPath';
+	import { resolveDynamic, safeRedirectTarget } from '$lib/utils/appPath';
 	import { page } from '$app/state';
 	import type { Pathname } from '$app/types';
 	import { onMount } from 'svelte';
@@ -147,7 +147,15 @@
 	// The redirect target is an in-SPA destination (e.g. /files or a deep link a
 	// guard bounced us from). It's user-supplied via the query string so its exact
 	// value isn't a known route literal — cast to Pathname for resolve().
-	const redirectTarget = $derived((page.url.searchParams.get('redirect') || '/files') as Pathname);
+	// Validated, not merely non-empty. `startsWith('/')` — what stood here —
+	// accepts `//evil.com`, a protocol-relative and therefore CROSS-ORIGIN
+	// URL. That matters more than a usual open redirect because this value
+	// can carry a continuation: a NextCloud pairing passes
+	// `?redirect=/nextcloud/grant?flow=<token>`, so an escaping target
+	// would hand the destination a pairing it can complete.
+	const redirectTarget = $derived(
+		(safeRedirectTarget(page.url.searchParams.get('redirect')) ?? '/files') as Pathname
+	);
 	const matchState = $derived(
 		regConfirm.length === 0 ? '' : regPassword === regConfirm ? 'ok' : 'bad'
 	);
