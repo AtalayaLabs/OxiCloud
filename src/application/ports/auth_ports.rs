@@ -662,6 +662,15 @@ pub trait AppPasswordStoragePort: Send + Sync + 'static {
     /// Deactivate (soft-delete) an app password, scoped to the owning user.
     async fn revoke(&self, id: Uuid, user_id: Uuid) -> Result<(), DomainError>;
 
+    /// Deactivate EVERY active app password for a user. Returns how many
+    /// were revoked by this call.
+    ///
+    /// Used when the account password changes: a password change is the
+    /// response to a leak, and a credential derived from the old one must
+    /// not outlive it. Zero is a normal result, not an error — most users
+    /// hold no app passwords.
+    async fn revoke_all_by_user(&self, user_id: Uuid) -> Result<u64, DomainError>;
+
     /// Delete an app password owned by a specific user. Returns true if found and deleted.
     async fn delete_by_user_and_id(&self, id: Uuid, user_id: Uuid) -> Result<bool, DomainError>;
 

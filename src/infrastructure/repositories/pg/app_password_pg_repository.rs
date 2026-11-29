@@ -157,6 +157,24 @@ impl AppPasswordStoragePort for AppPasswordPgRepository {
         Ok(())
     }
 
+    async fn revoke_all_by_user(&self, user_id: Uuid) -> Result<u64, DomainError> {
+        // `AND active` so the count is credentials actually REVOKED by this
+        // call, not every row the user ever had. The caller logs it, and a
+        // count that included already-revoked rows would overstate what
+        // just happened.
+        let result = sqlx::query(
+            "UPDATE auth.app_passwords SET active = FALSE WHERE user_id = $1 AND active",
+        )
+        .bind(user_id)
+        .execute(self.pool())
+        .await
+        .map_err(|e| DomainError::internal_error("AppPasswordPg", format!("revoke_all: {e}")))?;
+
+        // Zero is not an error here, unlike the single-id `revoke`: a user
+        // with no app passwords changing their password is the normal case.
+        Ok(result.rows_affected())
+    }
+
     async fn delete_by_user_and_id(&self, id: Uuid, user_id: Uuid) -> Result<bool, DomainError> {
         let result = sqlx::query("DELETE FROM auth.app_passwords WHERE id = $1 AND user_id = $2")
             .bind(id)
