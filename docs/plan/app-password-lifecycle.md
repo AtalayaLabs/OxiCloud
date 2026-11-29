@@ -463,6 +463,58 @@ discovered.
   now states a falsehood on the one screen whose job is to say truthfully what
   is being granted.
 
+### Scope consent in the NextCloud login flow
+
+The credential a NextCloud pairing mints currently gets the whole
+app-password ceiling, and for most clients that is more than they use: the
+desktop client (`mirall`) syncs files only, as do the Android and iOS apps —
+calendar and contacts on those platforms belong to DAVx⁵ or to the OS, with
+their own credentials.
+
+So the flow gains a consent step, showing the drive and the scopes together
+and reusing the scope component — its fourth consumer after the credential
+list, the device-code screen and a future API-key UI.
+
+**The user agent PRESELECTS, the user confirms.** This is what makes the
+heuristic safe to use at all. Keying scopes off the user agent silently
+would get the DAVx⁵ case wrong — DAVx⁵ offers "Login with Nextcloud" and
+comes through this same flow, so a `files`-only rule keyed on "it came from
+the NC login flow" would break precisely the client that needs calendar and
+contacts, and break it invisibly: sync would simply not happen, with nothing
+pointing at scopes. On a consent screen the same guess costs a visible
+checkbox instead.
+
+| user agent | preselected |
+|---|---|
+| `mirall` (desktop), `Nextcloud-android`, `Nextcloud-iOS` | `files:rw` — those clients sync files and nothing else; calendar and contacts on those platforms belong to DAVx⁵ or to the OS, with their own credentials |
+| `DAVx5`, `DAVdroid` | `files:rw` + `calendar:rw` + `contacts:rw` |
+| anything else | the full app-password ceiling — today's behaviour, so an unrecognised client is never silently narrowed |
+
+Two properties make this safe rather than clever. A forged user agent gains
+**nothing**: the ceiling still applies after the user's choice, so the worst
+case of a client claiming to be DAVx⁵ is exactly what it would have received
+before. And the preselection is never the final word — every box is
+adjustable on the page, and the credential's scopes remain editable
+afterwards through `PATCH`, since it is the user's own credential.
+
+The UA table is the one piece of this that will rot: client names change and
+new ones appear. It therefore lives in one place beside the label derivation
+(same input, same decision point), an unrecognised client falls back to the
+ceiling rather than to a guess, and the pins assert the fallback as well as
+the matches — a table that recognised nothing would still pass a test that
+only checks the known agents.
+
+**It must be shown for every pairing, which is a change.** The drive picker
+today appears only when `drives.len() >= 2` (`login_v2_handler.rs:249`); a
+single-drive user is minted directly and would never see a consent page.
+That path becomes a grant step with the drive pre-selected. This moves
+*towards* upstream rather than away: real NextCloud Login Flow v2 ends on an
+explicit "Grant access" button, and our single-drive path is the one that
+skips it.
+
+The consent step also replaces the last place `all` is rendered as if it
+were a scope: whatever this page shows, it shows as areas.
+
 ### Also in scope: the OCS logout path
 
 `DELETE /ocs/v2.php/core/apppassword` is what a NextCloud client calls on
