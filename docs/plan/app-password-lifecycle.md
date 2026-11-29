@@ -511,13 +511,34 @@ client → POST /index.php/login/v2        (captures the CLIENT's user agent)
        → app password minted, client's poll succeeds
 ```
 
-Three things make this worth doing rather than tidying:
+**And the duplicate form does not merely lag the operator's configuration —
+it ignores it.** `is_password_login_allowed()` is enforced in
+`auth_handler.rs` (the SPA login and register paths) and **nowhere** under
+`interfaces/nextcloud/`: the NC form calls `verify_credentials` directly,
+which is the raw primitive and checks no policy. So an operator who
+disables password login still has a working password login, on the pairing
+form.
+
+Severity depends on the deployment. An instance that was always OIDC-only
+has no password hashes, so the attempt fails regardless. One that MIGRATED
+to OIDC-only still has them — and the operator believes passwords are off
+while a password login remains reachable at `/login/v2/flow/{token}`. That
+is a policy bypass rather than a missing feature, and it is the kind of
+exception to a gate that nobody remembers exists.
+
+Unifying removes the surface and the bypass together. **If this work slips,
+that wants a stopgap gate in `handle_login_submit` in the meantime** —
+three lines returning the refusal the SPA path already gives.
+
+Four things make this worth doing rather than tidying:
 
 - **Every auth method reaches pairing for free.** The duplicate form is what
   limited clients to passwords.
 - **An existing session skips straight to the grant step**, because the SPA
   already knows who the caller is. The current flow asks for a password even
   when one was typed minutes ago.
+- **The operator's `AUTH_METHODS` finally applies to pairing**, and the
+  `is_password_login_allowed` gate stops having an exception.
 - **It finishes a migration already under way**: the grant page is already a
   Svelte route (`login_v2_handler.rs:157` redirects to
   `{base}/nextcloud/login?token=…`), so only the login form is server-rendered.
