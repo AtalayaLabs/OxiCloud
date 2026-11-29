@@ -711,6 +711,46 @@ That independence is the detail to get right in the copy. A user who signs
 out here must not wonder whether they have just broken the sync they came to
 set up.
 
+#### Every authentication surface, after this change
+
+Checked before starting, because "did we get them all?" is the first
+question a reader will ask. Interactive login becomes **the SPA plus the
+device grant**, and nothing else:
+
+| surface | path | SPA |
+|---|---|---|
+| password | `POST /api/auth/login` | yes |
+| OPAQUE | `/api/auth/opaque/login/{lookup,ke1,ke3}` | yes — the same form |
+| OIDC | `/api/auth/oidc/{authorize,callback,exchange}` | yes — the SPA initiates |
+| magic link, request | `POST /api/auth/magic-link/send` | yes |
+| device grant | `/api/auth/device/*` | yes (`/device`) |
+| NextCloud pairing | `/index.php/login/v2`, `/login/v2/flow/{token}` | **removed by this work** |
+
+Two things are deliberately NOT counted as login surfaces:
+
+- **`POST /api/auth/register` mints no session.** Verified: it creates the
+  account and the user then logs in. So it is not a way in.
+- **`GET /magic/v1/{token}` is a COLD redemption**, not a login UI. It lands
+  a credential that was already issued, with no prior page state, and its
+  four Askama pages (`page_cross_browser_confirm`,
+  `page_expired_or_used`, `page_generic_error`,
+  `page_resend_confirmation`) are the outcomes of that redemption — the
+  cross-browser one is a guard ON it, not a credential prompt.
+
+  **It stays server-rendered, on purpose.** It is reached by clicking a link
+  in an email, in an arbitrary browser and sometimes a mail client's
+  embedded webview, and it must work on first paint: an SPA shell there puts
+  the token in the URL while a bundle loads, and a failed load turns a valid
+  login link into a blank page. The NC form has none of those constraints —
+  we generate its URL, the user is already there to interact, and the
+  browser is a real one the client launched — which is why that one is worth
+  deleting and this one is not.
+
+  The consequence for the email path above: because redemption lands cold,
+  `?flow=` cannot come from browser state. It has to be carried by the link
+  itself, server-side — which is the concrete reason the continuation is new
+  work rather than reuse of something the SPA already holds.
+
 #### Sequencing
 
 This overlaps a separate plan Ed wants: reviewing the NC login page to
