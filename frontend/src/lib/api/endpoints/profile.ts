@@ -164,7 +164,7 @@ export async function listAppPasswords(): Promise<AppPasswordSummaryDto[]> {
 }
 
 /** Returns the one-time generated password (shown once). */
-export async function createAppPassword(label: string): Promise<string> {
+export async function createAppPassword(label: string, scopes?: string): Promise<string> {
 	// Phase 4 — SDK call. Server returns `AppPasswordCreatedResponseDto`
 	// which is a rich envelope (`password`, `username`, `scopes`,
 	// `instructions`, `id`, `label`, `expires_at`). The pre-migration
@@ -184,7 +184,12 @@ export async function createAppPassword(label: string): Promise<string> {
 	// shape as `ErrorResponseDto`), so we read it directly off `e.data`
 	// without a second JSON parse.
 	try {
-		const data = await sdkCreateAppPassword({ body: { label }, throwOnError: true });
+		// `scopes` omitted entirely when not given, so the server applies its
+		// own default set rather than this client deciding what that is.
+		const data = await sdkCreateAppPassword({
+			body: scopes ? { label, scopes } : { label },
+			throwOnError: true
+		});
 		return data.password;
 	} catch (e) {
 		const err = e as {

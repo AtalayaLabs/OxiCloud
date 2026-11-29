@@ -113,7 +113,14 @@ it('generates an app password', async () => {
 		target: { value: 'tok' }
 	});
 	await fireEvent.click(screen.getByTestId('profile-app-pw-generate-btn'));
-	await waitFor(() => expect(profile.createAppPassword).toHaveBeenCalledWith('tok'));
+	await waitFor(() =>
+		// Second argument is `undefined` because `/api/config` is not
+		// loaded in this harness, so the ceiling is empty and the picker
+		// selects nothing. That is the "I did not choose" case: the wrapper
+		// omits `scopes` and the server applies its own default, rather than
+		// this client inventing one.
+		expect(profile.createAppPassword).toHaveBeenCalledWith('tok', undefined)
+	);
 });
 
 it('rejects a mismatched password change without calling the API', async () => {

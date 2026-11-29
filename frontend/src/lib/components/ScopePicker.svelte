@@ -20,6 +20,7 @@
 	 */
 	import { SCOPE_AREAS, accessLabel, type ParsedScope } from '$lib/utils/scopeAreas';
 	import { t } from '$lib/i18n/index.svelte';
+	import Icon from '$lib/icons/Icon.svelte';
 	import type { ScopeAccessDto, ScopeAreaDto } from '$lib/api/generated/openapi/types.gen';
 
 	let {
@@ -56,6 +57,44 @@
 	function canWrite(area: ScopeAreaDto): boolean {
 		return grantable.get(area) === 'rw';
 	}
+
+	/**
+	 * The segments this area offers, weakest first.
+	 *
+	 * `rw` appears only where the ceiling permits it — `sharing` is the
+	 * live example: an app password may read who a file is shared with but
+	 * never change it, so its switch has two segments rather than a third
+	 * the mint would silently drop.
+	 *
+	 * Icons name the LEVEL, not the area: `ban` for no access (it already
+	 * means "blocked" elsewhere in the app), `eye` for read-only, `pencil-alt`
+	 * for read-write.
+	 */
+	function levelsFor(area: ScopeAreaDto) {
+		const levels = [
+			{
+				key: 'none',
+				access: null as ScopeAccessDto | null,
+				icon: 'ban',
+				label: () => t('scopes.access_none', 'No access')
+			},
+			{
+				key: 'ro',
+				access: 'ro' as ScopeAccessDto | null,
+				icon: 'eye',
+				label: () => accessLabel('ro')
+			}
+		];
+		if (canWrite(area)) {
+			levels.push({
+				key: 'rw',
+				access: 'rw' as ScopeAccessDto | null,
+				icon: 'pencil-alt',
+				label: () => accessLabel('rw')
+			});
+		}
+		return levels;
+	}
 </script>
 
 <ul class="scope-picker">
@@ -72,39 +111,44 @@
 					{access ? accessLabel(access) : t('scopes.not_granted', 'Not granted')}
 				</span>
 			{:else}
-				<div class="scope-picker__controls">
-					<label class="scope-picker__choice">
-						<input
-							type="radio"
-							name={`scope-${def.area}`}
-							checked={access === null}
-							onchange={() => setAccess(def.area, null)}
-							data-testid={`scope-${def.area}-none`}
-						/>
-						<span>{t('scopes.access_none', 'No access')}</span>
-					</label>
-					<label class="scope-picker__choice">
-						<input
-							type="radio"
-							name={`scope-${def.area}`}
-							checked={access === 'ro'}
-							onchange={() => setAccess(def.area, 'ro')}
-							data-testid={`scope-${def.area}-ro`}
-						/>
-						<span>{accessLabel('ro')}</span>
-					</label>
-					{#if canWrite(def.area)}
-						<label class="scope-picker__choice">
-							<input
-								type="radio"
-								name={`scope-${def.area}`}
-								checked={access === 'rw'}
-								onchange={() => setAccess(def.area, 'rw')}
-								data-testid={`scope-${def.area}-rw`}
-							/>
-							<span>{accessLabel('rw')}</span>
-						</label>
-					{/if}
+				<!--
+					One segmented switch per area rather than three loose radios.
+					Same pill-on-a-muted-track shape as the appearance switcher in
+					the user menu and the role picker in ShareDialog
+					(`.role-choice`), which is where the CSS below comes from:
+					equal-width segments so the control does not jump when the
+					chosen label is longer than its neighbours.
+
+					Still a `radiogroup` of `role="radio"` buttons, not a custom
+					widget — the three states are mutually exclusive and that is
+					what a screen reader needs to hear. Arrow keys work because
+					the buttons are in the tab order and `aria-checked` tracks the
+					selection.
+
+					`rw` is rendered only where the ceiling allows it, so
+					`sharing` shows two segments rather than a third that would be
+					silently dropped by the mint.
+				-->
+				<div
+					class="scope-choice"
+					role="radiogroup"
+					aria-label={def.label()}
+					data-testid={`scope-${def.area}-choice`}
+				>
+					{#each levelsFor(def.area) as level (level.key)}
+						<button
+							type="button"
+							class="scope-choice__opt"
+							class:scope-choice__opt--active={access === level.access}
+							role="radio"
+							aria-checked={access === level.access}
+							data-testid={`scope-${def.area}-${level.key}`}
+							onclick={() => setAccess(def.area, level.access)}
+						>
+							<Icon name={level.icon} />
+							<span>{level.label()}</span>
+						</button>
+					{/each}
 				</div>
 			{/if}
 		</li>
@@ -163,19 +207,49 @@
 		white-space: nowrap;
 	}
 
-	.scope-picker__controls {
+	/* Pill-on-a-muted-track, lifted from `.role-choice` in ShareDialog and
+	   `.theme-segmented` in the user menu so this reads as the same control
+	   family. Equal-width segments keep the switch from resizing when the
+	   selected label is longer than its neighbours. */
+	.scope-choice {
 		display: flex;
-		flex-wrap: wrap;
-		gap: var(--spacing-sm, 0.5rem);
+		gap: var(--space-0-5);
+		padding: var(--space-0-5);
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-full);
+		background: var(--color-bg-muted);
 	}
 
-	.scope-picker__choice {
+	.scope-choice__opt {
 		display: inline-flex;
+		flex: 1;
+		gap: var(--space-2);
 		align-items: center;
-		gap: 0.25rem;
-		font-size: 0.875rem;
-		color: var(--text-primary);
+		justify-content: center;
+		padding: var(--space-1-5) var(--space-3);
+		border: none;
+		border-radius: var(--radius-full);
+		background: transparent;
+		color: var(--color-text-subtle);
+		font-size: var(--text-sm);
+		white-space: nowrap;
 		cursor: pointer;
+		transition:
+			background 0.15s ease,
+			color 0.15s ease;
+	}
+
+	.scope-choice__opt:hover {
+		color: var(--color-text);
+	}
+
+	.scope-choice__opt--active {
+		background: var(--color-accent);
+		color: var(--color-on-accent);
+	}
+
+	.scope-choice__opt--active:hover {
+		color: var(--color-on-accent);
 	}
 
 	.scope-picker__empty {

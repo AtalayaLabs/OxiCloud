@@ -1882,7 +1882,10 @@
     "expired": "Expired",
     "delete_title": "Delete",
     "scopes_none": "Nothing",
-    "origin_client": "client"
+    "origin_client": "client",
+    "scopes_edit_title": "Access for this app password",
+    "scopes_edit": "Scopes",
+    "app_pw_scopes": "Access this password grants"
   },
   "upload": {
     "uploading": "Uploading...",

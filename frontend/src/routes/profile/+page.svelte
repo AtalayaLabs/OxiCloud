@@ -17,6 +17,14 @@
 		updateProfile
 	} from '$lib/api/endpoints/profile';
 	import { describeLastSeen } from '$lib/utils/deviceIdentity';
+	import {
+		ceilingByArea,
+		parseScopes,
+		toScopeString,
+		type ParsedScope
+	} from '$lib/utils/scopeAreas';
+	import ScopePicker from '$lib/components/ScopePicker.svelte';
+	import Modal from '$lib/components/Modal.svelte';
 	import { summariseScopes } from '$lib/utils/scopeAreas';
 	// Phase-4 cleanup: the two types we need come from the generated
 	// SDK directly, NOT re-exported through the wrapper. Pass-through
@@ -85,6 +93,36 @@
 	let appPasswords = $state<AppPasswordSummaryDto[]>([]);
 	/** Credential id whose toggle is in flight, so only that row's button disables. */
 	let busyPw = $state<string | null>(null);
+
+	/**
+	 * What an app password may be granted on this deployment, from
+	 * `/api/config`. NOT a constant here: the ceiling is server policy, and
+	 * a copy in the frontend would offer areas the mint silently drops.
+	 * Empty until the config lands, which makes the picker render nothing
+	 * rather than guess — visibly incomplete beats confidently wrong.
+	 */
+	const scopeCeiling = $derived(ceilingByArea(serverConfig.auth.credential_scopes?.app_password));
+
+	/** Scopes for the credential about to be created. */
+	let createScopes = $state<ParsedScope[]>([]);
+	let createScopesOpen = $state(false);
+
+	/** The credential whose scopes are being edited, and the working value. */
+	let scopeEditFor = $state<AppPasswordSummaryDto | null>(null);
+	let scopeEditValue = $state<ParsedScope[]>([]);
+	let scopeEditBusy = $state(false);
+
+	/**
+	 * Default the create form to the full ceiling, so leaving the picker
+	 * untouched produces what the server would have chosen anyway.
+	 * Narrowing is then a deliberate act rather than an accident of a
+	 * collapsed section defaulting to empty.
+	 */
+	$effect(() => {
+		if (createScopes.length === 0 && scopeCeiling.size > 0) {
+			createScopes = [...scopeCeiling].map(([area, access]) => ({ area, access }));
+		}
+	});
 	let appPwLoadFailed = $state(false);
 	let generated = $state<{ label: string; password: string } | null>(null);
 	let newLabel = $state('');
@@ -408,7 +446,15 @@
 		}
 		creatingPw = true;
 		try {
-			const password = await createAppPassword(label);
+			// `undefined`, not an empty string, when nothing is selected: the
+			// wrapper then OMITS `scopes` and the server applies its own
+			// default. An empty string would be a request for no access at
+			// all, which the server rejects — and the two cases are different
+			// intentions that must not collapse into one value.
+			const password = await createAppPassword(
+				label,
+				createScopes.length > 0 ? toScopeString(createScopes) : undefined
+			);
 			generated = { label, password };
 			newLabel = '';
 			await loadAppPasswords();
@@ -427,6 +473,33 @@
 	 * therefore not a leak response — anyone holding the old secret
 	 * regains access on enable. Delete, or a rotate, is the leak response.
 	 */
+	function openScopeEditor(p: AppPasswordSummaryDto) {
+		scopeEditFor = p;
+		scopeEditValue = parseScopes(p.scopes);
+	}
+
+	/**
+	 * Save edited scopes.
+	 *
+	 * The response is what the server ACTUALLY granted after applying the
+	 * ceiling, so the list is refetched rather than patched optimistically
+	 * — a request the ceiling narrowed must not leave the UI claiming the
+	 * wider set.
+	 */
+	async function saveScopes() {
+		if (!scopeEditFor) return;
+		scopeEditBusy = true;
+		try {
+			await updateAppPassword(scopeEditFor.id, { scopes: toScopeString(scopeEditValue) });
+			scopeEditFor = null;
+			await loadAppPasswords();
+		} catch (err) {
+			errorToast(err);
+		} finally {
+			scopeEditBusy = false;
+		}
+	}
+
 	async function togglePw(p: AppPasswordSummaryDto) {
 		busyPw = p.id;
 		try {
@@ -918,16 +991,41 @@
 						maxlength="128"
 						placeholder={t('profile.app_pw_label_placeholder', 'Label (e.g. Thunderbird, macOS)')}
 					/>
+					<!--
+						Disabled when the picker is OPEN and nothing is ticked: that
+						is a user asking for a credential that reaches nothing, which
+						the server rejects outright. Closed-and-empty means something
+						different — "I did not choose" — and the server default
+						applies, which is why the two cases must not collapse into
+						one value.
+					-->
 					<button
 						class="btn btn-primary"
 						data-testid="profile-app-pw-generate-btn"
-						disabled={creatingPw}
+						disabled={creatingPw || (createScopesOpen && createScopes.length === 0)}
 						onclick={createPw}
 					>
 						<Icon name="user-plus" />
 						{t('profile.generate', 'Generate')}
 					</button>
 				</div>
+
+				<!--
+					Collapsed, and pre-filled with the full ceiling, so the common
+					case stays one click and behaves exactly as before. Narrowing
+					is then a deliberate act rather than a side-effect of a
+					collapsed section defaulting to empty.
+
+					Same ScopePicker as the editor modal and the device-consent
+					screen: the eight areas are described once, in
+					`scopeAreas.ts`, not once per surface.
+				-->
+				<details class="app-pw-scopes" bind:open={createScopesOpen}>
+					<summary data-testid="profile-app-pw-scopes-toggle">
+						{t('profile.app_pw_scopes', 'Access this password grants')}
+					</summary>
+					<ScopePicker grantable={scopeCeiling} bind:value={createScopes} />
+				</details>
 
 				{#if generated}
 					<div class="generated">
@@ -1068,6 +1166,19 @@
 													</span>
 												</button>
 											{/if}
+											<!--
+												Opens the same picker the create form uses. A button
+												rather than inline controls, so the row stays
+												scannable and the areas get room for their help text.
+											-->
+											<button
+												class="pw-table__btn"
+												data-testid={`profile-app-pw-scopes-${p.id}`}
+												onclick={() => openScopeEditor(p)}
+											>
+												<Icon name="sliders-h" />
+												<span>{t('profile.scopes_edit', 'Scopes')}</span>
+											</button>
 											<ConfirmButton
 												icon="trash-alt"
 												variant="icon"
@@ -1176,6 +1287,42 @@
 		<p>{t('common.loading', 'Loading…')}</p>
 	{/if}
 </div>
+
+<!--
+	Scope editor. The SAME `ScopePicker` the create form and the
+	device-consent screen use — which is the whole reason it is a component
+	rather than markup in three places.
+
+	`grantable` is the server's ceiling, so an area an app password cannot
+	hold is never offered. A request above it would come back narrowed and
+	the user would have been told they granted something they did not.
+-->
+<Modal
+	open={scopeEditFor !== null}
+	title={t('profile.scopes_edit_title', 'Access for this app password')}
+	onclose={() => (scopeEditFor = null)}
+>
+	{#if scopeEditFor}
+		<p class="muted">
+			{scopeEditFor.label} · {scopeEditFor.prefix}
+		</p>
+		<ScopePicker grantable={scopeCeiling} bind:value={scopeEditValue} />
+	{/if}
+
+	{#snippet footer()}
+		<button class="btn" onclick={() => (scopeEditFor = null)}>
+			{t('common.cancel', 'Cancel')}
+		</button>
+		<button
+			class="btn btn-primary"
+			data-testid="profile-app-pw-scopes-save"
+			disabled={scopeEditBusy}
+			onclick={saveScopes}
+		>
+			{t('common.save', 'Save')}
+		</button>
+	{/snippet}
+</Modal>
 
 <style>
 	/* Matches `.admin-page`: a flex column with a gap token, and nothing
