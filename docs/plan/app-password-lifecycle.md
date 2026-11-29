@@ -546,9 +546,42 @@ Four things make this worth doing rather than tidying:
 #### The continuation, and why the email case works
 
 A flow token identifies a pending pairing, and login must resume at the
-grant step holding it. Carried as `?flow=<token>` on the SPA login URL, it
-has to survive an OIDC round trip (in the state parameter) and a magic-link
-round trip (in the link's `redirect`).
+grant step holding it.
+
+**It travels as a dedicated `?flow=<token>`, NOT inside a general
+`?redirect=` path**, and that distinction is the security property rather
+than a style choice:
+
+```
+/login?flow=T   →  on success  →  goto('/nextcloud/grant?flow=' + T)
+                                        ↑ a constant in the code
+```
+
+The attacker controls only WHICH FLOW, never WHERE the browser lands. An
+earlier draft of this plan had `?redirect=/nextcloud/grant?flow=<token>`,
+which makes the destination user-supplied and needs a validator to stay
+safe — and it carries an encoding trap, since an unencoded `?` inside a
+query parameter is read by the outer parser as a separate parameter, losing
+the continuation with no error.
+
+The handle also already exists: the flow token is server-side state with a
+TTL, single-use semantics and pruning. Nothing new has to be stored to make
+the continuation opaque.
+
+**The general `?redirect=` stays a validated path**, for ordinary deep
+links. Minting a handle there would mean a POST before every bounce, plus
+server state, a TTL, pruning and a size cap — on the most common path in the
+app, for a risk `safeRedirectTarget` already closes by resolving the
+candidate against our origin. Handles are worth it where a handle already
+exists; they are not worth inventing for the case that does not need one.
+
+| case | mechanism | why |
+|---|---|---|
+| deep link (`/drive/abc?view=grid`) | validated path in `?redirect=` | no round trip, no server state; the validator closes the hole |
+| pairing continuation | `?flow=<token>`, destination hardcoded | the handle already exists; nothing user-supplied to aim |
+
+What still has to survive a round trip is that one token: an OIDC exchange
+(stored against `state`, never embedded in it) and a magic-link click.
 
 **A magic link clicked on another device still completes the pairing**, and
 that is a capability the current flow lacks entirely. The reason is that the
@@ -575,9 +608,11 @@ credentials there.
 
 Three constraints follow:
 
-- **the `redirect` must stay allowlist-validated.** An unvalidated redirect
-  carrying `?flow=` is an open-redirect that also hands over a pairing. The
-  allowlist already exists (`auth_application_service.rs:163`);
+- **the magic link's own redirect must stay allowlist-validated.** The
+  pairing continuation no longer rides in a redirect path — see above — but
+  the magic-link machinery has its own target, and an unvalidated one is an
+  open redirect regardless. The allowlist already exists
+  (`auth_application_service.rs:163`);
 - **a flow token in an email is bearer authority over one pairing.** That is
   the same authority as logging in, so it is acceptable — but the flow TTL
   bounds it, and the grant page must still show what is being granted
