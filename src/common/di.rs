@@ -2657,6 +2657,10 @@ impl AppServiceFactory {
                 // Every Basic-auth request IS a login, so this door owes
                 // the same account checks as the session-minting ones.
                 self.config.auth.require_verified_email,
+                // Idle expiry is enforced in the Basic-auth queries, so
+                // this setting decides which credentials still work — not
+                // just which rows the janitor eventually removes.
+                self.config.features.app_password_lifecycle.idle_policy(),
             ));
             tracing::info!("App Password service initialized (shared)");
             Some(svc)

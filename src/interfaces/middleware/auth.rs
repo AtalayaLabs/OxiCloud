@@ -514,7 +514,23 @@ pub async fn auth_middleware(
                 })?;
 
                 if let Some(app_pw_service) = state.app_password_service.as_ref() {
-                    match app_pw_service.verify_basic_auth(username, password).await {
+                    // Reuse the `observed_ip` computed once at the top of
+                    // this middleware rather than resolving the address a
+                    // second time — it already went through
+                    // `trusted_proxy`, so it honours the trusted-proxy
+                    // config instead of reporting the proxy's own address.
+                    //
+                    // These reach the DB only on a cache MISS, so the write
+                    // is throttled by the auth cache and the recorded pair
+                    // is a sample rather than a log.
+                    let user_agent = request
+                        .headers()
+                        .get(axum::http::header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok());
+                    match app_pw_service
+                        .verify_basic_auth(username, password, observed_ip.as_deref(), user_agent)
+                        .await
+                    {
                         Ok((user_id, uname, email, scopes)) => {
                             tracing::debug!(
                                 "App password authentication successful for user: {}",

@@ -95,6 +95,10 @@ pub const KNOWN: &[(&str, &str)] = &[
     // ── [auth] ─────────────────────────────────────────────────────────
     ("auth", "OXICLOUD_ACCESS_TOKEN_EXPIRY_SECS"),
     ("auth", "OXICLOUD_ALLOW_EXTERNAL_USERS"),
+    ("auth", "OXICLOUD_APP_PASSWORD_CLEANUP_GRACE_DAYS"),
+    ("auth", "OXICLOUD_APP_PASSWORD_CLEANUP_INTERVAL_HOURS"),
+    ("auth", "OXICLOUD_APP_PASSWORD_IDLE_EXPIRY_DAYS"),
+    ("auth", "OXICLOUD_APP_PASSWORD_UNUSED_EXPIRY_DAYS"),
     ("auth", "OXICLOUD_AUTHZ_ENGINE"),
     ("auth", "OXICLOUD_AUTH_METHODS"),
     ("auth", "OXICLOUD_AUTH_MIN_PASSWORD_LENGTH"),

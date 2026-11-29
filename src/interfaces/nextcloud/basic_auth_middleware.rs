@@ -166,18 +166,30 @@ pub async fn basic_auth_middleware(
         .as_ref()
         .ok_or(NextcloudAuthError::ServiceUnavailable)?;
 
+    // `client_ip` above already went through the trusted-proxy resolution,
+    // so it is the client's address rather than a reverse proxy's. Both
+    // values reach the DB only on an auth-cache MISS.
+    let user_agent = request
+        .headers()
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+
     match nextcloud
         .app_passwords
-        .verify_basic_auth(username, &password)
+        .verify_basic_auth(username, &password, Some(client_ip.as_str()), user_agent)
         .await
     {
         // No role in this tuple, deliberately: the Basic-auth cache has a
         // 300 s TTL, so a role from it can name one the user no longer
         // holds. The live one is read below, from the 30 s flags cache.
         //
-        // Scopes ARE in it, and the asymmetry is mutability: nothing
-        // edits an app password's `scopes` column, so a cached copy
-        // cannot name access the credential no longer has.
+        // Scopes ARE in it, and they are now EDITABLE — so the cache is
+        // kept honest by invalidation rather than by immutability. Every
+        // write that changes what a credential may do (scope edit, disable,
+        // rotate, delete) calls `invalidate_auth_cache_for_user`, so a
+        // narrowing takes effect on the next request instead of within the
+        // TTL. A write that skipped that call would leave this tuple naming
+        // access the credential no longer has.
         Ok((user_id, uname, email, scopes)) => {
             // Reset lockout counter on success
             if let Some(auth_svc) = state.auth_service.as_ref() {

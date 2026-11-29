@@ -80,6 +80,13 @@ async fn main() {
         // require_verified_email — the bench measures the Argon2 herd,
         // not the admission policy.
         false,
+        // Wide idle windows: the bench's credential is freshly seeded, and
+        // a narrow window would have the auth query filter it out and
+        // measure nothing.
+        oxicloud::application::ports::auth_ports::IdlePolicy {
+            idle_days: 3_650,
+            unused_days: 3_650,
+        },
     ));
     let (_ap_id, plain) = svc.create_nc(user_id, "bench").await.expect("create_nc");
 
@@ -125,7 +132,10 @@ async fn main() {
         let s = svc.clone();
         let u = username.clone();
         let p = plain.clone();
-        set.spawn(async move { s.verify_basic_auth(&u, &p).await });
+        // No IP or UA: this bench measures the Argon2 herd, and those are
+        // written only on a cache miss anyway — passing them would add a
+        // column write to the very path being timed.
+        set.spawn(async move { s.verify_basic_auth(&u, &p, None, None).await });
     }
     let mut ids = Vec::new();
     while let Some(r) = set.join_next().await {
@@ -142,7 +152,7 @@ async fn main() {
     for _ in 0..10_000 {
         let t = Instant::now();
         let _ = svc
-            .verify_basic_auth(&username, &plain)
+            .verify_basic_auth(&username, &plain, None, None)
             .await
             .expect("warm hit");
         lat.push(t.elapsed().as_secs_f64() * 1e6);

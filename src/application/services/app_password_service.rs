@@ -4,12 +4,13 @@
 //! application-specific passwords for DAV clients.
 
 use crate::application::dtos::app_password_dto::*;
+use crate::application::ports::auth_ports::IdlePolicy;
 use crate::application::ports::auth_ports::{
     AppPasswordStoragePort, PasswordHasherPort, UserStoragePort,
 };
 use crate::application::ports::scope_ports::{CredentialKind, ScopeSet};
 use crate::common::errors::{DomainError, ErrorKind};
-use crate::domain::entities::app_password::AppPassword;
+use crate::domain::entities::app_password::{AppPassword, AppPasswordOrigin};
 use crate::infrastructure::repositories::pg::AppPasswordPgRepository;
 use crate::infrastructure::repositories::pg::UserPgRepository;
 use crate::infrastructure::services::password_hasher::Argon2PasswordHasher;
@@ -59,7 +60,7 @@ const NC_PREFIX_LEN: usize = 8;
 ///   access-token lifetime, so the grace window is consistent across
 ///   auth surfaces. Lengthen with care; shorten if a tighter bound on
 ///   post-deactivation access is required.
-const BASIC_AUTH_CACHE_TTL_SECS: u64 = 300;
+pub const BASIC_AUTH_CACHE_TTL_SECS: u64 = 300;
 
 /// Maximum number of cached Basic Auth verifications.
 /// Each entry is ~160 bytes (32-byte key + 4 small strings), so 10 000
@@ -77,18 +78,28 @@ const BASIC_AUTH_CACHE_MAX_ENTRIES: u64 = 10_000;
 /// it can name one the user no longer holds, and the live value is
 /// re-resolved per request from the 30 s flags cache. Carrying it was 24
 /// bytes of staleness that only invited a third caller to trust it.
-/// **Scopes ARE cached, unlike the role above, and the difference is
-/// mutability.** A role changes under a live credential — an admin
-/// demotes a user and the 300 s TTL would keep serving the old one. An
-/// app password's scopes are fixed at mint: the three endpoints are
-/// create, list and revoke, with nothing that edits an existing row's
-/// `scopes` column. So a cached copy cannot name access the credential
-/// no longer has.
+/// **Scopes ARE cached, and they are no longer immutable.** The previous
+/// justification was that nothing could edit an app password's `scopes`
+/// column, so a cached copy could not name access the credential had lost.
+/// `PATCH /api/auth/app-passwords/{id}` makes that false.
 ///
-/// If a scope-editing endpoint is ever added, that stops being true and
-/// this field must come out of the cache — the narrowing would not take
-/// effect for up to 300 s, which is exactly the staleness the role note
-/// above rejects.
+/// What keeps this field honest now is INVALIDATION, not immutability:
+/// every write that changes what a credential may do — a scope edit, a
+/// disable, a rotate, a delete — calls
+/// [`AppPasswordService::invalidate_auth_cache_for_user`] before
+/// returning, so a narrowing takes effect on the next request rather than
+/// within the TTL. That is the same staleness bound the role note above
+/// refuses to accept, reached by a different route.
+///
+/// So the rule for a new mutation is explicit: **if it changes the scope
+/// string, the enabled flag or the secret, it must invalidate.** One that
+/// does not will serve the old answer for up to
+/// `BASIC_AUTH_CACHE_TTL_SECS`, and nothing in the type system will say so.
+///
+/// Idle expiry is deliberately NOT subject to that rule, because it cannot
+/// be: a credential crossing its idle window has no write to hang
+/// invalidation on. It is bounded by the TTL instead — at most one cache
+/// lifetime of grace on a window measured in months.
 #[derive(Clone)]
 struct CachedBasicAuthResult {
     user_id: Uuid,
@@ -129,6 +140,14 @@ pub struct AppPasswordService {
     /// revoke (one extra Argon2 for every live Basic client, on a rare
     /// human action) or a side index from app-password id to cache key.
     auth_cache: Cache<[u8; 32], CachedBasicAuthResult>,
+    /// When a credential has gone quiet long enough to be refused.
+    ///
+    /// Applied in the repository's two Basic-auth queries, so a dormant
+    /// credential is REFUSED rather than merely collected later by the
+    /// janitor. If it were only a collection rule, using a dormant
+    /// credential would move `last_used_at` and resurrect it, and the
+    /// janitor would never catch it.
+    idle_policy: IdlePolicy,
 }
 
 impl AppPasswordService {
@@ -138,6 +157,7 @@ impl AppPasswordService {
         user_repo: Arc<UserPgRepository>,
         base_url: String,
         require_verified_email: bool,
+        idle_policy: IdlePolicy,
     ) -> Self {
         let auth_cache = Cache::builder()
             // REQUIRED for `invalidate_entries_if`. Without it moka
@@ -163,6 +183,7 @@ impl AppPasswordService {
             base_url,
             auth_cache,
             require_verified_email,
+            idle_policy,
         }
     }
 
@@ -240,6 +261,7 @@ impl AppPasswordService {
             prefix.clone(),
             granted.to_wire(),
             expires_at,
+            AppPasswordOrigin::User,
         );
 
         let saved = self.repo.create(app_password).await?;
@@ -474,6 +496,8 @@ impl AppPasswordService {
         &self,
         username: &str,
         password: &str,
+        ip: Option<&str>,
+        ua: Option<&str>,
     ) -> Result<(Uuid, Arc<str>, Arc<str>, ScopeSet), DomainError> {
         // ── 1. Compute cache key = blake3("username:password") ────────
         // Stream the parts into an incremental hasher instead of
@@ -483,6 +507,13 @@ impl AppPasswordService {
         // sync clients hammer Basic auth on every request. Byte-identical key:
         // blake3 is a stream hash, so `hash(a || ":" || b)` == feeding the same
         // bytes in order (benches/ROUND19.md §M1).
+        //
+        // `ip` and `ua` are deliberately NOT part of the key. Keying on
+        // them would fragment the cache per source address — destroying
+        // the single-flight coalescing above, restoring the Argon2id
+        // thundering herd, and handing anyone who can vary a header cheap
+        // cache evictions. They are passed to the uncached future instead,
+        // so they are recorded by whichever request happens to miss.
         let cache_key: [u8; 32] = {
             let mut h = blake3::Hasher::new();
             h.update(username.as_bytes());
@@ -505,7 +536,7 @@ impl AppPasswordService {
             .auth_cache
             .try_get_with(
                 cache_key,
-                self.verify_basic_auth_uncached(username, password),
+                self.verify_basic_auth_uncached(username, password, ip, ua),
             )
             .await
             .map_err(
@@ -529,6 +560,8 @@ impl AppPasswordService {
         &self,
         username: &str,
         password: &str,
+        ip: Option<&str>,
+        ua: Option<&str>,
     ) -> Result<CachedBasicAuthResult, DomainError> {
         let user = self
             .user_repo
@@ -566,7 +599,7 @@ impl AppPasswordService {
         // Use prefix-based lookup for efficiency (fewer Argon2id attempts)
         let candidates = self
             .repo
-            .get_active_by_user_prefix(user.id(), &prefix)
+            .get_active_by_user_prefix(user.id(), &prefix, self.idle_policy)
             .await?;
 
         if candidates.is_empty() {
@@ -611,7 +644,7 @@ impl AppPasswordService {
                     ));
                 }
 
-                let _ = self.repo.touch_last_used(ap.id).await;
+                let _ = self.repo.touch_last_used(ap.id, ip, ua).await;
 
                 // Caching happens in `verify_basic_auth`: `try_get_with`
                 // stores this value under the blake3 key on return.
@@ -677,6 +710,7 @@ impl AppPasswordService {
             prefix,
             granted.to_wire(),
             None,
+            AppPasswordOrigin::Nextcloud,
         );
 
         let saved = self.repo.create(ap).await?;
@@ -696,10 +730,12 @@ impl AppPasswordService {
             Err(_) => return Ok(()),
         };
 
-        let candidates = self
-            .repo
-            .get_active_by_user_prefix(user_id, &prefix)
-            .await?;
+        // `_any`, not the authentication lookup: a user revoking a client
+        // must be able to remove a credential that has gone quiet, been
+        // disabled or passed its deadline. Filtering those out here would
+        // mean the stalest credentials — the ones most worth removing —
+        // were the only ones that could not be.
+        let candidates = self.repo.get_by_user_prefix_any(user_id, &prefix).await?;
 
         for ap in candidates {
             if let Ok(true) = self

@@ -2707,6 +2707,7 @@ impl FeaturesConfig {
             enable_shared_worker_bus: true,
             webdav_drive_listing_prefix: base.webdav_drive_listing_prefix,
             grant_cleanup: base.grant_cleanup,
+            app_password_lifecycle: base.app_password_lifecycle,
             notifications_retention_days: base.notifications_retention_days,
             file_touches_retention_days: base.file_touches_retention_days,
         }
@@ -2956,6 +2957,14 @@ pub struct FeaturesConfig {
     /// security-hygiene default, not opt-in.
     pub grant_cleanup: GrantCleanupConfig,
 
+    /// When an app password goes stale, and when it is collected.
+    ///
+    /// Unlike grants, this is NOT only hygiene: the idle window is
+    /// enforced in the Basic-auth queries, so it decides which
+    /// credentials still authenticate. See
+    /// [`AppPasswordLifecycleConfig`].
+    pub app_password_lifecycle: AppPasswordLifecycleConfig,
+
     /// Retention window (in days) for read notification rows —
     /// `notif.notifications` with `read_at IS NOT NULL`. Unread rows
     /// are preserved unconditionally; the `notifications_cleanup`
@@ -2987,6 +2996,57 @@ pub struct FeaturesConfig {
     /// Minimum 1 — 0 would purge every row on every tick, so the service
     /// clamps defensively.
     pub file_touches_retention_days: u32,
+}
+
+/// When an app password goes stale, and when the janitor removes it.
+///
+/// Plan: `docs/plan/app-password-lifecycle.md`.
+#[derive(Debug, Clone)]
+pub struct AppPasswordLifecycleConfig {
+    /// Days a USED credential may stay quiet before it is refused,
+    /// counted from `last_used_at`. Env:
+    /// `OXICLOUD_APP_PASSWORD_IDLE_EXPIRY_DAYS` (default `180`).
+    ///
+    /// This is how app passwords normally die, rather than by a deadline:
+    /// a working client renews itself simply by being used, while the
+    /// credential on a device that was thrown away stops working on its
+    /// own. Enforced in the Basic-auth queries, so a quiet credential is
+    /// REFUSED rather than merely collected later.
+    ///
+    /// **Must exceed the Basic-auth cache TTL**, and boot rejects a value
+    /// that does not: `last_used_at` is written on a cache MISS, so it
+    /// cannot resolve finer than the cache, and a shorter window would
+    /// expire credentials that are in active use.
+    pub idle_expiry_days: u32,
+    /// Days a credential NEVER used may survive, counted from
+    /// `created_at`. Env: `OXICLOUD_APP_PASSWORD_UNUSED_EXPIRY_DAYS`
+    /// (default `15`).
+    ///
+    /// Shorter than [`Self::idle_expiry_days`] on purpose: a credential
+    /// that never once authenticated is a pairing abandoned mid-flow, and
+    /// there is no client to inconvenience by removing it. The janitor
+    /// deletes these without a grace period for the same reason.
+    pub unused_expiry_days: u32,
+    /// Days between being refused and being deleted. Env:
+    /// `OXICLOUD_APP_PASSWORD_CLEANUP_GRACE_DAYS` (default `15`).
+    ///
+    /// The gap exists so a user can see WHY a client stopped working and
+    /// re-enable or rotate, instead of finding the row gone. Does not
+    /// apply to the never-used rule.
+    pub cleanup_grace_days: u32,
+    /// How often the janitor fires, in hours. Env:
+    /// `OXICLOUD_APP_PASSWORD_CLEANUP_INTERVAL_HOURS` (default `24`).
+    pub cleanup_interval_hours: u64,
+}
+
+impl AppPasswordLifecycleConfig {
+    /// The refusal policy these settings describe.
+    pub fn idle_policy(&self) -> crate::application::ports::auth_ports::IdlePolicy {
+        crate::application::ports::auth_ports::IdlePolicy {
+            idle_days: i32::try_from(self.idle_expiry_days).unwrap_or(i32::MAX),
+            unused_days: i32::try_from(self.unused_expiry_days).unwrap_or(i32::MAX),
+        }
+    }
 }
 
 /// Config for the daily expired-grant purge (see
@@ -3433,6 +3493,23 @@ impl Default for GrantCleanupConfig {
     }
 }
 
+impl Default for AppPasswordLifecycleConfig {
+    fn default() -> Self {
+        Self {
+            // Six months of silence. Long enough that a laptop used
+            // occasionally keeps working, short enough that a device
+            // someone disposed of stops being a live credential.
+            idle_expiry_days: 180,
+            // A pairing that never completed. Matches the janitor grace,
+            // so an abandoned pairing and a lapsed credential leave on the
+            // same timescale.
+            unused_expiry_days: 15,
+            cleanup_grace_days: 15,
+            cleanup_interval_hours: 24,
+        }
+    }
+}
+
 impl Default for FeaturesConfig {
     fn default() -> Self {
         Self {
@@ -3485,6 +3562,7 @@ impl Default for FeaturesConfig {
             // for an operator who needs it.
             enable_shared_worker_bus: true,
             grant_cleanup: GrantCleanupConfig::default(),
+            app_password_lifecycle: AppPasswordLifecycleConfig::default(),
             notifications_retention_days: 30, // 30 days is the plan's default
             file_touches_retention_days: 120, // > the 90-day query maximum
         }
@@ -4827,6 +4905,74 @@ impl AppConfig {
             && let Ok(val) = v
         {
             config.features.grant_cleanup.interval_hours = val.max(1);
+        }
+
+        // App-password lifecycle. Unlike the grant purge above, the idle
+        // window is ENFORCED at authentication, so these settings decide
+        // which credentials still work — not just which rows survive.
+        // See `AppPasswordLifecycleConfig`.
+        if let Ok(v) = env::var("OXICLOUD_APP_PASSWORD_IDLE_EXPIRY_DAYS").map(|v| v.parse::<u32>())
+            && let Ok(val) = v
+        {
+            config.features.app_password_lifecycle.idle_expiry_days = val;
+        }
+        if let Ok(v) =
+            env::var("OXICLOUD_APP_PASSWORD_UNUSED_EXPIRY_DAYS").map(|v| v.parse::<u32>())
+            && let Ok(val) = v
+        {
+            config.features.app_password_lifecycle.unused_expiry_days = val;
+        }
+        if let Ok(v) =
+            env::var("OXICLOUD_APP_PASSWORD_CLEANUP_GRACE_DAYS").map(|v| v.parse::<u32>())
+            && let Ok(val) = v
+        {
+            config.features.app_password_lifecycle.cleanup_grace_days = val;
+        }
+        if let Ok(v) =
+            env::var("OXICLOUD_APP_PASSWORD_CLEANUP_INTERVAL_HOURS").map(|v| v.parse::<u64>())
+            && let Ok(val) = v
+        {
+            config
+                .features
+                .app_password_lifecycle
+                .cleanup_interval_hours = val.max(1);
+        }
+
+        // Fail fast rather than clamp. `last_used_at` is written on a
+        // Basic-auth cache MISS, so it cannot resolve finer than the cache
+        // TTL — a zero-day window would refuse credentials that are in
+        // active use, locking every DAV client out of the instance. Silently
+        // raising it to 1 would be worse: the operator asked for something
+        // unsatisfiable and would never learn the setting does nothing.
+        {
+            let lifecycle = &config.features.app_password_lifecycle;
+            for (name, days) in [
+                (
+                    "OXICLOUD_APP_PASSWORD_IDLE_EXPIRY_DAYS",
+                    lifecycle.idle_expiry_days,
+                ),
+                (
+                    "OXICLOUD_APP_PASSWORD_UNUSED_EXPIRY_DAYS",
+                    lifecycle.unused_expiry_days,
+                ),
+            ] {
+                if days == 0 {
+                    panic!(
+                        "{name} is 0, which refuses every app password. The window must \
+                         exceed the Basic-auth cache TTL ({}s), since last_used_at is \
+                         only written on a cache miss.",
+                        crate::application::services::app_password_service::BASIC_AUTH_CACHE_TTL_SECS
+                    );
+                }
+            }
+            if lifecycle.unused_expiry_days > lifecycle.idle_expiry_days {
+                tracing::warn!(
+                    unused_days = lifecycle.unused_expiry_days,
+                    idle_days = lifecycle.idle_expiry_days,
+                    "OXICLOUD_APP_PASSWORD_UNUSED_EXPIRY_DAYS exceeds the idle window, so a \
+                     credential that was never used outlives one that was. Probably not intended."
+                );
+            }
         }
 
         // Native WebDAV drive-picker path segment. Sanitised by
