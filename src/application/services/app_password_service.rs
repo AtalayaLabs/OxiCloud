@@ -1130,29 +1130,6 @@ impl AppPasswordService {
         );
         Ok(false)
     }
-
-    /// List app passwords for a user (simple summary for NC UI).
-    pub async fn list_nc(&self, user_id: Uuid) -> Result<Vec<AppPassword>, DomainError> {
-        self.repo.list_by_user(user_id).await
-    }
-
-    /// Delete an app password by ID, scoped to the owning user.
-    pub async fn delete_by_user(&self, id: Uuid, user_id: Uuid) -> Result<(), DomainError> {
-        let deleted = self.repo.delete_by_user_and_id(id, user_id).await?;
-        if deleted {
-            // A DELETED row cannot be re-read at all, so a surviving
-            // cache entry is strictly worse here than for a revoke.
-            self.invalidate_auth_cache_for_user(user_id);
-        }
-        if !deleted {
-            return Err(DomainError::new(
-                ErrorKind::NotFound,
-                "AppPassword",
-                "App password not found",
-            ));
-        }
-        Ok(())
-    }
 }
 
 // ============================================================================

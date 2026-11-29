@@ -2782,6 +2782,23 @@ impl AppServiceFactory {
                 .attach_last_seen_tracker(tracker.clone());
         }
 
+        // Same late-attachment reason as the tracker above: app passwords
+        // are built after auth, so this cannot go through the builder.
+        //
+        // What it enables: a password change now DISABLES every app
+        // password the user holds. They were surviving it entirely, so
+        // someone changing their password because it leaked kept every
+        // credential working — including any an attacker minted with the
+        // stolen password.
+        //
+        // Disable rather than delete, so labels, scopes, expiry and device
+        // history survive and the user re-enables what they recognise
+        // instead of re-creating and re-scoping each client.
+        if let (Some(app_pw), Some(auth)) = (shared_app_pw_svc.as_ref(), auth_services.as_ref()) {
+            auth.auth_application_service
+                .set_app_passwords(app_pw.clone());
+        }
+
         // Session-liveness Prometheus poller — three COUNT(*) reads
         // every 30 s, publishing `oxicloud_sessions_active`,
         // `_active_users`, `_total_non_revoked`. Only spawned when

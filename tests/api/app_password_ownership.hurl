@@ -439,7 +439,108 @@ jsonpath "$.app_passwords" count == 0
 
 
 # ─────────────────────────────────────────────────────────────
-# 15 — Teardown. `run.sh` drops the DB between invocations, but
+# 15 — A PASSWORD CHANGE disables the user's app passwords.
+#
+#      They were surviving a password change entirely, so someone
+#      changing their password because it leaked kept every
+#      credential working — including any an attacker had minted
+#      with the stolen password. `revoke_all_for_user` existed
+#      for this and had ZERO callers.
+#
+#      Disable, not delete: label, scopes, expiry and device
+#      history survive, so the user re-enables what they
+#      recognise rather than re-creating and re-scoping each
+#      client. The merged list showing device and prefix per row
+#      is what makes that audit possible.
+#
+#      The credential is USED first, so the 401 below proves the
+#      cache was invalidated rather than the row merely being
+#      read fresh.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/auth/app-passwords
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{ "label": "survives a password change?" }
+
+HTTP 200
+[Captures]
+pw_change_secret: jsonpath "$.password"
+pw_change_id:     jsonpath "$.id"
+
+
+GET {{base_url}}/api/folders
+[BasicAuth]
+ap-owner: {{pw_change_secret}}
+
+HTTP 200
+
+
+PUT {{base_url}}/api/auth/change-password
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "current_password": "ApOwnerFixture1!",
+  "new_password": "ApOwnerFixture2!"
+}
+
+HTTP 200
+
+
+# The credential no longer authenticates, immediately.
+GET {{base_url}}/api/folders
+[BasicAuth]
+ap-owner: {{pw_change_secret}}
+
+HTTP 401
+
+
+# And it is DISABLED rather than gone, with its scopes intact —
+# a delete would have left the user nothing to re-enable.
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "ap-owner", "password": "ApOwnerFixture2!" }
+
+HTTP 200
+[Captures]
+owner_token2: jsonpath "$.access_token"
+
+
+GET {{base_url}}/api/auth/app-passwords
+Authorization: Bearer {{owner_token2}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.app_passwords[?(@.id=='{{pw_change_id}}')].status" nth 0 == "disabled"
+jsonpath "$.app_passwords[?(@.id=='{{pw_change_id}}')].scopes" nth 0 == "oxicloud:files:rw,oxicloud:calendar:rw,oxicloud:contacts:rw,oxicloud:sharing:ro"
+
+
+# Re-enabling restores the SAME secret, which is the point of
+# disable over delete — and also why this is containment rather
+# than a guarantee: a credential that itself leaked needs rotate
+# or delete, not re-enable.
+PATCH {{base_url}}/api/auth/app-passwords/{{pw_change_id}}
+Authorization: Bearer {{owner_token2}}
+Content-Type: application/json
+{ "enabled": true }
+
+HTTP 200
+
+
+GET {{base_url}}/api/folders
+[BasicAuth]
+ap-owner: {{pw_change_secret}}
+
+HTTP 200
+
+
+DELETE {{base_url}}/api/auth/app-passwords/{{pw_change_id}}
+Authorization: Bearer {{owner_token2}}
+
+HTTP 200
+
+
+# ─────────────────────────────────────────────────────────────
+# 16 — Teardown. `run.sh` drops the DB between invocations, but
 #      a leaked fixture makes step 2 fail on a hand-run repeat
 #      instead of silently reusing a stale account.
 # ─────────────────────────────────────────────────────────────

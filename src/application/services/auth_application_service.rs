@@ -765,6 +765,20 @@ pub struct AuthApplicationService {
     /// per-user folder provisioning that AuthApplicationService used to do
     /// inline pre-PR 3.
     user_lifecycle: Option<Arc<UserLifecycleService>>,
+    /// App-password service, for cutting credentials off when the account
+    /// password changes.
+    ///
+    /// Behind an `RwLock` for the same reason `oidc` is: DI builds auth
+    /// services BEFORE app passwords, so this has to be wired after
+    /// construction rather than through the builder. `None` when the
+    /// feature is absent — a deployment without app passwords has no
+    /// credentials to cut. Set via [`Self::set_app_passwords`].
+    ///
+    /// The lock is read only on a password change, which is rare, so it
+    /// is nowhere near a hot path.
+    app_passwords: std::sync::RwLock<
+        Option<Arc<crate::application::services::app_password_service::AppPasswordService>>,
+    >,
     /// Path to the storage directory, used for disk-space–aware quota calculation
     storage_path: PathBuf,
     /// Quota stamped on new accounts, per role. See [`Self::capped_quota`].
@@ -1046,6 +1060,7 @@ impl AuthApplicationService {
             password_hasher,
             token_service,
             user_lifecycle: None,
+            app_passwords: std::sync::RwLock::new(None),
             storage_path,
             default_quotas: DefaultQuotas::default(),
             cap_quotas_to_disk: true,
@@ -1428,6 +1443,82 @@ impl AuthApplicationService {
     pub fn with_user_lifecycle(mut self, lifecycle: Arc<UserLifecycleService>) -> Self {
         self.user_lifecycle = Some(lifecycle);
         self
+    }
+
+    /// Wire the app-password service, so a password change can cut
+    /// credentials derived from the old one.
+    ///
+    /// Takes `&self` rather than being a builder because DI constructs
+    /// auth services first and app passwords second — see the field.
+    pub fn set_app_passwords(
+        &self,
+        app_passwords: Arc<crate::application::services::app_password_service::AppPasswordService>,
+    ) {
+        if let Ok(mut slot) = self.app_passwords.write() {
+            *slot = Some(app_passwords);
+        }
+    }
+
+    /// Disable every app password the user holds, after their account
+    /// password changed.
+    ///
+    /// **Disable, not delete.** An `UPDATE` of `active` keeps each
+    /// credential's label, scopes, expiry and device history, so the user
+    /// re-enables the clients they still want instead of re-creating and
+    /// re-scoping them. The merged credential list now shows device and
+    /// prefix per row, which is what makes that audit possible: a user who
+    /// changed their password because it leaked can see which credentials
+    /// existed and decide, rather than being handed a blank list.
+    ///
+    /// Worth stating plainly: **re-enabling restores the SAME secret.** So
+    /// this is a containment step, not a guarantee — if an app password
+    /// itself leaked, the response is rotate or delete, and the UI says so.
+    /// What this does guarantee is that no credential derived from the old
+    /// account password keeps working unattended.
+    ///
+    /// Never fails the password change. The password is already written by
+    /// the time this runs, so returning an error here would report failure
+    /// for an operation that succeeded, and the user would not know their
+    /// new password works. A failure is logged to the audit channel, which
+    /// is the signal an operator can act on.
+    async fn disable_app_passwords_after_password_change(
+        &self,
+        user_id: Uuid,
+        reason: &'static str,
+    ) {
+        // Clone the Arc out of the lock rather than awaiting while
+        // holding it: a std `RwLock` guard is not `Send`, so holding one
+        // across an await would not compile — and even if it did, it
+        // would block every other reader for the duration of a DB write.
+        let Some(app_passwords) = self.app_passwords.read().ok().and_then(|slot| slot.clone())
+        else {
+            return;
+        };
+
+        match app_passwords.revoke_all_for_user(user_id).await {
+            Ok(count) => {
+                if count > 0 {
+                    tracing::info!(
+                        target: "audit",
+                        event = "app_password.disabled_on_password_change",
+                        reason = reason,
+                        user_id = %user_id,
+                        count = count,
+                        "👮🏻‍♂️ Disabled {count} app password(s) after a password change",
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::error!(
+                    target: "audit",
+                    event = "app_password.disable_on_password_change_failed",
+                    reason = reason,
+                    user_id = %user_id,
+                    error = %e,
+                    "App passwords may still be live after a password change",
+                );
+            }
+        }
     }
 
     /// Configures the OIDC service
@@ -3677,6 +3768,14 @@ impl AuthApplicationService {
             lc.dispatch_logout(user, LogoutReason::PasswordChanged);
         }
 
+        // Sessions are cut above; app passwords are credentials DERIVED
+        // from the account and were surviving a password change entirely.
+        // Someone changing their password because it leaked would have
+        // kept every app password working — including any an attacker had
+        // minted with the stolen password.
+        self.disable_app_passwords_after_password_change(user_id, "change_password")
+            .await;
+
         Ok(())
     }
 
@@ -5160,6 +5259,13 @@ impl AuthApplicationService {
         // — a stale FALSE would keep the API open to the admin's
         // temp-password holder until the TTL rolled over.
         self.user_flags_cache.invalidate(&user_id).await;
+
+        // Same reasoning as `change_password`, and more urgent: an admin
+        // resetting a password is usually responding to a compromise or a
+        // lost account, so credentials derived from the old password must
+        // not keep syncing. The user re-enables what they recognise.
+        self.disable_app_passwords_after_password_change(user_id, "admin_reset_password")
+            .await;
 
         tracing::info!(
             target: "audit",
