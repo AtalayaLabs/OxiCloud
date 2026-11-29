@@ -31,10 +31,10 @@ use crate::domain::services::path_service::normalize_storage_name;
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
 use crate::infrastructure::services::webdav_dead_property_store::ResourceRef;
 use crate::interfaces::api::handlers::webdav_handler::{
-    PROPFIND_BATCH_SIZE, cas_write_patch, dead_props_for, enforce_native_lock, file_dead_props,
-    files_dead_props_map, folder_dead_props, folders_dead_props_map, if_match_precondition_fails,
-    if_none_match_precondition_fails, mount_file_get_response, parse_update_range,
-    splice_patch_streams,
+    PROPFIND_BATCH_SIZE, cas_write_patch, dead_props_for, delete_preconditions_fail,
+    enforce_native_lock, file_dead_props, files_dead_props_map, folder_dead_props,
+    folders_dead_props_map, if_match_precondition_fails, if_none_match_precondition_fails,
+    mount_file_get_response, parse_update_range, splice_patch_streams,
 };
 use crate::interfaces::errors::AppError;
 use crate::interfaces::range_requests::{not_modified_response, range_response};
@@ -279,7 +279,7 @@ pub async fn handle_nc_webdav(
         "PUT" => handle_put(state, req, &session, &subpath).await,
         "PATCH" => handle_patch(state, req, &session, &subpath).await,
         "MKCOL" => handle_mkcol(state, &session, &subpath).await,
-        "DELETE" => handle_delete(state, &session, &subpath).await,
+        "DELETE" => handle_delete(state, &session, &subpath, req.headers()).await,
         "MOVE" => handle_move(state, req, &session, &subpath).await,
         "HEAD" => handle_head(state, &session, &subpath).await,
         "PROPPATCH" => handle_proppatch(state, req, &session, &subpath).await,
@@ -1395,6 +1395,7 @@ async fn handle_delete(
     state: Arc<AppState>,
     session: &crate::interfaces::nextcloud::session::NcSession,
     subpath: &str,
+    headers: &axum::http::HeaderMap,
 ) -> Result<Response<Body>, AppError> {
     let user = &session.user;
     let chroot = session.require_chroot()?;
@@ -1423,6 +1424,17 @@ async fn handle_delete(
                     Resource::Folder(folder_uuid),
                 )
                 .await?;
+            if delete_preconditions_fail(
+                &state,
+                headers,
+                user.id,
+                Resource::Folder(folder_uuid),
+                &folder.etag,
+            )
+            .await?
+            {
+                return Ok(precondition_failed_response());
+            }
             // AuthZ audit #8 (2026-07-12): route service errors through
             // `AppError::from` so authz denials surface as 404 (the
             // anti-enum shape) instead of a `map_err → internal_error`
@@ -1452,6 +1464,17 @@ async fn handle_delete(
                     Resource::File(file_uuid),
                 )
                 .await?;
+            if delete_preconditions_fail(
+                &state,
+                headers,
+                user.id,
+                Resource::File(file_uuid),
+                &file.etag,
+            )
+            .await?
+            {
+                return Ok(precondition_failed_response());
+            }
             // AuthZ audit #8 (2026-07-12): same anti-enum fix as folder branch above.
             if let Some(trash_svc) = state.trash_service.as_ref() {
                 trash_svc

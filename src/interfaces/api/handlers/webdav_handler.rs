@@ -9,7 +9,7 @@
 use axum::{
     Router,
     body::{self, Body},
-    http::{HeaderName, Request, StatusCode, header},
+    http::{HeaderMap, HeaderName, Request, StatusCode, header},
     response::Response,
 };
 use bytes::{Buf, Bytes};
@@ -2236,6 +2236,46 @@ pub(crate) fn if_match_precondition_fails(header: &str, current_etag: Option<&st
     })
 }
 
+/// RFC 7232 §3.1/§3.2 preconditions on DELETE (`If-Match` /
+/// `If-None-Match`). Returns `Ok(true)` when the delete must be refused
+/// with `412 Precondition Failed`.
+///
+/// `pub(crate)` so the plain and NextCloud-surface DELETE handlers share
+/// one implementation. Two ordering rules make it safe to call:
+///
+/// - The caller has already resolved the resource. A MISSING resource
+///   never reaches here and keeps its `404`: RFC 7232 §5 says
+///   preconditions are ignored when the unconditional response would not
+///   be 2xx.
+/// - `Permission::Delete` is required BEFORE the ETag comparison. A
+///   caller who may not delete gets `404` without the headers, so a `412`
+///   would tell them the resource exists (anti-enumeration).
+///
+/// Header parsing and comparison are `DavPreconditions`, shared with the
+/// CalDAV / CardDAV object writes, so every DAV surface reads a list split
+/// over several header lines the same way, and a non-ASCII value fails
+/// closed instead of being treated as absent.
+///
+/// Requests carrying neither header return early, so unconditional
+/// DELETEs pay no extra authz round trip.
+pub(crate) async fn delete_preconditions_fail(
+    state: &AppState,
+    headers: &HeaderMap,
+    caller_id: Uuid,
+    resource: Resource,
+    current_etag: &str,
+) -> Result<bool, AppError> {
+    let preconditions = super::dav_preconditions::DavPreconditions::from_headers(headers);
+    if preconditions.is_empty() {
+        return Ok(false);
+    }
+    state
+        .authorization
+        .require(Subject::User(caller_id), Permission::Delete, resource)
+        .await?;
+    Ok(preconditions.check(Some(current_etag)).is_err())
+}
+
 /// Build the untouched prefix/suffix byte-range streams either side of a
 /// PATCH edit, paired with their known lengths (`upload_ingest::RangeSegment`)
 /// ready to hand to `ingest_range_patch_to_cas`.
@@ -2861,12 +2901,42 @@ async fn handle_delete(
     // through the standard error mapping.
     match resolve_or_legacy(&state, &path, drive_id).await {
         Some(ResolvedResource::Folder(folder)) => {
+            let folder_uuid = Uuid::parse_str(&folder.id)
+                .map_err(|_| AppError::not_found(format!("Resource not found: {}", path)))?;
+            if delete_preconditions_fail(
+                &state,
+                req.headers(),
+                user.id,
+                Resource::Folder(folder_uuid),
+                &folder.etag,
+            )
+            .await?
+            {
+                return Err(AppError::precondition_failed(
+                    "DELETE precondition (If-Match / If-None-Match) failed",
+                ));
+            }
             folder_service
                 .delete_folder_with_perms(&folder.id, user.id)
                 .await
                 .map_err(AppError::from)?;
         }
         Some(ResolvedResource::File(file)) => {
+            let file_uuid = Uuid::parse_str(&file.id)
+                .map_err(|_| AppError::not_found(format!("Resource not found: {}", path)))?;
+            if delete_preconditions_fail(
+                &state,
+                req.headers(),
+                user.id,
+                Resource::File(file_uuid),
+                &file.etag,
+            )
+            .await?
+            {
+                return Err(AppError::precondition_failed(
+                    "DELETE precondition (If-Match / If-None-Match) failed",
+                ));
+            }
             file_management_service
                 .delete_file_with_perms(&file.id, user.id)
                 .await
