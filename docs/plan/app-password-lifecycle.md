@@ -711,6 +711,66 @@ That independence is the detail to get right in the copy. A user who signs
 out here must not wonder whether they have just broken the sync they came to
 set up.
 
+#### A one-click grant exists TODAY on the OIDC path
+
+Worth stating before the mitigation, because it changes what the fix is
+for. `handle_login_page` takes no authenticated caller, so the password path
+forces credential entry on every pairing — a real barrier. **The OIDC path
+has no such barrier and never did:**
+
+```
+GET /login/v2/flow/{token}/oidc      ← a link, an image tag, anything
+  → IdP, which has an active SSO session, returns with no prompt
+  → drive picker → one click → the app password reaches whoever is polling
+```
+
+So an attacker who initiates a flow and gets a victim to open that URL
+receives a credential on the victim's account — files, calendar and
+contacts at the ceiling. The underlying property is upstream's: in Login
+Flow v2 whoever holds the token can be granted, which is why the login URL
+is meant to be opened BY the client and never shared.
+
+This is an argument for fixing it HERE rather than accepting it. The hole is
+already open, so closing it is a net improvement; and session reuse — the
+part of this work that lets an existing session skip to the grant step —
+would otherwise widen it from OIDC-only deployments to every deployment,
+turning a configuration-dependent hole into a universal one.
+
+**Mitigation: bind the flow to the browser the client launched**, and when a
+grant arrives from a different browser, interpose one confirmation saying
+the request was started elsewhere. Exactly the posture `redeem_magic_link`
+already takes with `cross_browser_confirmed`, for the same reason. That
+keeps the one-click case for the browser that actually opened the URL, costs
+the cross-device magic-link path one honest screen, and closes the
+pre-existing OIDC hole.
+
+Two cheap hardenings alongside it:
+
+- **the grant must be a POST**, never reachable by GET — a GET grant is
+  prefetchable and embeddable;
+- **the flow token should not ride only in the path** for the step that
+  mints a credential, since paths reach referrers and access logs.
+
+#### Note: token comparison is not constant-time
+
+Flow and poll tokens are looked up through `HashMap`, so the comparison is
+ordinary string equality rather than constant-time. **Not considered
+exploitable:** the tokens are 48 and 64 hex characters of CSPRNG output
+(192 and 256 bits), and a hash-map lookup hashes the whole key before any
+comparison, so it does not leak the prefix-at-a-time feedback a linear scan
+with `memcmp` would.
+
+Recorded anyway, because the flow token now authorises a credential MINT and
+that raises what a weakness here would be worth. If it is ever tightened,
+the places are `flow_exists`, `client_user_agent`, `take_pending_user` and
+the `poll_to_flow` lookup — and the honest cheaper win is keeping the TTL
+short, which bounds the window regardless of comparison timing.
+
+Related and separate: the Basic-auth verify path loops Argon2 over every
+credential sharing a prefix, so its duration leaks how many share one. There
+is no UNIQUE constraint on `prefix` precisely because that loop exists, and
+the count is not sensitive.
+
 #### Every authentication surface, after this change
 
 Checked before starting, because "did we get them all?" is the first
