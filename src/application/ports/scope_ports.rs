@@ -1015,9 +1015,15 @@ impl ScopeSet {
                     reason = "stored_value_rejected",
                     scope_raw = %value,
                     error = %error,
+                    // Do NOT tell the operator the mint validates. It said
+                    // exactly that, and it was false: `create_nc` wrote the
+                    // literal `"all"` for every NextCloud Login Flow v2
+                    // pairing, so the one message an operator had pointed
+                    // them at the database and away from the mint that was
+                    // still producing the rows. Name the credential instead
+                    // and let them find the writer.
                     "👮🏻‍♂️ credential scope will not parse — refusing every \
-                     area; the mint validates, so this column was written \
-                     by something else"
+                     area; check which mint wrote this column"
                 );
                 Self::empty()
             }),

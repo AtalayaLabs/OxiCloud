@@ -783,6 +783,11 @@ Content-Type: application/x-www-form-urlencoded
 `token={{nc_poll_token}}`
 
 HTTP 200
+[Captures]
+# Captured so Step 12K can actually USE the credential — see the
+# regression note there.
+nc_app_password: jsonpath "$.appPassword"
+nc_login_name:   jsonpath "$.loginName"
 [Asserts]
 # Loose host match — the server derives base_url from its bind
 # config (which lands on `127.0.0.1` when neither
@@ -812,6 +817,31 @@ Content-Type: application/x-www-form-urlencoded
 `token={{nc_poll_token}}`
 
 HTTP 404
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 12K — USE the minted credential.
+#
+# Regression: `create_nc` wrote the literal `"all"` into
+# `app_passwords.scopes`. Once the credential-scope work made
+# that column load-bearing, `"all"` failed to parse — no
+# `oxicloud:` prefix, not a legacy alias — and
+# `ScopeSet::from_credential` fails CLOSED, so the set resolved
+# to empty and this PROPFIND returned 403.
+#
+# This is the OIDC door to that same mint (label `"Nextcloud
+# (OIDC)"`); the password door is pinned in
+# `tests/api/nc_login_flow_v2_drive_picker.hurl` Step J. Both
+# needed a leg, because asserting `appPassword isString` is what
+# let a credential that reached NOTHING ship green through two
+# scenarios at once.
+# ─────────────────────────────────────────────────────────────
+PROPFIND {{base_url}}/remote.php/dav/files/{{nc_login_name}}/
+Depth: 0
+[BasicAuth]
+{{nc_login_name}}: {{nc_app_password}}
+
+HTTP 207
 
 
 # ─────────────────────────────────────────────────────────────

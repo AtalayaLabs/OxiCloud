@@ -194,6 +194,12 @@ POST {{base_url}}/login/v2/poll
 token: {{poll_token}}
 
 HTTP 200
+[Captures]
+# Captured so Step J can actually USE the credential. Asserting
+# it `isString` was all this file did before, which is how a mint
+# that produced a credential reaching NOTHING shipped green.
+nc_app_password: jsonpath "$.appPassword"
+nc_login_name:   jsonpath "$.loginName"
 [Asserts]
 # Loose host match — the server derives base_url from its bind
 # config (which lands on `127.0.0.1` when neither
@@ -224,6 +230,38 @@ POST {{base_url}}/login/v2/poll
 token: {{poll_token}}
 
 HTTP 404
+
+
+# ─────────────────────────────────────────────────────────────
+# Step J — USE the minted credential, which is the whole point
+#          of a login flow and was never tested.
+#
+# Regression: `create_nc` wrote the literal `"all"` into
+# `app_passwords.scopes`. Once the credential-scope work made
+# that column load-bearing, `"all"` failed to parse — no
+# `oxicloud:` prefix, not one of the three legacy aliases — and
+# `ScopeSet::from_credential` fails CLOSED, so the set resolved
+# to empty and this PROPFIND returned 403. Every NextCloud
+# client paired through a browser got a credential that could
+# reach nothing, one per pairing.
+#
+# It shipped green because this file (and oidc.hurl) asserted
+# only `jsonpath "$.appPassword" isString` and stopped there,
+# while every other NC test mints through the REST endpoint,
+# which narrows correctly via `create`. A mint is not covered by
+# asserting that it returned a string.
+#
+# `loginName` is the composite `user~driveuuid` the picker
+# produces, so this is byte-for-byte the first request a real
+# client makes after pairing — and it must run BEFORE the
+# teardown below, which deletes the drive it is chrooted to.
+# ─────────────────────────────────────────────────────────────
+PROPFIND {{base_url}}/remote.php/dav/files/{{nc_login_name}}/
+Depth: 0
+[BasicAuth]
+{{nc_login_name}}: {{nc_app_password}}
+
+HTTP 207
 
 
 # ─────────────────────────────────────────────────────────────

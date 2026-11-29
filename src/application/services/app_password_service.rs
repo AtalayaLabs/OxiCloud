@@ -594,6 +594,17 @@ impl AppPasswordService {
     /// Create a Nextcloud-format app password (`XXXXX-XXXXX-XXXXX-XXXXX-XXXXX`).
     ///
     /// Returns `(id, plain_password)`.
+    ///
+    /// Scopes come from [`CredentialKind::AppPassword`], the same way
+    /// [`Self::create`] gets them. This wrote the literal `"all"` until the
+    /// credential-scope work made the column load-bearing, and `"all"` does
+    /// not parse — no `oxicloud:` prefix, not one of the three legacy
+    /// aliases — so `ScopeSet::from_credential` failed CLOSED to
+    /// `ScopeSet::empty()` and the credential reached NOTHING.
+    ///
+    /// This is the Login Flow v2 mint, so every NextCloud client paired
+    /// through a browser came through here: one dead credential per
+    /// pairing, and re-pairing to fix the sync failure minted another.
     pub async fn create_nc(
         &self,
         user_id: Uuid,
@@ -604,12 +615,25 @@ impl AppPasswordService {
         let prefix = nc_token_prefix(&normalized)?;
         let hash = self.hasher.hash_password(&normalized).await?;
 
+        // `effective(None)` rather than a literal: it is the only path that
+        // applies the kind's ceiling, so this mint cannot drift from
+        // `create`'s. It is also what makes `default_scopes()` reachable —
+        // the REST DTOs supply a serde default string, so `effective` is
+        // never called with `None` on that path.
+        let granted = CredentialKind::AppPassword.effective(None).map_err(|e| {
+            DomainError::new(
+                ErrorKind::InvalidInput,
+                "AppPassword",
+                format!("invalid scope: {e}"),
+            )
+        })?;
+
         let ap = AppPassword::new(
             user_id,
             label.to_string(),
             hash,
             prefix,
-            "all".to_string(),
+            granted.to_wire(),
             None,
         );
 
@@ -730,6 +754,42 @@ fn nc_token_prefix(normalized: &str) -> Result<String, DomainError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: `create_nc` stored the literal `"all"`, which
+    /// `ScopeSet::parse` rejects — no `oxicloud:` prefix, not one of the
+    /// three legacy aliases. `from_credential` fails CLOSED, so every
+    /// NextCloud Login Flow v2 pairing got a credential resolving to
+    /// `ScopeSet::empty()`: Basic auth succeeded, then every scoped
+    /// request 403'd.
+    ///
+    /// **This test would NOT have caught that bug, and says so on purpose.**
+    /// It never calls `create_nc`; the round-trip below was green the whole
+    /// time the literal was shipping. The regression pins are
+    /// `nc_login_flow_v2_drive_picker.hurl` Step J and `oidc.hurl` Step
+    /// 12K, which USE the minted credential over PROPFIND — the only layer
+    /// that can see a mint writing the wrong string, since the service holds
+    /// a concrete repository and hasher rather than ports, so there is no
+    /// seam to mock `create_nc` against.
+    ///
+    /// What it does pin is the invariant underneath that bug: `to_wire` and
+    /// `parse` must agree, so a set that is minted reads back as the same
+    /// set. If they ever diverge, EVERY credential resolves to `empty()` and
+    /// fails closed — the same symptom, server-wide rather than one mint.
+    /// Cheap, server-free, and worth keeping for that; just not the pin.
+    #[test]
+    fn minted_scopes_survive_the_read_path() {
+        let granted = CredentialKind::AppPassword
+            .effective(None)
+            .expect("the kind's own default must parse");
+        assert_ne!(granted, ScopeSet::empty(), "a mint that grants nothing");
+
+        let stored = granted.to_wire();
+        assert_eq!(
+            ScopeSet::from_credential(Some(&stored)),
+            granted,
+            "stored `{stored}` did not read back as the set that was minted"
+        );
+    }
 
     #[test]
     fn test_generate_nc_app_password_format() {
