@@ -1,0 +1,676 @@
+# App-password lifecycle
+
+**Status: PLANNED — ready to implement.** All decisions settled and all open
+questions answered; nothing below is built yet.
+
+An app password today has one lifecycle verb — `DELETE`, which is a soft
+revoke — and no way back. Nothing ever collects the rows, nothing expires by
+default, and the one credential property a user might want to change (its
+scopes) is immutable by construction. This plan makes the lifecycle explicit:
+a user enables, disables or deletes; a janitor collects what is provably
+dead; and scopes become editable through one component that later serves
+device-flow consent and any future API-key kind.
+
+## Decisions
+
+1. **`DELETE` is a true delete**, with an audit line. No more `active =
+   FALSE` masquerading as removal.
+2. **Enable / disable is a user-facing state.** Pausing a client and
+   discarding it are different intents and get different controls.
+3. **A janitor deletes what is provably dead**, on the `grant_cleanup`
+   pattern:
+   - expired more than 15 days ago (grace);
+   - created more than 15 days ago and **never used**.
+4. **One credential list.** The "App Passwords" table and the "Client
+   Sessions" table merge.
+5. **Scopes are visible and editable** from that list, behind one button.
+6. **One scope component**, reused by the credential list, the device-flow
+   consent screen, and any future API-key UI.
+7. **`last_used_ip` and `last_used_ua` are recorded**, throttled by the
+   existing auth cache.
+8. **Expiry is by IDLENESS, not by deadline.** A credential dies when it has
+   not been *used* for a configured window. An absolute `expires_at` stays
+   **optional and user-defined, defaulting to none**.
+9. **A secret can be rotated** — the credential keeps its identity, label,
+   scopes and history, and gets a new secret. This is the leak response.
+10. **Provenance is stored, not guessed.** A column records whether a
+    credential was created by the user or minted automatically by a client
+    protocol.
+
+## Why each one, where it is not obvious
+
+**A disabled row must never be collected.** `delete_expired` already exists
+(`WHERE (active = FALSE) OR (expires_at < NOW())`) and has **zero callers**.
+Wiring it as-is would delete every credential a user deliberately paused, so
+decision 2 forces decision 3's predicate to change: *disabled* and *garbage*
+stop sharing a column. The janitor keys on expiry and on never-having-been-used,
+never on `active`.
+
+**Age alone is not garbage.** On the reference instance 17 of ~21 credentials
+are older than a month, and most are presumably live sync clients. A janitor
+keyed on `created_at` would unpair working devices. `created_at` only becomes
+evidence when paired with `last_used_at IS NULL` — a credential minted and
+never once used is a pairing abandoned mid-flow, which is the only
+unambiguous garbage in the table.
+
+**Decision 8 is idle expiry, and a deadline was the wrong tool.** Today
+nothing expires at all: `create_nc` passes `expires_at = None` and the REST
+path derives it from an `Option` the SPA never sends, so only a Hurl test
+ever sets one. The obvious fix — always set `expires_at`, default one year —
+was considered and rejected:
+
+- a sync client is meant to run for years, so an anniversary deadline breaks
+  **every client in the deployment** on a rolling basis, silently (sync just
+  stops), with re-pairing each device as the only remedy. That is an annual
+  support burden on a product whose operator is not an SRE team;
+- it would need a whole renewal apparatus to be usable — an extend action,
+  expiry warnings in the UI, a countdown — all of which exists only to undo
+  the deadline it just imposed;
+- and it buys little. Bounding a leaked credential at 365 days is weak
+  protection, and decisions 1 and 9 already give the real leak response:
+  delete, or rotate the secret.
+
+**The row that actually needs collecting is the one on a laptop that was
+thrown away**, and no deadline catches it reliably — that credential *was*
+used, so a never-used rule never sees it, and with no expiry it stays valid
+forever. Idleness catches exactly it:
+
+```sql
+COALESCE(last_used_at, created_at) < NOW() - <idle window>
+```
+
+Four properties follow, and together they are why this is the better design:
+
+- **a working client renews itself by being used.** No anniversary, no
+  breakage, no extend action, no expiry warnings — the entire renewal problem
+  a deadline creates simply does not exist;
+- **an abandoned device dies on its own**, which is the liability worth
+  removing;
+- **`COALESCE` unifies "never used since creation" with "used then
+  abandoned"** into one predicate — though two *windows*, since a pairing
+  abandoned mid-flow deserves a short one while a laptop that went quiet
+  deserves a long one;
+- **nothing needs backfilling.** Existing rows keep `expires_at IS NULL` and
+  are governed by `created_at`, so no migration can accidentally expire a
+  live credential on deploy.
+
+**An absolute `expires_at` stays, optional and defaulting to none.** It is
+genuinely right for what it fits — a script's credential, or a contractor's,
+that should die on a known date. It is wrong only as a default for a sync
+client.
+
+**Idleness must be enforced at auth, not merely collected.** Otherwise a
+credential dormant for seven months still works right up until the janitor
+happens to run. The `COALESCE` condition joins the two auth queries
+(`get_active_by_user_prefix`, `get_active_by_user_id`), which already carry
+an `expires_at` check in the same `WHERE` — so this is one more conjunct in a
+predicate that already exists, not a new code path.
+
+Two consequences to accept deliberately:
+
+- **a returning device must re-pair.** A laptop opened after eight months is
+  refused and the user pairs again. That is the correct outcome — it is
+  indistinguishable from the thrown-away laptop we are trying to kill — but
+  it should be said out loud rather than discovered.
+- **`last_used_at` is only accurate to 300 s**, because `touch_last_used`
+  fires on a cache miss. Against a window measured in months that is noise,
+  but the idle window must never be configured near the cache TTL.
+
+**Rotate keeps the credential's identity, which is the whole point of having
+it rather than delete-plus-create.** The row id, label, scopes, `created_at`
+and position in the list survive; only the secret changes. A user rotating a
+leaked phone credential does not want their list to gain a row, lose the
+history, and need its scopes set up again.
+
+Four things it must get right, each of which is a way to break it silently:
+
+- **`password_hash` and `prefix` are rewritten together.** The auth path
+  looks up candidates *by prefix* and only then verifies the hash, so a hash
+  written without its prefix is simply unreachable — the credential would
+  fail with no error anywhere.
+- **`last_used_at`, `last_used_ip` and `last_used_ua` are cleared.** They
+  describe the *old* secret's use, and leaving them makes a freshly rotated
+  credential look like it was used from wherever the compromised one was.
+- **The cache is invalidated for the user.** Otherwise the old secret keeps
+  authenticating for up to 300 s after a rotate — which is precisely the
+  window a leak response cannot have.
+- **Prefix collisions are tolerated, not prevented.** There is no UNIQUE
+  constraint on `prefix`, which is why the verify path already loops Argon2
+  over every candidate sharing one. A rotate that happens to generate a
+  colliding prefix is therefore correct, but the loop is the reason — it is
+  not an accident to be "fixed" by adding uniqueness without reading that
+  path.
+
+The UI also has to warn before the deadline rather than after. A client that
+stopped syncing three weeks ago because nobody saw an expiry date is a worse
+outcome than no expiry at all.
+
+**Decision 10 is what makes the merge safe, and it must be stored rather
+than derived.** The provenance is a fact about how the row was created, known
+only at the mint, and nothing in the row records it today. Three reasons a
+column beats a derivation:
+
+- **The current derivation is a string guess.** `isAutoAppPassword()` does an
+  exact `AUTO_LABELS.includes(pw.label)` match on
+  `['Nextcloud', 'Nextcloud (OIDC)']`, so a user who names a credential
+  exactly `Nextcloud` is misfiled, and the rule lives in the frontend where
+  the backend cannot enforce it.
+- **A derived flag and a better label are mutually exclusive.** The moment
+  `create_nc` writes `Nextcloud (macOS)` (open question 3), exact matching
+  stops working. A column makes the label free to improve.
+- **Policy may legitimately differ by provenance.** Whether an OCS logout
+  deletes, what default lifetime applies, and whether a credential is
+  user-renewable are all questions whose answer may depend on who minted it.
+  A guess cannot carry policy.
+
+**Name it `origin`, not `kind`.** `CredentialKind` already exists and means a
+different axis entirely — app-password vs device-flow vs interactive-session,
+which is what selects the scope *ceiling*. A second `kind` on the same entity
+would collide with it in every conversation and every grep.
+
+**Merging the two tables removes a label guess, not just a heading.**
+"Client Sessions" is not a server concept: `isAutoAppPassword()` does an exact
+`AUTO_LABELS.includes(pw.label)` match on `['Nextcloud', 'Nextcloud (OIDC)']`.
+A user who names a credential exactly `Nextcloud` lands in that section today.
+After the merge the distinction needs a real signal — a field on the DTO — or
+it must disappear. **The merge also fixes a hole:** the auto section has no
+Status column, and it is where credentials accumulate one per pairing, so
+today a disabled or expired client session is indistinguishable from a working
+one in exactly the place that matters most.
+
+**Editing scopes invalidates an invariant we documented.**
+`CachedBasicAuthResult` carries `scopes` *because* nothing could edit them —
+the comment says so, and `nextcloud/basic_auth_middleware.rs` repeats it
+verbatim. Decision 5 makes that false, so every scope write must call
+`invalidate_auth_cache_for_user` and both comments must be rewritten. Without
+that, a narrowing would not take effect for up to 300 s, which is precisely
+the staleness the same comment rejects for `role`.
+
+**`last_used_ip` is free of write amplification, and is a sample.**
+`verify_basic_auth` wraps the slow path in moka's `try_get_with`, and
+`touch_last_used` sits inside `verify_basic_auth_uncached`, so it already
+fires only on a cache miss — at most once per 300 s per credential. The IP
+inherits that for nothing. Two consequences to respect:
+
+- the IP must come from `trusted_proxy::client_ip`, never the raw socket
+  address, or every row behind a reverse proxy records the proxy — and an
+  untrusted `X-Forwarded-For` must not be believed, or a user forges it;
+- the IP must **not** join the cache key. Keying on it fragments the cache
+  per source address, destroying the 300 s throttle and handing an attacker
+  cheap evictions. It is passed through to the uncached path only.
+
+So `last_used_ip` answers "roughly where was this credential last seen",
+labelled as such. It is not an access log: two IPs inside one TTL window
+leave one unrecorded. Real coverage is an audit-log concern, not a column.
+
+**`last_used_ua` is the more useful of the two**, and the reason to record
+both. Every device in a household sits behind one NAT address, so the IP
+column will read identically on every row and answers nothing; the user agent
+names the device. NextCloud clients are distinctive — `mirall/3.13.0
+(Nextcloud, macos-23.5.0 …)`, `Nextcloud-android/3.27.1`,
+`Nextcloud-iOS/5.0.3` — so it directly answers "which of these five identical
+`Nextcloud` rows is my old phone?", which is the question a user must answer
+before safely disabling or deleting one.
+
+It is **client-controlled input**, so three rules follow: truncate at write
+to a bounded length (mirall's is ~130 characters, and a UA has no upper
+bound), never reject a long one — the touch is fire-and-forget (`let _ = …`),
+so a failed write would silently record nothing; and treat it as untrusted
+text on display. Svelte escapes by default, so the risk is low, but it must
+not be interpolated into anything that parses.
+
+Both columns are visible only to the credential's owner on their own profile,
+which is the same thing NextCloud's and Google's "your devices" screens do.
+They are a self-service disambiguation aid, not a surveillance surface.
+
+## Shape
+
+### Database
+
+One migration:
+
+- `ADD COLUMN last_used_ip INET` and `ADD COLUMN last_used_ua VARCHAR(256)`
+  — both nullable, as a credential has neither before first use.
+  (Deliberately not following the NOT-NULL provenance convention, which is
+  for columns written at creation.) The UA is bounded and **truncated at
+  write**, not rejected.
+- `ADD COLUMN origin` — decision 10. **Follow `auth.sessions.origin`
+  exactly** (`20261013000000_sessions_origin.sql`), which already means "how
+  this row was minted" on the sibling entity. That makes `origin` the house
+  vocabulary for this concept rather than a new word, and fixes the shape:
+
+  ```sql
+  ALTER TABLE auth.app_passwords
+      ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'unknown';
+  ALTER TABLE auth.app_passwords
+      ADD CONSTRAINT app_passwords_origin_known
+      CHECK (origin IN ('user', 'nextcloud', 'unknown'));
+  COMMENT ON COLUMN auth.app_passwords.origin IS '…';
+  ```
+
+  `TEXT` with a `CHECK` and a `COMMENT`, not `VARCHAR(n)` — the constraint is
+  what documents the vocabulary, and it fails a bad write loudly instead of
+  truncating it. Room for `api_key` later by extending the `CHECK`.
+
+  `'unknown'` as the default, again matching the sibling: it is more honest
+  than defaulting to `'user'`, which would have a forgetful writer silently
+  assert a provenance it does not know. After the backfill no existing row is
+  `unknown`, so the value means "written by a path that did not say", which
+  is exactly the signal worth keeping. The UI renders it as a third case
+  rather than guessing.
+
+  Backed by a Rust enum rather than loose strings:
+
+  ```rust
+  pub enum AppPasswordOrigin { User, Nextcloud, Unknown }
+  ```
+
+  **The backfill is the one legitimate use of the label match.** Existing
+  rows are classified once, in the migration, from the two historical labels
+  (`Nextcloud`, `Nextcloud (OIDC)`); after that the column is authoritative
+  and the frontend's `AUTO_LABELS` constant is deleted. A one-shot
+  classification of historical data is a migration's job; a permanent
+  heuristic in the UI is not.
+- a partial index supporting the janitor's second predicate:
+  `(created_at) WHERE last_used_at IS NULL`.
+
+`active BOOLEAN` **stays as it is**: it and `expires_at` are two orthogonal
+facts, and the three-state value belongs at the API boundary, not in storage
+— see below.
+
+`expires_at` **needs no migration at all** under decision 8, which is one of
+the reasons to prefer idleness: it stays nullable, keeps meaning "an explicit
+deadline the user asked for", and the 21 existing `NULL` rows remain correct
+rather than needing a backfill that could expire a live credential on deploy.
+
+The idle windows live in config, not in the schema — a default duplicated
+between a Rust literal and a SQL default is exactly how the `scopes` default
+ended up stated in four places:
+
+| setting | default | governs |
+|---|---|---|
+| `OXICLOUD_APP_PASSWORD_IDLE_EXPIRY_DAYS` | `180` | a used credential goes quiet |
+| `OXICLOUD_APP_PASSWORD_UNUSED_EXPIRY_DAYS` | `15` | a credential never used since creation |
+| `grace_days` (janitor) | `15` | how long an expired row survives before deletion |
+
+Names spelled out in full, per the project's env-var convention. Boot must
+reject an idle window below the 300 s auth-cache TTL rather than silently
+accepting a value that `last_used_at` cannot resolve.
+
+### Repository
+
+New methods; none of these exist today, and note that **no `UPDATE … SET
+scopes` statement exists anywhere** in the codebase:
+
+| method | note |
+|---|---|
+| `delete_by_id(user_id, id) -> bool` | hard delete, scoped to the owner; `false` when no row matched, so the service can 404 rather than claim success |
+| `set_active(user_id, id, bool) -> bool` | nothing in `src/` currently writes `active = TRUE` |
+| `update_scopes(user_id, id, &str) -> bool` | |
+| `rotate_secret(user_id, id, hash, prefix) -> bool` | **must** rewrite `password_hash` AND `prefix` together, and reset `last_used_at` / `last_used_ip` / `last_used_ua` — the auth lookup keys on `prefix`, so a hash written without it is unreachable |
+| `set_expires_at(user_id, id, Option<ts>) -> bool` | the user-defined deadline; `None` clears it |
+
+The **two auth queries change too**, and this is the part easiest to miss:
+`get_active_by_user_prefix` and `get_active_by_user_id` each gain the
+idleness conjunct beside the `expires_at` check they already carry. Without
+it, idleness is only a janitor policy and a dormant credential keeps working
+until the job happens to run.
+| `delete_dead(grace, unused) -> u64` | the janitor's two predicates; returns the count per reason |
+| `touch_last_used(id, ip, ua)` | extends the existing method; both may be `None` |
+
+`delete_expired` is **deleted**, not repurposed: its predicate is wrong under
+decision 2 and it has no callers to preserve.
+
+### Service
+
+Each mutation emits an audit line before returning, per the convention in
+`AGENTS.md`:
+
+| operation | event | reason / fields |
+|---|---|---|
+| delete | `app_password.deleted` | `caller_id`, `target_id`, `prefix` |
+| enable / disable | `app_password.status_changed` | `enabled`, `caller_id`, `target_id` |
+| scope edit | `app_password.scopes_changed` | `from`, `to`, `narrowed` |
+| rotate | `app_password.secret_rotated` | `caller_id`, `target_id`, `old_prefix`, `new_prefix` |
+| janitor | `app_password.collected` | `reason = "expired_grace"` \| `"never_used"`, `count` |
+
+Delete, disable and scope-edit all call `invalidate_auth_cache_for_user`, so
+the change takes effect on the next request rather than within 300 s.
+
+A scope edit runs the value through `CredentialKind::AppPassword.effective(…)`,
+so the ceiling applies exactly as at mint: a user cannot widen their own
+credential into `admin` or `security`, and a narrowing request that asks for
+more than the ceiling is reported narrowed, as at mint.
+
+### API
+
+- `DELETE /api/auth/app-passwords/{id}` → hard delete. **Breaking:** a second
+  call now answers 404 where it answered 200. `tests/api/app_passwords.hurl`
+  step 6 currently pins that idempotency and must flip.
+- `PATCH /api/auth/app-passwords/{id}` → `{ enabled?: bool, scopes?: string,
+  expires_at?: timestamp }`, declaring `security:rw` like its siblings.
+- `POST /api/auth/app-passwords/{id}/rotate` → returns the new plain-text
+  secret **once**, exactly as create does. A separate verb rather than a
+  `PATCH` field, because it is the one operation whose response contains a
+  secret, and because it is not idempotent.
+- a scope catalogue, so the picker is not a hardcoded list — see § Open.
+
+`AppPasswordSummaryDto` gains `scopes` (already present), `prefix` (already
+present, shown nowhere), `last_used_ip`, `last_used_ua`, and replaces
+`active: bool` with a total state:
+
+```rust
+pub enum AppPasswordStatus { Active, Disabled, Expired }
+```
+
+Three named states rather than `active` + `expired` bools, which would admit
+a meaningless pair and push ranking logic into the UI. Today's `active` field
+is already *derived* (`ap.active && !ap.is_expired()`), so an expired-but-active
+credential currently renders as "Revoked" — the enum fixes a live
+misstatement, not only a shape.
+
+and gains `origin: AppPasswordOrigin` (decision 10), set by `create_nc`
+versus `create` and serialised as `"user"` / `"nextcloud"`. The SPA reads it
+instead of matching labels, and the `AUTO_LABELS` constant goes away.
+
+Both new enums are registered in the OpenAPI component list — an enum that
+is not registered in `mod.rs` silently serialises as a bare `string` in the
+spec, so the TS SDK gets no union type and the drift is invisible.
+
+The **scope area enum** is generated the same way, from `Scope::ALL`, giving
+the SDK a union type over exactly the eight areas — and **no `all` variant**,
+for the reason in § Resolved. `/api/config` additionally publishes which of
+them an app password may hold, so the picker cannot offer what the ceiling
+will drop.
+
+### Janitor
+
+A job on the `grant_cleanup` pattern — `GrantCleanupConfig::grace_days`
+already defaults to 15 (`src/common/config.rs:3430`), and
+`src/infrastructure/services/grant_cleanup_service.rs` is the shape to copy:
+a service, a `JobDefinition`, registration in `di.rs`, and a cadence in
+`OXICLOUD_SCHEDULED_JOBS` rather than hardcoded.
+
+It reports what it deleted and why, per reason. It must never report success
+for work it skipped.
+
+Two deletion rules, and they are deliberately not the same as the two expiry
+rules above — expiry decides what is *refused*, deletion decides what is
+*removed*:
+
+```sql
+-- expired (by deadline OR by idleness) and past the grace period
+WHERE  expired_at < NOW() - grace
+-- never used since creation
+WHERE  last_used_at IS NULL AND created_at < NOW() - unused_window
+```
+
+**Neither rule may mention `active`.** That is the whole reason
+`delete_expired` is deleted rather than reused: a disabled credential is a
+user's deliberate choice, and collecting it would silently discard something
+they meant to keep paused. A disabled row leaves only when it also becomes
+expired or was never used — the same rules as everything else.
+
+The never-used rule deletes a row that is still *valid* — created 16 days
+ago, never authenticated, not yet idle-expired. That matches the intent (an
+abandoned mid-flow pairing should go quickly) but it has an edge: a user who
+creates a credential and takes three weeks to configure their client loses
+it. The UI should therefore show the countdown on an unused credential
+("never used — removed in 4 days"), so the deletion is predicted rather than
+discovered.
+
+### Frontend
+
+- **One table**, replacing the two, with the auto/user distinction coming
+  from `origin` rather than a label match. Columns: label, status, scopes,
+  created, last used, device, actions — where **device** is the user agent
+  rendered as a recognisable name ("Nextcloud desktop, macOS") rather than
+  the raw string, with the IP and the full UA available on hover or in a
+  detail row.
+
+  **"Last used" carries the expiry**, since under decision 8 that is what
+  decides it: the cell reads "3 days ago" normally and warns as the idle
+  window approaches ("not used for 5 months — expires in 23 days"). A row
+  that was never used shows its own countdown instead, because the janitor
+  removes it at 15 days. An explicit `expires_at`, when a user set one, is
+  shown next to it. No separate deadline column, because for almost every
+  credential there is no deadline.
+  That column plus `prefix` is what makes the list actionable at all: every
+  NextCloud row carries an identical label, so without them a user cannot
+  tell which of five rows is their old phone — and disable or delete is not
+  a safe choice until they can.
+- **A scope component**, the one deliverable with no existing counterpart:
+  there is no multi-select, checkbox-group, toggle-group or permission picker
+  in `lib/components/`. The pattern to follow is the
+  `drivePolicies.ts` + `PolicyList.svelte` + `AdminDrivePoliciesPanel.svelte`
+  triad — a defs module whose labels are `() => t(…)` thunks so a locale
+  switch re-renders, a dumb row renderer, and a matrix renderer that is
+  already a capability grid. A scope × access grid is the same shape.
+- It is used in three places, which is what makes it worth building once: the
+  credential list's scope button, the **device consent screen**, and a future
+  API-key UI.
+- **The device cell and the row affordances are components too**, for the same
+  reason and a nearer one: per-user session management is planned next, and a
+  session list needs the identical UA→"Nextcloud desktop, macOS" rendering,
+  last-seen formatting, IP display and revoke affordance over a different
+  entity (`auth.sessions`). Built inline here, that work rebuilds them; built
+  as components, it imports them. The scope picker is the deliberate shared
+  piece — these are the incidental ones, and they cost nothing to extract now.
+  `docs/plan/authn-pipeline.md` part B is the backend half of that work and
+  is already designed; read it, and the existing session-revocation UX notes,
+  before designing the session list's affordances. The consent screen is the urgent one — it currently renders
+  `{info?.scopes || 'all'}`, printing a raw machine string, and that `|| 'all'`
+  now states a falsehood on the one screen whose job is to say truthfully what
+  is being granted.
+
+### Also in scope: the OCS logout path
+
+`DELETE /ocs/v2.php/core/apppassword` is what a NextCloud client calls on
+logout, and it is the only lifecycle action a client can trigger. It is
+broken in two ways that this plan's decisions touch directly:
+
+- **it can only revoke NextCloud-format tokens.** `nc_normalize_password`
+  uppercases and strips dashes, so an `oxicloud-`-prefixed credential resolves
+  to prefix `OXICLOUD` while those rows store a 17-char lowercase prefix. No
+  candidate matches, nothing is revoked. (Side finding from #900.)
+- **it reports success unconditionally.** Three layers: `nc_token_prefix`
+  failure returns `Ok(())`, a no-match loop falls through to `Ok(())`, and the
+  handler swallows any error and returns `ocs_ok(200)`. So a logout that
+  revoked nothing tells the client it succeeded — the dangerous direction for
+  a logout, and a violation of the rule that skipped work must not report
+  success. The existing `tracing::warn!` is not an audit line and carries no
+  `event`/`reason`.
+
+Under decision 1 this path becomes a **delete** — settled, not proposed: a
+client discarding its own credential has nothing to reuse it for, since
+`create_nc` mints afresh on every login flow. And it must stop claiming
+success when it matched nothing: a 404, or at minimum an audit line with
+`event = "app_password.revoke_missed"`, so an operator can see logouts that
+revoked nothing.
+
+The format limitation must be fixed in the same change, or "delete" is still
+a lie for half the credentials: the lookup needs to try the `oxicloud-`
+prefix form as well as the NextCloud one, rather than normalising everything
+through `nc_normalize_password`.
+
+## Tests
+
+Every item below is a regression pin, in the lowest layer that would fail.
+Note that `AppPasswordService` holds a **concrete** repository and hasher
+rather than ports, so mint and lifecycle behaviour is not unit-testable —
+these belong in Hurl or a DB integration test until that seam exists.
+
+Hurl, extending `tests/api/app_passwords.hurl`:
+
+- delete → 200, then the same delete → **404** (the flipped pin, commented
+  with why it changed);
+- delete → the credential's next Basic request is **401 immediately**, not
+  within 300 s (this is the cache-invalidation pin, and it only bites if a
+  prior request warmed the cache — so the leg must use the credential first);
+- disable → 401; re-enable → 200 again, same secret;
+- scope edit narrowing `files:rw` → `files:ro` → a write refused **on the next
+  request**, same cache-warming requirement;
+- a scope edit asking for `admin` → narrowed, not granted;
+- **rotate** → the new secret works and the **old secret is 401 on the next
+  request**, again only meaningful if the old one was used first to warm the
+  cache. Same leg asserts the id, label and scopes survived and that
+  `last_used_at` / `last_used_ip` / `last_used_ua` were cleared — a rotate
+  that silently preserved them would misattribute the compromised secret's
+  last use to the new one;
+- **create** → `expires_at` is `null` unless the caller asked for one, and a
+  caller that does ask gets it back on the DTO;
+- an **already-expired** credential → 401, which has no test at any layer
+  today even though the SQL predicate has always enforced it;
+- an **idle** credential → 401. This is decision 8's load-bearing pin and it
+  needs a fixture whose `last_used_at` is set directly in the DB, since no
+  test can wait out the window. It belongs in the integration suite rather
+  than Hurl for that reason;
+- **`origin`** → `"user"` from the REST create, `"nextcloud"` from the login
+  flow. The second leg belongs in `nc_login_flow_v2_drive_picker.hurl`, which
+  already mints through that path;
+- **the generated label** → a login flow sending a recognisable user agent
+  produces a label naming the device, not a bare `"Nextcloud"`. Pin the
+  shape, not the exact string, or every future UA table change breaks the
+  test;
+- **`all` is still rejected** everywhere a scope is accepted — create,
+  `PATCH`, and the device-grant path. `tests/api/credential_scopes.hurl`
+  already pins the create case; the enum work adds a surface and must not
+  quietly add a wildcard. This is the pin that would catch an `all` variant
+  being introduced into the generated enum;
+- `PATCH` reached with a `files:rw` credential → 403 (it declares
+  `security:rw`, which no app password holds).
+
+DB integration tests for the janitor, each asserting on **its own fixtures
+only** — these run concurrently against one shared database, so a count over
+every row is a claim about every other test's data:
+
+- a row expired 16 days ago → collected; expired 14 days ago → kept;
+- created 16 days ago, `last_used_at IS NULL` → collected;
+- created 16 days ago **and used** → kept;
+- **disabled, created 16 days ago, used** → kept. This is the regression that
+  `delete_expired`'s predicate would have caused, and the most important pin
+  in the set.
+
+- **idle beyond the window, then used again before the janitor runs** → the
+  row is already refused at auth, so `last_used_at` cannot move and the
+  deletion still happens. Pins that enforcement and collection agree; if
+  idleness were checked only in the janitor, a dormant credential would
+  resurrect itself on use and never be collected.
+
+Plus a config test: an idle window below the 300 s auth-cache TTL must be
+**rejected at boot**, not silently accepted. `last_used_at` cannot resolve
+finer than the cache, so such a window would expire credentials that are in
+active use — a fail-fast case rather than a clamp.
+
+Vitest for the scope component: the label thunks resolve under a locale
+change, and the ceiling is respected — an area the credential kind cannot
+hold is not offerable.
+
+## Resolved
+
+The four questions this plan opened are answered. Recorded with their
+reasoning, because each one is a choice a later reader could reasonably make
+differently:
+
+1. **OCS logout deletes.** A NextCloud client discards its own credential on
+   logout, and **nothing reuses it on the next login** — `create_nc` mints a
+   fresh credential per flow, with no lookup. So there is nothing a disabled
+   row could be reused *for*, and keeping it would accumulate forever: a
+   disabled-and-previously-used row matches neither janitor rule.
+2. **Idle windows: 180 days used, 15 days never used.** The second matches
+   the janitor's grace, so an abandoned pairing and an expired credential
+   leave on the same timescale.
+3. **`create_nc` derives its label from the user agent** — "Nextcloud desktop
+   (macOS)", "Nextcloud iPhone app" rather than a bare `"Nextcloud"` on every
+   row. This is the fix for the problem at its source: today five pairings
+   produce five identically named rows, and a user cannot safely disable or
+   delete one without knowing which device it is. Lands **with or after** the
+   `origin` column, never before — the label is what `AUTO_LABELS` currently
+   matches on, so improving it while the frontend still sniffs labels would
+   misfile every new NextCloud credential as user-created.
+4. **The scope areas are generated into the spec as an enum**, from
+   `Scope::ALL`, so the TS SDK gets a union type and the vocabulary cannot
+   drift from the Rust one.
+
+   **There is no `all` scope, and the enum must not invent one.** It carries
+   exactly the eight areas. `all` was never a valid scope — it was an
+   unparseable legacy value that `create_nc` wrote for every NextCloud
+   pairing, resolving to `ScopeSet::empty()` and refusing everything, which
+   is the bug this work followed on from. A wildcard variant would make that
+   string legal and re-open the hole it came from; "unrestricted" is already
+   expressible as the full set of areas, which is what an app-password
+   ceiling grants.
+
+   The same resolution kills the last place `all` is treated as a scope: the
+   device consent screen's `{info?.scopes || 'all'}`. With a union type, the
+   literal is not even assignable — so the enum landing is the moment that
+   fallback is deleted rather than a separate cleanup to remember.
+
+   **"Everything" does exist, as a SET rather than a token, and it belongs to
+   sessions.** An interactive session holds every area — that is correct,
+   since a password login *is* the full credential — but it is expressed two
+   ways, neither of them a wire value:
+
+   - `ScopeSet::full()`, hardcoded at the `CurrentCaller` construction sites
+     (`middleware/auth.rs`, `nextcloud/login_v2_handler.rs`,
+     `auth_application_service.rs`);
+   - an **absent** `scope` claim, which `from_credential(None)` resolves to
+     `full()`. Browser session JWTs carry no scope string at all.
+
+   So the enum needs no wildcard to describe a session: eight areas, or no
+   claim. That is also why this plan's statement is specifically that there
+   is no `all` *scope* — not that there is no notion of unrestricted access.
+
+   **Session scope narrowing is already designed, and not here:**
+   `docs/plan/authn-pipeline.md` **part B** owns it — § Stage 2 ("scope,
+   forced not requested", `ScopeSet` from `(method, credential) ∩
+   type_ceiling`) and § Stage 3 (admission may *narrow*: `{account}` when
+   email is unverified, `{security}` under a forced password change). It is
+   marked not started because it needed `scope-gates.md` PR 2, which has
+   since merged — so it is unblocked, and it is where
+   `CredentialKind::InteractiveSession` finally gets constructed. Today that
+   variant exists only in the enum and its `default_scopes()` / `ceiling()`
+   arms while the live paths hardcode `full()`; part B is what wires it.
+
+   **Two consequences for the session-management UI**, which must not be
+   designed against today's behaviour:
+
+   - **a session will not always be full-scope.** Once part B lands, a
+     session in a restricted admission state holds `{account}` or
+     `{security}`, so the list has to render a *narrowed* session and say why
+     — not assume sessions are the unrestricted case;
+   - **"every area" is still shown as the full set, never an `all` chip.** A
+     component that invents a token for it reintroduces exactly the
+     falsehood being deleted from the consent screen, one entity over. This
+     is the third consumer of the scope component, which is the argument for
+     extracting it properly here.
+
+One sub-question of 4 is decided here rather than left implicit: **the
+per-kind ceiling rides on `/api/config`**, which is already the client
+discovery surface, rather than a new endpoint. The picker needs to know which
+of the eight areas an app password may actually hold — without it the UI
+offers `admin`, the user ticks it, and the mint silently drops it. Exposing
+the enum alone would push that list into a hardcoded frontend constant, which
+is the `AUTO_LABELS` mistake in a different file.
+
+Two further questions were closed by the decisions themselves rather than
+answered: **an extend action is not needed**, because a working client renews
+itself by being used; and **a scope edit does not rotate the secret**, because
+narrowing takes effect immediately via cache invalidation, widening is bounded
+by the ceiling, and decision 9 provides rotate as a deliberate action for the
+case that genuinely needs it.
+
+## Related documents
+
+| document | owns |
+|---|---|
+| `scope-gates.md` | the per-call axes — Gate / Scope / Grant, the area vocabulary, the per-kind ceilings. This plan consumes them; it does not change them. |
+| `authn-pipeline.md` | the **login phase**: how a session's scope set is derived and narrowed (part B, designed, unblocked since `scope-gates.md` PR 2 merged). The counterpart to this document — same axes, different entity. |
+| `docs/architecture/authorization-axes.md` | the engine's concepts, for a reader who needs them before either plan. |
+
+The split is by entity and phase, not by feature: this plan owns a *credential's*
+lifecycle, `authn-pipeline.md` owns a *session's* admission, and `scope-gates.md`
+owns what either one is permitted to do per call. Per-user session management and
+the profile-navigation restructure are separate plans again — different entity and
+pure frontend respectively — and both are better sequenced after this one, which
+carries the security weight.
