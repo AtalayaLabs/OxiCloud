@@ -426,6 +426,18 @@ export type AudioMetadataDto = {
  */
 export type AuthDto = {
     /**
+     * What a non-interactive credential may be granted here.
+     *
+     * Published so a scope picker cannot offer what the mint will drop:
+     * the mint and every edit intersect the request with the credential
+     * kind's ceiling, so an area offered above it would be silently
+     * removed and the user told they granted something they did not.
+     *
+     * Derived from the live ceilings rather than restated, so this list
+     * and the enforced one cannot disagree. See [`CredentialScopesDto`].
+     */
+    credential_scopes: CredentialScopesDto;
+    /**
      * Magic-link login + welcome flows. See [`MagicLinkAuthDto`].
      */
     magic_link: MagicLinkAuthDto;
@@ -1092,6 +1104,24 @@ export type CreateUploadResponseDto = {
     expires_at: number;
     total_chunks: number;
     upload_id: string;
+};
+
+/**
+ * What an app password may be granted on this deployment.
+ *
+ * Published so the picker cannot offer what the mint will drop. Without
+ * it the ceiling would live in a hardcoded frontend constant — which is
+ * the `AUTO_LABELS` mistake in a different file, and it would go stale the
+ * moment a credential kind's ceiling changed.
+ *
+ * Derived from [`CredentialKind::ceiling`] rather than restated, so the
+ * published list and the enforced one cannot disagree.
+ */
+export type CredentialScopesDto = {
+    /**
+     * Areas an app password may hold, weakest first.
+     */
+    app_password: Array<GrantableScopeDto>;
 };
 
 /**
@@ -3164,6 +3194,31 @@ export type GrantDto = {
     subject: SubjectDto;
 };
 
+/**
+ * An area a credential kind may be granted, and the most it may hold.
+ */
+export type GrantableScopeDto = {
+    area: ScopeAreaDto;
+    /**
+     * The highest access the ceiling permits for this area.
+     *
+     * A UI offering more than this is not merely optimistic: the mint and
+     * every edit intersect with the ceiling, so the extra would be
+     * silently dropped and the user would be told they granted something
+     * they did not.
+     */
+    max_access: ScopeAccessDto;
+    /**
+     * The fully-qualified token, e.g. `oxicloud:files:rw`.
+     *
+     * Included so a client can build a scope string without reimplementing
+     * the `oxicloud:` prefix rule — the namespace exists so OxiCloud areas
+     * cannot collide with OIDC's reserved names, and a client that guesses
+     * at it gets a value the parser rejects.
+     */
+    token: string;
+};
+
 export type GroupDto = {
     /**
      * True when the caller may rename, delete, or change the membership
@@ -5113,6 +5168,22 @@ export type ScheduledVia = {
      */
     job: string;
 };
+
+/**
+ * How much of an area a credential may use.
+ */
+export type ScopeAccessDto = 'ro' | 'rw';
+
+/**
+ * One of the eight areas a credential's scope can name.
+ *
+ * Mirrors [`Scope`] variant for variant. The duplication is the layer
+ * boundary — `domain`/`ports` stay framework-free, as `UserRole` does —
+ * and [`Self::from`] plus the exhaustive match is what keeps them in step:
+ * adding a `Scope` variant fails to compile here until it is given a wire
+ * name.
+ */
+export type ScopeAreaDto = 'files' | 'calendar' | 'contacts' | 'faces' | 'admin' | 'sharing' | 'account' | 'security';
 
 /**
  *

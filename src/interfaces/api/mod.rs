@@ -546,6 +546,14 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
             // gets no union type and the drift is invisible.
             crate::application::dtos::app_password_dto::AppPasswordStatus,
             crate::application::dtos::app_password_dto::AppPasswordOriginDto,
+            // The scope vocabulary, so the TS SDK gets a union over the
+            // eight areas instead of `string`. Registered explicitly for
+            // the same reason as the two above: an unregistered enum
+            // serialises as a bare string and the drift is invisible.
+            crate::application::dtos::scope_dto::ScopeAreaDto,
+            crate::application::dtos::scope_dto::ScopeAccessDto,
+            crate::application::dtos::scope_dto::GrantableScopeDto,
+            crate::application::dtos::scope_dto::CredentialScopesDto,
             crate::application::dtos::app_password_dto::AppPasswordRevokeResponseDto,
             // Public server-config discovery — `GET /api/config`.
             ServerConfigDto,

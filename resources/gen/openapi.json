@@ -18401,9 +18401,14 @@
           "registration",
           "password",
           "magic_link",
-          "oidc"
+          "oidc",
+          "credential_scopes"
         ],
         "properties": {
+          "credential_scopes": {
+            "$ref": "#/components/schemas/CredentialScopesDto",
+            "description": "What a non-interactive credential may be granted here.\n\nPublished so a scope picker cannot offer what the mint will drop:\nthe mint and every edit intersect the request with the credential\nkind's ceiling, so an area offered above it would be silently\nremoved and the user told they granted something they did not.\n\nDerived from the live ceilings rather than restated, so this list\nand the enforced one cannot disagree. See [`CredentialScopesDto`]."
+          },
           "magic_link": {
             "$ref": "#/components/schemas/MagicLinkAuthDto",
             "description": "Magic-link login + welcome flows. See [`MagicLinkAuthDto`]."
@@ -19685,6 +19690,22 @@
           },
           "upload_id": {
             "type": "string"
+          }
+        }
+      },
+      "CredentialScopesDto": {
+        "type": "object",
+        "description": "What an app password may be granted on this deployment.\n\nPublished so the picker cannot offer what the mint will drop. Without\nit the ceiling would live in a hardcoded frontend constant — which is\nthe `AUTO_LABELS` mistake in a different file, and it would go stale the\nmoment a credential kind's ceiling changed.\n\nDerived from [`CredentialKind::ceiling`] rather than restated, so the\npublished list and the enforced one cannot disagree.",
+        "required": [
+          "app_password"
+        ],
+        "properties": {
+          "app_password": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GrantableScopeDto"
+            },
+            "description": "Areas an app password may hold, weakest first."
           }
         }
       },
@@ -21902,6 +21923,28 @@
           },
           "subject": {
             "$ref": "#/components/schemas/SubjectDto"
+          }
+        }
+      },
+      "GrantableScopeDto": {
+        "type": "object",
+        "description": "An area a credential kind may be granted, and the most it may hold.",
+        "required": [
+          "area",
+          "max_access",
+          "token"
+        ],
+        "properties": {
+          "area": {
+            "$ref": "#/components/schemas/ScopeAreaDto"
+          },
+          "max_access": {
+            "$ref": "#/components/schemas/ScopeAccessDto",
+            "description": "The highest access the ceiling permits for this area.\n\nA UI offering more than this is not merely optimistic: the mint and\nevery edit intersect with the ceiling, so the extra would be\nsilently dropped and the user would be told they granted something\nthey did not."
+          },
+          "token": {
+            "type": "string",
+            "description": "The fully-qualified token, e.g. `oxicloud:files:rw`.\n\nIncluded so a client can build a scope string without reimplementing\nthe `oxicloud:` prefix rule — the namespace exists so OxiCloud areas\ncannot collide with OIDC's reserved names, and a client that guesses\nat it gets a value the parser rejects."
           }
         }
       },
@@ -24606,6 +24649,28 @@
             "description": "The scheduled job that dispatches this one."
           }
         }
+      },
+      "ScopeAccessDto": {
+        "type": "string",
+        "description": "How much of an area a credential may use.",
+        "enum": [
+          "ro",
+          "rw"
+        ]
+      },
+      "ScopeAreaDto": {
+        "type": "string",
+        "description": "One of the eight areas a credential's scope can name.\n\nMirrors [`Scope`] variant for variant. The duplication is the layer\nboundary — `domain`/`ports` stay framework-free, as `UserRole` does —\nand [`Self::from`] plus the exhaustive match is what keeps them in step:\nadding a `Scope` variant fails to compile here until it is given a wire\nname.",
+        "enum": [
+          "files",
+          "calendar",
+          "contacts",
+          "faces",
+          "admin",
+          "sharing",
+          "account",
+          "security"
+        ]
       },
       "SearchCriteriaDto": {
         "type": "object",
