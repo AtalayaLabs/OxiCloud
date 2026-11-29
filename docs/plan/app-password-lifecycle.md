@@ -1,9 +1,11 @@
 # App-password lifecycle
 
-**Status: IMPLEMENTED**, except the NextCloud login-flow consent step
-(§ Scope consent in the NextCloud login flow), which is on hold pending a
-separate discussion — it overlaps a planned unification of the NC login page
-with the main login flow.
+**Status: IMPLEMENTED**, except the NextCloud login flow
+(§ The NextCloud login flow folds into the single SPA login), whose design
+has now converged: the NC-specific login form is removed and pairing runs
+through the single SPA login, then drive selection plus scope consent. That
+section absorbs the separate NC-login-unification plan rather than
+duplicating it.
 
 Shipped on `feat/app-password-lifecycle`: idle expiry enforced in the
 Basic-auth queries, `origin`, `last_used_ip`/`last_used_ua`, hard delete,
@@ -487,74 +489,120 @@ discovered.
   now states a falsehood on the one screen whose job is to say truthfully what
   is being granted.
 
-### Scope consent in the NextCloud login flow
+### The NextCloud login flow folds into the single SPA login
 
-The credential a NextCloud pairing mints currently gets the whole
-app-password ceiling, and for most clients that is more than they use: the
-desktop client (`mirall`) syncs files only, as do the Android and iOS apps —
-calendar and contacts on those platforms belong to DAVx⁵ or to the OS, with
-their own credentials.
+**ON HOLD pending implementation; design converged 2026-11-29.**
 
-So the flow gains a consent step, showing the drive and the scopes together
-and reusing the **same** scope component as the profile page — its fourth
-consumer after the credential list, the device-code screen and a future
-API-key UI.
+The pairing flow keeps its own login form —
+`templates/nextcloud/login.html`, rendered by `handle_login_page` /
+`handle_login_submit`. That form offers **username and password only**: no
+OIDC, no magic link, no OPAQUE, no passkey. So a NextCloud client can pair
+by password and nothing else, except through a separately bolted-on OIDC
+route (`handle_login_oidc`, `handle_oidc_login_completion`) — which is why
+there are two and a half login paths rather than one.
 
-**That means finishing a migration already under way, not bridging two
-stacks.** The grant page is already a Svelte route: `login_v2_handler.rs:157`
-redirects to `{base}/nextcloud/login?token=…`, and
-`frontend/src/routes/nextcloud/login/+page.svelte` renders it with the
-`nextcloud.grant_title` / `nextcloud.grant_subtitle` i18n keys, posting back
-to `/login/v2/flow/{token}`. Only the drive picker is still server-rendered
-(`templates/nextcloud/drive_picker.html`, an Askama form posting `drive`).
+The flow becomes:
 
-Moving the picker into that Svelte route is what makes sharing the component
-possible at all — a Svelte component cannot be imported into an Askama
-template, so leaving the picker server-rendered would mean a second scope
-renderer with its own markup and its own labels. The server-side i18n would
-then hold a parallel set of scope strings to the frontend's, which is the
-duplication this decision exists to avoid.
+```
+client → POST /index.php/login/v2        (captures the CLIENT's user agent)
+       → browser opens the SPA login with ?flow=<token>
+       → any auth method completes       (password, OPAQUE, OIDC, magic link, …)
+       → drive selection + scope consent (one page)
+       → app password minted, client's poll succeeds
+```
 
-**The user agent PRESELECTS, the user confirms.** This is what makes the
-heuristic safe to use at all. Keying scopes off the user agent silently
-would get the DAVx⁵ case wrong — DAVx⁵ offers "Login with Nextcloud" and
-comes through this same flow, so a `files`-only rule keyed on "it came from
-the NC login flow" would break precisely the client that needs calendar and
-contacts, and break it invisibly: sync would simply not happen, with nothing
-pointing at scopes. On a consent screen the same guess costs a visible
-checkbox instead.
+Three things make this worth doing rather than tidying:
 
-| user agent | preselected |
-|---|---|
-| `mirall` (desktop), `Nextcloud-android`, `Nextcloud-iOS` | `files:rw` — those clients sync files and nothing else; calendar and contacts on those platforms belong to DAVx⁵ or to the OS, with their own credentials |
-| `DAVx5`, `DAVdroid` | `files:rw` + `calendar:rw` + `contacts:rw` |
-| anything else | the full app-password ceiling — today's behaviour, so an unrecognised client is never silently narrowed |
+- **Every auth method reaches pairing for free.** The duplicate form is what
+  limited clients to passwords.
+- **An existing session skips straight to the grant step**, because the SPA
+  already knows who the caller is. The current flow asks for a password even
+  when one was typed minutes ago.
+- **It finishes a migration already under way**: the grant page is already a
+  Svelte route (`login_v2_handler.rs:157` redirects to
+  `{base}/nextcloud/login?token=…`), so only the login form is server-rendered.
 
-Two properties make this safe rather than clever. A forged user agent gains
-**nothing**: the ceiling still applies after the user's choice, so the worst
-case of a client claiming to be DAVx⁵ is exactly what it would have received
-before. And the preselection is never the final word — every box is
-adjustable on the page, and the credential's scopes remain editable
-afterwards through `PATCH`, since it is the user's own credential.
+#### The continuation, and why the email case works
 
-The UA table is the one piece of this that will rot: client names change and
-new ones appear. It therefore lives in one place beside the label derivation
-(same input, same decision point), an unrecognised client falls back to the
-ceiling rather than to a guess, and the pins assert the fallback as well as
-the matches — a table that recognised nothing would still pass a test that
-only checks the known agents.
+A flow token identifies a pending pairing, and login must resume at the
+grant step holding it. Carried as `?flow=<token>` on the SPA login URL, it
+has to survive an OIDC round trip (in the state parameter) and a magic-link
+round trip (in the link's `redirect`).
 
-**It must be shown for every pairing, which is a change.** The drive picker
-today appears only when `drives.len() >= 2` (`login_v2_handler.rs:249`); a
-single-drive user is minted directly and would never see a consent page.
-That path becomes a grant step with the drive pre-selected. This moves
-*towards* upstream rather than away: real NextCloud Login Flow v2 ends on an
-explicit "Grant access" button, and our single-drive path is the one that
-skips it.
+**A magic link clicked on another device still completes the pairing**, and
+that is a capability the current flow lacks entirely. The reason is that the
+pending flow is SERVER-side state keyed by the token, and it is the *client*
+that polls `/login/v2/poll` — so whichever browser performs the grant, the
+desktop client receives its password. Click the link on a phone, grant on
+the phone, and the desktop client pairs.
 
-The consent step also replaces the last place `all` is rendered as if it
-were a scope: whatever this page shows, it shows as areas.
+Two constraints that follow:
 
+- **the `redirect` must stay allowlist-validated.** An unvalidated redirect
+  carrying `?flow=` is an open-redirect that also hands over a pairing. The
+  allowlist already exists (`auth_application_service.rs:163`);
+- **a flow token in an email is bearer authority over one pairing.** That is
+  the same authority as logging in, so it is acceptable — but the flow TTL
+  should bound it, and the grant page must still show what is being granted
+  rather than completing silently.
+
+#### The finding that changes the scope-consent design
+
+Scopes were to be preselected from the client's user agent — `mirall` to
+`files:rw`, `DAVx5` to files+calendar+contacts, anything unrecognised to the
+full ceiling — and the credential's label derived from it too.
+
+**The grant page never sees the client's user agent.** It sees the
+BROWSER's: Safari, Firefox, whatever opened the login URL. `mirall` touches
+only the first request, `POST /index.php/login/v2`, and
+`handle_login_initiate` takes no headers at all today — the UA is not merely
+unstored, it is unavailable.
+
+So the client UA must be **captured at initiate and stored on the pending
+flow**, beside `pending_user_id` and `pending_app_password_label` in
+`NextcloudLoginFlowService`. Without that, every pairing reads as
+unrecognised, falls back to the ceiling, and the feature appears to work
+while doing nothing — the worst failure shape, because nothing errors.
+
+This is also why the UA table and the label derivation belong in one place:
+both read the same stored value, at the same point, for the same flow.
+
+#### What it costs
+
+- **Embedded webviews.** NC clients open the login URL in an embedded
+  browser, where OIDC and passkeys can misbehave. Upstream NextCloud has
+  the same problem and recommends the system browser; worth a note in the
+  docs rather than a blocker, and password/magic-link are unaffected.
+- **Anything scraping the old form breaks.** Clients are supposed to open
+  the URL and poll, not parse the HTML, so the risk is low — but it is a
+  behaviour change for a public surface and belongs in the release notes.
+
+#### Shape of the consent step
+
+Shown for EVERY pairing, which is a change: the drive picker appears today
+only when `drives.len() >= 2` (`login_v2_handler.rs:249`), so a single-drive
+user is minted directly and would never see a consent page. That path
+becomes a grant step with the drive pre-selected — closer to upstream, whose
+Login Flow v2 ends on an explicit "Grant access" button that our
+single-drive path skips.
+
+It reuses the **same** `ScopePicker` as the credential list and the
+device-code screen, with `grantable` from `/api/config`. Preselection comes
+from the stored client UA; an unrecognised agent gets the full ceiling, so a
+new client is never silently narrowed. A forged UA gains nothing, because
+the ceiling still applies after the choice.
+
+The UA table will rot as client names change, so: it lives beside the label
+derivation, an unrecognised client falls back to the ceiling rather than a
+guess, and the pins assert the FALLBACK as well as the matches — a table
+that recognised nothing would still pass a test that only checks known
+agents.
+
+#### Sequencing
+
+This overlaps a separate plan Ed wants: reviewing the NC login page to
+unify it with the main login flow. They are the same change seen from two
+sides, so this section IS that work — a separate plan would duplicate it.
 ### Also in scope: the OCS logout path
 
 `DELETE /ocs/v2.php/core/apppassword` is what a NextCloud client calls on
