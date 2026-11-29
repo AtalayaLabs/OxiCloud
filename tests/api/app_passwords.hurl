@@ -151,7 +151,16 @@ jsonpath "$.app_passwords[0].prefix" exists
 jsonpath "$.app_passwords[0].prefix" matches "^oxicloud-[A-Za-z0-9]{8}\\.\\.\\.$"
 jsonpath "$.app_passwords[0].scopes" exists
 jsonpath "$.app_passwords[0].created_at" exists
-jsonpath "$.app_passwords[0].active" == true
+# Was `.active == true`. The boolean was DERIVED as
+# `active && !is_expired()`, so an expired-but-enabled credential
+# reported as "revoked" — a state the user never chose. Three
+# named states cannot express that.
+jsonpath "$.app_passwords[0].status" == "active"
+# Provenance is a stored column now, not a label guess: the
+# frontend used to infer it by matching the label against
+# ['Nextcloud', 'Nextcloud (OIDC)'], which misfiled a user who
+# picked that name. A REST create is `user`.
+jsonpath "$.app_passwords[0].origin" == "user"
 # `last_used_at` is nullable (fresh rows have never been used);
 # only pin that the key is addressable as a path, not a value.
 # `expires_at` is nullable too (ap1 has none; ap2 has one).
@@ -177,18 +186,20 @@ Authorization: Bearer {{admin_token}}
 
 HTTP 200
 [Asserts]
-jsonpath "$.status" == "revoked"
+jsonpath "$.status" == "deleted"
 jsonpath "$.id" == "{{ap1_id}}"
 
 
 # ─────────────────────────────────────────────────────────────
-# Step 5b — REGRESSION PIN: a revoked credential stops working
+# Step 5b — REGRESSION PIN: a deleted credential stops working
 #           NOW, not in 300 seconds.
 #
 # `verify_basic_auth` caches successful verifications for
 # `BASIC_AUTH_CACHE_TTL_SECS` (300 s) keyed on
-# `blake3(username:password)`, and a cache HIT never reads the row
-# that now says `active = FALSE`. So before
+# `blake3(username:password)`, and a cache HIT never reads the
+# row at all — which is why a HARD delete needs the same
+# invalidation a soft revoke did: the row being gone changes
+# nothing for a warm cache entry. So before
 # `invalidate_auth_cache()`, this request answered 200 for up to
 # five minutes after the revoke above — and those are precisely
 # the five minutes that matter, because revoking is what a user
@@ -215,21 +226,27 @@ HTTP 401
 #
 # `AppPasswordPgRepository::revoke` is a SOFT delete
 # (`UPDATE ... SET active = FALSE`), and Postgres' rows_affected
-# counts WHERE-matched rows (not value-changed rows). So the
-# second revoke still matches the (now-inactive) row and returns
-# 200 — the delete is UPSERT-idempotent by construction.
+# **This pin was FLIPPED on purpose, and it is the pin that
+# predicted the change.** It used to assert 200, with the note:
+# "a future migration to HARD delete would silently flip this to
+# 404, breaking that retry logic". That migration is here.
 #
-# Pinned here because a Phase-4 FE might retry on a network blip,
-# and a future migration to HARD delete would silently flip this
-# to 404, breaking that retry logic.
+# DELETE is now a hard delete, because `active = FALSE` became
+# the user-facing enable/disable toggle and one column cannot
+# mean both "the user paused this" and "this is gone" — the
+# janitor could not tell them apart and would collect
+# credentials someone deliberately kept.
+#
+# So the retry concern the original note raised is now real
+# rather than hypothetical: a client that retries DELETE after a
+# network blip sees 404 on the second attempt. That is correct —
+# the credential IS gone — and the frontend handles it by
+# re-fetching the list, which shows the row absent either way.
 # ─────────────────────────────────────────────────────────────
 DELETE {{base_url}}/api/auth/app-passwords/{{ap1_id}}
 Authorization: Bearer {{admin_token}}
 
-HTTP 200
-[Asserts]
-jsonpath "$.status" == "revoked"
-jsonpath "$.id" == "{{ap1_id}}"
+HTTP 404
 
 
 # ─────────────────────────────────────────────────────────────

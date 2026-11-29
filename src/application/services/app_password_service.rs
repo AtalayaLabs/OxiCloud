@@ -398,13 +398,8 @@ impl AppPasswordService {
         request: UpdateAppPasswordRequestDto,
     ) -> Result<AppPasswordSummaryDto, DomainError> {
         // Ownership first, so an empty body against someone else's
-        // credential is still a 403 rather than a silent success.
-        let existing = self.repo.get_by_id(id).await?;
-        if existing.user_id != user_id {
-            return Err(DomainError::unauthorized(
-                "You can only change your own app passwords",
-            ));
-        }
+        // credential is still a 404 rather than a silent success.
+        self.owned_by(user_id, id).await?;
 
         if let Some(enabled) = request.enabled {
             self.set_enabled(user_id, id, enabled).await?;
@@ -582,6 +577,40 @@ impl AppPasswordService {
         );
     }
 
+    /// Confirm a credential exists AND belongs to the caller.
+    ///
+    /// **Answers `NotFound` for someone else's credential, never
+    /// `AccessDenied`.** A 403 for "exists but is not yours" versus a 404
+    /// for "does not exist" tells a caller which UUIDs are real, which is
+    /// the enumeration leak `AGENTS.md` forbids — the real reason goes to
+    /// the audit log instead. UUID entropy makes walking the space
+    /// impractical, but the pattern is the rule and the fix is free.
+    ///
+    /// One function because delete, update and rotate all need it, and
+    /// three copies of a security check drift.
+    async fn owned_by(&self, user_id: Uuid, id: Uuid) -> Result<AppPassword, DomainError> {
+        let ap = self
+            .repo
+            .get_by_id(id)
+            .await
+            .map_err(|_| DomainError::not_found("AppPassword", id.to_string()))?;
+
+        if ap.user_id != user_id {
+            tracing::info!(
+                target: "audit",
+                event = "app_password.access_rejected",
+                reason = "not_owner",
+                caller_id = %user_id,
+                target_id = %id,
+                owner_id = %ap.user_id,
+                "👮🏻‍♂️ Caller tried to act on another user's app password; answered 404",
+            );
+            return Err(DomainError::not_found("AppPassword", id.to_string()));
+        }
+
+        Ok(ap)
+    }
+
     /// Permanently delete a credential. Verifies ownership.
     ///
     /// A **hard** delete: the row is gone, not flagged. `active = FALSE` is
@@ -598,15 +627,9 @@ impl AppPasswordService {
         user_id: Uuid,
         id: Uuid,
     ) -> Result<AppPasswordRevokeResponseDto, DomainError> {
-        // Ownership is enforced in the statement (`WHERE user_id = $2`);
-        // this read exists to name the credential in the audit line, which
-        // is the only record left once the row is gone.
-        let ap = self.repo.get_by_id(id).await?;
-        if ap.user_id != user_id {
-            return Err(DomainError::unauthorized(
-                "You can only delete your own app passwords",
-            ));
-        }
+        // The read also names the credential in the audit line below,
+        // which is the only record left once the row is gone.
+        let ap = self.owned_by(user_id, id).await?;
 
         if !self.repo.delete_by_user_and_id(id, user_id).await? {
             return Err(DomainError::not_found("AppPassword", id.to_string()));
@@ -681,12 +704,7 @@ impl AppPasswordService {
         id: Uuid,
         requested: &str,
     ) -> Result<ScopeSet, DomainError> {
-        let before = self.repo.get_by_id(id).await?;
-        if before.user_id != user_id {
-            return Err(DomainError::unauthorized(
-                "You can only change your own app passwords",
-            ));
-        }
+        let before = self.owned_by(user_id, id).await?;
 
         let granted = CredentialKind::AppPassword
             .effective(Some(requested))
@@ -739,12 +757,7 @@ impl AppPasswordService {
     ///
     /// Returns the plain-text secret, which is shown **once**.
     pub async fn rotate_secret(&self, user_id: Uuid, id: Uuid) -> Result<String, DomainError> {
-        let before = self.repo.get_by_id(id).await?;
-        if before.user_id != user_id {
-            return Err(DomainError::unauthorized(
-                "You can only rotate your own app passwords",
-            ));
-        }
+        let before = self.owned_by(user_id, id).await?;
 
         // Match the format the credential already had, so a NextCloud
         // client that expects `XXXXX-XXXXX-…` keeps getting it. Rotating a
