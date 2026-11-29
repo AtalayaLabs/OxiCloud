@@ -1176,13 +1176,17 @@
 </div>
 
 <style>
+	/* Matches `.admin-page`: a flex column with a gap token, and nothing
+	   else. `.content-area` in `AppShell` already owns the padding
+	   (`var(--space-5) var(--gutter)`) and the scrollport, so the
+	   `padding: 1.5rem 1rem` that stood here was a second helping of it.
+	   The `max-width: 40rem` cap went with it — the credential table is
+	   seven columns wide now and was being squeezed into a column sized
+	   for a login form. */
 	.profile {
-		max-width: 40rem;
-		margin: 0 auto;
-		padding: 1.5rem 1rem;
 		display: flex;
 		flex-direction: column;
-		gap: 1.5rem;
+		gap: var(--space-4);
 	}
 
 	.card {
