@@ -690,6 +690,7 @@ impl CalDavAdapter {
         calendars: &[AccessibleCalendar],
         request: &PropFindRequest,
         base_href: &str,
+        caller_id: &str,
     ) -> Result<()> {
         let mut xml_writer = Writer::new(writer);
 
@@ -708,7 +709,11 @@ impl CalDavAdapter {
                 &mut xml_writer,
                 calendar,
                 request,
-                &format!("{}{}/", base_href, calendar.calendar.id),
+                &format!(
+                    "{}{}/",
+                    base_href,
+                    calendar.calendar.dav_href_segment(caller_id)
+                ),
             )?;
         }
 

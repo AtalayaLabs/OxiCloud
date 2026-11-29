@@ -9,6 +9,20 @@ use crate::domain::repositories::calendar_repository::{
 };
 use crate::domain::services::path_service::normalize_storage_name;
 
+/// Map a row selected with `id, name, dav_uri, owner_id, description, color, created_at, updated_at`.
+fn row_to_calendar(row: &sqlx::postgres::PgRow) -> CalendarRepositoryResult<Calendar> {
+    Calendar::with_id(
+        row.get("id"),
+        row.get("name"),
+        row.get("dav_uri"),
+        row.get("owner_id"),
+        row.get("description"),
+        row.get("color"),
+        row.get("created_at"),
+        row.get("updated_at"),
+    )
+}
+
 pub struct CalendarPgRepository {
     pool: Arc<PgPool>,
 }
@@ -50,13 +64,14 @@ impl CalendarRepository for CalendarPgRepository {
         let normalized_name = normalize_storage_name(calendar.name());
         let row = sqlx::query(
             r#"
-            INSERT INTO caldav.calendars (id, name, owner_id, description, color, created_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-            RETURNING id, name, owner_id, description, color, created_at, updated_at
+            INSERT INTO caldav.calendars (id, name, dav_uri, owner_id, description, color, created_at, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            RETURNING id, name, dav_uri, owner_id, description, color, created_at, updated_at
             "#
         )
         .bind(calendar.id())
         .bind(&normalized_name)
+        .bind(calendar.dav_uri())
         .bind(calendar.owner_id())
         .bind(calendar.description())
         .bind(calendar.color())
@@ -65,8 +80,9 @@ impl CalendarRepository for CalendarPgRepository {
         .fetch_one(&*self.pool)
         .await
         .map_err(|e| match &e {
-            // Primary-key clash: a DAV create at a Request-URI whose id is
-            // taken. Typed so the handler can answer 405 (RFC 4918 §9.3.1).
+            // Primary key or `(owner_id, dav_uri)` taken: a collection
+            // already exists at that Request-URI. Typed so the DAV handler
+            // can answer 405 (RFC 4918 §9.3.1).
             sqlx::Error::Database(db) if db.is_unique_violation() => {
                 DomainError::already_exists("Calendar", calendar.id().to_string())
             }
@@ -74,16 +90,7 @@ impl CalendarRepository for CalendarPgRepository {
         })?;
 
         // Build the Calendar object using its with_id constructor
-        let result = Calendar::with_id(
-            row.get("id"),
-            row.get("name"),
-            row.get("owner_id"),
-            row.get("description"),
-            row.get("color"),
-            row.get("created_at"),
-            row.get("updated_at"),
-        )
-        .map_err(|e| {
+        let result = row_to_calendar(&row).map_err(|e| {
             DomainError::database_error(format!("Failed to create calendar object: {}", e))
         })?;
 
@@ -99,7 +106,7 @@ impl CalendarRepository for CalendarPgRepository {
             UPDATE caldav.calendars
             SET name = $1, description = $2, color = $3, updated_at = $4
             WHERE id = $5
-            RETURNING id, name, owner_id, description, color, created_at, updated_at
+            RETURNING id, name, dav_uri, owner_id, description, color, created_at, updated_at
             "#,
         )
         .bind(&normalized_name)
@@ -112,16 +119,7 @@ impl CalendarRepository for CalendarPgRepository {
         .map_err(|e| DomainError::database_error(format!("Failed to update calendar: {}", e)))?;
 
         // Build the Calendar object using its with_id constructor
-        let result = Calendar::with_id(
-            row.get("id"),
-            row.get("name"),
-            row.get("owner_id"),
-            row.get("description"),
-            row.get("color"),
-            row.get("created_at"),
-            row.get("updated_at"),
-        )
-        .map_err(|e| {
+        let result = row_to_calendar(&row).map_err(|e| {
             DomainError::database_error(format!("Failed to create calendar object: {}", e))
         })?;
 
@@ -146,7 +144,7 @@ impl CalendarRepository for CalendarPgRepository {
     async fn find_calendar_by_id(&self, id: &Uuid) -> CalendarRepositoryResult<Calendar> {
         let row = sqlx::query(
             r#"
-            SELECT id, name, owner_id, description, color, created_at, updated_at
+            SELECT id, name, dav_uri, owner_id, description, color, created_at, updated_at
             FROM caldav.calendars
             WHERE id = $1
             "#,
@@ -157,16 +155,7 @@ impl CalendarRepository for CalendarPgRepository {
         .map_err(|e| DomainError::database_error(format!("Failed to get calendar by id: {}", e)))?
         .ok_or_else(|| DomainError::not_found("Calendar", id.to_string()))?;
 
-        let calendar = Calendar::with_id(
-            row.get("id"),
-            row.get("name"),
-            row.get("owner_id"),
-            row.get("description"),
-            row.get("color"),
-            row.get("created_at"),
-            row.get("updated_at"),
-        )
-        .map_err(|e| {
+        let calendar = row_to_calendar(&row).map_err(|e| {
             DomainError::database_error(format!("Failed to create calendar object: {}", e))
         })?;
 
@@ -179,7 +168,7 @@ impl CalendarRepository for CalendarPgRepository {
         }
         let rows = sqlx::query(
             r#"
-            SELECT id, name, owner_id, description, color, created_at, updated_at
+            SELECT id, name, dav_uri, owner_id, description, color, created_at, updated_at
             FROM caldav.calendars
             WHERE id = ANY($1)
             "#,
@@ -193,16 +182,7 @@ impl CalendarRepository for CalendarPgRepository {
 
         rows.iter()
             .map(|row| {
-                Calendar::with_id(
-                    row.get("id"),
-                    row.get("name"),
-                    row.get("owner_id"),
-                    row.get("description"),
-                    row.get("color"),
-                    row.get("created_at"),
-                    row.get("updated_at"),
-                )
-                .map_err(|e| {
+                row_to_calendar(row).map_err(|e| {
                     DomainError::database_error(format!("Failed to create calendar object: {}", e))
                 })
             })
@@ -215,7 +195,7 @@ impl CalendarRepository for CalendarPgRepository {
     ) -> CalendarRepositoryResult<Vec<Calendar>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, name, owner_id, description, color, created_at, updated_at
+            SELECT id, name, dav_uri, owner_id, description, color, created_at, updated_at
             FROM caldav.calendars
             WHERE owner_id = $1
             ORDER BY name
@@ -230,16 +210,7 @@ impl CalendarRepository for CalendarPgRepository {
 
         let mut calendars = Vec::with_capacity(rows.len());
         for row in rows {
-            let calendar = Calendar::with_id(
-                row.get("id"),
-                row.get("name"),
-                row.get("owner_id"),
-                row.get("description"),
-                row.get("color"),
-                row.get("created_at"),
-                row.get("updated_at"),
-            )
-            .map_err(|e| {
+            let calendar = row_to_calendar(&row).map_err(|e| {
                 DomainError::database_error(format!("Failed to create calendar object: {}", e))
             })?;
             calendars.push(calendar);
@@ -255,7 +226,7 @@ impl CalendarRepository for CalendarPgRepository {
     ) -> CalendarRepositoryResult<Calendar> {
         let row = sqlx::query(
             r#"
-            SELECT id, name, owner_id, description, color, created_at, updated_at
+            SELECT id, name, dav_uri, owner_id, description, color, created_at, updated_at
             FROM caldav.calendars
             WHERE name = $1 AND owner_id = $2
             "#,
@@ -271,20 +242,27 @@ impl CalendarRepository for CalendarPgRepository {
             DomainError::not_found("Calendar", format!("{} (owned by {})", name, owner_id))
         })?;
 
-        let calendar = Calendar::with_id(
-            row.get("id"),
-            row.get("name"),
-            row.get("owner_id"),
-            row.get("description"),
-            row.get("color"),
-            row.get("created_at"),
-            row.get("updated_at"),
-        )
-        .map_err(|e| {
+        let calendar = row_to_calendar(&row).map_err(|e| {
             DomainError::database_error(format!("Failed to create calendar object: {}", e))
         })?;
 
         Ok(calendar)
+    }
+
+    async fn find_calendar_id_by_dav_uri(
+        &self,
+        owner_id: Uuid,
+        dav_uri: &str,
+    ) -> CalendarRepositoryResult<Option<Uuid>> {
+        // Served by the unique index `(owner_id, dav_uri)`.
+        sqlx::query_scalar("SELECT id FROM caldav.calendars WHERE owner_id = $1 AND dav_uri = $2")
+            .bind(owner_id)
+            .bind(dav_uri)
+            .fetch_optional(&*self.pool)
+            .await
+            .map_err(|e| {
+                DomainError::database_error(format!("Failed to resolve calendar DAV URI: {}", e))
+            })
     }
 
     async fn get_calendar_property(

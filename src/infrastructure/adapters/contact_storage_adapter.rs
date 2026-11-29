@@ -78,6 +78,16 @@ impl ContactStoragePort for ContactStorageAdapter {
         self.address_book_repository.delete_address_book(id).await
     }
 
+    async fn find_address_book_id_by_dav_uri(
+        &self,
+        owner_id: Uuid,
+        dav_uri: &str,
+    ) -> Result<Option<Uuid>, DomainError> {
+        self.address_book_repository
+            .find_address_book_id_by_dav_uri(owner_id, dav_uri)
+            .await
+    }
+
     async fn get_address_book_by_id(&self, id: &Uuid) -> Result<Option<AddressBook>, DomainError> {
         self.address_book_repository
             .get_address_book_by_id(id)

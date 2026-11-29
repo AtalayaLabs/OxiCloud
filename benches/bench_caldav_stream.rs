@@ -147,8 +147,8 @@ async fn seed(pool: &PgPool, n: usize) -> Seeded {
     .await
     .expect("seed user");
     let calendar_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO caldav.calendars (id, name, owner_id)
-         VALUES (gen_random_uuid(), 'Agenda grande', $1) RETURNING id",
+        "INSERT INTO caldav.calendars (id, dav_uri, name, owner_id)
+         SELECT g, g::text, 'Agenda grande', $1 FROM gen_random_uuid() AS g RETURNING id",
     )
     .bind(owner_id)
     .fetch_one(pool)

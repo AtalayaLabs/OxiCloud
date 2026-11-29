@@ -41,6 +41,13 @@ pub trait CalendarRepository: Send + Sync + 'static {
         owner_id: Uuid,
     ) -> CalendarRepositoryResult<Vec<Calendar>>;
 
+    /// Id of the calendar `owner_id` owns at DAV URI segment `dav_uri`.
+    async fn find_calendar_id_by_dav_uri(
+        &self,
+        owner_id: Uuid,
+        dav_uri: &str,
+    ) -> CalendarRepositoryResult<Option<Uuid>>;
+
     /// Finds a calendar by name and owner
     async fn find_calendar_by_name_and_owner(
         &self,

@@ -5,6 +5,8 @@ use uuid::Uuid;
 pub struct AddressBook {
     id: Uuid,
     name: String,
+    /// DAV URI segment the book is addressed by (see [`AddressBook::at_dav_uri`]).
+    dav_uri: String,
     owner_id: String,
     description: Option<String>,
     color: Option<String>,
@@ -19,6 +21,7 @@ pub struct AddressBook {
 pub struct AddressBookParts {
     pub id: Uuid,
     pub name: String,
+    pub dav_uri: String,
     pub owner_id: String,
     pub description: Option<String>,
     pub color: Option<String>,
@@ -33,6 +36,7 @@ impl AddressBook {
         let AddressBook {
             id,
             name,
+            dav_uri,
             owner_id,
             description,
             color,
@@ -42,6 +46,7 @@ impl AddressBook {
         AddressBookParts {
             id,
             name,
+            dav_uri,
             owner_id,
             description,
             color,
@@ -60,8 +65,10 @@ impl AddressBook {
         color: Option<String>,
     ) -> Self {
         let now = Utc::now();
+        let id = Uuid::new_v4();
         Self {
-            id: Uuid::new_v4(),
+            id,
+            dav_uri: id.to_string(),
             name,
             owner_id,
             description,
@@ -75,6 +82,7 @@ impl AddressBook {
     pub fn from_raw(
         id: Uuid,
         name: String,
+        dav_uri: String,
         owner_id: String,
         description: Option<String>,
         color: Option<String>,
@@ -84,6 +92,7 @@ impl AddressBook {
         Self {
             id,
             name,
+            dav_uri,
             owner_id,
             description,
             color,
@@ -92,16 +101,25 @@ impl AddressBook {
         }
     }
 
-    /// Replace the generated id with one the caller chose (a DAV create
-    /// placing the collection at its Request-URI).
-    pub fn with_assigned_id(mut self, id: Uuid) -> Self {
-        self.id = id;
+    /// Sets the collection's DAV URI segment: the last path segment the client
+    /// created it at (RFC 4918 §9.3), stored percent-encoded as it appears in a
+    /// URI. A UUID-shaped segment also becomes the id, so `dav_uri` and `id`
+    /// can never name two different collections; it is kept as sent (Apple
+    /// sends uppercase) so the listing echoes the client's exact href.
+    pub fn at_dav_uri(mut self, dav_uri: String) -> Self {
+        if let Ok(id) = Uuid::parse_str(&dav_uri) {
+            self.id = id;
+        }
+        self.dav_uri = dav_uri;
         self
     }
 
     // --- Getters ---
     pub fn id(&self) -> &Uuid {
         &self.id
+    }
+    pub fn dav_uri(&self) -> &str {
+        &self.dav_uri
     }
     pub fn name(&self) -> &str {
         &self.name

@@ -10,13 +10,13 @@
 #   * a PUT into the address book just made by MKCOL got 400;
 #   * a retried MKCALENDAR silently made a second calendar
 #     instead of 405.
-# Fix: dav_paths::collection_id_for_create / resolve_collection_path
-# map a named segment to an id derived from (caller, segment) and
-# use a client-chosen UUID segment verbatim.
+# Fix: the segment is stored as `dav_uri` (unique per owner); named
+# requests resolve through it, a UUID segment is also the id, and the
+# owner's home listing emits it as the href, so a URL-keyed client
+# (vdirsyncer, DAVx5) finds the collection it created.
 #
 # Each section DELETEs its collection first and last so a re-run
-# against the same database starts clean (the derived id is
-# stable by design).
+# against the same database starts clean.
 # =============================================================
 
 POST {{base_url}}/api/auth/login
@@ -73,6 +73,16 @@ HTTP 200
 [Asserts]
 body contains "SUMMARY:Request-URI pin"
 
+# The home listing (Depth 1) lists it at the URI it was created at,
+# not under its id: a URL-keyed client would otherwise see "work"
+# vanish and an unknown collection appear.
+PROPFIND {{base_url}}/caldav/{{username}}/
+Authorization: Bearer {{token}}
+Depth: 1
+HTTP 207
+[Asserts]
+body contains "/caldav/{{username}}/req-uri-cal/</D:href>"
+
 # Exactly one calendar with that name exists. Body regex, not
 # `jsonpath ... count` (see calendar_rest.hurl: Hurl >= 8.1 turns a
 # one-element filter result into a scalar).
@@ -89,13 +99,22 @@ HTTP 204
 
 
 # ─── CalDAV: client-chosen UUID (DAVx5 / Apple shape) ────────
-DELETE {{base_url}}/caldav/{{username}}/0b7c1f4e-5d2a-4e6b-9c3d-8a1f2e3d4c5b
+# Apple sends it uppercase; the id is the parsed UUID, the listing
+# echoes the segment exactly as sent.
+DELETE {{base_url}}/caldav/{{username}}/0B7C1F4E-5D2A-4E6B-9C3D-8A1F2E3D4C5B
 Authorization: Bearer {{token}}
 HTTP *
 
-MKCALENDAR {{base_url}}/caldav/{{username}}/0b7c1f4e-5d2a-4e6b-9c3d-8a1f2e3d4c5b/
+MKCALENDAR {{base_url}}/caldav/{{username}}/0B7C1F4E-5D2A-4E6B-9C3D-8A1F2E3D4C5B/
 Authorization: Bearer {{token}}
 HTTP 201
+
+PROPFIND {{base_url}}/caldav/{{username}}/
+Authorization: Bearer {{token}}
+Depth: 1
+HTTP 207
+[Asserts]
+body contains "/caldav/{{username}}/0B7C1F4E-5D2A-4E6B-9C3D-8A1F2E3D4C5B/</D:href>"
 
 GET {{base_url}}/api/calendars
 Authorization: Bearer {{token}}
@@ -152,6 +171,13 @@ Authorization: Bearer {{token}}
 HTTP 200
 [Asserts]
 body contains "FN:Request URI"
+
+PROPFIND {{base_url}}/carddav/{{username}}/
+Authorization: Bearer {{token}}
+Depth: 1
+HTTP 207
+[Asserts]
+body contains "/carddav/{{username}}/req-uri-ab/</D:href>"
 
 DELETE {{base_url}}/carddav/{{username}}/req-uri-ab
 Authorization: Bearer {{token}}

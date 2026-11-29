@@ -127,8 +127,8 @@ async fn section_q1(pool: &PgPool) {
 
     let owner = seed_user(pool, "q1owner").await;
     let ab: Uuid = sqlx::query_scalar(
-        "INSERT INTO carddav.address_books (id, name, owner_id)
-         VALUES (gen_random_uuid(), 'bench23_ab', $1) RETURNING id",
+        "INSERT INTO carddav.address_books (id, dav_uri, name, owner_id)
+         SELECT g, g::text, 'bench23_ab', $1 FROM gen_random_uuid() AS g RETURNING id",
     )
     .bind(owner)
     .fetch_one(pool)

@@ -374,6 +374,16 @@ impl ContactService {
 }
 
 impl AddressBookUseCase for ContactService {
+    async fn resolve_dav_uri(
+        &self,
+        dav_uri: &str,
+        user_id: Uuid,
+    ) -> Result<Option<Uuid>, DomainError> {
+        self.contact_storage
+            .find_address_book_id_by_dav_uri(user_id, dav_uri)
+            .await
+    }
+
     async fn create_address_book(
         &self,
         dto: CreateAddressBookDto,
@@ -384,8 +394,8 @@ impl AddressBookUseCase for ContactService {
         let owner_id = Uuid::parse_str(&dto.owner_id)
             .map_err(|_| DomainError::validation_error("Invalid owner ID format"))?;
         let mut address_book = AddressBook::new(dto.name, dto.owner_id, dto.description, dto.color);
-        if let Some(id) = dto.id {
-            address_book = address_book.with_assigned_id(id);
+        if let Some(dav_uri) = dto.dav_uri {
+            address_book = address_book.at_dav_uri(dav_uri);
         }
 
         let created_address_book = self
@@ -432,6 +442,7 @@ impl AddressBookUseCase for ContactService {
             update
                 .name
                 .unwrap_or_else(|| address_book.name().to_string()),
+            address_book.dav_uri().to_string(),
             address_book.owner_id().to_string(),
             update
                 .description
