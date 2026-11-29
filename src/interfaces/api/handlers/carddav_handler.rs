@@ -106,12 +106,16 @@ async fn handle_carddav_methods_inner(
     path: String,
 ) -> Result<Response<Body>, AppError> {
     let method = req.method().clone();
-    // A collection the client named (`{username}/work/...`) lives under an
-    // id derived from that name; map it once here so every handler below
-    // sees the UUID it looks up by. The create itself reads the raw segment.
-    let path = match extract_user(&req) {
-        Ok(user) if method.as_str() != "MKCOL" => {
-            super::dav_paths::resolve_collection_path("carddav", user.id, &path).into_owned()
+    // A collection the client named (`{username}/work/...`) is found by its
+    // `dav_uri`; map it to its id once here so every handler below sees the
+    // UUID it looks up by. The create itself reads the raw segment.
+    let path = match (extract_user(&req), get_addressbook_service(&state)) {
+        (Ok(user), Ok(svc)) if method.as_str() != "MKCOL" => {
+            let user_id = user.id;
+            super::dav_paths::resolve_named_collection(path, |dav_uri| async move {
+                svc.resolve_dav_uri(&dav_uri, user_id).await
+            })
+            .await?
         }
         _ => path,
     };
@@ -520,6 +524,7 @@ async fn handle_propfind(
             &address_books,
             &propfind_request,
             &base_href,
+            &user.id.to_string(),
         )
         .map_err(|e| AppError::internal_error(format!("Failed to generate XML: {}", e)))?;
 
@@ -746,7 +751,7 @@ async fn handle_mkcol(
     let user = extract_user(&req)?;
     let addressbook_service = get_addressbook_service(&state)?;
     let segment = super::dav_paths::collection_create_segment(path, &user.username)?;
-    let id = super::dav_paths::collection_id_for_create("carddav", user.id, segment);
+    let dav_uri = super::dav_paths::dav_uri_of(segment);
 
     let body_bytes = body::to_bytes(req.into_body(), MAX_CARDDAV_BODY)
         .await
@@ -760,7 +765,7 @@ async fn handle_mkcol(
     };
 
     let create_dto = CreateAddressBookDto {
-        id: Some(id),
+        dav_uri: Some(dav_uri),
         name,
         owner_id: user.id.to_string(),
         description,

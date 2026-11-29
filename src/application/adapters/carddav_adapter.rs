@@ -188,6 +188,7 @@ impl CardDavAdapter {
         address_books: &[AddressBookDto],
         request: &PropFindRequest,
         base_href: &str,
+        caller_id: &str,
     ) -> Result<()> {
         let mut xml_writer = Writer::new(writer);
 
@@ -204,7 +205,7 @@ impl CardDavAdapter {
                 &mut xml_writer,
                 book,
                 request,
-                &format!("{}{}/", base_href, book.id),
+                &format!("{}{}/", base_href, book.dav_href_segment(caller_id)),
             )?;
         }
 
