@@ -472,8 +472,24 @@ calendar and contacts on those platforms belong to DAVx⁵ or to the OS, with
 their own credentials.
 
 So the flow gains a consent step, showing the drive and the scopes together
-and reusing the scope component — its fourth consumer after the credential
-list, the device-code screen and a future API-key UI.
+and reusing the **same** scope component as the profile page — its fourth
+consumer after the credential list, the device-code screen and a future
+API-key UI.
+
+**That means finishing a migration already under way, not bridging two
+stacks.** The grant page is already a Svelte route: `login_v2_handler.rs:157`
+redirects to `{base}/nextcloud/login?token=…`, and
+`frontend/src/routes/nextcloud/login/+page.svelte` renders it with the
+`nextcloud.grant_title` / `nextcloud.grant_subtitle` i18n keys, posting back
+to `/login/v2/flow/{token}`. Only the drive picker is still server-rendered
+(`templates/nextcloud/drive_picker.html`, an Askama form posting `drive`).
+
+Moving the picker into that Svelte route is what makes sharing the component
+possible at all — a Svelte component cannot be imported into an Askama
+template, so leaving the picker server-rendered would mean a second scope
+renderer with its own markup and its own labels. The server-side i18n would
+then hold a parallel set of scope strings to the frontend's, which is the
+duplication this decision exists to avoid.
 
 **The user agent PRESELECTS, the user confirms.** This is what makes the
 heuristic safe to use at all. Keying scopes off the user agent silently

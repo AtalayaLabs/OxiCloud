@@ -2270,6 +2270,11 @@ impl AppServiceFactory {
         let grant_cleanup_service: Option<
             Arc<crate::infrastructure::services::grant_cleanup_service::GrantCleanupService>,
         >;
+        let app_password_cleanup_service: Option<
+            Arc<
+                crate::infrastructure::services::app_password_cleanup_service::AppPasswordCleanupService,
+            >,
+        >;
         // Auth services are now always constructed (feat/remove-useless-auth-flag).
         // Kept as Option because downstream code still unwraps / matches,
         // but the inner `None` initialiser is unreachable now that the
@@ -2355,6 +2360,36 @@ impl AppServiceFactory {
                     "Grant-cleanup daemon disabled by OXICLOUD_GRANT_CLEANUP_ENABLED=false"
                 );
                 None
+            };
+
+            // App-password janitor. No feature gate, deliberately:
+            // credential hygiene is not optional, and the job only
+            // DELETES rows — with app passwords unused the table is empty
+            // and a sweep is a no-op. An operator who wants it effectively
+            // inert widens the windows, which keeps that decision visible
+            // in configuration rather than hidden behind a boolean.
+            //
+            // Maintenance pool, like the other sweepers: a bulk DELETE
+            // must not compete with user-facing queries for connections.
+            app_password_cleanup_service = {
+                let svc = Arc::new(
+                    crate::infrastructure::services::app_password_cleanup_service::AppPasswordCleanupService::new(
+                        Arc::new(
+                            crate::infrastructure::repositories::pg::AppPasswordPgRepository::new(
+                                maintenance_pool.clone(),
+                            ),
+                        ),
+                        core.config.features.app_password_lifecycle.idle_policy(),
+                        core.config.features.app_password_lifecycle.cleanup_grace_days,
+                        core.config
+                            .features
+                            .app_password_lifecycle
+                            .cleanup_interval_hours,
+                    ),
+                )
+                .register(&core.job_registry)
+                .await;
+                Some(svc)
             };
 
             // User-lifecycle dispatcher. Hook order is registration order;
@@ -2835,6 +2870,7 @@ impl AppServiceFactory {
             people_service,
             storage_usage_service,
             grant_cleanup_service,
+            app_password_cleanup_service,
             last_seen_tracker,
             calendar_service: None,
             calendar_use_case: None,
@@ -4427,6 +4463,21 @@ pub struct AppState {
     /// the `?force=true` grace-override path.
     pub grant_cleanup_service: Option<
         Arc<crate::infrastructure::services::grant_cleanup_service::GrantCleanupService>,
+    >,
+    /// App-password janitor, registered on its configured cadence
+    /// (daily by default). Exposed on `AppState` for the same reason
+    /// as `grant_cleanup_service`: the admin trigger endpoint invokes
+    /// `sweep(Some(0))` for the `?force=true` grace-override path, which
+    /// is also how an integration test reaches a credential without
+    /// waiting the grace out.
+    ///
+    /// Always `Some`: unlike the grant purge there is no enable switch,
+    /// because the job only deletes rows and an empty table makes it a
+    /// no-op. Widening the windows is how an operator makes it inert.
+    pub app_password_cleanup_service: Option<
+        Arc<
+            crate::infrastructure::services::app_password_cleanup_service::AppPasswordCleanupService,
+        >,
     >,
     /// Per-session liveness tracker — the auth middleware calls
     /// `stamp(session_id)` after every successful token validation,
