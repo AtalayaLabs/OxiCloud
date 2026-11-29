@@ -183,6 +183,26 @@ it('hands the new secret over in the dialog, not just the card', async () => {
 	// And the acknowledgement is explicit rather than a generic close, so
 	// dismissing it is a decision.
 	expect(screen.getByTestId('profile-app-pw-dialog-done')).toBeTruthy();
+
+	// The secret is NOT also dumped onto the page. It lives exactly as long
+	// as the dialog that hands it over, so there is nothing left behind
+	// after dismissal and one place it can be read from.
+	expect(screen.queryByTestId('profile-app-pw-copy-btn')).toBeNull();
+});
+
+it('reports a dialog error inside the dialog, not as a toast', async () => {
+	render(ProfilePage);
+	await fireEvent.click(await screen.findByTestId('profile-app-pw-generate-btn'));
+
+	// Commit with no label. The complaint has to appear IN the dialog: a
+	// toast fires behind the modal backdrop, so the user would be left
+	// looking at a dialog that simply did nothing.
+	await fireEvent.click(screen.getByTestId('profile-app-pw-dialog-save'));
+
+	const err = await screen.findByTestId('profile-app-pw-dialog-error');
+	expect(err.textContent).toBeTruthy();
+	// And nothing was sent.
+	expect(profile.createAppPassword).not.toHaveBeenCalled();
 });
 
 it('deletes an existing app password on the second click', async () => {

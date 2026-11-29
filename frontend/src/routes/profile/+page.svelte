@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { errorToast } from '$lib/utils/errors';
+	import { errorMessage, errorToast } from '$lib/utils/errors';
 	import { resolveDynamic } from '$lib/utils/appPath';
 	import { relativeTimeAgo } from '$lib/utils/time';
 	import { onMount, tick } from 'svelte';
@@ -130,6 +130,14 @@
 	let dialog = $state<CredentialDialog | null>(null);
 	let dialogScopes = $state<ParsedScope[]>([]);
 	let dialogBusy = $state(false);
+	/**
+	 * Failure text for the OPEN dialog.
+	 *
+	 * Not a toast: a dialog's errors belong inside it. A toast fires behind
+	 * a modal backdrop, can be missed entirely, and leaves the user staring
+	 * at a dialog that simply did not do anything.
+	 */
+	let dialogError = $state<string | null>(null);
 
 	/** Every area the ceiling permits, which is what a new credential gets. */
 	function fullCeiling(): ParsedScope[] {
@@ -138,6 +146,7 @@
 
 	function openCreateDialog() {
 		newLabel = '';
+		dialogError = null;
 		// Pre-filled with the ceiling so the common case is open-and-confirm,
 		// and narrowing is a deliberate act rather than something a user has
 		// to do before the dialog is usable at all.
@@ -146,15 +155,16 @@
 	}
 
 	function openScopeEditor(pw: AppPasswordSummaryDto) {
+		dialogError = null;
 		dialogScopes = parseScopes(pw.scopes);
 		dialog = { mode: 'edit', pw };
 	}
 
 	function closeDialog() {
 		dialog = null;
+		dialogError = null;
 	}
 	let appPwLoadFailed = $state(false);
-	let generated = $state<{ label: string; password: string } | null>(null);
 	let newLabel = $state('');
 
 	const isOidc = $derived(session.me?.full.federation_kind === 'oidc');
@@ -485,11 +495,12 @@
 	async function saveDialog() {
 		if (!dialog) return;
 		dialogBusy = true;
+		dialogError = null;
 		try {
 			if (dialog.mode === 'create') {
 				const label = newLabel.trim();
 				if (!label) {
-					ui.notify(t('profile.app_pw_label_required', 'Give the password a label.'), 'error');
+					dialogError = t('profile.app_pw_label_required', 'Give the password a label.');
 					return;
 				}
 				// `undefined` when nothing is selected, so the wrapper omits
@@ -499,7 +510,6 @@
 					label,
 					dialogScopes.length > 0 ? toScopeString(dialogScopes) : undefined
 				);
-				generated = { label, password };
 				newLabel = '';
 				// Hand the secret over IN the dialog rather than closing and
 				// hoping the card below gets noticed.
@@ -512,7 +522,9 @@
 			}
 			await loadAppPasswords();
 		} catch (err) {
-			errorToast(err);
+			// Into the dialog, which stays open — a toast behind the backdrop
+			// would leave the user looking at a dialog that did nothing.
+			dialogError = errorMessage(err);
 		} finally {
 			dialogBusy = false;
 		}
@@ -533,19 +545,28 @@
 	async function revokePw(p: AppPasswordSummaryDto) {
 		try {
 			await deleteAppPassword(p.id);
-			generated = null;
 			await loadAppPasswords();
 		} catch (err) {
 			errorToast(err);
 		}
 	}
 
-	async function copyGenerated() {
-		if (!generated) return;
+	/**
+	 * Copy the secret the dialog is currently showing.
+	 *
+	 * Reads the dialog rather than a page-level `generated`, which went
+	 * away with the inline card: the secret now lives for exactly as long
+	 * as the dialog that hands it over, so there is one place it can be
+	 * read from and nothing left on the page afterwards.
+	 */
+	async function copySecret() {
+		if (dialog?.mode !== 'created') return;
 		try {
-			await navigator.clipboard.writeText(generated.password);
+			await navigator.clipboard.writeText(dialog.password);
 			ui.notify(t('profile.copied', 'Copied'), 'success');
 		} catch {
+			// A toast is right here: the clipboard failing is not the
+			// dialog's business and the dialog's own body is the secret.
 			ui.notify(t('profile.copy_failed', 'Could not copy'), 'error');
 		}
 	}
@@ -1013,32 +1034,6 @@
 					</button>
 				</div>
 
-				{#if generated}
-					<div class="generated">
-						<div>
-							{t('profile.new_password_for', 'New password for')}
-							<strong>{generated.label}</strong>:
-						</div>
-						<div class="generated__value">
-							<code>{generated.password}</code>
-							<button
-								class="btn-action"
-								data-testid="profile-app-pw-copy-btn"
-								title={t('profile.copy_to_clipboard', 'Copy to clipboard')}
-								onclick={copyGenerated}
-							>
-								<Icon name="copy" />
-							</button>
-						</div>
-						<small class="muted">
-							{t(
-								'profile.copy_warning',
-								"Copy this password now. You won't be able to see it again."
-							)}
-						</small>
-					</div>
-				{/if}
-
 				<!--
 					ONE table, replacing the former "App Passwords" / "Client
 					Sessions" split. That split was never a server concept: it was
@@ -1307,6 +1302,13 @@
 			: t('profile.scopes_edit_title', 'Access for this app password')}
 	onclose={closeDialog}
 >
+	{#if dialogError}
+		<!-- Inside the dialog on purpose: see `dialogError`. -->
+		<p class="app-pw-dialog__error" role="alert" data-testid="profile-app-pw-dialog-error">
+			{dialogError}
+		</p>
+	{/if}
+
 	{#if dialog?.mode === 'created'}
 		<p>
 			{t('profile.new_password_for', 'New password for')}
@@ -1342,7 +1344,7 @@
 				dialog keeps the secret if this gets dismissed by a stray Escape
 				or backdrop click, which `Modal` allows.
 			-->
-			<button class="btn" data-testid="profile-app-pw-dialog-copy" onclick={copyGenerated}>
+			<button class="btn" data-testid="profile-app-pw-dialog-copy" onclick={copySecret}>
 				<Icon name="copy" />
 				{t('profile.copy', 'Copy')}
 			</button>
@@ -1661,6 +1663,15 @@
 
 	/* The dialog's label field. The row's old `input` rule went with the
 	   inline create form it styled. */
+	.app-pw-dialog__error {
+		margin: 0 0 var(--space-3);
+		padding: var(--space-2) var(--space-3);
+		border-radius: var(--radius-md);
+		background: var(--color-error-bg);
+		color: var(--color-error-text);
+		font-size: var(--text-sm);
+	}
+
 	.app-pw-dialog__secret {
 		display: block;
 		padding: var(--space-2) var(--space-3);
@@ -1680,26 +1691,6 @@
 		flex-direction: column;
 		gap: 0.25rem;
 		margin-bottom: var(--space-3);
-	}
-
-	.generated {
-		display: flex;
-		flex-direction: column;
-		gap: 0.375rem;
-		padding: 0.75rem;
-		background: var(--color-bg-hover);
-		border-radius: var(--radius-md);
-	}
-
-	.generated__value {
-		display: flex;
-		align-items: center;
-		gap: 0.5rem;
-		flex-wrap: wrap;
-	}
-
-	.generated code {
-		font-family: var(--font-mono, monospace);
 	}
 
 	.pw-table {
