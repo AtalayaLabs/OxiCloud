@@ -550,19 +550,35 @@ grant step holding it.
 
 **It travels as a dedicated `?flow=<token>`, NOT inside a general
 `?redirect=` path**, and that distinction is the security property rather
-than a style choice:
+than a style choice. The attacker controls only WHICH FLOW, never WHERE the
+browser lands.
+
+An earlier draft had `?redirect=/nextcloud/grant?flow=<token>`, which makes
+the destination user-supplied and needs a validator to stay safe — and it
+carries an encoding trap, since an unencoded `?` inside a query parameter is
+read by the outer parser as a separate parameter, losing the continuation
+with no error.
+
+**`?flow=` is generic, and must stay so.** A pending flow is not
+necessarily a NextCloud pairing — a future one might issue an API key, or
+authorise something else entirely — so the login page must not hardcode
+`/nextcloud/grant`. The flow carries a KIND, and the SPA maps kind to
+destination:
 
 ```
-/login?flow=T   →  on success  →  goto('/nextcloud/grant?flow=' + T)
-                                        ↑ a constant in the code
+/login?flow=T
+  → GET /api/auth/pending-flow/T      → { kind, expires_in_secs }
+  → on login success: FLOW_DESTINATIONS[kind](T)
 ```
 
-The attacker controls only WHICH FLOW, never WHERE the browser lands. An
-earlier draft of this plan had `?redirect=/nextcloud/grant?flow=<token>`,
-which makes the destination user-supplied and needs a validator to stay
-safe — and it carries an encoding trap, since an unencoded `?` inside a
-query parameter is read by the outer parser as a separate parameter, losing
-the continuation with no error.
+`FLOW_DESTINATIONS` is a closed map in frontend code, so the destination
+set is enumerable and nothing the caller sends can aim the browser. Adding a
+flow kind is one Rust variant plus one entry — no change to the login page
+and no new redirect surface.
+
+That lookup also carries `expires_in_secs`, which is what the deadline copy
+needs (see the email path above), so one endpoint serves the generic
+continuation, the closed destination set and the deadline.
 
 The handle also already exists: the flow token is server-side state with a
 TTL, single-use semantics and pruning. Nothing new has to be stored to make
@@ -578,7 +594,7 @@ exists; they are not worth inventing for the case that does not need one.
 | case | mechanism | why |
 |---|---|---|
 | deep link (`/drive/abc?view=grid`) | validated path in `?redirect=` | no round trip, no server state; the validator closes the hole |
-| pairing continuation | `?flow=<token>`, destination hardcoded | the handle already exists; nothing user-supplied to aim |
+| any pending flow (pairing today, more later) | `?flow=<token>` + a KIND resolved server-side, destination from a closed map | the handle already exists; nothing user-supplied can aim the browser |
 
 What still has to survive a round trip is that one token: an OIDC exchange
 (stored against `state`, never embedded in it) and a magic-link click.
