@@ -328,12 +328,24 @@ HTTP 401
 
 # And it is a hard delete, so the row is absent from the list
 # rather than sitting there disabled.
+#
+# A Hurl JSONPath FILTER that matches nothing yields "no value"
+# rather than an empty collection, so `[?(@.id==…)] count == 0`
+# fails with "missing value to apply filter" — the one assertion
+# shape that cannot express absence.
+#
+# Recursive descent instead: `$..id` returns a flat list that is
+# genuinely EMPTY when there are no matches, so `not contains`
+# evaluates correctly. Preferred over asserting the whole list is
+# empty, because this stays true if a later step adds a credential
+# — it names the row that must be gone rather than relying on
+# nothing else existing.
 GET {{base_url}}/api/auth/app-passwords
 Authorization: Bearer {{admin_token}}
 
 HTTP 200
 [Asserts]
-jsonpath "$.app_passwords[?(@.id=='{{ap2_id}}')]" count == 0
+jsonpath "$..id" not contains "{{ap2_id}}"
 
 
 # ─────────────────────────────────────────────────────────────

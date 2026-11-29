@@ -510,8 +510,15 @@ Authorization: Bearer {{owner_token2}}
 
 HTTP 200
 [Asserts]
-jsonpath "$.app_passwords[?(@.id=='{{pw_change_id}}')].status" nth 0 == "disabled"
-jsonpath "$.app_passwords[?(@.id=='{{pw_change_id}}')].scopes" nth 0 == "oxicloud:files:rw,oxicloud:calendar:rw,oxicloud:contacts:rw,oxicloud:sharing:ro"
+# Indexed, not filtered: this is the only credential the user holds
+# at this point (step 14 deleted the other), and a Hurl JSONPath
+# filter yields no value when it matches nothing — which would turn
+# "the row vanished" into a filter error rather than a clear
+# assertion failure.
+jsonpath "$.app_passwords" count == 1
+jsonpath "$.app_passwords[0].id" == "{{pw_change_id}}"
+jsonpath "$.app_passwords[0].status" == "disabled"
+jsonpath "$.app_passwords[0].scopes" == "oxicloud:files:rw,oxicloud:calendar:rw,oxicloud:contacts:rw,oxicloud:sharing:ro"
 
 
 # Re-enabling restores the SAME secret, which is the point of
