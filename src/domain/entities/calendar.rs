@@ -184,6 +184,13 @@ impl Calendar {
     // Getters
 
     /// Returns the calendar's unique identifier
+    /// Replace the generated id with one the caller chose (a DAV create
+    /// placing the collection at its Request-URI).
+    pub fn with_assigned_id(mut self, id: Uuid) -> Self {
+        self.id = id;
+        self
+    }
+
     pub fn id(&self) -> &Uuid {
         &self.id
     }

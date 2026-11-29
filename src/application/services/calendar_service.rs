@@ -759,6 +759,7 @@ impl DefaultCalendarLifecycleHook {
         // read a cache hit, matching the pattern in
         // `CalendarService::create_calendar`.
         let dto = CreateCalendarDto {
+            id: None,
             name: self.default_name.clone(),
             description: None,
             color: None,

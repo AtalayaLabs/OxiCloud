@@ -55,6 +55,11 @@ impl From<Calendar> for CalendarDto {
 /// DTO for calendar creation
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreateCalendarDto {
+    /// Id the collection is created under: the one a DAV create derived
+    /// from its Request-URI (`dav_paths::collection_id_for_create`). `None`
+    /// mints a fresh one. Never read from a request body.
+    #[serde(skip)]
+    pub id: Option<uuid::Uuid>,
     pub name: String,
     pub description: Option<String>,
     pub color: Option<String>,

@@ -64,7 +64,10 @@ impl CalendarStoragePort for CalendarStorageAdapter {
         dto: CreateCalendarDto,
         owner_id: Uuid,
     ) -> Result<CalendarDto, DomainError> {
-        let calendar = Calendar::new(dto.name, owner_id, dto.description, dto.color)?;
+        let mut calendar = Calendar::new(dto.name, owner_id, dto.description, dto.color)?;
+        if let Some(id) = dto.id {
+            calendar = calendar.with_assigned_id(id);
+        }
 
         let created = self.calendar_repository.create_calendar(calendar).await?;
         Ok(CalendarDto::from(created))
