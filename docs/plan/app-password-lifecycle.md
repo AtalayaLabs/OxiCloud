@@ -1,7 +1,31 @@
 # App-password lifecycle
 
-**Status: PLANNED — ready to implement.** All decisions settled and all open
-questions answered; nothing below is built yet.
+**Status: IMPLEMENTED**, except the NextCloud login-flow consent step
+(§ Scope consent in the NextCloud login flow), which is on hold pending a
+separate discussion — it overlaps a planned unification of the NC login page
+with the main login flow.
+
+Shipped on `feat/app-password-lifecycle`: idle expiry enforced in the
+Basic-auth queries, `origin`, `last_used_ip`/`last_used_ua`, hard delete,
+enable/disable, scope editing, secret rotation, the daily janitor, the OCS
+logout fix, the published scope catalogue, the merged credential list with
+its shared scope and device components, and app-password disabling on a
+password change.
+
+Three things were learned by building it that the plan above did not
+predict, each recorded at its own section:
+
+- **the OCS logout endpoint declared `security:rw`**, which made it
+  unreachable by the only caller it exists for — a client authenticates with
+  an app password, and that ceiling withholds `security`. It is scopeless
+  now: authorization is by possession, since the endpoint takes no id and can
+  only delete the credential whose secret was presented;
+- **cross-user mutations answered 403**, distinguishing "exists but is not
+  yours" from "does not exist". Now 404 with an audit line, per the
+  anti-enumeration rule;
+- **`revoke_all_for_user` had zero callers** — app passwords survived a
+  password change entirely. Both real doors call it now, disabling rather
+  than deleting so scopes and device history survive for the user to audit.
 
 An app password today has one lifecycle verb — `DELETE`, which is a soft
 revoke — and no way back. Nothing ever collects the rows, nothing expires by
