@@ -1888,7 +1888,10 @@
     "add": "Add",
     "app_pw_new_title": "New app password",
     "app_pw_label": "Label",
-    "app_pw_label_required": "Give the password a label."
+    "app_pw_label_required": "Give the password a label.",
+    "app_pw_created_title": "Copy this password now",
+    "app_pw_saved_it": "I've saved it",
+    "copy": "Copy"
   },
   "upload": {
     "uploading": "Uploading...",

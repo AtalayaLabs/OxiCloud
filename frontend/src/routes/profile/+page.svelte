@@ -109,7 +109,23 @@
 	 * rather than a pile of booleans, so "editing while also creating"
 	 * cannot be represented.
 	 */
-	type CredentialDialog = { mode: 'create' } | { mode: 'edit'; pw: AppPasswordSummaryDto };
+	type CredentialDialog =
+		| { mode: 'create' }
+		| { mode: 'edit'; pw: AppPasswordSummaryDto }
+		/**
+		 * The secret, shown exactly once.
+		 *
+		 * A PHASE of the same dialog rather than a second popup: there is no
+		 * transition in which the secret could be missed or a second modal
+		 * suppressed, the dialog already holds focus, and there is one thing
+		 * to dismiss instead of two.
+		 *
+		 * The inline card stays populated underneath as well, deliberately.
+		 * A modal is harder to MISS but easier to LOSE — `Modal` closes on
+		 * backdrop click and on Escape — so the card is the fallback for a
+		 * stray keypress, and it costs nothing because it already existed.
+		 */
+		| { mode: 'created'; label: string; password: string };
 
 	let dialog = $state<CredentialDialog | null>(null);
 	let dialogScopes = $state<ParsedScope[]>([]);
@@ -485,10 +501,15 @@
 				);
 				generated = { label, password };
 				newLabel = '';
-			} else {
+				// Hand the secret over IN the dialog rather than closing and
+				// hoping the card below gets noticed.
+				dialog = { mode: 'created', label, password };
+			} else if (dialog.mode === 'edit') {
+				// Explicit, not `else`: the union now has a third member
+				// (`created`), so a bare else no longer narrows to `edit`.
 				await updateAppPassword(dialog.pw.id, { scopes: toScopeString(dialogScopes) });
+				dialog = null;
 			}
-			dialog = null;
 			await loadAppPasswords();
 		} catch (err) {
 			errorToast(err);
@@ -1279,12 +1300,25 @@
 -->
 <Modal
 	open={dialog !== null}
-	title={dialog?.mode === 'create'
-		? t('profile.app_pw_new_title', 'New app password')
-		: t('profile.scopes_edit_title', 'Access for this app password')}
+	title={dialog?.mode === 'created'
+		? t('profile.app_pw_created_title', 'Copy this password now')
+		: dialog?.mode === 'create'
+			? t('profile.app_pw_new_title', 'New app password')
+			: t('profile.scopes_edit_title', 'Access for this app password')}
 	onclose={closeDialog}
 >
-	{#if dialog?.mode === 'create'}
+	{#if dialog?.mode === 'created'}
+		<p>
+			{t('profile.new_password_for', 'New password for')}
+			<strong>{dialog.label}</strong>:
+		</p>
+		<code class="app-pw-dialog__secret" data-testid="profile-app-pw-dialog-secret"
+			>{dialog.password}</code
+		>
+		<p class="muted">
+			{t('profile.copy_warning', "Copy this password now. You won't be able to see it again.")}
+		</p>
+	{:else if dialog?.mode === 'create'}
 		<label class="app-pw-dialog__label">
 			<span>{t('profile.app_pw_label', 'Label')}</span>
 			<input
@@ -1294,35 +1328,55 @@
 				placeholder={t('profile.app_pw_label_placeholder', 'e.g. Thunderbird, my phone')}
 			/>
 		</label>
+		<ScopePicker grantable={scopeCeiling} bind:value={dialogScopes} />
 	{:else if dialog}
 		<p class="muted">{dialog.pw.label} · {dialog.pw.prefix}</p>
+		<ScopePicker grantable={scopeCeiling} bind:value={dialogScopes} />
 	{/if}
 
-	<ScopePicker grantable={scopeCeiling} bind:value={dialogScopes} />
-
 	{#snippet footer()}
-		<button class="btn" data-testid="profile-app-pw-dialog-cancel" onclick={closeDialog}>
-			{t('common.cancel', 'Cancel')}
-		</button>
-		<!--
-			Blocked on an empty selection ONLY when the ceiling is known.
-			Those are two different states and conflating them made the dialog
-			unusable before `/api/config` landed:
+		{#if dialog?.mode === 'created'}
+			<!--
+				Copy sits where Cancel was, because copying IS the action here —
+				"I've saved it" merely acknowledges. The inline card below the
+				dialog keeps the secret if this gets dismissed by a stray Escape
+				or backdrop click, which `Modal` allows.
+			-->
+			<button class="btn" data-testid="profile-app-pw-dialog-copy" onclick={copyGenerated}>
+				<Icon name="copy" />
+				{t('profile.copy', 'Copy')}
+			</button>
+			<button
+				class="btn btn-primary"
+				data-testid="profile-app-pw-dialog-done"
+				onclick={closeDialog}
+			>
+				{t('profile.app_pw_saved_it', "I've saved it")}
+			</button>
+		{:else}
+			<button class="btn" data-testid="profile-app-pw-dialog-cancel" onclick={closeDialog}>
+				{t('common.cancel', 'Cancel')}
+			</button>
+			<!--
+				Blocked on an empty selection ONLY when the ceiling is known.
+				Those are different states, and conflating them made the dialog
+				unusable before `/api/config` landed:
 
-			  • ceiling known, nothing ticked → the user asked for a credential
-			    that reaches nothing, which the server rejects. Block it.
-			  • ceiling unknown (config not loaded) → the picker has nothing to
-			    offer, so an empty selection is not a choice. Allow it; the
-			    request omits `scopes` and the server applies its default.
-		-->
-		<button
-			class="btn btn-primary"
-			data-testid="profile-app-pw-dialog-save"
-			disabled={dialogBusy || (scopeCeiling.size > 0 && dialogScopes.length === 0)}
-			onclick={saveDialog}
-		>
-			{dialog?.mode === 'create' ? t('profile.generate', 'Generate') : t('common.save', 'Save')}
-		</button>
+				  • ceiling known, nothing ticked → a credential that reaches
+				    nothing, which the server rejects. Block it.
+				  • ceiling unknown → the picker has nothing to offer, so an
+				    empty selection is not a choice. Allow it; the request omits
+				    `scopes` and the server applies its default.
+			-->
+			<button
+				class="btn btn-primary"
+				data-testid="profile-app-pw-dialog-save"
+				disabled={dialogBusy || (scopeCeiling.size > 0 && dialogScopes.length === 0)}
+				onclick={saveDialog}
+			>
+				{dialog?.mode === 'create' ? t('profile.generate', 'Generate') : t('common.save', 'Save')}
+			</button>
+		{/if}
 	{/snippet}
 </Modal>
 
@@ -1607,6 +1661,20 @@
 
 	/* The dialog's label field. The row's old `input` rule went with the
 	   inline create form it styled. */
+	.app-pw-dialog__secret {
+		display: block;
+		padding: var(--space-2) var(--space-3);
+		margin: var(--space-2) 0;
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-md);
+		background: var(--color-bg-muted);
+		font-family: var(--font-mono, monospace);
+		word-break: break-all;
+		/* One click selects the whole secret, for anyone who prefers
+		   select-and-copy to the button. */
+		user-select: all;
+	}
+
 	.app-pw-dialog__label {
 		display: flex;
 		flex-direction: column;

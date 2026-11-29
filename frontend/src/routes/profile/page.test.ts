@@ -163,6 +163,28 @@ it('changes the password when the confirmation matches', async () => {
 	await waitFor(() => expect(profile.changePassword).toHaveBeenCalled());
 });
 
+it('hands the new secret over in the dialog, not just the card', async () => {
+	m(profile.createAppPassword).mockResolvedValue('s3cr3t-value');
+	render(ProfilePage);
+
+	await fireEvent.click(await screen.findByTestId('profile-app-pw-generate-btn'));
+	await fireEvent.input(await screen.findByTestId('profile-app-pw-label-input'), {
+		target: { value: 'tok' }
+	});
+	await fireEvent.click(screen.getByTestId('profile-app-pw-dialog-save'));
+
+	// The dialog STAYS OPEN and shows the secret. It is displayed exactly
+	// once, so closing and relying on the card below being noticed is the
+	// failure this pins — a user who scrolled, or whose list is long, would
+	// never see it.
+	const secret = await screen.findByTestId('profile-app-pw-dialog-secret');
+	expect(secret.textContent).toContain('s3cr3t-value');
+
+	// And the acknowledgement is explicit rather than a generic close, so
+	// dismissing it is a decision.
+	expect(screen.getByTestId('profile-app-pw-dialog-done')).toBeTruthy();
+});
+
 it('deletes an existing app password on the second click', async () => {
 	// `status` is explicit here because the page now tests
 	// `p.status === 'active'`. The previous check was
