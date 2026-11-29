@@ -346,6 +346,48 @@ impl AppPasswordService {
     /// client, on their next request. Revocations are rare; wrongly
     /// authenticating a revoked credential is not a trade worth making
     /// for that.
+    /// Revoke EVERY active app password for a user, and drop their cached
+    /// verifications.
+    ///
+    /// Called when the account password changes — by the user or by an
+    /// admin reset. A password change is what someone does when a
+    /// credential has LEAKED, so credentials derived from the old password
+    /// must stop working at the same moment, not at their own expiry.
+    ///
+    /// Returns the count so the caller can say how many in one audit line.
+    /// Zero is normal: most users hold no app passwords.
+    ///
+    /// **Not called from the OPAQUE `register_finish` path**, deliberately.
+    /// That endpoint writes the envelope both for a password CHANGE and
+    /// for a routine silent MIGRATION on first login — revoking there
+    /// would tear down every sync client the first time a legacy user
+    /// logged in. The two doors that genuinely change a password are
+    /// `change_password` and `admin_reset_password`, and under OPAQUE the
+    /// re-registration follows `change_password` rather than replacing it.
+    pub async fn revoke_all_for_user(&self, user_id: Uuid) -> Result<u64, DomainError> {
+        let revoked = self.repo.revoke_all_by_user(user_id).await?;
+
+        // Unconditionally, even when `revoked == 0`: a cached entry can
+        // outlive the row it came from, so "no rows changed" is not "no
+        // cache to drop".
+        self.invalidate_auth_cache_for_user(user_id);
+
+        if revoked > 0 {
+            tracing::info!(
+                target: "audit",
+                event = "app_password.revoked_on_password_change",
+                reason = "account_password_changed",
+                user_id = %user_id,
+                revoked = revoked,
+                "👮🏻‍♂️ app passwords revoked because the account password \
+                 changed — a credential derived from a leaked password must \
+                 not outlive it",
+            );
+        }
+
+        Ok(revoked)
+    }
+
     pub fn invalidate_auth_cache_for_user(&self, user_id: Uuid) {
         // Targeted: only THIS user's entries. Dropping the whole cache
         // would make one user's revocation cost every other user's Basic
