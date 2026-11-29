@@ -5,14 +5,43 @@ Branch: `feat/scopes`. **Trigger: PR #853**
 scope half (§ Credential scopes) has its own trigger: the device flow
 already collects and displays scopes it does not enforce.
 
-Status: **DRAFT** — amended 2026-11-15 to split Gate from Scope, make
-credential scopes resource-based rather than protocol-based, and split
-`account` from `security` the way Google separates those tabs. The design
-questions raised in review are all resolved: every one of the 235 API
-operations is classified with zero orphans, and the judgement calls are
-ratified with their reasoning recorded rather than left open.
+Status: **IMPLEMENTED AND MERGED.** Both PRs shipped — the Gate axis
+(PR 1) and credential scopes (PR 2), including the message bus and WOPI.
+Every one of the 250 API operations declares an area or `none`; none is
+`Undefined`, which is a generation failure. What remains open is listed
+in § Still open, and the design decisions below are recorded as decided
+rather than proposed: where a judgement call was later overturned by
+testing, the entry says so and why.
 Deliverables now include a `src/AGENTS.md` rule and a new architecture
 document — see the two § Required sections.
+
+## Still open
+
+Everything below is implemented. These are the loose ends, each with a
+home:
+
+- **Eight PUBLIC auth sub-routers carry no policy gate** — `login`,
+  `register`, `refresh`, `auth_public`, `opaque_login`, `opaque_params`,
+  `setup`, `device_public`. They hold no caller (no `auth_middleware`), so
+  a gate has nothing to read. Every operation in them declares `none`
+  today, so nothing is unenforced — but a route added there later with a
+  real area would be silently unprotected. Audit their declarations before
+  attaching a layer.
+- **No `authz.method_unclassified` warning.** `Access::from_method` is the
+  engine's only hand-maintained table, so a new SAFE verb silently gets
+  `:rw` and refuses read-only credentials. That is how `SEARCH` sat
+  misclassified beside a correct `REPORT`; a warning would have printed a
+  line the first time a client sent one.
+- **`docs/config/authentication.md` still describes scopes as protocols**
+  — the doc/behaviour mismatch #900 complained about, inverted.
+- **`#900` stays open** for two side findings in the same area: the REST
+  Basic branch has no login lockout and no external-user check (the NC one
+  has both), and OCS `revoke_by_password` handles only NC-format tokens.
+- **`#979`** — the instant-upload replace branch skips the quota check.
+- **The `nextcloudcmd` CI filter** excludes `src/interfaces/middleware/**`
+  and `src/main.rs`, on a comment predating this engine. A change confined
+  to the gate or its wiring can now break an NC client while skipping the
+  only suite that proves real-client sync.
 
 ## Status
 
@@ -35,10 +64,10 @@ view. Keep both current.
 | `policy_declarations.rs` | holds **nothing with a route** — only the six DAV `(area, access)` operations, which have none |
 | A bare `Router` in the API tree | **does not compile** — `nest` and `.policy()` take only a `GatedRouter`, with no escape hatch |
 | `/api` declarations living at their routes | **done** — every declaration with a route is at its route, per verb where the verbs differ |
-| Credential scopes — `ScopeReq`, `ScopeSet`, the area map | **step 1 done** (`24d130c73`) — `ScopeReq` exists and defaults to unsatisfiable; nothing declares or refuses yet. PR 2. `Scope`/`ScopeSet` exist and are INERT: no credential carries a set, and an absent one grandfathers to FULL |
+| Credential scopes — `ScopeReq`, `ScopeSet`, the area map | **done** — declared, minted, carried and ENFORCED on REST, DAV, NextCloud, OCS, the message bus and WOPI; 0 operations `Undefined` |
 | Authentication by default (`NotAnonymous` inverted) | **falls out, not built** — `Policy::default()` IS an authenticated user, so an undeclared operation is already closed to anonymous callers |
 | A password-change condition | **never** — it is a scope narrowing, not a condition; the layer is deleted by `authn-pipeline.md` part B after PR 2. § Fold in |
-| OpenAPI generation | **derived from the policy engine** — three per-axis markers plus the `security` array, and generation REPORTS any annotation that disagrees |
+| OpenAPI generation | **derived from the policy engine** — ONE `x-oxicloud-policy` object plus the `security` array, and generation REPORTS any annotation that disagrees |
 | `authorization-axes.md` | **written and current** — describes the END state, so it names no layer being deleted |
 | `AGENTS.md` / `src/AGENTS.md` rules | **written** — grant-vs-scope, declare-at-the-route, the two per-method traps |
 
@@ -1883,20 +1912,24 @@ it. Two reasons the declaration is not redundant with the layer:
    already per `(verb, path)` — so the declaration site is naturally
    verb-scoped, which a prefix layer is not.
 
-**Declaration: a pseudo-scope in the existing `security` array.**
+**Declaration: a condition at the route.**
 
 ```rust
-security(("bearerAuth" = ["role:admin", "elevated"])),
+.route("/sessions", get(list_sessions).policy([Condition::elevated()]))
 ```
 
-Consistent with the convention `src/AGENTS.md` already sets for roles
-("OpenAPI has no field for a minimum role… use a pseudo-scope
-`["role:admin"]`"). The `oxicloud:` prefix is what keeps this
-unambiguous: `oxicloud:files:rw` is a client-requestable scope,
-`role:admin` and `elevated` are declarations of caller state that **no
-client may request**. A client cannot ask to be elevated; it re-auths
-through `POST /api/auth/elevate` and the server stamps
-`auth.sessions.elevated_at`.
+Elevation joins `role` and `scope` as a condition, so it declares where
+every other axis does and the compile step folds it with them. The spec
+then publishes it in `x-oxicloud-policy` beside the rest — `elevation` is
+already a commented field on `Policy` for exactly this.
+
+The distinction worth keeping from the earlier pseudo-scope sketch:
+`oxicloud:files:rw` is a scope a client may REQUEST, while `elevated` is
+caller state **no client may ask for**. A client cannot request
+elevation; it re-auths through `POST /api/auth/elevate` and the server
+stamps `auth.sessions.elevated_at`. Keeping the two in separate fields of
+one policy object says that structurally, where sharing one string array
+only said it by prefix convention.
 
 **The layer is the default, the declaration is the override.** The
 exhaustiveness test checks both directions, and the second is the one
@@ -1913,37 +1946,49 @@ silently: it declares `elevated`, the method rule does not cover it, the
 test fails, and the fix is an explicit per-route entry. "Never gate on
 verb alone" is satisfied without giving up automatic coverage.
 
-### The array is AND
+### Conditions compose as AND
 
-`security(("bearerAuth" = ["role:admin", "elevated"]))` requires
-`MinRole::Admin` **and** `Elevation`. OpenAPI puts conjunction inside
-one requirement object and disjunction between objects, and the two
-forms look nearly identical:
-
-| form | meaning |
-|---|---|
-| `("bearerAuth" = ["role:admin", "elevated"])` — one requirement, two entries | **both** required |
-| `("bearerAuth" = ["role:admin"]), ("bearerAuth" = ["elevated"])` — two requirements | **either** suffices |
-
-Taking the first form as "either" would admit an **elevated non-admin
-session to admin mutations**: any user who re-authenticated at
-`POST /api/auth/elevate` satisfies `elevated` and passes. So the
-conjunction belongs in a method name, where it cannot be misread:
+A policy's conditions are conjunctive: `[role(Admin), elevated()]`
+requires `MinRole::Admin` **and** `Elevation`. One call, and the
+conjunction is in the value rather than in the reader's head:
 
 ```rust
-// One call, and the conjunction is in the value rather than in the
-// reader's head. `.elevated()` joins the builders in § Goal when the
-// elevation axis exists — not v1.
 policy.require(compiled, caller).await?;   // [role(Admin)] + [elevated()]
-
-// Two calls are EQUIVALENT here, and that is a property of the conditions
-// being independent: `role` and `elevation` cannot overwrite one
-// another, so sequencing two requires composes rather than conflicts.
-// The single call is preferred for being one audit line, not because
-// the pair is wrong.
-// Declared separately, folded by the compile step into ONE `Policy`:
-//   /admin [role(Admin)]  +  /admin/sessions [elevated()]
 ```
+
+Declaring them separately is EQUIVALENT, and that is a property of the
+conditions being independent — `role` and `elevation` cannot overwrite
+one another, so the compile step folds `/admin [role(Admin)]` and
+`/admin/sessions [elevated()]` into one `Policy`. The single call is
+preferred for being one audit line, not because the pair is wrong.
+
+**This was once expressed as a pseudo-scope in OpenAPI's `security`
+array, and that design is REJECTED.** `security(("bearerAuth" =
+["role:admin", "elevated"]))` would have carried the requirement in the
+spec, trading on OpenAPI's own semantics — conjunction inside one
+requirement object, disjunction between objects — and on a `role:`
+prefix to separate gate state from client-requestable scopes.
+
+Two reasons it is not what shipped:
+
+1. **It is not conformant.** The value array holds scope names only for
+   `oauth2` and `openIdConnect`. `bearerAuth` here is
+   `type: http, scheme: bearer`, for which the spec says the array MUST
+   be empty — so `["role:admin"]` is a violation tooling may ignore or
+   reject.
+2. **The two forms look nearly identical and mean opposite things.**
+   Reading `("bearerAuth" = ["role:admin", "elevated"])` as "either"
+   would admit an **elevated non-admin session to admin mutations**: any
+   user who re-authenticated at `POST /api/auth/elevate` satisfies
+   `elevated` and passes. A requirement whose meaning turns on bracket
+   placement is a requirement waiting to be misread.
+
+What ships instead: `security` stays conformant and derived — `[{"bearerAuth":
+[]}]` on 231 operations, `[]` on the 21 public ones — and the policy
+travels in `x-oxicloud-policy`, an extension, which is the conformant way
+to publish something OpenAPI has no field for. `just gen-openapi` fails
+on any disagreement between the two, so the spec cannot drift from the
+gate.
 
 No gate combination in this design means "either". If one ever appears
 it gets two requirement objects in the spec and an explicit
