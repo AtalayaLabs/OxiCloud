@@ -46,6 +46,11 @@ impl From<AddressBook> for AddressBookDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateAddressBookDto {
+    /// Id the collection is created under: the one a DAV create derived
+    /// from its Request-URI (`dav_paths::collection_id_for_create`). `None`
+    /// mints a fresh one. Never read from a request body.
+    #[serde(skip)]
+    pub id: Option<uuid::Uuid>,
     pub name: String,
     pub owner_id: String,
     pub description: Option<String>,

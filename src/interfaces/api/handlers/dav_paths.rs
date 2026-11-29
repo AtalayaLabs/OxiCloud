@@ -1,3 +1,5 @@
+use uuid::Uuid;
+
 /// Percent-decode a DAV path segment by segment (#315).
 ///
 /// Decoding the whole path before splitting turned `a%2Fb` into the nested
@@ -19,6 +21,110 @@ pub(crate) fn decode_and_validate_path(encoded_path: &str) -> Result<String, &'s
         })
         .collect::<Result<Vec<_>, _>>()
         .map(|v| v.join("/"))
+}
+
+/// Where a DAV collection create (MKCALENDAR, CardDAV extended MKCOL) puts
+/// its collection, and how later requests find it again.
+///
+/// RFC 4918 §9.3 / RFC 4791 §5.3.1: the collection is created AT the
+/// Request-URI. Collections are keyed by UUID, and every lookup parses the
+/// collection segment as one, so creating under a fresh server UUID left the
+/// new collection unreachable at the URI the client chose: a CardDAV PUT into
+/// it got 400 and a retried MKCALENDAR made a second calendar.
+///
+/// A client-chosen UUID segment (DAVx5, Apple) is used as the id verbatim. Any
+/// other segment (`work`, Evolution's generated uids) maps to an id derived
+/// from the caller and the segment, so the same URI names the same collection
+/// on every request without a schema change.
+///
+/// A v8 UUID segment is derived again rather than taken verbatim:
+/// v8 is what [`derived_collection_id`] mints, and its inputs (a user id and a
+/// name like `work`) are guessable. Taking one verbatim would let another
+/// user probe "does alice have a calendar called work" through the 405.
+/// Clients mint v4 (random), so none of them sends one.
+pub(crate) fn collection_id_for_create(protocol: &str, owner_id: Uuid, segment: &str) -> Uuid {
+    match Uuid::parse_str(segment) {
+        Ok(id) if id.get_version_num() != 8 => id,
+        _ => derived_collection_id(protocol, owner_id, segment),
+    }
+}
+
+/// A create whose id is taken answers 405, not the 409 `AlreadyExists`
+/// maps to elsewhere: RFC 4918 §9.3.1, and what a retried MKCALENDAR must
+/// see instead of a second collection.
+pub(crate) fn collection_create_error(
+    e: crate::domain::errors::DomainError,
+) -> crate::interfaces::errors::AppError {
+    use crate::interfaces::errors::AppError;
+    if e.kind == crate::domain::errors::ErrorKind::AlreadyExists {
+        AppError::method_not_allowed("A collection already exists at this URI")
+    } else {
+        AppError::from(e)
+    }
+}
+
+fn derived_collection_id(protocol: &str, owner_id: Uuid, segment: &str) -> Uuid {
+    let mut h = blake3::Hasher::new();
+    h.update(b"oxicloud-dav-collection\0");
+    h.update(protocol.as_bytes());
+    h.update(b"\0");
+    h.update(owner_id.as_bytes());
+    h.update(segment.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
+/// Rewrite the collection segment of `{username}/{collection}[/{member}]` to
+/// its UUID (see [`collection_id_for_create`]) so the handlers, which accept
+/// UUIDs only, address the collection the client created. Paths whose first
+/// segment is already a collection UUID, the bare home, and `principals/...`
+/// are returned unchanged.
+pub(crate) fn resolve_collection_path<'a>(
+    protocol: &str,
+    owner_id: Uuid,
+    path: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    let mut parts = path.splitn(3, '/');
+    let (Some(first), Some(collection)) = (parts.next(), parts.next()) else {
+        return Cow::Borrowed(path);
+    };
+    if first == "principals"
+        || collection.is_empty()
+        || Uuid::parse_str(first).is_ok()
+        || Uuid::parse_str(collection).is_ok()
+    {
+        return Cow::Borrowed(path);
+    }
+    let id = derived_collection_id(protocol, owner_id, collection);
+    Cow::Owned(match parts.next() {
+        Some(member) => format!("{first}/{id}/{member}"),
+        None => format!("{first}/{id}"),
+    })
+}
+
+/// The segment a collection create targets: `{collection}` or
+/// `{username}/{collection}`. The caller's own home (`""`, `{username}`)
+/// already exists → 405; collections do not nest → 409.
+///
+/// A bare `{collection}` maps to the same id as `{username}/{collection}`,
+/// since the derived id ignores the username segment.
+pub(crate) fn collection_create_segment<'a>(
+    path: &'a str,
+    username: &str,
+) -> Result<&'a str, crate::interfaces::errors::AppError> {
+    use crate::interfaces::errors::AppError;
+    let exists = || AppError::method_not_allowed("The collection home already exists");
+    let segments: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    match segments.as_slice() {
+        [""] => Err(exists()),
+        [home] if *home == username => Err(exists()),
+        ["principals", ..] => Err(AppError::forbidden("Cannot create a collection here")),
+        [only] => Ok(only),
+        [_, collection] if !collection.is_empty() => Ok(collection),
+        _ => Err(AppError::conflict("Collections cannot be nested")),
+    }
 }
 
 /// Refuse a same-drive MOVE/COPY whose source and destination overlap
@@ -249,5 +355,98 @@ mod tests {
         // but the helper itself doesn't decode them specially
         assert_eq!(decode_and_validate_path("..").unwrap(), "..");
         assert_eq!(decode_and_validate_path(".").unwrap(), ".");
+    }
+}
+
+#[cfg(test)]
+mod collection_id_tests {
+    //! MKCALENDAR / CardDAV MKCOL created the collection under a fresh server
+    //! UUID, so it was unreachable at its Request-URI: a PUT into a new address
+    //! book got 400 and a retried MKCALENDAR made a second calendar. These pin
+    //! the mapping that makes the create and every later request agree.
+    use super::*;
+
+    const ALICE: Uuid = Uuid::from_u128(0xa11ce);
+    const BOB: Uuid = Uuid::from_u128(0xb0b);
+
+    #[test]
+    fn client_uuid_is_used_verbatim() {
+        let id = "6f1c2e8a-2b4d-4c3e-9a1b-0d2e3f4a5b6c";
+        assert_eq!(
+            collection_id_for_create("caldav", ALICE, id).to_string(),
+            id
+        );
+    }
+
+    #[test]
+    fn named_segment_maps_to_same_id_on_create_and_lookup() {
+        let created = collection_id_for_create("carddav", ALICE, "work");
+        assert_eq!(
+            resolve_collection_path("carddav", ALICE, "alice/work/x.vcf"),
+            format!("alice/{created}/x.vcf")
+        );
+        assert_eq!(
+            resolve_collection_path("carddav", ALICE, "alice/work"),
+            format!("alice/{created}")
+        );
+    }
+
+    #[test]
+    fn derived_id_is_scoped_to_owner_and_protocol() {
+        let a = collection_id_for_create("caldav", ALICE, "work");
+        assert_ne!(a, collection_id_for_create("caldav", BOB, "work"));
+        assert_ne!(a, collection_id_for_create("carddav", ALICE, "work"));
+        assert_eq!(a.get_version_num(), 8);
+    }
+
+    // Bob must not be able to create at alice's derived id: the 405 would
+    // tell him alice has a calendar called "work".
+    #[test]
+    fn create_rederives_a_v8_segment() {
+        let alices = collection_id_for_create("caldav", ALICE, "work").to_string();
+        assert_ne!(
+            collection_id_for_create("caldav", BOB, &alices).to_string(),
+            alices
+        );
+        // ...while a lookup by that id (the href PROPFIND lists) still works.
+        let path = format!("alice/{alices}/x.ics");
+        assert_eq!(resolve_collection_path("caldav", ALICE, &path), path);
+    }
+
+    #[test]
+    fn uuid_paths_home_and_principals_are_untouched() {
+        let id = "6f1c2e8a-2b4d-4c3e-9a1b-0d2e3f4a5b6c";
+        for p in [
+            "",
+            "alice",
+            "alice/",
+            "principals/alice",
+            &format!("{id}/x.ics"),
+            &format!("alice/{id}/x.ics"),
+        ] {
+            assert_eq!(resolve_collection_path("caldav", ALICE, p), p);
+        }
+    }
+
+    #[test]
+    fn create_segment_targets() {
+        let id = "6f1c2e8a-2b4d-4c3e-9a1b-0d2e3f4a5b6c";
+        let seg = |p| collection_create_segment(p, "alice").ok();
+        assert_eq!(seg("alice/work"), Some("work"));
+        assert_eq!(seg("alice/work/"), Some("work"));
+        assert_eq!(seg("work/"), Some("work"));
+        assert_eq!(seg(id), Some(id));
+        let status = |p| {
+            collection_create_segment(p, "alice")
+                .unwrap_err()
+                .status_code
+        };
+        assert_eq!(status(""), axum::http::StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(status("alice"), axum::http::StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(status("alice/a/b"), axum::http::StatusCode::CONFLICT);
+        assert_eq!(
+            status("principals/alice"),
+            axum::http::StatusCode::FORBIDDEN
+        );
     }
 }

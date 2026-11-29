@@ -383,7 +383,10 @@ impl AddressBookUseCase for ContactService {
         // parse maps to InvalidInput.
         let owner_id = Uuid::parse_str(&dto.owner_id)
             .map_err(|_| DomainError::validation_error("Invalid owner ID format"))?;
-        let address_book = AddressBook::new(dto.name, dto.owner_id, dto.description, dto.color);
+        let mut address_book = AddressBook::new(dto.name, dto.owner_id, dto.description, dto.color);
+        if let Some(id) = dto.id {
+            address_book = address_book.with_assigned_id(id);
+        }
 
         let created_address_book = self
             .contact_storage

@@ -487,6 +487,15 @@ async fn handle_caldav_methods_inner(
     path: String,
 ) -> Result<Response<Body>, AppError> {
     let method = req.method().clone();
+    // A collection the client named (`{username}/work/...`) lives under an
+    // id derived from that name; map it once here so every handler below
+    // sees the UUID it looks up by. The create itself reads the raw segment.
+    let path = match extract_user(&req) {
+        Ok(user) if method.as_str() != "MKCALENDAR" => {
+            super::dav_paths::resolve_collection_path("caldav", user.id, &path).into_owned()
+        }
+        _ => path,
+    };
 
     match method.as_str() {
         "OPTIONS" => handle_options().await,
@@ -1115,24 +1124,22 @@ async fn handle_mkcalendar(
 ) -> Result<Response<Body>, AppError> {
     let user = extract_user(&req)?;
     let calendar_service = get_calendar_service(&state)?;
+    let segment = super::dav_paths::collection_create_segment(path, &user.username)?;
+    let id = super::dav_paths::collection_id_for_create("caldav", user.id, segment);
 
     let body_bytes = body::to_bytes(req.into_body(), MAX_CALDAV_BODY)
         .await
         .map_err(|e| AppError::bad_request(format!("Failed to read request body: {}", e)))?;
 
     let (name, description, color) = if body_bytes.is_empty() {
-        let name = path
-            .split('/')
-            .next_back()
-            .unwrap_or("New Calendar")
-            .to_string();
-        (name, None, None)
+        (segment.to_string(), None, None)
     } else {
         CalDavAdapter::parse_mkcalendar(body_bytes.reader())
             .map_err(|e| AppError::bad_request(format!("Failed to parse MKCALENDAR: {}", e)))?
     };
 
     let create_dto = CreateCalendarDto {
+        id: Some(id),
         name,
         description,
         color,
@@ -1143,7 +1150,7 @@ async fn handle_mkcalendar(
     calendar_service
         .create_calendar(create_dto, user.id)
         .await
-        .map_err(AppError::from)?;
+        .map_err(super::dav_paths::collection_create_error)?;
 
     Ok(Response::builder()
         .status(StatusCode::CREATED)

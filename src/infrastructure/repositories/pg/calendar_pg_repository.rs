@@ -64,7 +64,14 @@ impl CalendarRepository for CalendarPgRepository {
         .bind(calendar.updated_at())
         .fetch_one(&*self.pool)
         .await
-        .map_err(|e| DomainError::database_error(format!("Failed to create calendar: {}", e)))?;
+        .map_err(|e| match &e {
+            // Primary-key clash: a DAV create at a Request-URI whose id is
+            // taken. Typed so the handler can answer 405 (RFC 4918 §9.3.1).
+            sqlx::Error::Database(db) if db.is_unique_violation() => {
+                DomainError::already_exists("Calendar", calendar.id().to_string())
+            }
+            _ => DomainError::database_error(format!("Failed to create calendar: {}", e)),
+        })?;
 
         // Build the Calendar object using its with_id constructor
         let result = Calendar::with_id(
