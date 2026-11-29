@@ -589,12 +589,20 @@ Three constraints follow:
   successfully with nothing left to grant — a dead end that reads as a bug
   and explains nothing.
 
-  **Decided: show the deadline, and let the grant page re-initiate on
-  expiry.** The "check your email" screen states how long the pairing
-  request is valid, and an expired flow offers to start a new one rather
-  than erroring. Lengthening the TTL was rejected: it weakens a bearer
-  token's bound for EVERY flow, including the common same-browser case that
-  gains nothing from it, to fix a problem only the email path has.
+  **Decided: show the deadline.** The "check your email" screen states how
+  long the pairing request is valid. Lengthening the TTL was rejected: it
+  weakens a bearer token's bound for EVERY flow, including the common
+  same-browser case that gains nothing from it, to fix a problem only the
+  email path has.
+
+  **An expired flow cannot be recovered in the browser, and an earlier
+  draft of this plan wrongly said it could.** "Let the grant page
+  re-initiate" does not work: the CLIENT is polling the old token, a new
+  flow carries a new token, and nothing can tell the client about it — there
+  is no front-channel (see above). So the only recovery is to start again
+  from the client. The expiry page must therefore say exactly that
+  ("this pairing request expired — start again from your Nextcloud client")
+  rather than offering a button that appears to fix it and cannot.
 
 #### What is NOT lost on the email path
 
