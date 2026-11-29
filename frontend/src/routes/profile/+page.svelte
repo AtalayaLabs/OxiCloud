@@ -1034,15 +1034,37 @@
 											second DELETE answers 404.
 										-->
 										{#if p.status !== 'expired'}
+											<!--
+												Icon + label, never icon alone: these are opposed
+												actions, and the label is what disambiguates them.
+												The icons name the ACTION, not the state — a
+												`toggle-on` glyph beside a "Disable" label would
+												have the icon describing what is and the label
+												describing what happens, leaving the user to pick
+												which to trust.
+
+												`ban` already means "blocked / refused" elsewhere
+												in this app (upload skip, revoked share), so it
+												carries the right meaning rather than borrowing a
+												new one. `play` was avoided because it already
+												means playback.
+
+												Red for the restrictive action, accent for the
+												permissive one — never green.
+											-->
 											<button
 												class="pw-table__btn"
+												class:pw-table__btn--danger={p.status === 'active'}
 												data-testid={`profile-app-pw-toggle-${p.id}`}
 												disabled={busyPw === p.id}
 												onclick={() => togglePw(p)}
 											>
-												{p.status === 'active'
-													? t('profile.disable', 'Disable')
-													: t('profile.enable', 'Enable')}
+												<Icon name={p.status === 'active' ? 'ban' : 'check'} />
+												<span>
+													{p.status === 'active'
+														? t('profile.disable', 'Disable')
+														: t('profile.enable', 'Enable')}
+												</span>
 											</button>
 										{/if}
 										<ConfirmButton
@@ -1605,5 +1627,49 @@
 		.card .avatar-file-label {
 			width: 100%;
 		}
+	}
+
+	.pw-table__btn {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.375rem;
+		padding: 0.25rem 0.5rem;
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-sm, 4px);
+		background: var(--color-bg-surface);
+		color: var(--color-accent);
+		font-size: 0.8125rem;
+		cursor: pointer;
+	}
+
+	.pw-table__btn:hover:not(:disabled) {
+		background: var(--color-accent-bg);
+	}
+
+	.pw-table__btn:disabled {
+		opacity: 0.5;
+		cursor: default;
+	}
+
+	/* Restrictive half of the pair. Delete in the same cell is also red,
+	   but it is icon-only — the label is what tells these apart. */
+	.pw-table__btn--danger {
+		color: var(--color-danger-alt);
+	}
+
+	.pw-table__btn--danger:hover:not(:disabled) {
+		background: var(--color-danger-bg-hover);
+	}
+
+	.pw-table__actions {
+		display: flex;
+		align-items: center;
+		gap: 0.375rem;
+	}
+
+	.pw-table__prefix {
+		display: block;
+		color: var(--text-secondary);
+		font-size: 0.75rem;
 	}
 </style>
