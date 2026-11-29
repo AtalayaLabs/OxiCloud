@@ -1027,14 +1027,15 @@
 										{/if}
 									</td>
 									<td class="pw-table__actions">
-										<!--
+										<div class="pw-table__actions-inner">
+											<!--
 											Enable/disable is a plain button: it is reversible and
 											keeps the secret, so it needs no confirmation. Delete
 											is a ConfirmButton because it is permanent now — a
 											second DELETE answers 404.
 										-->
-										{#if p.status !== 'expired'}
-											<!--
+											{#if p.status !== 'expired'}
+												<!--
 												Icon + label, never icon alone: these are opposed
 												actions, and the label is what disambiguates them.
 												The icons name the ACTION, not the state — a
@@ -1052,28 +1053,29 @@
 												Red for the restrictive action, accent for the
 												permissive one — never green.
 											-->
-											<button
-												class="pw-table__btn"
-												class:pw-table__btn--danger={p.status === 'active'}
-												data-testid={`profile-app-pw-toggle-${p.id}`}
-												disabled={busyPw === p.id}
-												onclick={() => togglePw(p)}
-											>
-												<Icon name={p.status === 'active' ? 'ban' : 'check'} />
-												<span>
-													{p.status === 'active'
-														? t('profile.disable', 'Disable')
-														: t('profile.enable', 'Enable')}
-												</span>
-											</button>
-										{/if}
-										<ConfirmButton
-											icon="trash-alt"
-											variant="icon"
-											data-testid={`profile-app-pw-revoke-${p.id}`}
-											title={t('profile.delete_title', 'Delete')}
-											onconfirm={() => revokePw(p)}
-										/>
+												<button
+													class="pw-table__btn"
+													class:pw-table__btn--danger={p.status === 'active'}
+													data-testid={`profile-app-pw-toggle-${p.id}`}
+													disabled={busyPw === p.id}
+													onclick={() => togglePw(p)}
+												>
+													<Icon name={p.status === 'active' ? 'ban' : 'check'} />
+													<span>
+														{p.status === 'active'
+															? t('profile.disable', 'Disable')
+															: t('profile.enable', 'Enable')}
+													</span>
+												</button>
+											{/if}
+											<ConfirmButton
+												icon="trash-alt"
+												variant="icon"
+												data-testid={`profile-app-pw-revoke-${p.id}`}
+												title={t('profile.delete_title', 'Delete')}
+												onconfirm={() => revokePw(p)}
+											/>
+										</div>
 									</td>
 								</tr>
 							{/each}
@@ -1661,11 +1663,32 @@
 		color: var(--color-danger-alt);
 	}
 
+	/* Hover switches BOTH halves. The bug was setting the background to
+	   `--color-danger-bg-hover` (#dc2626) while leaving the text at
+	   `--color-danger-alt` (#ef4444) — two mid-reds at roughly 1.3:1, so
+	   the label vanished.
+	   #dc2626 is a FILLED danger surface, and its intended foreground is
+	   `--color-danger-text` (#ffffff) — the pairing `ConfirmButton`
+	   already uses. That lands at 4.91:1, clearing WCAG AA for text this
+	   size, and a filled hover is a stronger affordance than a tint.
+	   Beware the two confusable token names: `--color-danger-bg-hover` is
+	   this filled surface, while `--color-danger-hover-bg` is a 10% tint
+	   meant to sit under `--color-danger-alt` text. */
 	.pw-table__btn--danger:hover:not(:disabled) {
 		background: var(--color-danger-bg-hover);
+		border-color: var(--color-danger-bg-hover);
+		color: var(--color-danger-text);
 	}
 
+	/* NOT `display: flex` on the `<td>`. A table cell given a flex display
+	   leaves the table's row-height algorithm, so it stops stretching to
+	   the row and the last column rendered shorter than its neighbours.
+	   The cell stays a `table-cell`; an inner wrapper does the flexing. */
 	.pw-table__actions {
+		white-space: nowrap;
+	}
+
+	.pw-table__actions-inner {
 		display: flex;
 		align-items: center;
 		gap: 0.375rem;
