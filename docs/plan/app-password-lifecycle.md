@@ -668,6 +668,41 @@ guess, and the pins assert the FALLBACK as well as the matches — a table
 that recognised nothing would still pass a test that only checks known
 agents.
 
+#### The success page, and the session the flow now leaves behind
+
+**The continuation is the feature.** Everything else in this section is
+polish on top of one requirement: the SPA login must resume at the grant
+step holding the flow token, for every auth method. If that works, the rest
+follows; if it does not, nothing else matters.
+
+One consequence is worth building on. **The current flow mints no browser
+session**: `handle_login_submit` verifies credentials and stashes
+`pending_user_id` on the flow — a one-shot check, never a login. After the
+unification the user logs in through the real SPA login, so the browser
+genuinely holds a full session once pairing completes.
+
+So the terminal page stops being a dead end. Today it says the equivalent of
+"you can close this page" and discards a live session; it can instead offer:
+
+```
+Your client is connected.
+
+[Continue to OxiCloud]        [Sign out of this browser]
+```
+
+**Both affordances, deliberately.** Pairing previously left NO session
+behind, and after this change it leaves one — on whatever browser the client
+happened to launch, which may be borrowed or shared. Offering only
+"continue" silently changes that posture; offering only "close" wastes a
+session the user legitimately owns. Naming both makes it the user's choice,
+and "sign out of this browser" is the honest label because it says what it
+affects and what it does not: the client stays paired either way, since the
+app password is independent of the browser session.
+
+That independence is the detail to get right in the copy. A user who signs
+out here must not wonder whether they have just broken the sync they came to
+set up.
+
 #### Sequencing
 
 This overlaps a separate plan Ed wants: reviewing the NC login page to
