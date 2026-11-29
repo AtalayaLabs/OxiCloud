@@ -536,15 +536,64 @@ that polls `/login/v2/poll` — so whichever browser performs the grant, the
 desktop client receives its password. Click the link on a phone, grant on
 the phone, and the desktop client pairs.
 
-Two constraints that follow:
+**There is no front-channel callback, which is what makes the cross-device
+case work rather than merely survive.** We implement v2 only — no
+`/index.php/login/flow` — and `login_v2_handler.rs:491` already refuses a
+`nc://login/…` redirect on purpose: a plain browser cannot follow it so the
+tab looks stuck, and a client that picks it up after its poll succeeded
+tries to complete the flow twice and shows a spurious error. So the app
+needs NOTHING from the browser, and it genuinely does not matter which
+device grants.
+
+That comment also carries a constraint worth preserving through this
+rewrite, because it is exactly the kind of note a refactor loses and
+relearns expensively: if a `nc://` hand-off is ever reintroduced for older
+or mobile clients, it must be a client-side FRAGMENT (`#target=…`), never a
+query string — the query string reaches server access logs and would put
+credentials there.
+
+Three constraints follow:
 
 - **the `redirect` must stay allowlist-validated.** An unvalidated redirect
   carrying `?flow=` is an open-redirect that also hands over a pairing. The
   allowlist already exists (`auth_application_service.rs:163`);
 - **a flow token in an email is bearer authority over one pairing.** That is
   the same authority as logging in, so it is acceptable — but the flow TTL
-  should bound it, and the grant page must still show what is being granted
-  rather than completing silently.
+  bounds it, and the grant page must still show what is being granted
+  rather than completing silently;
+- **the flow TTL is the binding constraint on the email path, and it is
+  600 s.** `login_flow_ttl_secs` defaults to 10 minutes while a magic link
+  stays valid for hours, so the email has to arrive, be noticed and be
+  clicked inside that window. Miss it and the user authenticates
+  successfully with nothing left to grant — a dead end that reads as a bug
+  and explains nothing.
+
+  **Decided: show the deadline, and let the grant page re-initiate on
+  expiry.** The "check your email" screen states how long the pairing
+  request is valid, and an expired flow offers to start a new one rather
+  than erroring. Lengthening the TTL was rejected: it weakens a bearer
+  token's bound for EVERY flow, including the common same-browser case that
+  gains nothing from it, to fix a problem only the email path has.
+
+#### What is NOT lost on the email path
+
+Worth stating explicitly, because the question is natural and the answer is
+reassuring: nothing that matters is browser-resident.
+
+| context | lives in | survives |
+|---|---|---|
+| flow token | flow store, plus the URL | yes |
+| **client user agent** | flow store, once captured at initiate | yes — the reason capturing it there matters |
+| pending user, drive choice, minted secret | flow store | yes |
+| the client's poll | server lookup by token | yes |
+
+The only casualty is FEEDBACK, not context: grant on a phone and the
+desktop browser sits on a stale login page, never showing the success page,
+while the client has already paired. Cosmetic, since no front-channel
+hand-off exists — a later polish is to have the originating page poll the
+flow too and switch to "paired on another device". The stale tab also still
+holds a now-consumed `?flow=`, so logging in there afterwards should land on
+the re-initiate path above rather than a raw error.
 
 #### The finding that changes the scope-consent design
 
