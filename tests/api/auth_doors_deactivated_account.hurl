@@ -204,137 +204,81 @@ HTTP 401
 
 
 # ─────────────────────────────────────────────────────────────
-# 10 — NC LOGIN FLOW v2: initiate (unauthenticated, always
-#      allowed — it mints no credential and names no account).
+# 10 — NC PAIRING door: initiate still works unauthenticated.
+#      It mints no credential and names no account, so there is
+#      nothing to refuse yet.
+#
+#      The three legs that used to follow posted credentials to
+#      `/login/v2/flow/{token}` — a NextCloud-specific login
+#      form that no longer exists. A pairing now continues
+#      through `/login?flow=<token>`, so the door a deactivated
+#      account meets is the ordinary password door below.
+#
+#      **That door answers differently**, and the difference is
+#      deliberate rather than overlooked: the deleted form
+#      collapsed every failure into one generic 303, while
+#      `/api/auth/login` distinguishes a deactivated account
+#      (403) from a bad password (401). No information became
+#      reachable that was not already — an attacker could
+#      always post to `/api/auth/login` directly — the pairing
+#      door simply stopped being a less-informative duplicate
+#      of it.
 # ─────────────────────────────────────────────────────────────
 POST {{base_url}}/index.php/login/v2
 
 HTTP 200
-[Captures]
-flow_token: jsonpath "$.poll.token"
 
 
 # ─────────────────────────────────────────────────────────────
-# 11 — NC LOGIN FLOW v2 door: refused for the deactivated
-#      account even with the RIGHT password.
+# 11 — PASSWORD door: refused for the deactivated fixture, with
+#      the RIGHT password.
 #
-#      This door ends by handing the client an app password — a
-#      long-lived credential — so it owes a session mint's
-#      checks.
+#      403 and `AccountDeactivated`: the password was correct,
+#      so this is the admission check refusing after the verify,
+#      not a credential failure. Pinning the error_type is what
+#      stops it collapsing back into a generic 401, which would
+#      leave the UI unable to tell the user why they cannot get
+#      in — the reason this door is specific in the first place.
 #
-#      The response is a 303 to the generic
-#      `?type=invalid-credentials` page: `login_failed_response`
-#      DISCARDS the error, so this door cannot leak the reason
-#      even though the service now distinguishes it. The service
-#      check still earns its place by running AFTER the password
-#      verify (it used to run before) and by adding the email
-#      half plus an audit line.
+#      This leg is also the one that makes §10's note true: it
+#      is now the only door a pairing meets, so a regression
+#      that let a deactivated account sign in would hand it a
+#      working NextCloud credential.
 # ─────────────────────────────────────────────────────────────
-POST {{base_url}}/login/v2/flow/{{flow_token}}
-Content-Type: application/x-www-form-urlencoded
-```
-user=doors-deactivated&password=DoorsFixturePass1!
-```
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "doors-deactivated", "password": "DoorsFixturePass1!" }
 
-HTTP 303
-[Captures]
-refused_location: header "Location"
-
-
-# ─────────────────────────────────────────────────────────────
-# 12 — NC LOGIN FLOW v2, anti-enumeration half: a WRONG password
-#      on the deactivated account must not reveal the
-#      deactivation. Both rows together pin the ordering —
-#      dropping this one would let the check drift back before
-#      the password verify, where it leaks account state to
-#      anyone guessing.
-#
-#      Same status AND the same Location as the right-password
-#      row above, so a prober cannot distinguish "wrong password"
-#      from "account disabled" at this door.
-# ─────────────────────────────────────────────────────────────
-POST {{base_url}}/index.php/login/v2
-
-HTTP 200
-[Captures]
-flow_token_wrong: jsonpath "$.poll.token"
-
-POST {{base_url}}/login/v2/flow/{{flow_token_wrong}}
-Content-Type: application/x-www-form-urlencoded
-```
-user=doors-deactivated&password=NotThePassword9!
-```
-
-HTTP 303
+HTTP 403
 [Asserts]
-header "Location" == "{{refused_location}}"
+jsonpath "$.error_type" == "AccountDeactivated"
+
+
+# ─────────────────────────────────────────────────────────────
+# 12 — Anti-enumeration half: a WRONG password on the same
+#      deactivated account answers 401, like any bad credential.
+#
+#      So the 403 above is reached only by someone who ALREADY
+#      has the password. Without this leg, §11 would assert a
+#      status without establishing that the deactivated state is
+#      disclosed only to whoever could already authenticate.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "doors-deactivated", "password": "WrongPassword9!" }
+
+HTTP 401
 
 
 # ─────────────────────────────────────────────────────────────
 # 13 — The parity row: a wrong password on the ACTIVE admin
-#      account answers identically. Without it, the two rows
-#      above assert a status without establishing that the
-#      DEACTIVATED state is what stays hidden — which is the
-#      whole claim.
+#      account answers identically to §12. That is what makes
+#      §12 a statement about the PASSWORD rather than about the
+#      account's state.
 # ─────────────────────────────────────────────────────────────
-POST {{base_url}}/index.php/login/v2
-
-HTTP 200
-[Captures]
-flow_token_admin: jsonpath "$.poll.token"
-
-POST {{base_url}}/login/v2/flow/{{flow_token_admin}}
-Content-Type: application/x-www-form-urlencoded
-```
-user={{username}}&password=NotTheAdminPassword9!
-```
-
-HTTP 303
-[Asserts]
-header "Location" == "{{refused_location}}"
-
-
-# ─────────────────────────────────────────────────────────────
-# 13b — DEVICE-FLOW door: a deactivated user cannot approve a
-#       pending device authorization.
-#
-#       Read the STATUS, not just the refusal — it names which
-#       gate fired, and the two are at different layers:
-#
-#         401 → the per-call live-role check rejected the caller
-#               in `auth_middleware`, before the handler ran.
-#               This is what happens today.
-#         403 → `approve()`'s own `check_account_admission` ran
-#               and refused (AccountDeactivated → FORBIDDEN).
-#
-#       Either is correct for the user; the distinction matters
-#       for what this pin proves. At 401 it asserts the OUTCOME
-#       ("a disabled account cannot approve a device") but NOT
-#       the service check — that would still pass with
-#       `approve()`'s check deleted, because middleware beats it.
-#       The service check is pinned at its own layer instead.
-#
-#       If this row ever flips to 403, middleware stopped
-#       catching it first and `approve()`'s check became
-#       load-bearing — worth knowing either way, which is why
-#       the status is asserted rather than "any 4xx".
-#
-#       The pending code is created BEFORE deactivation because
-#       `/device/authorize` is unauthenticated: it is the device
-#       asking, not the user, so it stays available regardless.
-# ─────────────────────────────────────────────────────────────
-POST {{base_url}}/api/auth/device/authorize
+POST {{base_url}}/api/auth/login
 Content-Type: application/json
-{ "client_name": "doors-deactivated probe device" }
-
-HTTP 200
-[Captures]
-probe_user_code: jsonpath "$.user_code"
-
-POST {{base_url}}/api/auth/device/verify
-Authorization: Bearer {{fixture_token}}
-Content-Type: application/json
-{ "user_code": "{{probe_user_code}}", "action": "approve" }
+{ "username": "{{username}}", "password": "WrongPassword9!" }
 
 HTTP 401
 

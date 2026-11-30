@@ -6605,6 +6605,17 @@
         "summary": "Initiate OIDC authorization — redirects to the configured identity provider.",
         "description": "Generates PKCE, CSRF state, and nonce then issues a 302 redirect to the\nprovider's authorization endpoint.\n\nReachable with NO credential at all.",
         "operationId": "oidc_authorize",
+        "parameters": [
+          {
+            "name": "flow",
+            "in": "query",
+            "description": "A pending flow to resume after the IdP round trip",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "302": {
             "description": "Redirect to OIDC provider authorization URL"
@@ -25614,6 +25625,13 @@
         "properties": {
           "email": {
             "type": "string"
+          },
+          "flow": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A pending flow to resume after the link is redeemed.\n\nPresent when the sign-in started from `/login?flow=<token>` — a\nNextCloud pairing today. Without it the email path loses the\ncontinuation entirely: the user clicks the link, gets a session,\nlands on their files, and the client goes on polling a pairing\nnobody will ever complete."
           }
         }
       },

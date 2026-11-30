@@ -609,14 +609,21 @@ mod account_admission_tests {
 /// Login Flow v2 session.
 pub enum OidcCallbackResult {
     /// Regular web login — contains a one-time exchange code for the frontend.
-    WebLogin { exchange_code: String },
-    /// Nextcloud Login Flow v2 — the user authenticated via OIDC but the flow
-    /// was initiated from the Nextcloud login page. The handler must create an
-    /// app password and complete the NC login flow.
-    NextcloudLogin {
-        nc_flow_token: String,
-        user_id: Uuid,
-        username: String,
+    ///
+    /// `pending_flow` carries a continuation the login started with: a job
+    /// that needed a signed-in user, which the SPA resumes once it has
+    /// exchanged the code. A NextCloud pairing is the only kind today.
+    ///
+    /// **A pairing is this variant, not a separate one.** It used to return
+    /// early with its own arm, BEFORE the session was issued — so an SSO
+    /// pairing never established a browser session, and the server minted
+    /// the credential itself on a GET with nothing to confirm. Falling
+    /// through means the browser arrives at the grant step signed in, where
+    /// the POST, the scope consent and the browser binding apply to SSO
+    /// exactly as they do to a password login.
+    WebLogin {
+        exchange_code: String,
+        pending_flow: Option<String>,
     },
     /// Self-service link flow completed — the OIDC identity was
     /// attached to the already-authenticated user. Handler redirects
@@ -707,6 +714,11 @@ pub struct MagicLinkRedemption {
     pub auth: AuthResponseDto,
     pub resource_kind: Option<MagicLinkResourceKind>,
     pub resource_id: Option<Uuid>,
+    /// A pending flow to resume, carried on the token row since send time.
+    ///
+    /// Mutually exclusive with `resource_*` at the schema level, so the
+    /// redirect never has to choose between two destinations.
+    pub pending_flow: Option<String>,
 }
 
 /// Why an OIDC flow was initiated — dispatched on at callback time.
@@ -2624,6 +2636,7 @@ impl AuthApplicationService {
                 auth,
                 resource_kind: mlt.resource_kind(),
                 resource_id: mlt.resource_id(),
+                pending_flow: mlt.pending_flow().map(str::to_string),
             },
         )))
     }
@@ -5699,8 +5712,19 @@ impl AuthApplicationService {
 
     /// Prepare the OIDC authorization flow: generates CSRF state, PKCE pair,
     /// nonce, stores them in pending_oidc_flows, and returns the authorize URL.
+    /// Begin an OIDC authorize redirect.
+    ///
+    /// `pending_flow` is a continuation to carry through the IdP round trip,
+    /// stored against the OIDC state so [`oidc_callback`] can hand it back
+    /// to the SPA. A NextCloud pairing is the only kind today.
+    ///
+    /// **It rides in the STATE, not in a redirect parameter**, which is what
+    /// keeps it out of the user's hands: the browser never carries it to the
+    /// IdP and back, so nothing a caller sends can swap one pairing for
+    /// another on the return leg.
     pub async fn prepare_oidc_authorize(
         &self,
+        pending_flow: Option<&str>,
         origin: Option<&str>,
     ) -> Result<String, DomainError> {
         let oidc = self.oidc_service().ok_or_else(|| {
@@ -5712,7 +5736,12 @@ impl AuthApplicationService {
         })?;
 
         let (state_token, authorize_url) = self
-            .begin_oidc_flow(&oidc, None, FlowIntent::Login, origin)
+            .begin_oidc_flow(
+                &oidc,
+                pending_flow.map(str::to_string),
+                FlowIntent::Login,
+                origin,
+            )
             .await?;
 
         tracing::info!(
@@ -5988,42 +6017,6 @@ impl AuthApplicationService {
         Ok(())
     }
 
-    /// Prepare an OIDC authorization flow for a Nextcloud Login Flow v2 session.
-    ///
-    /// Works like [`prepare_oidc_authorize`] but associates the Nextcloud flow
-    /// token with the OIDC state so that [`oidc_callback`] can complete the
-    /// Nextcloud login flow (app-password + poll result) instead of issuing
-    /// internal JWTs.
-    pub async fn prepare_oidc_authorize_for_nextcloud(
-        &self,
-        nc_flow_token: &str,
-        origin: Option<&str>,
-    ) -> Result<String, DomainError> {
-        let oidc = self.oidc_service().ok_or_else(|| {
-            DomainError::new(
-                ErrorKind::InternalError,
-                "OIDC",
-                "OIDC service not configured",
-            )
-        })?;
-
-        let (state_token, authorize_url) = self
-            .begin_oidc_flow(
-                &oidc,
-                Some(nc_flow_token.to_string()),
-                FlowIntent::Login,
-                origin,
-            )
-            .await?;
-
-        tracing::info!(
-            "OIDC authorize flow prepared for Nextcloud Login Flow v2 (state={}...)",
-            &state_token[..8]
-        );
-
-        Ok(authorize_url)
-    }
-
     /// Handle the OIDC callback: validate CSRF state, exchange code with PKCE,
     /// validate ID token nonce, find or create user (JIT provisioning),
     /// issue internal tokens, and return a one-time exchange code.
@@ -6051,7 +6044,14 @@ impl AuthApplicationService {
                         reason = "duplicate_callback",
                         "👮🏻‍♂️ Replayed a recently-completed OIDC login for a duplicate callback (consumed state)",
                     );
-                    return Ok(OidcCallbackResult::WebLogin { exchange_code });
+                    // No continuation on a REPLAY: the state entry that
+                    // held it was consumed by the first callback, and that
+                    // one already carried it. A replay is a duplicate
+                    // request, so the first response is the real one.
+                    return Ok(OidcCallbackResult::WebLogin {
+                        exchange_code,
+                        pending_flow: None,
+                    });
                 }
                 tracing::warn!(
                     target: "audit",
@@ -6561,19 +6561,17 @@ impl AuthApplicationService {
             }
         };
 
-        // ── Branch: Nextcloud Login Flow v2 vs regular web login ──
-        if let Some(nc_token) = nc_flow_token {
-            // Nextcloud path: return user info so the handler can mint an
-            // app-password and complete the NC login flow.
+        // A pairing no longer branches here. It used to return EARLY — before
+        // the session issuance below — so an SSO pairing never got a browser
+        // session and the server minted the credential itself on a GET, with
+        // no consent and nothing binding it to the browser that asked. Now it
+        // falls through and rides back as a continuation on the normal login,
+        // so SSO reaches the same grant step as every other method.
+        if nc_flow_token.is_some() {
             tracing::info!(
                 user = %user.display_for_audit(),
-                "OIDC login successful for Nextcloud Login Flow v2"
+                "OIDC login successful, carrying a pending flow back to the SPA"
             );
-            return Ok(OidcCallbackResult::NextcloudLogin {
-                nc_flow_token: nc_token,
-                user_id: user.id(),
-                username: user.username().unwrap_or("").to_string(),
-            });
         }
 
         // 6. Issue internal tokens (same as regular login). OIDC
@@ -6653,7 +6651,12 @@ impl AuthApplicationService {
 
         tracing::info!("OIDC login successful, one-time exchange code generated");
 
-        Ok(OidcCallbackResult::WebLogin { exchange_code })
+        Ok(OidcCallbackResult::WebLogin {
+            exchange_code,
+            // Rides back with the login so the SPA can resume it. `None` for
+            // an ordinary sign-in.
+            pending_flow: nc_flow_token,
+        })
     }
 
     /// Exchange a one-time code for the authentication tokens.

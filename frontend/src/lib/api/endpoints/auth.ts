@@ -486,13 +486,25 @@ export type MagicLinkResult = 'sent' | 'unavailable';
  * isn't configured (`unavailable`) — operators need to see that. Other non-2xx
  * throw so the caller can show a generic error. This auth primitive skips refresh.
  */
-export async function sendMagicLink(email: string): Promise<MagicLinkResult> {
+export async function sendMagicLink(
+	email: string,
+	/**
+	 * A pending flow to resume after the link is redeemed.
+	 *
+	 * Without it the email path loses the continuation entirely: the user
+	 * clicks the link, gets a session, lands on their files, and the
+	 * NextCloud client goes on polling a pairing nobody will ever
+	 * complete. The server stores it on the token row rather than in the
+	 * emailed URL, so a crafted redemption cannot aim at another flow.
+	 */
+	flow?: string
+): Promise<MagicLinkResult> {
 	// Phase 4 — SDK call. The 503 → 'unavailable' branch stays: a server
 	// without SMTP configured returns 503 by design, and the login page
 	// treats that as a soft signal ("magic-link is off, use password").
 	// All other non-2xx errors throw so the caller surfaces the server text.
 	try {
-		await sdkSendMagicLink({ body: { email }, throwOnError: true });
+		await sdkSendMagicLink({ body: { email, flow: flow ?? null }, throwOnError: true });
 		return 'sent';
 	} catch (e) {
 		// Same bare-body throw shape as the other SDK calls — reading

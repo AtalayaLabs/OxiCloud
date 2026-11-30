@@ -115,6 +115,22 @@ pub struct MagicLinkToken {
     /// invitation tokens (cross-device by design — recipient has no
     /// prior browser context with the server).
     request_challenge: Option<String>,
+    /// A pending flow to resume after redemption — a NextCloud pairing
+    /// today, the only kind there is.
+    ///
+    /// **Set at send time, never from a request parameter.** The token
+    /// could have ridden in the emailed URL instead, but then any caller
+    /// could aim a redemption at a flow of their choosing: someone who
+    /// learned a victim's flow token could redeem their OWN link against
+    /// it and complete the pairing as themselves, handing the victim's
+    /// client a credential for the attacker's account. Associating it with
+    /// the row that already names the recipient leaves nothing for a
+    /// crafted URL to carry.
+    ///
+    /// Mutually exclusive with `resource_*`: one link, one destination,
+    /// enforced by the DB CHECK `magic_link_tokens_one_destination` so the
+    /// redemption never has to pick between two.
+    pending_flow: Option<String>,
 }
 
 impl MagicLinkToken {
@@ -156,7 +172,20 @@ impl MagicLinkToken {
             resource_kind,
             resource_id,
             request_challenge,
+            pending_flow: None,
         }
+    }
+
+    /// Attach a pending flow to resume after redemption.
+    ///
+    /// A builder rather than a `new` parameter, for two reasons: eight
+    /// existing call sites mint links that have no continuation, and a
+    /// token that carries one is the exception — making it opt-in keeps an
+    /// ordinary sign-in link from acquiring a destination by accident.
+    #[must_use]
+    pub fn with_pending_flow(mut self, flow: Option<String>) -> Self {
+        self.pending_flow = flow;
+        self
     }
 
     /// Reconstruct from a database row.
@@ -172,6 +201,7 @@ impl MagicLinkToken {
         resource_kind: Option<MagicLinkResourceKind>,
         resource_id: Option<Uuid>,
         request_challenge: Option<String>,
+        pending_flow: Option<String>,
     ) -> Self {
         Self {
             id,
@@ -184,6 +214,7 @@ impl MagicLinkToken {
             resource_kind,
             resource_id,
             request_challenge,
+            pending_flow,
         }
     }
 
@@ -191,6 +222,11 @@ impl MagicLinkToken {
 
     pub fn id(&self) -> Uuid {
         self.id
+    }
+
+    /// The pending flow to resume after redemption, if any.
+    pub fn pending_flow(&self) -> Option<&str> {
+        self.pending_flow.as_deref()
     }
 
     pub fn token(&self) -> &str {

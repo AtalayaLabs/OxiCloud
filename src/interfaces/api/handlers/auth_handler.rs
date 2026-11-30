@@ -354,7 +354,7 @@ pub async fn register(
             let login_ttl_secs = (state.core.config.magic_link.login_ttl_minutes * 60) as i64;
             if was_passwordless
                 && let Some(invite) = state.magic_link_invite_service.as_ref()
-                && let Err(e) = invite.send_login_link(&email, &challenge).await
+                && let Err(e) = invite.send_login_link(&email, &challenge, None).await
             {
                 tracing::warn!(
                     target: "audit",
@@ -1656,6 +1656,11 @@ pub async fn setup_admin(
 #[utoipa::path(
     get,
     path = "/api/auth/oidc/authorize",
+    params((
+        "flow" = Option<String>,
+        Query,
+        description = "A pending flow to resume after the IdP round trip"
+    )),
     responses(
         (status = 302, description = "Redirect to OIDC provider authorization URL"),
         (status = 404, description = "OIDC not enabled", body = crate::interfaces::errors::ApiErrorBody),
@@ -1668,6 +1673,12 @@ pub async fn setup_admin(
 pub async fn oidc_authorize(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    // A pairing that started before the user chose SSO. Without it an OIDC
+    // login silently loses the continuation and the user lands on /files
+    // with the client still waiting — the gap that appeared the moment the
+    // NextCloud-specific `/login/v2/flow/{token}/oidc` route went away,
+    // because that route was where the association used to be made.
+    Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Result<impl IntoResponse, AppError> {
     let auth_service = state
         .auth_service
@@ -1686,7 +1697,10 @@ pub async fn oidc_authorize(
 
     // Prepare OIDC authorization flow (generates CSRF state, PKCE pair, nonce)
     let authorize_url = auth_app
-        .prepare_oidc_authorize(request_origin(&headers).as_deref())
+        .prepare_oidc_authorize(
+            params.get("flow").map(String::as_str),
+            request_origin(&headers).as_deref(),
+        )
         .await?;
 
     tracing::info!("OIDC authorize redirect generated");
@@ -1879,42 +1893,29 @@ pub async fn oidc_callback(
     };
 
     match result {
-        OidcCallbackResult::WebLogin { exchange_code } => {
-            // Regular web login, redirect to frontend with exchange code
-            let redirect_url = format!("{}/login?oidc_code={}", frontend_url, exchange_code);
-            tracing::info!("OIDC login successful, redirecting with exchange code");
-            Ok(Redirect::temporary(&redirect_url).into_response())
-        }
-        OidcCallbackResult::NextcloudLogin {
-            nc_flow_token,
-            user_id,
-            username,
+        OidcCallbackResult::WebLogin {
+            exchange_code,
+            pending_flow,
         } => {
-            // Hand the browser off to the shared LFv2 completion path.
-            // That path lists the user's drives, renders the picker
-            // when there are ≥ 2, and only completes the flow (via the
-            // poll backchannel) when the user has picked. Prior to
-            // this refactor the OIDC arm minted the app password
-            // inline and completed with the bare username — customers
-            // with multiple drives had no way to pick a non-home
-            // drive under SSO, and the deprecated `nc://` redirect
-            // caused the "Impossible de valider la requête" dialog on
-            // NC clients that had already picked up credentials via
-            // the poll endpoint. Routing through the shared helper
-            // fixes both.
+            // One redirect for every OIDC login, pairing or not. A pairing
+            // rides back as `&flow=`, which the SPA resolves to a
+            // destination through its own closed map — the token is a
+            // handle, so nothing here aims the browser.
+            //
+            // The pairing arm this replaced completed the flow server-side
+            // on a GET: no session, no consent, nothing binding it to the
+            // browser that asked. A live IdP session therefore reached a
+            // credential with no prompt at all. Now SSO lands on the same
+            // grant step as every other login method.
+            let mut redirect_url = format!("{frontend_url}/login?oidc_code={exchange_code}");
+            if let Some(flow) = pending_flow.as_deref() {
+                redirect_url.push_str(&format!("&flow={}", urlencoding::encode(flow)));
+            }
             tracing::info!(
-                user = %username,
-                "OIDC callback → NC Login Flow v2: handing off to picker/completion path"
+                has_pending_flow = pending_flow.is_some(),
+                "OIDC login successful, redirecting with exchange code"
             );
-            Ok(
-                crate::interfaces::nextcloud::login_v2_handler::handle_oidc_login_completion(
-                    &state,
-                    &nc_flow_token,
-                    user_id,
-                    &username,
-                )
-                .await,
-            )
+            Ok(Redirect::temporary(&redirect_url).into_response())
         }
         // Self-service link flow completion — redirect the user back
         // to their profile with a query-param signal the SPA reads on
@@ -2049,6 +2050,15 @@ pub async fn oidc_exchange(
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 pub struct SendMagicLinkDto {
     pub email: String,
+    /// A pending flow to resume after the link is redeemed.
+    ///
+    /// Present when the sign-in started from `/login?flow=<token>` — a
+    /// NextCloud pairing today. Without it the email path loses the
+    /// continuation entirely: the user clicks the link, gets a session,
+    /// lands on their files, and the client goes on polling a pairing
+    /// nobody will ever complete.
+    #[serde(default)]
+    pub flow: Option<String>,
 }
 
 /// POST /api/auth/magic-link/send — request a sign-in link by email.
@@ -2248,7 +2258,10 @@ pub async fn send_magic_link(
     // bare unknown identifier, the service still audits it as
     // malformed_email / no_account.
     invite_svc
-        .send_login_link(&resolved_email, &challenge)
+        // The pairing the user was in the middle of, if any. Stored on the
+        // token row rather than put in the emailed URL, so a crafted
+        // redemption cannot aim at someone else's flow.
+        .send_login_link(&resolved_email, &challenge, body.flow.as_deref())
         .await
         .map_err(AppError::from)?;
 

@@ -5868,6 +5868,16 @@ export type SelfUserDto = {
  */
 export type SendMagicLinkDto = {
     email: string;
+    /**
+     * A pending flow to resume after the link is redeemed.
+     *
+     * Present when the sign-in started from `/login?flow=<token>` — a
+     * NextCloud pairing today. Without it the email path loses the
+     * continuation entirely: the user clicks the link, gets a session,
+     * lands on their files, and the client goes on polling a pairing
+     * nobody will ever complete.
+     */
+    flow?: string | null;
 };
 
 /**
@@ -10429,7 +10439,12 @@ export type UpdateProfileResponse = UpdateProfileResponses[keyof UpdateProfileRe
 export type OidcAuthorizeData = {
     body?: never;
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * A pending flow to resume after the IdP round trip
+         */
+        flow?: string;
+    };
     url: '/api/auth/oidc/authorize';
 };
 

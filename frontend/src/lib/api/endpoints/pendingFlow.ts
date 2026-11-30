@@ -1,0 +1,106 @@
+/**
+ * Pending-flow continuation: what a login should resume after it finishes.
+ *
+ * A pending flow is a job started elsewhere that needs the user to be
+ * signed in before it can complete. Today the only kind is a NextCloud
+ * client pairing; a later one might issue an API key or authorise
+ * something else.
+ *
+ * **The destination comes from `FLOW_DESTINATIONS`, never from the
+ * server.** The caller supplies only a token, the server says only what
+ * KIND of flow it is, and this module maps that to a route. So nothing a
+ * caller sends can aim the browser — which is the whole reason the
+ * continuation is a token plus a kind rather than a redirect carrying a
+ * path.
+ */
+import {
+	describePendingFlow as sdkDescribePendingFlow,
+	pendingFlowOptions as sdkPendingFlowOptions,
+	grantPendingFlow as sdkGrantPendingFlow
+} from '../generated/openapi/sdk.gen';
+import type {
+	PendingFlowDto,
+	PendingFlowOptionsDto,
+	PendingFlowGrantedDto
+} from '../generated/openapi/types.gen';
+
+/**
+ * Where each flow kind continues after login.
+ *
+ * A CLOSED map, deliberately: the destination set is enumerable here, so
+ * adding a kind is a visible change to this file rather than something the
+ * server can introduce at runtime. An unknown kind resolves to `null` and
+ * the caller falls back to its normal landing page — a flow we do not
+ * understand must not strand the user.
+ */
+const FLOW_DESTINATIONS: Record<string, (token: string) => string> = {
+	nextcloud_pairing: (token) => `/nextcloud/grant?flow=${encodeURIComponent(token)}`
+};
+
+/** The route a flow continues at, or `null` for a kind we do not know. */
+export function flowDestination(kind: string, token: string): string | null {
+	return FLOW_DESTINATIONS[kind]?.(token) ?? null;
+}
+
+/**
+ * What a pending flow is, before the user has signed in.
+ *
+ * Public, because the caller is mid-login. Returns `null` for an unknown or
+ * EXPIRED flow — which must be presented as "start again from your client",
+ * never as a retry here: the client polls the old token and there is no
+ * front-channel to tell it about a new one.
+ */
+export async function describePendingFlow(token: string): Promise<PendingFlowDto | null> {
+	try {
+		return await sdkDescribePendingFlow({ path: { token }, throwOnError: true });
+	} catch {
+		return null;
+	}
+}
+
+/** Drives, suggested scopes and the browser check for the grant step. */
+export async function pendingFlowOptions(token: string): Promise<PendingFlowOptionsDto> {
+	try {
+		return await sdkPendingFlowOptions({ path: { token }, throwOnError: true });
+	} catch (e) {
+		const err = e as { response?: { status?: number } };
+		throw new Error(`pending flow options failed: ${err.response?.status ?? 0}`, { cause: e });
+	}
+}
+
+/** Thrown when the grant needs an explicit cross-browser confirmation. */
+export class OtherBrowserError extends Error {
+	constructor() {
+		super('pending flow started in another browser');
+		this.name = 'OtherBrowserError';
+	}
+}
+
+/**
+ * Complete a pairing.
+ *
+ * A 409 means the server wants `confirmedOtherBrowser` — the request was
+ * started in a different browser, so completing it silently would make a
+ * shared link a one-click credential handover. Surfaced as a distinct error
+ * so the caller shows a confirmation rather than a generic failure.
+ */
+export async function grantPendingFlow(
+	token: string,
+	body: { driveId?: string; scopes?: string; confirmedOtherBrowser?: boolean }
+): Promise<PendingFlowGrantedDto> {
+	try {
+		return await sdkGrantPendingFlow({
+			path: { token },
+			body: {
+				drive_id: body.driveId ?? null,
+				scopes: body.scopes ?? null,
+				confirmed_other_browser: body.confirmedOtherBrowser ?? false
+			},
+			throwOnError: true
+		});
+	} catch (e) {
+		const err = e as { response?: { status?: number } };
+		if (err.response?.status === 409) throw new OtherBrowserError();
+		throw new Error(`pending flow grant failed: ${err.response?.status ?? 0}`, { cause: e });
+	}
+}

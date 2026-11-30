@@ -23,16 +23,17 @@
 #      exactly 2 drives (default personal + this shared).
 #   C. NC LFv2 initiate → capture flow_token + poll_token.
 #   D. Pre-completion poll → 404 baseline.
-#   E. Submit login form POST /login/v2/flow/{token} with
-#      user + password → picker HTML (200), NOT a redirect,
-#      because the user has ≥ 2 drives.
-#   F. Poll AGAIN → still 404. Proves the submit did NOT
-#      complete the flow — regression against a future change
-#      that accidentally shortcuts past the picker.
-#   G. Submit picker → POST /login/v2/flow/{token}/drive.
-#   H. Post-picker poll → 200 with composite `admin~<uuid>`
+#   E. Anonymous grant → 401. Minting needs a session.
+#   F. Sign in at the ONE login door, /api/auth/login. There
+#      is no NextCloud login form any more.
+#   G. GET the grant options → drives (home first), scopes to
+#      preselect, the browser binding, the deadline.
+#   G1. Poll AGAIN → still 404. Proves that signing in and
+#      viewing the consent step did NOT complete the pairing.
+#   G2. POST the grant with a drive and scopes.
+#   H. Post-grant poll → 200 with composite `admin~<uuid>`
 #      loginName. This is the load-bearing assertion: the
-#      picker choice must round-trip into the app-password's
+#      drive choice must round-trip into the app-password's
 #      login name so NC uploads land on the chosen drive.
 #   I. Poll again → 404 (single-use consumed).
 # =============================================================
@@ -99,51 +100,97 @@ HTTP 404
 
 
 # ─────────────────────────────────────────────────────────────
-# Step E — Submit the login form. `handle_login_submit`
-#          verifies credentials, calls list_folders_with_perms,
-#          sees ≥ 2 drives, and returns the picker template
-#          (HTTP 200 with HTML body). Pre-picker era this
-#          would have been a redirect straight to
-#          `/nextcloud/success`; that regression is what this
-#          assertion pins.
+# Step E — The grant endpoint REFUSES an anonymous caller.
+#
+#          First, before signing in. Completing a pairing mints
+#          a credential, so the one thing that must never work
+#          is an unauthenticated grant: whoever holds the flow
+#          token would otherwise mint against whatever account
+#          the server felt like.
+#
+#          401, not 404 — the flow EXISTS, and the caller is
+#          simply not signed in. (A nonexistent flow is pinned
+#          at the end of this file.)
 # ─────────────────────────────────────────────────────────────
-POST {{base_url}}/login/v2/flow/{{flow_token}}
-[FormParams]
-user: {{username}}
-password: {{password}}
+POST {{base_url}}/api/auth/pending-flow/{{flow_token}}/grant
+Content-Type: application/json
+{}
+
+HTTP 401
+
+
+# ─────────────────────────────────────────────────────────────
+# Step F — Sign in at the ONE login door.
+#
+#          There is no NextCloud login form any more. The
+#          pairing continues through `/login?flow=<token>`,
+#          which means every method the operator enabled —
+#          password, OPAQUE, email link, OIDC — now serves a
+#          pairing, and the policies this door enforces
+#          (`is_password_login_allowed`, rate limits, a pending
+#          password change) apply to it. The deleted form
+#          checked NONE of them.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "{{username}}", "password": "{{password}}" }
+
+HTTP 200
+
+
+# ─────────────────────────────────────────────────────────────
+# Step G — What the grant step renders.
+#
+#          Drives, the scopes to preselect, and whether this
+#          browser is the one that opened the flow.
+# ─────────────────────────────────────────────────────────────
+GET {{base_url}}/api/auth/pending-flow/{{flow_token}}/options
 
 HTTP 200
 [Captures]
-# Two drives in the picker — home is `loop.first` (index [1] in
-# XPath 1-based), shared is [2]. We submit the shared value in
-# Step G so the composite marker actually differs from the
-# bare login name, exercising the ~<uuid> path (Step H asserts
-# on it). Local-name XPath so DAV/HTML namespace scoping doesn't
-# interfere.
-shared_folder_id: xpath "string((//input[@name='drive']/@value)[2])"
+# Index 1 is the non-home drive: the server puts home at 0, so
+# submitting [1] makes the composite marker differ from the bare
+# login name and actually exercises the `~<uuid>` path.
+shared_folder_id: jsonpath "$.drives[1].id"
 [Asserts]
-# Picker markers — distinguish the picker template from any
-# other 200 response.
-body contains "Choose a drive"
-body contains "name=\"drive\""
-# Load-bearing regression: the picker's <form action> must
-# target the drive endpoint. A wrong action would ship the user
-# into an unrelated flow and only surface at the next request.
-body contains "action=\"/login/v2/flow/{{flow_token}}/drive\""
-# No `nc://` frontchannel URL should ever appear on the
-# response — NC clients pick up credentials via the poll
-# endpoint, not via a URL redirect. This mirrors the OIDC path
-# fix from tests/oidc/oidc.hurl Step 12F.
-body not contains "nc://login"
+jsonpath "$.drives" count >= 2
+# Home FIRST. The deleted picker encoded this through Askama's
+# `loop.first`, tying both the default-checked radio and the
+# "Home" badge to position. The ordering moved into the handler
+# when the template went, so it needs a pin of its own —
+# nothing else would notice home drifting to the middle.
+jsonpath "$.drives[0].is_home" == true
+# This browser opened the flow, so it claims the binding. A
+# `false` here would mean every pairing hit the cross-browser
+# confirmation, which is the failure mode that makes the warning
+# meaningless through habituation.
+jsonpath "$.browser_matches" == true
+# The binding cookie has to come BACK, or the server remembers a
+# nonce the browser can never present and every later request
+# looks like a different browser.
+header "Set-Cookie" contains "oxicloud_flow_"
+header "Set-Cookie" contains "HttpOnly"
+# Scopes to preselect. `all` was the P0: an unparseable value
+# that failed closed to the empty set, so every paired client
+# authenticated and was then refused on every request. Neither
+# that nor an empty string may ever appear here again.
+jsonpath "$.suggested_scopes" matches "^oxicloud:"
+jsonpath "$.suggested_scopes" not contains "all"
+# The deadline the consent screen shows. The email path can
+# easily outlive the flow, and an expired one cannot be
+# recovered in the browser — the client polls the old token and
+# nothing can tell it about a new one.
+jsonpath "$.expires_in_secs" > 0
 
 
 # ─────────────────────────────────────────────────────────────
-# Step F — Poll AGAIN. Still 404 — the picker has been
-#          rendered but not submitted, so no `complete_flow`
-#          call has run. Guards against a future refactor that
-#          accidentally auto-completes the flow at the submit
-#          step (e.g. re-introducing the pre-picker shortcut
-#          the OIDC arm used to have).
+# Step G1 — Poll AGAIN → still 404.
+#
+#           Signing in and LOOKING at the grant step must not
+#           complete the pairing. This is the pin that keeps
+#           consent meaningful: a regression that minted at
+#           login would hand the client a credential before the
+#           user had seen, let alone chosen, its scopes.
 # ─────────────────────────────────────────────────────────────
 POST {{base_url}}/login/v2/poll
 [FormParams]
@@ -153,29 +200,35 @@ HTTP 404
 
 
 # ─────────────────────────────────────────────────────────────
-# Step G — Submit the picker choice. handle_drive_pick reads
-#          `pending_user_id` from the flow (stashed by
-#          resolve_drive_or_complete when we rendered the
-#          picker), validates the folder is visible, and
-#          calls complete_flow(..., Some(folder_id)).
+# Step G2 — Complete the pairing.
 #
-#          Response redirects to /nextcloud/success — that's
-#          where NC clients that don't use the poll backchannel
-#          would land visually. NC clients that DO use the poll
-#          (standard) have credentials in-hand by the time this
-#          redirect fires, courtesy of `login_flow.complete()`.
+#           A POST, deliberately. The deleted path completed on
+#           a GET for the OIDC case, which is prefetchable and
+#           embeddable — most of what makes a one-click grant
+#           dangerous.
 # ─────────────────────────────────────────────────────────────
-POST {{base_url}}/login/v2/flow/{{flow_token}}/drive
-[FormParams]
-drive: {{shared_folder_id}}
+POST {{base_url}}/api/auth/pending-flow/{{flow_token}}/grant
+Content-Type: application/json
+{
+  "drive_id": "{{shared_folder_id}}",
+  "scopes": "oxicloud:files:rw,oxicloud:calendar:rw,oxicloud:contacts:rw,oxicloud:sharing:ro"
+}
 
-# 3xx redirect to /nextcloud/success. Not `nc://` — that's the
-# whole point of the earlier "friendly success page" fix.
-HTTP *
+HTTP 200
 [Asserts]
-status >= 300
-status <  400
-header "Location" == "/nextcloud/success"
+# The composite marker, echoed. `basic_auth_middleware` reads
+# the `~<uuid>` suffix as a chroot marker, so without it a sync
+# client targets the home drive whatever the user picked.
+jsonpath "$.login_name" matches "^{{username}}~[0-9a-f-]{36}$"
+jsonpath "$.login_name" contains "{{shared_folder_id}}"
+# Scopes echoed AFTER the ceiling applied, so a narrowed request
+# cannot leave the UI claiming the wider set.
+jsonpath "$.scopes" contains "oxicloud:files:rw"
+# No secret in this response: the client gets it through its own
+# poll, server to server. Putting it here too would duplicate a
+# show-once value into a browser response for a client that
+# never reads it.
+jsonpath "$.appPassword" not exists
 
 
 # ─────────────────────────────────────────────────────────────

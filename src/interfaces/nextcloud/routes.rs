@@ -50,27 +50,24 @@ pub fn nextcloud_routes_with_state(state: Arc<AppState>) -> Router<Arc<AppState>
             "/index.php/login/v2",
             post(login_v2_handler::handle_login_initiate),
         )
+        // The pairing entry point, and now only a redirect into the SPA
+        // login. The credential POST, the drive picker and the OIDC
+        // initiation that used to hang off this path are gone: all three
+        // were a SECOND login UI, reachable without the policies
+        // `/login` enforces — `is_password_login_allowed` was checked in
+        // `auth_handler` and nowhere here, so an operator who disabled
+        // password login still had one on this form.
+        //
+        // Keeping the path (rather than pointing clients straight at
+        // `/login?flow=`) preserves the `login` URL already issued to
+        // paired clients, and gives one server-side place to reject a
+        // token that no longer exists.
         .route(
             "/login/v2/flow/{token}",
-            get(login_v2_handler::handle_login_page)
-                .post(login_v2_handler::handle_login_submit)
-                .layer(axum::middleware::from_fn_with_state(
-                    nc_login_limiter,
-                    rate_limit_login,
-                )),
-        )
-        // Drive picker submission — finalises a multi-drive flow that
-        // paused after password verification. Public route by design:
-        // the flow token + single-use `pending_user_id` slot is the
-        // proof of authentication. See `login_v2_handler::handle_drive_pick`.
-        .route(
-            "/login/v2/flow/{token}/drive",
-            post(login_v2_handler::handle_drive_pick),
-        )
-        // OIDC initiation from Nextcloud login page
-        .route(
-            "/login/v2/flow/{token}/oidc",
-            get(login_v2_handler::handle_login_oidc),
+            get(login_v2_handler::handle_login_page).layer(axum::middleware::from_fn_with_state(
+                nc_login_limiter,
+                rate_limit_login,
+            )),
         )
         .route(
             "/index.php/login/v2/poll",

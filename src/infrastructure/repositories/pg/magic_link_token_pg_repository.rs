@@ -50,6 +50,10 @@ impl MagicLinkTokenPgRepository {
             resource_kind,
             resource_id,
             request_challenge,
+            // `try_get(...).ok()` like its neighbours: a row read back from
+            // an instance that has not yet applied the migration yields
+            // None rather than failing the redemption.
+            row.try_get("pending_flow").ok(),
         ))
     }
 }
@@ -63,12 +67,12 @@ impl MagicLinkTokenRepository for MagicLinkTokenPgRepository {
                 id, token, user_id, status,
                 issued_at, expires_at, used_at,
                 resource_type, resource_id,
-                request_challenge
+                request_challenge, pending_flow
             ) VALUES (
                 $1, $2, $3, $4::auth.magic_link_status,
                 $5, $6, $7,
                 $8, $9,
-                $10
+                $10, $11
             )
             "#,
         )
@@ -82,6 +86,7 @@ impl MagicLinkTokenRepository for MagicLinkTokenPgRepository {
         .bind(token.resource_kind().map(|k| k.as_str()))
         .bind(token.resource_id())
         .bind(token.request_challenge())
+        .bind(token.pending_flow())
         .execute(self.pool.as_ref())
         .await
         .map_err(|e| DomainError::internal_error("MagicLinkToken", format!("insert: {}", e)))?;

@@ -183,8 +183,40 @@ it('sends a magic link when the password field is left empty', async () => {
 	});
 	// Password intentionally NOT filled.
 	await fireEvent.click(screen.getByTestId('login-submit-btn'));
-	await waitFor(() => expect(auth.sendMagicLink).toHaveBeenCalledWith('a@b.test'));
+	// `undefined` for the flow: no pairing in progress on this render. The
+	// argument is asserted rather than ignored so the next test's claim —
+	// that a flow IS forwarded — means something; a loose matcher here
+	// would pass whether or not the parameter was wired at all.
+	await waitFor(() => expect(auth.sendMagicLink).toHaveBeenCalledWith('a@b.test', undefined));
 	expect(auth.login).not.toHaveBeenCalled();
+});
+
+/**
+ * A pairing started in a NextCloud client, continued by email.
+ *
+ * This is the one login path where the continuation can be lost without
+ * any error: the user leaves for their mail client and returns through a
+ * URL this page never sees, so if the token is not handed to the send
+ * call it is gone for good — the user lands signed in on their files and
+ * the client goes on polling a pairing nobody will complete.
+ *
+ * Pinned here, at the cheapest layer that can see it. The server half
+ * (the token stored on the row, and the redemption landing on
+ * `/login?flow=`) is pinned by
+ * `tests/oidc/nc_pairing_via_magic_link.hurl`.
+ */
+it('forwards a pending flow to the magic-link send', async () => {
+	// `beforeEach` resets this to a bare /login, so setting it here is
+	// scoped to this test.
+	pageState.url = new URL('http://localhost/login?flow=deadbeef');
+	m(auth.sendMagicLink).mockResolvedValue('sent');
+	render(LoginPage);
+	await screen.findByTestId('login-form');
+	await fireEvent.input(screen.getByTestId('login-username-input'), {
+		target: { value: 'a@b.test' }
+	});
+	await fireEvent.click(screen.getByTestId('login-submit-btn'));
+	await waitFor(() => expect(auth.sendMagicLink).toHaveBeenCalledWith('a@b.test', 'deadbeef'));
 });
 
 it('registers a new account', async () => {

@@ -5,6 +5,7 @@
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { resolveDynamic, safeRedirectTarget } from '$lib/utils/appPath';
+	import { describePendingFlow, flowDestination } from '$lib/api/endpoints/pendingFlow';
 	import { page } from '$app/state';
 	import type { Pathname } from '$app/types';
 	import { onMount } from 'svelte';
@@ -153,8 +154,44 @@
 	// can carry a continuation: a NextCloud pairing passes
 	// `?redirect=/nextcloud/grant?flow=<token>`, so an escaping target
 	// would hand the destination a pairing it can complete.
+	// A pending flow continues after login: a job started elsewhere that
+	// needed a signed-in user to finish. Resolved on mount, because the
+	// kind has to be fetched before a destination exists.
+	//
+	// **`?flow=` carries a HANDLE, not a path.** The destination comes from
+	// a closed map keyed by the flow's kind, so unlike `?redirect=` there is
+	// nothing in the URL that can aim the browser — which is why the pairing
+	// continuation uses this and not a redirect carrying its own path.
+	// Generic on purpose: a later flow kind adds a map entry, not a branch
+	// here.
+	let flowTarget = $state<string | null>(null);
+	/** What is waiting, for the banner. `null` once resolved to nothing. */
+	let flowKind = $state<string | null>(null);
+
+	/**
+	 * The SSO link, carrying a pending flow when one is being resumed.
+	 *
+	 * **Without this an SSO pairing silently loses the continuation.** The
+	 * token has to reach `oidc/authorize`, which stores it against the OIDC
+	 * state so the callback can hand it back — the browser never carries it
+	 * to the IdP, so nothing on the return leg can swap one pairing for
+	 * another. The NextCloud-specific OIDC route used to make that
+	 * association; this is where it lives now that there is one login.
+	 */
+	function oidcHref(endpoint: string): string {
+		const token = page.url.searchParams.get('flow');
+		if (!token || !/^[0-9a-fA-F]+$/.test(token)) return endpoint;
+		const sep = endpoint.includes('?') ? '&' : '?';
+		return `${endpoint}${sep}flow=${encodeURIComponent(token)}`;
+	}
+
+	// A resolved flow wins: the user arrived to finish it, so a stale
+	// `?redirect=` left over from an earlier bounce must not steal the
+	// landing. `/files` remains the fallback when neither is present.
 	const redirectTarget = $derived(
-		(safeRedirectTarget(page.url.searchParams.get('redirect')) ?? '/files') as Pathname
+		(flowTarget ??
+			safeRedirectTarget(page.url.searchParams.get('redirect')) ??
+			'/files') as Pathname
 	);
 	const matchState = $derived(
 		regConfirm.length === 0 ? '' : regPassword === regConfirm ? 'ok' : 'bad'
@@ -286,7 +323,11 @@
 		if (!username) return;
 		busy = true;
 		try {
-			const result = await sendMagicLink(username);
+			// Carry the pairing, if one is in flight. The email path is where
+			// the continuation is most easily lost — the user leaves for
+			// their mail client and comes back minutes later through a URL
+			// this page never sees.
+			const result = await sendMagicLink(username, page.url.searchParams.get('flow') ?? undefined);
 			magicStatus =
 				result === 'sent'
 					? {
@@ -477,6 +518,22 @@
 	// (extracted so a Vitest can exercise the mapping in isolation).
 
 	onMount(async () => {
+		// -1) Resolve a pending flow, before anything navigates. A session
+		//     probe below can redirect straight to `redirectTarget`, so the
+		//     flow has to be known by then or an already-signed-in user
+		//     lands on /files with the pairing abandoned.
+		const flowToken = page.url.searchParams.get('flow');
+		if (flowToken && /^[0-9a-fA-F]+$/.test(flowToken)) {
+			const info = await describePendingFlow(flowToken);
+			if (info) {
+				// An unknown kind resolves to null and we fall through to the
+				// normal landing: a flow this build does not understand must
+				// not strand the user on a page that cannot exist.
+				flowTarget = flowDestination(info.kind, flowToken);
+				flowKind = flowTarget ? info.kind : null;
+			}
+		}
+
 		// 0) Consume the one-shot `?source=session_expired` flag, if any.
 		//    Strip it from the URL so the banner never re-appears on
 		//    reloads / manual logout redirects. Uses history.replaceState
@@ -716,6 +773,30 @@
 					</div>
 				{/if}
 
+				<!--
+					Why this login is happening. Without it the email path loses
+					the context entirely: a user clicks a magic link in their
+					mail client, lands on a bare login form minutes later, and
+					has nothing connecting it to the client they started. The
+					pairing itself survives — it is keyed by the flow token, not
+					by the browser — but the user's understanding of it does not.
+				-->
+				{#if flowKind === 'nextcloud_pairing'}
+					<div
+						class="auth-success"
+						style="display: flex"
+						role="status"
+						data-testid="login-flow-notice"
+					>
+						<span>
+							{t(
+								'login.flow_nextcloud_pairing',
+								'Sign in to finish connecting your Nextcloud client.'
+							)}
+						</span>
+					</div>
+				{/if}
+
 				{#if postRegisterNotice && mode === 'login'}
 					<div
 						class="auth-success auth-error--dismissible"
@@ -861,7 +942,7 @@
 							<a
 								class="auth-button auth-button-oidc"
 								data-testid={i === 0 ? 'login-oidc-btn' : `login-oidc-btn-${provider.issuer}`}
-								href={provider.authorize_endpoint}
+								href={oidcHref(provider.authorize_endpoint)}
 								rel="external"
 							>
 								{t(
