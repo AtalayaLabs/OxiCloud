@@ -87,7 +87,20 @@ pub async fn basic_auth_middleware(
     // so a client that is authenticating never accumulates toward a limit
     // it cannot reach.
     let client_ip = crate::interfaces::middleware::rate_limit::extract_client_ip(&request);
-    if let Some(retry_after) = state.core.auth_failure_backoff.check(&client_ip).await {
+    // Keyed by agent too: on one host every client is 127.0.0.1, so keying
+    // by address alone lets a healthy client's success exempt a broken one
+    // beside it for as long as it keeps syncing.
+    let client_ua = request
+        .headers()
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    if let Some(retry_after) = state
+        .core
+        .auth_failure_backoff
+        .check(&client_ip, client_ua.as_deref())
+        .await
+    {
         tracing::info!(
             target: "audit",
             event = "auth.failure_throttled",
@@ -425,7 +438,7 @@ pub async fn basic_auth_middleware(
             state
                 .core
                 .auth_failure_backoff
-                .note_success(&client_ip)
+                .note_success(&client_ip, client_ua.as_deref())
                 .await;
             Ok(next.run(request).await)
         }

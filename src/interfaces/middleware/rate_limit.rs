@@ -213,6 +213,38 @@ pub struct AuthFailureBackoff {
     recent_success: moka::future::Cache<String, ()>,
 }
 
+/// Key an address's failures by the CLIENT as well, not the address alone.
+///
+/// Keying on IP alone is unusable where clients share one: on a single
+/// host every one of them is `127.0.0.1`, so a single healthy DAV client
+/// exempts a broken one beside it — and because a success refreshes the
+/// exemption, it does so for as long as it keeps syncing. The flood then
+/// never backs off, which is exactly what happened in testing.
+///
+/// The user agent separates them. It is CLIENT-CONTROLLED, so this is a
+/// politeness and noise control, not a security boundary: anything that
+/// wanted to evade it could vary the header. Password guessing is bounded
+/// elsewhere, by the account lockout (`lockout_max_failures`), which keys
+/// on the account rather than the connection.
+///
+/// Bounded and lossy on purpose — a cache key must not grow with a header
+/// a caller chooses the length of.
+fn backoff_key(ip: &str, user_agent: Option<&str>) -> String {
+    const UA_KEY_LEN: usize = 96;
+    match user_agent {
+        Some(ua) if !ua.is_empty() => {
+            let mut cut = ua.len().min(UA_KEY_LEN);
+            // Never split a multi-byte character: the agent is arbitrary
+            // client input, and slicing it by bytes is a reachable panic.
+            while cut > 0 && !ua.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            format!("{ip}|{}", &ua[..cut])
+        }
+        _ => format!("{ip}|-"),
+    }
+}
+
 impl AuthFailureBackoff {
     /// `window_secs` governs both halves, and must: an exemption that
     /// outlived the count it exempts would silently disable the limiter.
@@ -230,19 +262,22 @@ impl AuthFailureBackoff {
     ///
     /// Checks the exemption BEFORE counting, so a client that is
     /// authenticating never accumulates toward a limit it cannot reach.
-    pub async fn check(&self, ip: &str) -> Option<u64> {
-        if self.recent_success.get(ip).await.is_some() {
+    pub async fn check(&self, ip: &str, user_agent: Option<&str>) -> Option<u64> {
+        let key = backoff_key(ip, user_agent);
+        if self.recent_success.get(&key).await.is_some() {
             return None;
         }
-        if self.failures.check_and_increment(ip).is_err() {
+        if self.failures.check_and_increment(&key).is_err() {
             return Some(self.failures.retry_after());
         }
         None
     }
 
     /// Record that this address authenticated, which exempts it.
-    pub async fn note_success(&self, ip: &str) {
-        self.recent_success.insert(ip.to_string(), ()).await;
+    pub async fn note_success(&self, ip: &str, user_agent: Option<&str>) {
+        self.recent_success
+            .insert(backoff_key(ip, user_agent), ())
+            .await;
     }
 }
 
@@ -264,16 +299,16 @@ mod dav_backoff_tests {
         // One failure allowed per window, so the second would trip it.
         let b = AuthFailureBackoff::new(1, 60, 100);
         assert!(
-            b.check("10.0.0.1").await.is_none(),
+            b.check("10.0.0.1", Some("mirall/35")).await.is_none(),
             "first failure is allowed"
         );
 
         // It got in — from here on it is exempt however many probes it
         // makes.
-        b.note_success("10.0.0.1").await;
+        b.note_success("10.0.0.1", Some("mirall/35")).await;
         for _ in 0..20 {
             assert!(
-                b.check("10.0.0.1").await.is_none(),
+                b.check("10.0.0.1", Some("mirall/35")).await.is_none(),
                 "an address that authenticates must never be throttled"
             );
         }
@@ -283,9 +318,9 @@ mod dav_backoff_tests {
     #[tokio::test]
     async fn an_address_that_never_succeeds_is_told_to_stop() {
         let b = AuthFailureBackoff::new(2, 60, 100);
-        assert!(b.check("10.0.0.2").await.is_none());
-        assert!(b.check("10.0.0.2").await.is_none());
-        let retry = b.check("10.0.0.2").await;
+        assert!(b.check("10.0.0.2", Some("mirall/35")).await.is_none());
+        assert!(b.check("10.0.0.2", Some("mirall/35")).await.is_none());
+        let retry = b.check("10.0.0.2", Some("mirall/35")).await;
         assert!(retry.is_some(), "third failure trips the limit");
         assert!(
             retry.unwrap() > 0,
@@ -293,14 +328,65 @@ mod dav_backoff_tests {
         );
     }
 
+    /// **Two clients on ONE address are tracked apart.**
+    ///
+    /// The case that made the first version useless: on a single host
+    /// every client is `127.0.0.1`, so keying by address alone let a
+    /// healthy client's success exempt a broken one beside it — and
+    /// because every success refreshes the exemption, it did so for as
+    /// long as the healthy one kept syncing. The flood never backed off.
+    ///
+    /// The agent is client-controlled, so this is a politeness control
+    /// rather than a security boundary; password guessing is bounded by
+    /// the account lockout, which keys on the account.
+    #[tokio::test]
+    async fn one_healthy_client_does_not_exempt_a_broken_one_on_the_same_address() {
+        let b = AuthFailureBackoff::new(1, 60, 100);
+        let healthy = Some("DAVx5/4.3.6");
+        let broken = Some("mirall/35.0.3");
+
+        // The healthy client gets in, which exempts IT.
+        b.note_success("127.0.0.1", healthy).await;
+        for _ in 0..5 {
+            assert!(b.check("127.0.0.1", healthy).await.is_none());
+        }
+
+        // The broken one, same address, is still counted and still told
+        // to stop.
+        assert!(
+            b.check("127.0.0.1", broken).await.is_none(),
+            "first is allowed"
+        );
+        assert!(
+            b.check("127.0.0.1", broken).await.is_some(),
+            "a broken client must back off even when a healthy one shares its address"
+        );
+    }
+
+    /// No agent at all still works — it keys as its own bucket rather
+    /// than sharing one with every other anonymous caller's agent.
+    #[tokio::test]
+    async fn a_missing_agent_is_its_own_bucket() {
+        let b = AuthFailureBackoff::new(1, 60, 100);
+        b.note_success("127.0.0.1", Some("mirall/35")).await;
+        assert!(b.check("127.0.0.1", None).await.is_none());
+        assert!(
+            b.check("127.0.0.1", None).await.is_some(),
+            "an agentless caller is not exempted by a named client's success"
+        );
+    }
+
     /// Per address, so one broken client cannot silence another.
     #[tokio::test]
     async fn the_backoff_is_per_address() {
         let b = AuthFailureBackoff::new(1, 60, 100);
-        assert!(b.check("10.0.0.3").await.is_none());
-        assert!(b.check("10.0.0.3").await.is_some(), "this one is over");
+        assert!(b.check("10.0.0.3", Some("mirall/35")).await.is_none());
         assert!(
-            b.check("10.0.0.4").await.is_none(),
+            b.check("10.0.0.3", Some("mirall/35")).await.is_some(),
+            "this one is over"
+        );
+        assert!(
+            b.check("10.0.0.4", Some("mirall/35")).await.is_none(),
             "a different address starts from zero"
         );
     }

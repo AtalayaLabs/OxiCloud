@@ -378,8 +378,19 @@ pub async fn auth_middleware(
     // managers — out of the limiter entirely.
     let dav_request = is_dav_path(request.uri().path());
     let backoff_ip = observed_ip.clone().unwrap_or_else(|| "unknown".to_string());
+    // See `backoff_key`: the agent is what separates two clients sharing an
+    // address, which on a single host is all of them.
+    let backoff_ua = request
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     if dav_request
-        && let Some(retry_after) = state.core.auth_failure_backoff.check(&backoff_ip).await
+        && let Some(retry_after) = state
+            .core
+            .auth_failure_backoff
+            .check(&backoff_ip, backoff_ua.as_deref())
+            .await
     {
         tracing::info!(
             target: "audit",
@@ -518,7 +529,7 @@ pub async fn auth_middleware(
                                 state
                                     .core
                                     .auth_failure_backoff
-                                    .note_success(&backoff_ip)
+                                    .note_success(&backoff_ip, backoff_ua.as_deref())
                                     .await;
                             }
                             return Ok(next.run(request).await);
@@ -722,7 +733,7 @@ pub async fn auth_middleware(
                                 state
                                     .core
                                     .auth_failure_backoff
-                                    .note_success(&backoff_ip)
+                                    .note_success(&backoff_ip, backoff_ua.as_deref())
                                     .await;
                             }
                             return Ok(next.run(request).await);
@@ -822,7 +833,7 @@ pub async fn auth_middleware(
                                     state
                                         .core
                                         .auth_failure_backoff
-                                        .note_success(&backoff_ip)
+                                        .note_success(&backoff_ip, backoff_ua.as_deref())
                                         .await;
                                 }
                                 return Ok(next.run(request).await);
@@ -917,7 +928,7 @@ pub async fn auth_middleware(
             state
                 .core
                 .auth_failure_backoff
-                .note_success(&backoff_ip)
+                .note_success(&backoff_ip, backoff_ua.as_deref())
                 .await;
         }
         return Ok(next.run(request).await);
