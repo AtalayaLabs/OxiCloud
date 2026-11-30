@@ -10,7 +10,6 @@ import { clearStashedFlow, peekStashedFlow, stashPendingFlow } from './pendingFl
  */
 describe('pendingFlowStash', () => {
 	beforeEach(() => {
-		// jsdom shares one cookie jar across tests.
 		clearStashedFlow();
 		sessionStorage.clear();
 	});
@@ -39,26 +38,29 @@ describe('pendingFlowStash', () => {
 	});
 
 	/**
-	 * The second carrier exists because the cookie did not survive a
-	 * front-channel OIDC logout. `sessionStorage` is scoped to the tab, so
-	 * a top-level navigation away and back keeps it regardless.
+	 * **A second tab must see nothing**, which is why this is per-tab
+	 * storage and not a cookie.
+	 *
+	 * The case: a user starts a pairing, clicks nothing, opens another tab
+	 * and signs in normally. A host-scoped cookie would be read by that
+	 * tab and attach someone's pairing to a login that had nothing to do
+	 * with it. `sessionStorage` belongs to the tab that wrote it, so the
+	 * guarantee holds by construction — asserted here because a future
+	 * change back to a cookie would look harmless and break it silently.
 	 */
-	it('recovers from sessionStorage when the cookie is lost', () => {
+	it('leaves nothing a second tab could pick up', () => {
 		stashPendingFlow('deadbeef');
-		// Exactly what that chain did: the cookie vanished.
-		document.cookie = 'oxicloud_pending_flow=; Path=/; Max-Age=0';
-		expect(peekStashedFlow()).toBe('deadbeef');
+		expect(document.cookie).not.toContain('oxicloud_pending_flow');
 	});
 
 	/**
 	 * `sessionStorage` has no expiry of its own and lives as long as the
-	 * tab, so without a stamp the second carrier would outlive the
-	 * cookie's one-minute bound and reopen the stale-token window that
-	 * bound closes.
+	 * tab, so the one-minute window is enforced on read. Without it a
+	 * token could sit for a whole browsing session and attach to an
+	 * unrelated sign-in later in the same tab.
 	 */
-	it('ignores a sessionStorage copy older than the window', () => {
+	it('ignores a copy older than the window', () => {
 		stashPendingFlow('deadbeef');
-		document.cookie = 'oxicloud_pending_flow=; Path=/; Max-Age=0';
 		vi.setSystemTime(Date.now() + 61_000);
 		expect(peekStashedFlow()).toBeNull();
 		vi.useRealTimers();
