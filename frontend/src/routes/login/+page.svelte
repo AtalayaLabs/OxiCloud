@@ -777,6 +777,35 @@
 		 flips false and the normal login form takes over. -->
 	<AppSplash label="Signing in" testid="login-redirect-loader" />
 {:else}
+	<!--
+	The pairing banner and its deadline, shared by the identity screen and
+	the form beneath it.
+
+	A snippet rather than two copies: the identity screen is where the user
+	DECIDES, so it is the place the deadline matters most — and it also has
+	to say that a pairing is waiting at all, which otherwise only the form
+	did. Two copies would be two chances for one of them to stop saying it.
+-->
+	{#snippet pairingBanner()}
+		{#if flowKind === 'nextcloud_pairing'}
+			<div class="auth-success" style="display: flex" role="status" data-testid="login-flow-notice">
+				<span>
+					{t('login.flow_nextcloud_pairing', 'Sign in to finish connecting your Nextcloud client.')}
+					{#if flowClock.expired}
+						<strong data-testid="login-flow-expired">
+							{t('login.flow_expired', 'The request has expired — start again from your client.')}
+						</strong>
+					{:else if flowClock.remaining !== null}
+						<span class="login-flow__clock" data-testid="login-flow-clock">
+							{t('nextcloud.grant_expires_in', 'Expires in')}
+							{flowClock.label}
+						</span>
+					{/if}
+				</span>
+			</div>
+		{/if}
+	{/snippet}
+
 	<div class="auth-container">
 		<div class="auth-panel">
 			<div class="auth-logo">
@@ -892,6 +921,7 @@
 						already resolved at this point, and because it serves EVERY
 						continuation rather than one destination.
 					-->
+					{@render pairingBanner()}
 					<div class="login-identity" data-testid="login-identity-confirm">
 						<p class="login-identity__who">
 							{t('login.signed_in_with', 'You are signed in with')}
@@ -924,34 +954,7 @@
 						</div>
 					</div>
 				{:else}
-					{#if flowKind === 'nextcloud_pairing'}
-						<div
-							class="auth-success"
-							style="display: flex"
-							role="status"
-							data-testid="login-flow-notice"
-						>
-							<span>
-								{t(
-									'login.flow_nextcloud_pairing',
-									'Sign in to finish connecting your Nextcloud client.'
-								)}
-								{#if flowClock.expired}
-									<strong data-testid="login-flow-expired">
-										{t(
-											'login.flow_expired',
-											'The request has expired — start again from your client.'
-										)}
-									</strong>
-								{:else if flowClock.remaining !== null}
-									<span class="login-flow__clock" data-testid="login-flow-clock">
-										{t('nextcloud.grant_expires_in', 'Expires in')}
-										{flowClock.label}
-									</span>
-								{/if}
-							</span>
-						</div>
-					{/if}
+					{@render pairingBanner()}
 
 					{#if postRegisterNotice && mode === 'login'}
 						<div

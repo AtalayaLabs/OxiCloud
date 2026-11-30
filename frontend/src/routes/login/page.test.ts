@@ -542,3 +542,25 @@ it('recovers a parked pairing when the URL carries none', async () => {
 	expect(screen.getByTestId('login-flow-clock')).toBeTruthy();
 	sessionStorage.clear();
 });
+
+/**
+ * The identity screen is where the user DECIDES, so it is where the
+ * deadline matters most — and it also has to say a pairing is waiting at
+ * all, which for a while only the form did. The banner is one snippet
+ * shared by both screens; this asserts the identity screen renders it,
+ * because a snippet that stops being called from one place looks fine
+ * from the other.
+ */
+it('shows the pairing banner and countdown on the identity screen', async () => {
+	pageState.url = new URL('http://localhost/login?flow=deadbeef');
+	document.cookie = 'oxicloud_csrf=test-token; Path=/';
+	m(auth.fetchMe).mockResolvedValue({ id: '1', username: 'admin', email: 'a@b.test' });
+
+	render(LoginPage);
+	await screen.findByTestId('login-identity-confirm');
+	// Both halves: that something is waiting, and how long is left.
+	expect(screen.getByTestId('login-flow-notice')).toBeTruthy();
+	expect(screen.getByTestId('login-flow-clock')).toBeTruthy();
+
+	document.cookie = 'oxicloud_csrf=; Path=/; Max-Age=0';
+});
