@@ -9,12 +9,19 @@ something, which Ed approved explicitly.
 
 ## The four sections
 
+In menu order:
+
 | section | what moves into it | route |
 |---|---|---|
 | **Account** | usage summary, account details, storage, profile edit (name, avatar) | `/profile` |
 | **Authentication** | password change, SSO connect / disconnect | `/profile/authentication` |
-| **App passwords** | the merged credential list, scope editing, rotate, delete | `/profile/app-passwords` |
 | **Sessions** | the admin sessions view, limited to the caller | `/profile/sessions` |
+| **App passwords** | the merged credential list, scope editing, rotate, delete | `/profile/app-passwords` |
+
+Sessions before app passwords, per Ed. It also reads as narrowing: who is
+signed in as me right now, then what long-lived credentials exist — and
+the thing a user checks when something feels wrong is the session list,
+not the credential list.
 
 ## Routes, not a tab parameter
 
@@ -50,10 +57,10 @@ Mirror `ADMIN_LINKS` exactly:
 
 ```
 PROFILE_LINKS = [
-  { href: '/profile',                label: Account,       icon: 'id-card' },
+  { href: '/profile',                label: Account,        icon: 'id-card' },
   { href: '/profile/authentication', label: Authentication, icon: 'lock'    },
-  { href: '/profile/app-passwords',  label: App passwords,  icon: 'key'     },
   { href: '/profile/sessions',       label: Sessions,       icon: 'desktop' },
+  { href: '/profile/app-passwords',  label: App passwords,  icon: 'key'     },
 ]
 ```
 
