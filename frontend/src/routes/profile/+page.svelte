@@ -47,10 +47,15 @@
 	let avatarImgFailed = $state(false);
 
 	const isOidc = $derived(session.me?.full.federation_kind === 'oidc');
-	const isLocal = $derived(!session.me?.full.federation_kind);
 	const usernameClaimed = $derived(!!session.user?.username);
 	const isAdmin = $derived(isAtLeastAdmin(session.user?.role));
-	const canEditImage = $derived(session.me?.can_edit_image === true && isLocal);
+	// `can_edit_image` alone, with no `&& isLocal`. The server decides this:
+	// it is false for a federated account only while the IdP actually sends a
+	// `picture` claim, so an OIDC user whose provider sends none owns their
+	// avatar and may change it. ANDing `isLocal` here re-implemented the old
+	// server rule in the client and would now withhold an affordance the
+	// server permits.
+	const canEditImage = $derived(session.me?.can_edit_image === true);
 
 	const storagePct = $derived.by(() => {
 		const full = session.me?.full;
@@ -223,7 +228,12 @@
 						<Icon name={isAdmin ? 'shield-alt' : 'user'} />
 						{isAdmin ? t('profile.role_admin', 'Administrator') : t('profile.role_user', 'User')}
 					</span>
-					{#if isOidc && session.user.image}
+					<!-- Only when the IdP is ACTUALLY managing it. Keyed off the
+					     same server flag as the edit affordance, so the two cannot
+					     contradict each other — `isOidc && image` would print
+					     "managed by your provider" beside a working edit button
+					     for a federated user who owns their avatar. -->
+					{#if isOidc && !canEditImage}
 						<p class="muted">
 							{t('profile.photo_managed_by_oidc', 'Photo managed by your identity provider.')}
 						</p>

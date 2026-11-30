@@ -73,3 +73,54 @@ it('renders and saves the profile form', async () => {
 	await fireEvent.click(screen.getByTestId('profile-save-btn'));
 	await waitFor(() => expect(profile.updateProfile).toHaveBeenCalled());
 });
+
+// The avatar affordance follows the SERVER's `can_edit_image`, with no
+// client-side federation test of its own.
+//
+// It used to be `can_edit_image && isLocal`, which re-implemented the old
+// server rule in the client. The server now says false for a federated
+// account only while the IdP actually sends a `picture` claim — so an OIDC
+// user whose provider sends none owns their avatar, and the stale `isLocal`
+// conjunction would have withheld an affordance the server permits. These
+// two tests are what makes that conjunction impossible to reintroduce
+// without going red.
+it('offers the avatar editor to a federated account the server permits', async () => {
+	// Spread into a variable rather than casting through `Record`: the
+	// session double's type is inferred from the hoisted fixture, and a
+	// cast to `Record<string, unknown>` is not assignable back to it.
+	const base = buildSelfMe();
+	const me = {
+		...base,
+		full: { ...base.full, federation_kind: 'oidc' },
+		can_edit_image: true
+	};
+	session.me = me;
+	session.user = base.full.user;
+
+	render(ProfilePage);
+
+	expect(await screen.findByTestId('profile-avatar-edit-btn')).toBeTruthy();
+	// …and does not simultaneously claim the provider is managing it.
+	expect(screen.queryByText(/managed by your identity provider/i)).toBeNull();
+});
+
+it('withholds it, and says why, when the provider supplies the picture', async () => {
+	// Spread into a variable rather than casting through `Record`: the
+	// session double's type is inferred from the hoisted fixture, and a
+	// cast to `Record<string, unknown>` is not assignable back to it.
+	const base = buildSelfMe();
+	const me = {
+		...base,
+		full: { ...base.full, federation_kind: 'oidc' },
+		can_edit_image: false
+	};
+	session.me = me;
+	session.user = base.full.user;
+
+	render(ProfilePage);
+
+	// Not `profile-edit-form` as the anchor: the Edit Profile card is
+	// hidden for a federated account, so waiting on it would never resolve.
+	expect(await screen.findByText(/managed by your identity provider/i)).toBeTruthy();
+	expect(screen.queryByTestId('profile-avatar-edit-btn')).toBeNull();
+});

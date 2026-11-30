@@ -2306,7 +2306,15 @@ impl AuthApplicationService {
     ) -> Result<SelfUserDto, DomainError> {
         let (user, flags) =
             UserStoragePort::get_user_with_derived_flags(&*self.user_storage, user_id).await?;
-        let can_edit_image = !user.is_oidc_user();
+        // The IdP owns the avatar only when it actually sends one. A
+        // federated account whose `picture` claim is absent has nothing
+        // the IdP is asserting, so the user may set their own — and the
+        // login sync no longer clears it (`sync_oidc_login_profile`).
+        //
+        // Keyed off the stored provenance, NOT off `image.is_none()`: once
+        // such a user HAS set an avatar the image is present, and an
+        // is-it-null test would then lock them out of changing it again.
+        let can_edit_image = !user.is_oidc_user() || !flags.image_from_idp;
         // Mirrors the endpoint's own guards, in the same order. The
         // conjunction and the domain matcher both live in
         // `registration_policy`, which the register + upgrade handlers
@@ -3798,9 +3806,20 @@ impl AuthApplicationService {
         caller_id: Uuid,
         image: Option<String>,
     ) -> Result<(), DomainError> {
-        let user = self.user_storage.get_user_by_id(caller_id).await?;
+        // Same query `/me` uses, so the offer and the enforcement read the
+        // same bit — a UI that shows the edit affordance and a server that
+        // refuses it is the drift this avoids.
+        let (user, flags) =
+            UserStoragePort::get_user_with_derived_flags(&*self.user_storage, caller_id).await?;
 
-        if user.is_oidc_user() {
+        if user.is_oidc_user() && flags.image_from_idp {
+            tracing::info!(
+                target: "audit",
+                event = "user_profile.rejected",
+                reason = "avatar_managed_by_idp",
+                caller_id = %caller_id,
+                "👮🏻‍♂️ avatar change refused: the identity provider supplies this account's picture",
+            );
             return Err(DomainError::new(
                 ErrorKind::AccessDenied,
                 "User",
@@ -6296,10 +6315,30 @@ impl AuthApplicationService {
                 // all 17 columns per login, and even a guarded UPDATE
                 // would ship the avatar over the wire just to compare it
                 // (benches/ROUND12.md §3b).
-                let needs_profile_sync = existing_user.email_verified_at().is_none()
-                    || existing_user.image() != claims.picture.as_deref();
+                // Unconditional, because this condition cannot see the one
+                // thing it now has to: `image_source`. A user whose stored
+                // avatar already EQUALS the claim can still have the wrong
+                // provenance — an account created before the column existed,
+                // or by a build that did not stamp it — and this test skipped
+                // the sync for exactly those rows, leaving them permanently
+                // marked user-owned while the IdP supplied the picture.
+                //
+                // Nothing is lost by dropping it: the statements behind
+                // `sync_oidc_login_profile` are each guarded in SQL, so the
+                // repeat-login case still matches no rows and writes nothing
+                // — no dead tuple, no WAL. The decision about whether a write
+                // is needed now lives in ONE place, next to the rule it
+                // implements, instead of being half here and half there.
                 existing_user.register_login();
-                existing_user.set_image(claims.picture.clone());
+                // Only when the IdP sent one, mirroring what the DB does.
+                // An unconditional set wrote `None` into the in-memory
+                // entity while the row kept the user's own avatar, so the
+                // response to THIS login reported no avatar for a user who
+                // has one — a quiet lie that the next `/me` silently
+                // corrected, which is the hardest kind to notice.
+                if claims.picture.is_some() {
+                    existing_user.set_image(claims.picture.clone());
+                }
                 // PR 23: retroactive email verification for OIDC users
                 // who predate the column. The OIDC callback already
                 // enforced `claims.email_verified == true` upstream, so
@@ -6311,11 +6350,9 @@ impl AuthApplicationService {
                 // when either actually changed; `last_login_at` is stamped
                 // by `create_session` at the end of this flow
                 // (benches/ROUND12.md §3).
-                if needs_profile_sync {
-                    self.user_storage
-                        .sync_oidc_login_profile(existing_user.id(), claims.picture.as_deref())
-                        .await?;
-                }
+                self.user_storage
+                    .sync_oidc_login_profile(existing_user.id(), claims.picture.as_deref())
+                    .await?;
                 existing_user
             }
             Err(_) => {

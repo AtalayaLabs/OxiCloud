@@ -178,6 +178,17 @@ reclaims the TOAST weight and retires the narrow-projection rule in
 That path must be converted at Phase 1, not Phase 3, or it keeps
 writing to a column the migration is draining.
 
+**`image_source` moves with it, and is not derivable.** That column
+(migration `20261130140000_user_image_source.sql`) says whether the
+avatar came from the IdP's `picture` claim or from the user, and it is
+what decides `can_edit_image` — an OIDC account whose IdP sends no
+picture owns its avatar and may change it. Phase 2 must carry the value
+across rather than re-deriving it, because "is this user federated" does
+NOT answer it: a federated user whose IdP stopped sending a picture is
+at `'user'` while holding an avatar the IdP originally supplied. Guess
+that one wrong and the migration silently locks a user out of their own
+avatar, or hands them one the IdP is still asserting.
+
 ## Object catalogue
 
 **Now:** avatar, UI background, signature image.

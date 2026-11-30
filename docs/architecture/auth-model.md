@@ -16,6 +16,7 @@ Every user row in `auth.users` carries one identity field, three independent cre
 | `oidc_subject` | `String NULL` | no | IdP subject claim if the user linked an external identity. NULL = no OIDC. |
 | `is_external` | `bool` | yes (default false) | Provisioning origin marker. `true` = created via email-invitation. Affects home-folder provisioning and DAV access. |
 | `email_verified_at` | `Timestamp NULL` | no | When the user demonstrated control of their email. NULL = unverified. Stamped on first magic-link redemption OR OIDC JIT with verified claim OR admin-created / setup-admin accounts (admin fiat). Idempotent: the first proof timestamp is preserved. Gated by `OXICLOUD_REQUIRE_VERIFIED_EMAIL` — see below. |
+| `image_source` | `'user' \| 'idp'` | yes (default `'user'`) | Who owns the avatar in `image`. See **Avatar ownership** below. |
 
 The **`@` ban on usernames** is what makes the username and email namespaces provably disjoint. The login dispatcher relies on this — input containing `@` is unambiguously an email lookup, input without is a username lookup. No fallback chain, single DB hit.
 
@@ -28,6 +29,48 @@ fn has_login_credential(&self) -> bool {
     self.has_password() || self.has_oidc()
 }
 ```
+
+### Avatar ownership
+
+**The IdP owns a user's avatar only while it actually sends one.**
+
+- `picture` claim present → the claim is the source of truth. It overwrites
+  whatever is stored, `image_source` becomes `'idp'`, and `can_edit_image` is
+  false: `PUT /me/image` is refused in the service with
+  `user_profile.rejected` / `avatar_managed_by_idp`.
+- `picture` claim absent → the user owns it. They may set their own, and a
+  later sign-in must not touch it.
+- Claim absent where the IdP previously supplied one → ownership transfers to
+  the user and **the image is kept**. Blanking it would be a silent loss when
+  the actual change is "you can edit this now".
+
+**The provenance cannot be derived, which is why the column exists.**
+`image IS NOT NULL` does not distinguish an IdP-supplied avatar from one the
+user uploaded, and `is_oidc_user()` does not either — a federated account
+whose IdP stopped sending a picture owns an avatar that originally came from
+that IdP. Guessing in either direction locks a user out of their own avatar or
+lets them overwrite one the IdP is still asserting.
+
+Three consequences that are easy to get wrong, each of which shipped as a bug
+and was caught by `tests/oidc/avatar_idp_picture_absent.hurl`:
+
+- **The create path must stamp it.** At JIT provisioning the value IS
+  derivable — a federated user's avatar can only have come from the claim,
+  since nothing else has run yet — and the `INSERT` derives it there. Without
+  that, a new OIDC user reported `can_edit_image: true` on their FIRST login
+  and corrected itself on the second.
+- **The login sync runs unconditionally.** Its old guard
+  (`image != claims.picture`) skipped every row whose avatar already matched
+  the claim, so an account created before the column existed stayed marked
+  user-owned forever. The guards now live in SQL, one per rule, where a
+  repeat login still writes nothing.
+- **The in-memory entity must mirror the row.** Setting the entity's image
+  from an absent claim made the login response report no avatar for a user who
+  has one, which the next `/me` silently corrected.
+
+Avatars are headed off this column entirely — see
+`docs/plan/hidden-system.md`, whose avatar phase must carry `image_source`
+across rather than re-deriving it.
 
 ## Login dispatcher
 

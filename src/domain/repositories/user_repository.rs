@@ -41,8 +41,8 @@ pub type UserRepositoryResult<T> = Result<T, UserRepositoryError>;
 /// repo computes both, the application layer packs them into
 /// [`FullUserDto`](crate::application::dtos::user_dto::FullUserDto).
 ///
-/// Not "admin-only" — every field ends up on `FullUserDto`, which
-/// both admin AND self read. The name reflects "derived from the DB
+/// Not "admin-only" — every field but `image_from_idp` ends up on
+/// `FullUserDto`, which both admin AND self read. The name reflects "derived from the DB
 /// row, not intrinsic to the User entity".
 ///
 /// See `docs/plan/userdto-refactor.md` for the design; this type
@@ -53,6 +53,15 @@ pub struct UserDerivedFlags {
     pub opaque_registered: bool,
     pub opaque_migrated: bool,
     pub is_online: bool,
+    /// The stored avatar came from the identity provider's `picture`
+    /// claim (`auth.users.image_source = 'idp'`).
+    ///
+    /// The one field here that does NOT reach `FullUserDto`: it is an
+    /// input to `SelfUserDto::can_edit_image`, not something admin or
+    /// self reads. It lives on this struct rather than in its own query
+    /// because `/me` is a hot path and the flags SELECT already has the
+    /// row open.
+    pub image_from_idp: bool,
 }
 
 // Conversion from UserRepositoryError to DomainError
