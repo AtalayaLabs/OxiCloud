@@ -991,9 +991,10 @@ sides, so this section IS that work — a separate plan would have duplicated
 it.
 ### Also in scope: the OCS logout path
 
-`DELETE /ocs/v2.php/core/apppassword` is what a NextCloud client calls on
-logout, and it is the only lifecycle action a client can trigger. It is
-broken in two ways that this plan's decisions touch directly:
+`DELETE /ocs/v2.php/core/apppassword` — now also served under
+`/ocs/v1.php`, as upstream does and as `cloud/user` already did here — is
+the only lifecycle action a client can trigger. It is broken in two ways
+that this plan's decisions touch directly:
 
 - **it can only revoke NextCloud-format tokens.** `nc_normalize_password`
   uppercases and strips dashes, so an `oxicloud-`-prefixed credential resolves
@@ -1200,3 +1201,32 @@ owns what either one is permitted to do per call. Per-user session management an
 the profile-navigation restructure are separate plans again — different entity and
 pure frontend respectively — and both are better sequenced after this one, which
 carries the security weight.
+
+#### Observed: the desktop client does not call it on disconnect
+
+Measured on a live instance, 2026-11-30, with `mirall/35.0.3`. Clicking
+disconnect does NOT delete the app password. The client issues a fresh
+`POST /index.php/login/v2` instead — it re-pairs rather than tearing down,
+and never touches `core/apppassword`. Neither version was requested: no
+404 for the v1 path before the alias existed, and the credential still
+present after it did.
+
+So **every disconnect-and-reconnect cycle leaves one credential behind**,
+and nothing the server exposes can change that — the delete is the
+client's call to make and it does not make it. Account REMOVAL in the
+client is reportedly different from log out; that was not what was tested.
+
+Two consequences worth keeping straight:
+
+- the janitor's idle expiry is not a tidy-up, it is the ONLY thing that
+  reaps these. A credential whose client disconnected stops being used and
+  ages out (never-used after 15 days, idle after 180);
+- **"one credential per client" cannot be built.** Login Flow v2's
+  initiate is an empty POST, so the only thing the client identifies
+  itself with is a `User-Agent` naming a build and platform — client
+  version, OS version, architecture — never an installation. Two machines
+  of the same model are byte-identical, and the old credential is not
+  presented on the initiate request, so there is nothing to correlate
+  against either. Replacing on re-pair would mean guessing, and a wrong
+  guess silently deletes a credential that is working somewhere else.
+  Upstream has the same limitation, which is why its list accumulates too.
