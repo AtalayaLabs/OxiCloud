@@ -409,6 +409,8 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
         handlers::app_password_handler::create_app_password,
         handlers::app_password_handler::list_app_passwords,
         handlers::auth_handler::describe_pending_flow,
+        handlers::auth_handler::pending_flow_options,
+        handlers::auth_handler::grant_pending_flow,
         handlers::app_password_handler::delete_app_password,
         handlers::app_password_handler::update_app_password,
         handlers::app_password_handler::rotate_app_password,
@@ -546,6 +548,10 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
             // serialises as a bare `string` in the spec, so the TS SDK
             // gets no union type and the drift is invisible.
             crate::application::dtos::user_dto::PendingFlowDto,
+            crate::application::dtos::user_dto::PendingFlowDriveDto,
+            crate::application::dtos::user_dto::PendingFlowOptionsDto,
+            crate::application::dtos::user_dto::PendingFlowGrantDto,
+            crate::application::dtos::user_dto::PendingFlowGrantedDto,
             crate::application::dtos::app_password_dto::AppPasswordStatus,
             crate::application::dtos::app_password_dto::AppPasswordOriginDto,
             // The scope vocabulary, so the TS SDK gets a union over the

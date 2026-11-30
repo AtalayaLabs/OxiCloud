@@ -1020,22 +1020,26 @@ impl AppPasswordService {
     /// This is the Login Flow v2 mint, so every NextCloud client paired
     /// through a browser came through here: one dead credential per
     /// pairing, and re-pairing to fix the sync failure minted another.
+    /// `scopes` is what the user CONFIRMED on a consent step, or `None`
+    /// when the caller offered no choice — in which case the credential
+    /// kind's default applies. Narrowed by the ceiling either way, so a
+    /// pairing can never hold `admin` or `security`.
     pub async fn create_nc(
         &self,
         user_id: Uuid,
         label: &str,
+        scopes: Option<&str>,
     ) -> Result<(Uuid, String), DomainError> {
         let password = generate_nc_app_password();
         let normalized = nc_normalize_password(&password);
         let prefix = nc_token_prefix(&normalized)?;
         let hash = self.hasher.hash_password(&normalized).await?;
 
-        // `effective(None)` rather than a literal: it is the only path that
-        // applies the kind's ceiling, so this mint cannot drift from
-        // `create`'s. It is also what makes `default_scopes()` reachable —
-        // the REST DTOs supply a serde default string, so `effective` is
-        // never called with `None` on that path.
-        let granted = CredentialKind::AppPassword.effective(None).map_err(|e| {
+        // The caller's choice, narrowed by the ceiling — the same path
+        // `create` takes, so the two mints cannot drift. `None` means no
+        // consent step was offered and the kind's default applies; it is
+        // never a narrower guess.
+        let granted = CredentialKind::AppPassword.effective(scopes).map_err(|e| {
             DomainError::new(
                 ErrorKind::InvalidInput,
                 "AppPassword",

@@ -4476,6 +4476,18 @@ export type PausedRunBrief = {
 };
 
 /**
+ * One drive a pairing may be scoped to.
+ */
+export type PendingFlowDriveDto = {
+    id: string;
+    /**
+     * The user's own home drive. Pre-selected, and listed first.
+     */
+    is_home: boolean;
+    name: string;
+};
+
+/**
  * What a pending flow is, for a caller mid-login.
  *
  * `kind` is a stable wire name the SPA keys a CLOSED destination map on —
@@ -4492,6 +4504,92 @@ export type PendingFlowDto = {
      * e.g. `"nextcloud_pairing"`.
      */
     kind: string;
+};
+
+/**
+ * Complete a pending pairing.
+ */
+export type PendingFlowGrantDto = {
+    /**
+     * Set when `browser_matches` was false and the user confirmed anyway.
+     *
+     * Required in that case: the server refuses otherwise, so a crafted
+     * link cannot complete a pairing without the user having been told
+     * the request came from somewhere else.
+     */
+    confirmed_other_browser?: boolean;
+    /**
+     * Drive to scope the credential to. Omit for the only drive.
+     */
+    drive_id?: string | null;
+    /**
+     * Scopes the user confirmed. Narrowed by the app-password ceiling, so
+     * this cannot grant more than a pairing may hold.
+     */
+    scopes?: string | null;
+};
+
+/**
+ * Outcome of completing a pairing.
+ *
+ * Carries no secret: the client receives the app password through its own
+ * poll, server to server. Putting it here too would duplicate a
+ * show-once value into a response the browser keeps in memory, for a
+ * client that never reads it.
+ */
+export type PendingFlowGrantedDto = {
+    /**
+     * Basic-auth username the client will use — composite (`user~drive`)
+     * when a drive was chosen.
+     */
+    login_name: string;
+    /**
+     * Scopes actually granted, after the ceiling applied. Echoed because
+     * a narrowed request must not leave the UI claiming the wider set.
+     */
+    scopes: string;
+};
+
+/**
+ * What the grant step needs to render.
+ *
+ * Authenticated: the drives are the caller's, so this cannot be the public
+ * `pending-flow` lookup.
+ */
+export type PendingFlowOptionsDto = {
+    /**
+     * `false` when this browser is NOT the one that opened the login URL.
+     *
+     * **The grant then requires an explicit confirmation.** In Login Flow
+     * v2 whoever holds the token can be granted, so a link sent to an
+     * already-signed-in victim would otherwise be a one-click credential
+     * handover. A lost cookie produces the same answer, which is why this
+     * gates a confirmation rather than a refusal.
+     */
+    browser_matches: boolean;
+    /**
+     * The recognised client name, when the agent was recognisable — shown
+     * so the user can tell whether this is the client they just started.
+     */
+    client_name?: string | null;
+    /**
+     * Raw user agent the client sent, for the case the name is `None`.
+     */
+    client_user_agent?: string | null;
+    /**
+     * Drives the caller may scope the credential to, home first.
+     */
+    drives: Array<PendingFlowDriveDto>;
+    /**
+     * Seconds before the flow expires.
+     */
+    expires_in_secs: number;
+    /**
+     * Scopes to PRESELECT, derived from the client's user agent captured
+     * on the backchannel at initiate. A client we do not recognise gets
+     * the full app-password ceiling, never a narrower guess.
+     */
+    suggested_scopes: string;
 };
 
 export type PermissionDto = 'read' | 'create' | 'share' | 'comment' | 'delete' | 'update' | 'manage';
@@ -10704,6 +10802,78 @@ export type DescribePendingFlowResponses = {
 };
 
 export type DescribePendingFlowResponse = DescribePendingFlowResponses[keyof DescribePendingFlowResponses];
+
+export type GrantPendingFlowData = {
+    body: PendingFlowGrantDto;
+    path: {
+        /**
+         * Pending-flow token
+         */
+        token: string;
+    };
+    query?: never;
+    url: '/api/auth/pending-flow/{token}/grant';
+};
+
+export type GrantPendingFlowErrors = {
+    /**
+     * Caller is not signed in
+     */
+    401: ApiErrorBody;
+    /**
+     * No such flow, or it expired
+     */
+    404: ApiErrorBody;
+    /**
+     * Another browser opened this request and it was not confirmed
+     */
+    409: ApiErrorBody;
+};
+
+export type GrantPendingFlowError = GrantPendingFlowErrors[keyof GrantPendingFlowErrors];
+
+export type GrantPendingFlowResponses = {
+    /**
+     * Paired — the client's poll now succeeds
+     */
+    200: PendingFlowGrantedDto;
+};
+
+export type GrantPendingFlowResponse = GrantPendingFlowResponses[keyof GrantPendingFlowResponses];
+
+export type PendingFlowOptionsData = {
+    body?: never;
+    path: {
+        /**
+         * Pending-flow token
+         */
+        token: string;
+    };
+    query?: never;
+    url: '/api/auth/pending-flow/{token}/options';
+};
+
+export type PendingFlowOptionsErrors = {
+    /**
+     * Caller is not signed in
+     */
+    401: ApiErrorBody;
+    /**
+     * No such flow, or it expired
+     */
+    404: ApiErrorBody;
+};
+
+export type PendingFlowOptionsError = PendingFlowOptionsErrors[keyof PendingFlowOptionsErrors];
+
+export type PendingFlowOptionsResponses = {
+    /**
+     * Drives, suggested scopes, and whether this browser opened the flow
+     */
+    200: PendingFlowOptionsDto;
+};
+
+export type PendingFlowOptionsResponse = PendingFlowOptionsResponses[keyof PendingFlowOptionsResponses];
 
 export type RefreshTokenData = {
     /**

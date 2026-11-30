@@ -88,7 +88,11 @@ async fn main() {
             unused_days: 3_650,
         },
     ));
-    let (_ap_id, plain) = svc.create_nc(user_id, "bench").await.expect("create_nc");
+    let (_ap_id, plain) = svc
+        // No consent step in a bench: the kind's default applies.
+        .create_nc(user_id, "bench", None)
+        .await
+        .expect("create_nc");
 
     // ── Single-verify baseline (what one Argon2id run costs here) ──────
     use oxicloud::application::ports::auth_ports::PasswordHasherPort;

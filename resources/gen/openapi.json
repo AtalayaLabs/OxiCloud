@@ -7326,6 +7326,156 @@
         }
       }
     },
+    "/api/auth/pending-flow/{token}/grant": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "POST /api/auth/pending-flow/{token}/grant — complete a pairing.",
+        "description": "**POST, never GET.** A GET that mints a credential is prefetchable and\nembeddable, which is most of what makes a one-click grant dangerous.\n\nRefuses when this browser is not the one that opened the login URL\nunless `confirmed_other_browser` is set. In Login Flow v2 whoever holds\nthe token can be granted, so a link sent to an already-signed-in victim\nwould otherwise hand a credential over on one click — already\nexploitable today on the OIDC path, where a live IdP session reaches the\ngrant step with no prompt. The confirmation does not make that\nimpossible, but it stops it being silent, and it is the same posture\n`redeem_magic_link` takes with `cross_browser_confirmed`.",
+        "operationId": "grant_pending_flow",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "description": "Pending-flow token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PendingFlowGrantDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Paired — the client's poll now succeeds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PendingFlowGrantedDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Caller is not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such flow, or it expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another browser opened this request and it was not confirmed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "security:rw"
+          ]
+        }
+      }
+    },
+    "/api/auth/pending-flow/{token}/options": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "GET /api/auth/pending-flow/{token}/options — what the grant step renders.",
+        "description": "Authenticated, unlike the public `pending-flow` lookup, because the\ndrives are the caller's.",
+        "operationId": "pending_flow_options",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "description": "Pending-flow token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Drives, suggested scopes, and whether this browser opened the flow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PendingFlowOptionsDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Caller is not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such flow, or it expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "security:ro"
+          ]
+        }
+      }
+    },
     "/api/auth/refresh": {
       "post": {
         "tags": [
@@ -23695,6 +23845,27 @@
           }
         }
       },
+      "PendingFlowDriveDto": {
+        "type": "object",
+        "description": "One drive a pairing may be scoped to.",
+        "required": [
+          "id",
+          "name",
+          "is_home"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "is_home": {
+            "type": "boolean",
+            "description": "The user's own home drive. Pre-selected, and listed first."
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "PendingFlowDto": {
         "type": "object",
         "description": "What a pending flow is, for a caller mid-login.\n\n`kind` is a stable wire name the SPA keys a CLOSED destination map on —\ndeliberately not a URL, so nothing in this response can aim a browser.",
@@ -23712,6 +23883,95 @@
           "kind": {
             "type": "string",
             "description": "e.g. `\"nextcloud_pairing\"`."
+          }
+        }
+      },
+      "PendingFlowGrantDto": {
+        "type": "object",
+        "description": "Complete a pending pairing.",
+        "properties": {
+          "confirmed_other_browser": {
+            "type": "boolean",
+            "description": "Set when `browser_matches` was false and the user confirmed anyway.\n\nRequired in that case: the server refuses otherwise, so a crafted\nlink cannot complete a pairing without the user having been told\nthe request came from somewhere else."
+          },
+          "drive_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Drive to scope the credential to. Omit for the only drive."
+          },
+          "scopes": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Scopes the user confirmed. Narrowed by the app-password ceiling, so\nthis cannot grant more than a pairing may hold."
+          }
+        }
+      },
+      "PendingFlowGrantedDto": {
+        "type": "object",
+        "description": "Outcome of completing a pairing.\n\nCarries no secret: the client receives the app password through its own\npoll, server to server. Putting it here too would duplicate a\nshow-once value into a response the browser keeps in memory, for a\nclient that never reads it.",
+        "required": [
+          "login_name",
+          "scopes"
+        ],
+        "properties": {
+          "login_name": {
+            "type": "string",
+            "description": "Basic-auth username the client will use — composite (`user~drive`)\nwhen a drive was chosen."
+          },
+          "scopes": {
+            "type": "string",
+            "description": "Scopes actually granted, after the ceiling applied. Echoed because\na narrowed request must not leave the UI claiming the wider set."
+          }
+        }
+      },
+      "PendingFlowOptionsDto": {
+        "type": "object",
+        "description": "What the grant step needs to render.\n\nAuthenticated: the drives are the caller's, so this cannot be the public\n`pending-flow` lookup.",
+        "required": [
+          "drives",
+          "suggested_scopes",
+          "browser_matches",
+          "expires_in_secs"
+        ],
+        "properties": {
+          "browser_matches": {
+            "type": "boolean",
+            "description": "`false` when this browser is NOT the one that opened the login URL.\n\n**The grant then requires an explicit confirmation.** In Login Flow\nv2 whoever holds the token can be granted, so a link sent to an\nalready-signed-in victim would otherwise be a one-click credential\nhandover. A lost cookie produces the same answer, which is why this\ngates a confirmation rather than a refusal."
+          },
+          "client_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The recognised client name, when the agent was recognisable — shown\nso the user can tell whether this is the client they just started."
+          },
+          "client_user_agent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Raw user agent the client sent, for the case the name is `None`."
+          },
+          "drives": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PendingFlowDriveDto"
+            },
+            "description": "Drives the caller may scope the credential to, home first."
+          },
+          "expires_in_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds before the flow expires.",
+            "minimum": 0
+          },
+          "suggested_scopes": {
+            "type": "string",
+            "description": "Scopes to PRESELECT, derived from the client's user agent captured\non the backchannel at initiate. A client we do not recognise gets\nthe full app-password ceiling, never a narrower guess."
           }
         }
       },

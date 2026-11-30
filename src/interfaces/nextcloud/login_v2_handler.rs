@@ -492,6 +492,82 @@ fn render_drive_picker(
 /// `drive_id` is `None` for the single-drive shortcut and for the
 /// home-drive choice on the picker; `Some(uuid)` for any other drive,
 /// in which case the NC login name carries the `~{uuid}` marker.
+/// Mint the credential and complete the flow. The core both the legacy
+/// redirect path and the SPA grant endpoint share.
+///
+/// Returns the login name the client will use, or `None` when the flow was
+/// already consumed — which is a real race (two tabs, a double submit) and
+/// not an error worth surfacing differently.
+///
+/// `scopes` is what the user CONFIRMED on the consent step. `None` means
+/// the caller offered no choice, and the mint applies the credential kind's
+/// default — never a narrower guess.
+pub struct MintRequest<'a> {
+    pub token: &'a str,
+    pub username: &'a str,
+    pub user_id: uuid::Uuid,
+    /// `None` for the single-drive shortcut and for the home drive;
+    /// `Some(uuid)` for any other, which puts the `~{uuid}` chroot marker
+    /// in the login name.
+    pub drive_id: Option<&'a str>,
+    /// Persisted verbatim as `auth.app_passwords.label`.
+    pub label: &'a str,
+    /// What the user CONFIRMED on a consent step, or `None` when none was
+    /// offered — in which case the credential kind's default applies.
+    pub scopes: Option<&'a str>,
+}
+
+pub async fn mint_for_flow(
+    state: &Arc<AppState>,
+    login_flow: &crate::application::services::nextcloud_login_flow_service::NextcloudLoginFlowService,
+    req: MintRequest<'_>,
+) -> Result<Option<MintedPairing>, crate::common::errors::DomainError> {
+    let MintRequest {
+        token,
+        username,
+        user_id,
+        drive_id,
+        label,
+        scopes,
+    } = req;
+    let nextcloud = state.nextcloud.as_ref().ok_or_else(|| {
+        crate::common::errors::DomainError::internal_error(
+            "Nextcloud",
+            "NextCloud compatibility is not enabled",
+        )
+    })?;
+
+    let (_id, app_password) = nextcloud
+        .app_passwords
+        .create_nc(user_id, label, scopes)
+        .await?;
+
+    // The composite form the drive picker produces: the Basic-auth
+    // middleware splits on `~` to chroot the credential to one drive.
+    let login_name = match drive_id {
+        Some(uuid) => format!("{username}~{uuid}"),
+        None => username.to_string(),
+    };
+
+    let base_url = state.core.config.base_url();
+    if !login_flow.complete(token, &login_name, &base_url, &app_password) {
+        return Ok(None);
+    }
+
+    Ok(Some(MintedPairing {
+        login_name,
+        app_password,
+        base_url,
+    }))
+}
+
+/// What a completed pairing produced.
+pub struct MintedPairing {
+    pub login_name: String,
+    pub app_password: String,
+    pub base_url: String,
+}
+
 async fn complete_flow(
     state: &Arc<AppState>,
     login_flow: &crate::application::services::nextcloud_login_flow_service::NextcloudLoginFlowService,
@@ -504,26 +580,40 @@ async fn complete_flow(
     // audit log alone.
     label: &str,
 ) -> Response {
-    let nextcloud = match state.nextcloud.as_ref() {
-        Some(nc) => nc,
-        None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    if state.nextcloud.is_none() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
 
-    let app_password = match nextcloud.app_passwords.create_nc(user.id, label).await {
-        Ok((_id, password)) => password,
+    // No `scopes`: this legacy path has no consent step, so the mint
+    // applies the credential kind's default. The SPA grant endpoint is
+    // where a user chooses.
+    let minted = match mint_for_flow(
+        state,
+        login_flow,
+        MintRequest {
+            token,
+            username: &user.username,
+            user_id: user.id,
+            drive_id,
+            label,
+            // No consent step on this legacy path.
+            scopes: None,
+        },
+    )
+    .await
+    {
+        Ok(m) => m,
         Err(e) => {
             tracing::error!(error = %e, user = %user.username, "Login Flow v2: failed to create app password");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
 
-    let login_name = match drive_id {
-        Some(uuid) => format!("{}~{}", user.username, uuid),
-        None => user.username.to_string(),
+    let (login_name, base_url) = match &minted {
+        Some(m) => (m.login_name.clone(), m.base_url.clone()),
+        None => (String::new(), String::new()),
     };
-
-    let base_url = state.core.config.base_url();
-    let completed = login_flow.complete(token, &login_name, &base_url, &app_password);
+    let completed = minted.is_some();
 
     if completed {
         tracing::info!(
