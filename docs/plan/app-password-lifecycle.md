@@ -1,21 +1,43 @@
 # App-password lifecycle
 
-**Status: IMPLEMENTED**, except the NextCloud login flow
-(§ The NextCloud login flow folds into the single SPA login), whose design
-has now converged: the NC-specific login form is removed and pairing runs
-through the single SPA login, then drive selection plus scope consent. That
-section absorbs the separate NC-login-unification plan rather than
-duplicating it.
+**Status: IMPLEMENTED, including the NextCloud login flow.** The
+NC-specific login form is deleted and pairing runs through the single SPA
+login, then drive selection plus scope consent (§ The NextCloud login flow
+folds into the single SPA login). That section absorbs the separate
+NC-login-unification plan rather than duplicating it.
 
 Shipped on `feat/app-password-lifecycle`: idle expiry enforced in the
 Basic-auth queries, `origin`, `last_used_ip`/`last_used_ua`, hard delete,
 enable/disable, scope editing, secret rotation, the daily janitor, the OCS
-logout fix, the published scope catalogue, the merged credential list with
-its shared scope and device components, and app-password disabling on a
-password change.
+logout fix (now served under both OCS versions), the published scope
+catalogue, the merged credential list with its shared scope and device
+components, and app-password disabling on a password change.
 
-Three things were learned by building it that the plan above did not
-predict, each recorded at its own section:
+The pairing flow grew past its design while being used, and these shipped
+with it:
+
+- **a consent step that can be refused.** `Deny` revokes the flow server
+  side rather than navigating away — walking off leaves a token completable
+  by anyone still holding it — and the client is told nothing because Login
+  Flow v2 has no reply for it;
+- **an identity confirmation.** Already being signed in used to go straight
+  to consent, so a user could grant as an account they never chose on that
+  page: a shared machine, a second account, a colleague's browser. The
+  login now pauses on who is about to grant, with the pairing and its
+  deadline shown, and `Use another account` keeps the flow across the
+  logout — including an identity provider's, which leaves the SPA
+  entirely;
+- **a live deadline** on both screens, because "expires in 10 minutes" is
+  true for one instant and misleading for the next ten;
+- **429 with `Retry-After` for a client failing auth in a loop**
+  (§ Backing off a looping client), which is the only thing that stops a
+  disconnected NextCloud client retrying ten times a second;
+- **scope suggestions derived from what the surfaces require**, after a
+  narrower guess shipped a credential that synced files and failed every
+  share operation.
+
+Several things were learned by building it that the plan above did not
+predict, each recorded at its own section — these three first:
 
 - **the OCS logout endpoint declared `security:rw`**, which made it
   unreachable by the only caller it exists for — a client authenticates with
@@ -989,6 +1011,44 @@ This overlapped a separate plan Ed wanted: reviewing the NC login page to
 unify it with the main login flow. They were the same change seen from two
 sides, so this section IS that work — a separate plan would have duplicated
 it.
+### Backing off a looping client
+
+**IMPLEMENTED.** A NextCloud client whose pairing was refused or expired
+retries at roughly ten requests a second, indefinitely, and nothing it
+receives tells it to stop: Login Flow v2's poll answers 404 for pending
+and for gone alike, so there is no protocol signal to send, and a 401
+carrying a Basic challenge it cannot answer changes nothing. 429 with
+`Retry-After` is the only thing that makes it back off.
+
+Not NextCloud-specific, so `AuthFailureBackoff` lives in the shared
+rate-limit module and hangs off `CoreServices`: `/webdav`, `/caldav`,
+`/carddav` and `/remote.php/dav` all flood the same way, and native DAV
+must stay protected when NextCloud is disabled.
+
+**An address that is AUTHENTICATING is never backed off**, and that
+exemption is the design rather than a refinement. Thunderbird, DAVx⁵,
+Apple Calendar and file managers do not send credentials preemptively —
+they probe, take the challenge, retry authenticated — so one FAILURE per
+request is what correct behaviour looks like there. Counting failures
+alone would throttle a healthy sync, and a throttled sync costs a user
+their files where a noisy log costs an operator attention.
+
+Keyed on address AND user agent, which the first version was not. On one
+host every client is `127.0.0.1`, so keying by address alone let a healthy
+client's success exempt a broken one beside it — and since every success
+refreshes the exemption, it did so for as long as anything kept syncing.
+A minute of flooding produced no 429 at all, which is how this was found.
+
+The agent is client-controlled, so this is a politeness and noise control,
+not a security boundary: anything wanting to evade it could vary the
+header. Password guessing stays bounded by the account lockout, which keys
+on the account rather than the connection.
+
+Tuned by `OXICLOUD_RATE_LIMIT_AUTH_FAILURE_MAX` and its window, named
+generically on purpose so another auth surface can adopt the same limit
+instead of growing a second one beside it. `example.env` says to raise it
+rather than lower it if a legitimate client is ever affected.
+
 ### Also in scope: the OCS logout path
 
 `DELETE /ocs/v2.php/core/apppassword` — now also served under
