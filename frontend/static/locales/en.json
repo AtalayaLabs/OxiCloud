@@ -898,6 +898,7 @@
     "back_to_login": "Already set up?",
     "admin_success": "Administrator account created successfully! You can now sign in.",
     "account_success": "Account created successfully! You can now sign in.",
+    "verify_email_before_login": "Confirm your email address before you can use your account. Sign in once to receive the confirmation link, click it, then sign in again.",
     "passwords_mismatch": "Passwords do not match",
     "admin_create_error": "Error creating administrator account",
     "or": "or",
