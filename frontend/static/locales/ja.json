@@ -2312,6 +2312,9 @@
   },
   "login": {
     "flow_nextcloud_pairing": "Nextcloud クライアントの接続を完了するにはサインインしてください。",
-    "flow_expired": "要求は期限切れです — クライアントからやり直してください。"
+    "flow_expired": "要求は期限切れです — クライアントからやり直してください。",
+    "signed_in_as": "次のアカウントでサインインしています",
+    "continue_as_this_account": "続行",
+    "use_another_account": "別のアカウントを使用"
   }
 }

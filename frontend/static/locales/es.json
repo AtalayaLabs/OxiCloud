@@ -2312,6 +2312,9 @@
   },
   "login": {
     "flow_nextcloud_pairing": "Inicie sesión para terminar de conectar su cliente Nextcloud.",
-    "flow_expired": "La solicitud ha caducado: vuelva a empezar desde su cliente."
+    "flow_expired": "La solicitud ha caducado: vuelva a empezar desde su cliente.",
+    "signed_in_as": "Ha iniciado sesión como",
+    "continue_as_this_account": "Continuar",
+    "use_another_account": "Usar otra cuenta"
   }
 }

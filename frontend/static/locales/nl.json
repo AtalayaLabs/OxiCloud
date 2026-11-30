@@ -2312,6 +2312,9 @@
   },
   "login": {
     "flow_nextcloud_pairing": "Meld je aan om het verbinden van je Nextcloud-client af te ronden.",
-    "flow_expired": "Het verzoek is verlopen — begin opnieuw vanuit je client."
+    "flow_expired": "Het verzoek is verlopen — begin opnieuw vanuit je client.",
+    "signed_in_as": "Je bent aangemeld als",
+    "continue_as_this_account": "Doorgaan",
+    "use_another_account": "Ander account gebruiken"
   }
 }

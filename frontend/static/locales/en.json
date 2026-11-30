@@ -2363,7 +2363,10 @@
     "none_available": "No areas are available for this credential type."
   },
   "login": {
+    "continue_as_this_account": "Continue",
     "flow_expired": "The request has expired — start again from your client.",
-    "flow_nextcloud_pairing": "Sign in to finish connecting your Nextcloud client."
+    "flow_nextcloud_pairing": "Sign in to finish connecting your Nextcloud client.",
+    "signed_in_as": "You are signed in as",
+    "use_another_account": "Use another account"
   }
 }

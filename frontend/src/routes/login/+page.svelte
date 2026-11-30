@@ -7,6 +7,8 @@
 	import { resolveDynamic, safeRedirectTarget } from '$lib/utils/appPath';
 	import { describePendingFlow, flowDestination } from '$lib/api/endpoints/pendingFlow';
 	import { useCountdown } from '$lib/composables/useCountdown.svelte';
+	import { performLogout } from '$lib/auth/logout';
+	import Icon from '$lib/icons/Icon.svelte';
 	import { page } from '$app/state';
 	import type { Pathname } from '$app/types';
 	import { onMount } from 'svelte';
@@ -182,6 +184,33 @@
 	 * about when zero is.
 	 */
 	const flowClock = useCountdown();
+
+	/**
+	 * Show "you are signed in as …" instead of continuing silently.
+	 *
+	 * Only when a continuation is waiting AND a session already exists —
+	 * the one case where the next click grants something on behalf of an
+	 * identity the user never chose on this page.
+	 */
+	let confirmIdentity = $state(false);
+
+	/** Who the browser is signed in as, for the confirmation. */
+	const signedInAs = $derived(session.user);
+
+	async function continueAsCurrent() {
+		confirmIdentity = false;
+		// eslint-disable-next-line svelte/no-navigation-without-resolve
+		await goto(resolveDynamic(redirectTarget), { replaceState: true });
+	}
+
+	async function switchAccount() {
+		// Sign out and come BACK here with the continuation intact. Without
+		// `returnTo` the shared teardown lands on `/login?source=logged_out`
+		// and the pairing the user was completing is gone — they would sign
+		// in as the right account only to find nothing waiting.
+		const token = page.url.searchParams.get('flow');
+		await performLogout(token ? `/login?flow=${encodeURIComponent(token)}` : undefined);
+	}
 
 	/**
 	 * The SSO link, carrying a pending flow when one is being resumed.
@@ -625,6 +654,19 @@
 				const me = await fetchMe();
 				if (me) {
 					session.setUser(me);
+					// **A continuation does NOT auto-redirect.** Going straight
+					// through is right for an ordinary landing, and wrong when
+					// the user is about to grant something: they may be signed
+					// in as an account they did not intend to pair, and
+					// nothing on the consent step says which one it is. So
+					// confirm the identity first, here, where the session is
+					// already known — and once, for every kind of
+					// continuation rather than per destination.
+					if (flowTarget) {
+						confirmIdentity = true;
+						booting = false;
+						return;
+					}
 					// `resolveDynamic` IS `resolve` with the cast a runtime-chosen route
 					// needs; the rule cannot follow a helper. See its doc in appPath.ts.
 					// eslint-disable-next-line svelte/no-navigation-without-resolve
@@ -797,6 +839,52 @@
 					pairing itself survives — it is keyed by the flow token, not
 					by the browser — but the user's understanding of it does not.
 				-->
+				{#if confirmIdentity && signedInAs}
+					<!--
+						**Which account is about to grant.** Already being signed
+						in used to mean going straight to consent, which is
+						convenient and unsafe in one specific way: the session may
+						belong to an account the user did not intend to pair — a
+						shared machine, a second account, a colleague's browser —
+						and the consent step never says whose it is. Granting then
+						hands a client access to the wrong drive, silently and
+						permanently.
+
+						Here rather than on the consent step because the session is
+						already resolved at this point, and because it serves EVERY
+						continuation rather than one destination.
+					-->
+					<div class="login-identity" data-testid="login-identity-confirm">
+						<p class="login-identity__who">
+							{t('login.signed_in_as', 'You are signed in as')}
+							<strong>{signedInAs.username || signedInAs.email}</strong>
+							{#if signedInAs.username && signedInAs.email}
+								<span class="login-identity__email">&lt;{signedInAs.email}&gt;</span>
+							{/if}
+						</p>
+						<div class="login-identity__actions">
+							<button
+								type="button"
+								class="auth-button"
+								data-testid="login-identity-continue"
+								onclick={continueAsCurrent}
+							>
+								<Icon name="check" />
+								{t('login.continue_as_this_account', 'Continue')}
+							</button>
+							<button
+								type="button"
+								class="login-identity__switch"
+								data-testid="login-identity-switch"
+								onclick={switchAccount}
+							>
+								<Icon name="sign-out-alt" />
+								{t('login.use_another_account', 'Use another account')}
+							</button>
+						</div>
+					</div>
+				{/if}
+
 				{#if flowKind === 'nextcloud_pairing'}
 					<div
 						class="auth-success"
@@ -1363,6 +1451,54 @@
 	   hand. */
 	/* Tabular figures so the ticking seconds do not shift the banner's
 	   width — a countdown that jitters reads as broken. */
+	.login-identity {
+		margin-bottom: var(--space-4);
+		padding: var(--space-3) var(--space-4);
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-md);
+		background: var(--color-bg-muted);
+		text-align: left;
+	}
+
+	.login-identity__who {
+		margin: 0 0 var(--space-3);
+	}
+
+	.login-identity__email {
+		color: var(--color-text-subtle);
+		white-space: nowrap;
+	}
+
+	.login-identity__actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-3);
+		align-items: center;
+	}
+
+	.login-identity__actions :global(.auth-button) {
+		flex: 1 1 10rem;
+		margin-top: 0;
+	}
+
+	/* Quiet, not a second filled button: continuing is the expected path
+	   and switching is the escape hatch. */
+	.login-identity__switch {
+		display: inline-flex;
+		gap: var(--space-2);
+		align-items: center;
+		padding: var(--space-2-5) var(--space-4);
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-md);
+		background: transparent;
+		color: var(--color-text);
+		cursor: pointer;
+	}
+
+	.login-identity__switch:hover {
+		background: var(--color-bg-subtle);
+	}
+
 	.login-flow__clock {
 		font-variant-numeric: tabular-nums;
 		font-weight: var(--weight-bold);

@@ -2312,6 +2312,9 @@
   },
   "login": {
     "flow_nextcloud_pairing": "برای تکمیل اتصال کارخواه Nextcloud خود وارد شوید.",
-    "flow_expired": "درخواست منقضی شد — از کارخواه خود دوباره آغاز کنید."
+    "flow_expired": "درخواست منقضی شد — از کارخواه خود دوباره آغاز کنید.",
+    "signed_in_as": "شما وارد شده‌اید با نام",
+    "continue_as_this_account": "ادامه",
+    "use_another_account": "استفاده از حساب دیگر"
   }
 }

@@ -2312,6 +2312,9 @@
   },
   "login": {
     "flow_nextcloud_pairing": "Melden Sie sich an, um die Verbindung Ihres Nextcloud-Clients abzuschließen.",
-    "flow_expired": "Die Anfrage ist abgelaufen — starten Sie erneut in Ihrem Client."
+    "flow_expired": "Die Anfrage ist abgelaufen — starten Sie erneut in Ihrem Client.",
+    "signed_in_as": "Sie sind angemeldet als",
+    "continue_as_this_account": "Fortfahren",
+    "use_another_account": "Anderes Konto verwenden"
   }
 }

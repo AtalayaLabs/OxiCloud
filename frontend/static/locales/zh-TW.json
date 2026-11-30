@@ -2312,6 +2312,9 @@
   },
   "login": {
     "flow_nextcloud_pairing": "請登入以完成 Nextcloud 用戶端的連線。",
-    "flow_expired": "請求已過期 — 請從您的用戶端重新開始。"
+    "flow_expired": "請求已過期 — 請從您的用戶端重新開始。",
+    "signed_in_as": "您目前的登入帳號是",
+    "continue_as_this_account": "繼續",
+    "use_another_account": "使用其他帳號"
   }
 }
