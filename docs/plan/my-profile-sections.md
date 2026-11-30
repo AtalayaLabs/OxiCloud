@@ -191,10 +191,33 @@ invites a second meaning later; props say it at the call site.
   no column;
 - **`showUserFilter`** — the cross-user dropdown
   (`sessionsFilterUserId`), which has nothing to narrow on one user;
-- **`showIncludeRevoked`** — the forensics checkbox
-  (`sessionsIncludeRevoked`). **Open question for Ed**: a user asking
-  "was I compromised?" wants revoked rows too, so my inclination is on —
-  but decide it, do not inherit it by accident.
+- **`showIncludeRevoked`** — on for both callers, decided. The control
+  only governs its own visibility: the list is active-only by default
+  either way, so showing it costs one control, while hiding it would mean
+  a user can never see a revoked session — the one moment the list matters
+  ("did someone else have access, and is it gone?"), visible to an admin
+  but not to the person whose account it was. Unlike Bound, a user can
+  read "revoked 2 days ago" and act on it.
+
+  **Rendered as a toggle, not a checkbox**, per Ed — which makes admin's
+  current checkbox change too, since the control is shared. That is the
+  point of sharing, but it is a deliberate admin-visible change and so
+  gets its own commit (step 6), not a free ride inside a refactor whose
+  rule is that admin must not change.
+
+  Two details worth settling before writing it:
+
+  - **`toggle-on` and `toggle-off` are NOT in the icon registry.** The
+    obvious choice is unavailable; `eye` / `eye-slash` are present and say
+    "showing / not showing" directly.
+  - **This is a STATE, not an opposed action**, which inverts the
+    convention the credential list documents. There, icon names the ACTION
+    and the label disambiguates, because `toggle-on` beside "Disable"
+    would have "the icon describing what is and the label describing what
+    happens, leaving the user to pick which to trust". A filter is the
+    other case: the icon shows the current state and the label stays
+    fixed ("Show revoked"), with `aria-pressed` carrying the state for a
+    screen reader.
 
 **Every prop defaults to the narrow view, and admin opts in.** A new
 caller then gets the smaller, non-technical table unless it asks for more,
@@ -210,7 +233,7 @@ is not optional there.
 
 ## Sequencing
 
-Five commits, each verifiable alone:
+Six commits, each verifiable alone:
 
 1. **Type the self-sessions response** — annotation, DTO for the envelope,
    `just gen-openapi`. No UI.
@@ -225,6 +248,10 @@ Five commits, each verifiable alone:
    `activeLink` carve-out, the four routes, the layout with its redirect
    handling, and the existing sections moved across unchanged.
 5. **Sessions section** — the second caller of both components.
+6. **The include-revoked control becomes a toggle** — the one commit that
+   deliberately changes what admin renders, kept separate so the diff
+   shows exactly that and `admin.spec.ts` can be updated with it rather
+   than around it.
 
 Splitting 2 and 3 from 4 is the point: both refactor a surface that works
 today, and if either breaks it breaks in a commit that touched nothing
