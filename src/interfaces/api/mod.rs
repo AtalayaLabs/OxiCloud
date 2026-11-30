@@ -1031,9 +1031,21 @@ pub fn audit_declared_security(
             let Ok(policy) = registry.compile_one(Op::Rest(method, path_static)) else {
                 continue;
             };
-            // An EMPTY array is "no credential required"; anything else
-            // names a scheme.
+            // `None` means the operation did NOT hand-write `security(...)`
+            // in its `#[utoipa::path]` — exactly what the module-level rule
+            // asks for: the engine OWNS the security array, `mark_policies`
+            // later overwrites it from the compiled policy. An undeclared
+            // op therefore cannot disagree with the policy; reporting it
+            // was the historical false-positive source (22 Public auth /
+            // bootstrap endpoints were flagged purely for correctly
+            // delegating). Skip it.
+            //
+            // The remaining arms handle HAND-WRITTEN declarations — the
+            // only case that can be stale: an explicit empty array
+            // (`"no auth"`) or anything else (treated as bearer, since
+            // bearer is the only scheme the engine would emit).
             let macro_says = match op.security.as_deref() {
+                None => continue,
                 Some([]) => "no auth",
                 _ => "bearer",
             };

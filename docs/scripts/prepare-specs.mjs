@@ -23,7 +23,14 @@
 // channel, so operations sharing a channel address are hard to
 // distinguish visually).
 
-import { mkdir, copyFile, access, writeFile, rm } from "node:fs/promises";
+import {
+  mkdir,
+  copyFile,
+  access,
+  readFile,
+  writeFile,
+  rm,
+} from "node:fs/promises";
 import { constants } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,6 +66,60 @@ async function exists(p) {
   }
 }
 
+// Policy chip injected at the top of each operation's description. The
+// `x-oxicloud-policy` extension (emitted by the `#[utoipa::path]`
+// generator in src/bin/generate-openapi.rs) gives us `principal`,
+// `role`, and `scope[]` per operation. The chip surfaces them inline
+// in Swagger UI, which renders operation descriptions as (mostly-)
+// Markdown with a small HTML allow-list. The link to
+// `architecture/authorization-axes` is relative to the Swagger wrapper
+// at `/api/openapi/index.html`; `target="_top"` escapes the VitePress
+// iframe so the click lands on the authoritative glossary, not a
+// cramped frame inside the API reference.
+//
+// Prose intentionally minimal — the one-line chip is the scannable
+// signal; `authorization-axes.md` is the explanation. Keep this
+// transform stable with that doc's anchors; if `#the-scope-axis`
+// moves, update it here.
+// Swagger UI loads at /{base}/api/openapi/index.html; two `..` segments
+// are needed to escape back to the VitePress site root (one `..` only
+// gets us to /{base}/api/).
+const POLICY_DOC_URL =
+  "../../architecture/authorization-axes.html#the-scope-axis";
+
+function renderPolicyChip(policy) {
+  if (!policy) return null;
+  const parts = [`principal: <code>${policy.principal}</code>`];
+  if (policy.role) parts.push(`role: <code>${policy.role}</code>`);
+  if (Array.isArray(policy.scope) && policy.scope.length > 0) {
+    const scopes = policy.scope.map((s) => `<code>${s}</code>`).join(" · ");
+    parts.push(`scopes: ${scopes}`);
+  }
+  return (
+    `<a href="${POLICY_DOC_URL}" target="_top"><strong>Access policy</strong></a>` +
+    ` — ${parts.join(" · ")}`
+  );
+}
+
+function decorateWithPolicies(spec) {
+  const paths = spec?.paths;
+  if (!paths || typeof paths !== "object") return;
+  let decorated = 0;
+  for (const methods of Object.values(paths)) {
+    if (!methods || typeof methods !== "object") continue;
+    for (const op of Object.values(methods)) {
+      if (!op || typeof op !== "object") continue;
+      const chip = renderPolicyChip(op["x-oxicloud-policy"]);
+      if (!chip) continue;
+      op.description = op.description ? `${chip}\n\n${op.description}` : chip;
+      decorated += 1;
+    }
+  }
+  console.log(
+    `[prepare-specs] decorated ${decorated} operation(s) with access-policy chip`,
+  );
+}
+
 async function main() {
   await mkdir(OUT_DIR, { recursive: true });
 
@@ -69,7 +130,13 @@ async function main() {
       `                Run \`just openapi\` (or the CI Rust step) first.`,
     );
   } else {
-    await copyFile(OPENAPI_SRC, OPENAPI_OUT);
+    // Read, decorate every operation that carries `x-oxicloud-policy`
+    // with a scannable chip in its description, then write to
+    // public/api/. The upstream spec at resources/gen/openapi.json
+    // is left untouched; the decoration is docs-only.
+    const spec = JSON.parse(await readFile(OPENAPI_SRC, "utf8"));
+    decorateWithPolicies(spec);
+    await writeFile(OPENAPI_OUT, JSON.stringify(spec, null, 2));
     console.log(`[prepare-specs] openapi.json → public/api/`);
 
     // Swagger UI: copy the prebuilt static assets from
