@@ -964,6 +964,33 @@ wrong password and a deactivated account answer the SAME status at
 `error_type` — which is what `auth_doors_deactivated_account.hurl` now
 asserts, a stronger pin than the status check it replaced.
 
+#### Open: no login lockout on the REST Basic-auth door (#900)
+
+The last item from issue #900, deferred to its own work. Measured, not
+assumed: `login_lockout` appears THREE times in
+`interfaces/nextcloud/basic_auth_middleware.rs` and ZERO times in
+`interfaces/middleware/auth.rs`. So the NextCloud door refuses a
+guesser per `(account, IP)` and the REST door — which serves `/webdav`,
+`/caldav`, `/carddav` and `/api/*` — does not. The NC door is the
+template; `tests/api/auth_doors_deactivated_account.hurl` is where it
+belongs, beside the other per-door refusals.
+
+**The 429 backoff is not this, and must not be mistaken for it.** It keys
+on address plus user agent, so it stops ONE client flooding; a lockout
+keys on the ACCOUNT, so it stops distributed guessing against one user.
+Different threats, and the backoff only makes the gap quieter.
+
+**The external-user half of that side finding is already closed**, and the
+issue's wording predates the change that closed it.
+`require_internal_user_layer` is gone, folded into
+`[Condition::role(MinRole::Internal)]` on the six DAV operations
+(`policy_declarations.rs`, `INTERNAL_ONLY`; `main.rs` says so at each of
+the three former nests). So externals are refused on the DAV surfaces by
+declaration rather than by a check inside either door. What is left there
+is not a door-level test at all: whether a given `/api` operation admits
+an external is a per-operation policy decision, which the engine already
+expresses.
+
 #### Open: Basic auth resolves usernames only
 
 An account registered by email alone has `users.username = NULL`. It can
