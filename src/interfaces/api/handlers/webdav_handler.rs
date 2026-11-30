@@ -35,6 +35,7 @@ use crate::application::services::file_retrieval_service::FileRetrievalService;
 use crate::application::services::file_upload_service::FileUploadService;
 use crate::application::services::folder_service::FolderService;
 use crate::common::di::AppState;
+use crate::domain::errors::{DomainError, ErrorKind};
 use crate::domain::repositories::drive_repository::DriveRepository;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::path_service::normalize_storage_name;
@@ -1973,8 +1974,8 @@ async fn handle_put(
     let mut current_etag: Option<String> = None;
     let mut current_content_hash: Option<String> = None;
     if let Some(resolver) = &state.path_resolver {
-        match resolver.resolve_path_in_drive(&path, drive_id).await {
-            Ok(ResolvedResource::File(f)) => {
+        match absent_if_not_found(resolver.resolve_path_in_drive(&path, drive_id).await)? {
+            Some(ResolvedResource::File(f)) => {
                 let file_uuid = Uuid::parse_str(&f.id)
                     .map_err(|_| AppError::not_found(format!("File not found: {}", path)))?;
                 state
@@ -1989,20 +1990,20 @@ async fn handle_put(
                 current_etag = Some(f.etag.clone());
                 current_content_hash = Some(f.content_hash.clone());
             }
-            Ok(ResolvedResource::Folder(_)) => {
+            Some(ResolvedResource::Folder(_)) => {
                 return Err(AppError::bad_request("Cannot PUT to a directory"));
             }
-            Err(_) => {
+            None => {
                 // File doesn't exist — verify parent. RFC 4918 §9.7.1: missing
                 // parent MUST produce 409 Conflict, not 404.
                 let parent_path = path.rfind('/').map(|i| &path[..i]).unwrap_or("");
                 if !parent_path.is_empty() {
-                    let parent = resolver
-                        .resolve_path_in_drive(parent_path, drive_id)
-                        .await
-                        .map_err(|_| {
-                            AppError::conflict(format!("Parent folder not found: {}", parent_path))
-                        })?;
+                    let parent = absent_if_not_found(
+                        resolver.resolve_path_in_drive(parent_path, drive_id).await,
+                    )?
+                    .ok_or_else(|| {
+                        AppError::conflict(format!("Parent folder not found: {}", parent_path))
+                    })?;
                     if let ResolvedResource::Folder(folder) = parent {
                         let folder_uuid = Uuid::parse_str(&folder.id).map_err(|_| {
                             AppError::conflict(format!("Parent folder not found: {}", parent_path))
@@ -2231,6 +2232,28 @@ pub(crate) fn if_match_precondition_fails(header: &str, current_etag: Option<&st
         let (is_weak, parsed) = parse_etag_value(tag);
         !is_weak && !parsed.is_empty() && parsed == current
     })
+}
+
+/// A lookup result where only `NotFound` means "the resource is absent".
+///
+/// PUT decides from its existence lookup whether it creates or
+/// overwrites, and which ETag its preconditions compare against. Mapping
+/// EVERY error to "absent" (`.ok()`, `Err(_) =>`) turns a failed read —
+/// a dropped connection, a pool timeout — into "no such file": `If-Match`
+/// then fails with a misleading 412, `If-None-Match: *` passes on a file
+/// that exists, and a missing parent becomes 409. A read failure is never
+/// proof of absence (AGENTS.md § Resilience), so any other error is
+/// returned and surfaces as a 5xx.
+///
+/// `pub(crate)` so both WebDAV surfaces classify the same way.
+pub(crate) fn absent_if_not_found<T>(
+    lookup: Result<T, DomainError>,
+) -> Result<Option<T>, AppError> {
+    match lookup {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(AppError::from(e)),
+    }
 }
 
 /// Outcome of [`delete_preconditions`].
@@ -3904,6 +3927,29 @@ async fn handle_unlock(
 
 #[cfg(test)]
 mod tests {
+    /// Regression pin: the NextCloud PUT took its existence lookup as
+    /// `get_file_by_path(..).ok()` and the native PUT matched `Err(_)`,
+    /// so a failed read (pool timeout, dropped connection) meant "no such
+    /// file" — `If-None-Match: *` then passed on a file that exists, and
+    /// a failed parent read became 409. Only `NotFound` is absence.
+    #[test]
+    fn only_not_found_counts_as_absent() {
+        assert_eq!(
+            absent_if_not_found(Ok::<_, DomainError>(7)).ok(),
+            Some(Some(7))
+        );
+        assert_eq!(
+            absent_if_not_found(Err::<u8, _>(DomainError::not_found("File", "/x"))).ok(),
+            Some(None)
+        );
+        let err = absent_if_not_found(Err::<u8, _>(DomainError::internal_error(
+            "PathResolver",
+            "pool timed out",
+        )))
+        .expect_err("a failed read is not absence");
+        assert!(err.status_code.is_server_error(), "got {}", err.status_code);
+    }
+
     use super::*;
 
     // #315: `/webdav/a%2Fb` was decoded before splitting and resolved as

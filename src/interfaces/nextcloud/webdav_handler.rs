@@ -33,10 +33,11 @@ use crate::infrastructure::services::path_resolver_service::ResolvedResource;
 use crate::infrastructure::services::webdav_dead_property_store::ResourceRef;
 use crate::interfaces::api::handlers::dav_preconditions::DavPreconditions;
 use crate::interfaces::api::handlers::webdav_handler::{
-    DeletePrecondition, PROPFIND_BATCH_SIZE, cas_write_patch, dead_props_for, delete_preconditions,
-    enforce_native_lock, file_dead_props, files_dead_props_map, folder_dead_props,
-    folders_dead_props_map, if_match_precondition_fails, if_none_match_precondition_fails,
-    mount_file_get_response, parse_update_range, splice_patch_streams,
+    DeletePrecondition, PROPFIND_BATCH_SIZE, absent_if_not_found, cas_write_patch, dead_props_for,
+    delete_preconditions, enforce_native_lock, file_dead_props, files_dead_props_map,
+    folder_dead_props, folders_dead_props_map, if_match_precondition_fails,
+    if_none_match_precondition_fails, mount_file_get_response, parse_update_range,
+    splice_patch_streams,
 };
 use crate::interfaces::errors::AppError;
 use crate::interfaces::range_requests::{not_modified_response, range_response};
@@ -907,10 +908,11 @@ async fn handle_put(
     // bandwidth or disk I/O on a body the server is going to throw away.
     // The lookup is reused for the create-vs-update distinction below,
     // so this is also free of an extra DB hit.
-    let existing = file_service
-        .get_file_by_path(&internal_path, chroot.drive_id)
-        .await
-        .ok();
+    let existing = absent_if_not_found(
+        file_service
+            .get_file_by_path(&internal_path, chroot.drive_id)
+            .await,
+    )?;
     let current_etag = existing.as_ref().map(|f| f.etag.as_str());
 
     if preconditions.check(current_etag).is_err() {
