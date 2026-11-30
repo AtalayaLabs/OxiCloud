@@ -83,10 +83,25 @@ pub async fn basic_auth_middleware(
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| {
-            tracing::warn!(
-                "[NC] 401 no auth header: {} {}",
-                request.method(),
-                request.uri()
+            // DEBUG, not warn. A credential-less request is the FIRST half
+            // of the Basic handshake — the client probes, we answer 401
+            // with `WWW-Authenticate`, it retries with credentials. That is
+            // the protocol working, not a fault.
+            //
+            // At warn it also doubled the noise: the access log already
+            // records `status=401` for the same request, so an operator got
+            // two lines per probe. A NextCloud client that has lost its
+            // credential — a refused or expired pairing — retries its sync
+            // loop indefinitely, and there is nothing we can send to stop
+            // it: Login Flow v2 has no "denied" reply, and its poll answers
+            // 404 for pending and for gone alike. So this path is not just
+            // expected, it is expected to REPEAT, and it must not bury the
+            // log while it does.
+            tracing::debug!(
+                target: "oxicloud::nextcloud::auth",
+                method = %request.method(),
+                uri = %request.uri(),
+                "no Authorization header; answering 401 with a Basic challenge"
             );
             NextcloudAuthError::Unauthorized
         })?;
