@@ -997,7 +997,6 @@
     "inactive": "Неактивен",
     "you_badge": "(вы)",
     "local": "Локальный",
-    "never": "Никогда",
     "just_now": "Только что",
     "minutes_ago": "{{n}} мин назад",
     "hours_ago": "{{n}} ч назад",
@@ -1154,7 +1153,6 @@
     "storage": "Хранилище",
     "storage_endpoint": "URL конечной точки",
     "storage_tab": "Хранилище",
-    "time_min_ago": "{{n}} мин назад",
     "title": "Админ",
     "user": "Пользователь",
     "username": "Имя пользователя",
@@ -1364,9 +1362,6 @@
     "storage_size": "Хранится",
     "storage_test": "Тест",
     "storage_backend_audit": "Согласованность серверной части",
-    "time_day_ago": "{{n}} дня назад",
-    "time_hour_ago": "{{n}} часа назад",
-    "time_just_now": "прямо сейчас",
     "unchanged": "Оставьте пустым, чтобы быть в курсе",
     "running": "Бег…",
     "maintenance": "Обслуживание",
@@ -2317,5 +2312,12 @@
     "continue_as_this_account": "Продолжить",
     "use_another_account": "Использовать другую учётную запись",
     "signed_in_as": "Вы вошли как"
+  },
+  "time": {
+    "never": "Никогда",
+    "just_now": "прямо сейчас",
+    "min_ago": "{{n}} мин назад",
+    "hour_ago": "{{n}} часа назад",
+    "day_ago": "{{n}} дня назад"
   }
 }

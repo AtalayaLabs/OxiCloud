@@ -997,7 +997,6 @@
     "inactive": "Nieaktywny",
     "you_badge": "(ty)",
     "local": "Lokalny",
-    "never": "Nigdy",
     "just_now": "Przed chwilą",
     "minutes_ago": "{{n}} min temu",
     "hours_ago": "{{n}} godz. temu",
@@ -1154,7 +1153,6 @@
     "storage": "Pamięć masowa",
     "storage_endpoint": "URL endpointu",
     "storage_tab": "Pamięć masowa",
-    "time_min_ago": "{{n}} min temu",
     "title": "Administrator",
     "user": "Użytkownik",
     "username": "Nazwa użytkownika",
@@ -1364,9 +1362,6 @@
     "storage_size": "Przechowywane",
     "storage_test": "Testuj",
     "storage_backend_audit": "Spójność backendu",
-    "time_day_ago": "{{n}} dni temu",
-    "time_hour_ago": "{{n}} godz temu",
-    "time_just_now": "właśnie",
     "unchanged": "Pozostaw puste, aby zachować aktualność",
     "running": "Działanie…",
     "maintenance": "Konserwacja",
@@ -2317,5 +2312,12 @@
     "continue_as_this_account": "Kontynuuj",
     "use_another_account": "Użyj innego konta",
     "signed_in_as": "Jesteś zalogowany jako"
+  },
+  "time": {
+    "never": "Nigdy",
+    "just_now": "właśnie",
+    "min_ago": "{{n}} min temu",
+    "hour_ago": "{{n}} godz temu",
+    "day_ago": "{{n}} dni temu"
   }
 }

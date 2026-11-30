@@ -997,7 +997,6 @@
     "inactive": "Inactief",
     "you_badge": "(jij)",
     "local": "Lokaal",
-    "never": "Nooit",
     "just_now": "Zojuist",
     "minutes_ago": "{{n}}min geleden",
     "hours_ago": "{{n}}u geleden",
@@ -1154,7 +1153,6 @@
     "storage": "Opslag",
     "storage_endpoint": "Eindpunt-URL",
     "storage_tab": "Opslag",
-    "time_min_ago": "{{n}} min geleden",
     "title": "Beheerder",
     "user": "Gebruiker",
     "username": "Gebruikersnaam",
@@ -1364,9 +1362,6 @@
     "storage_size": "Opgeslagen",
     "storage_test": "Testen",
     "storage_backend_audit": "Consistentie van de backend",
-    "time_day_ago": "{{n}} d geleden",
-    "time_hour_ago": "{{n}} uur geleden",
-    "time_just_now": "zojuist",
     "unchanged": "Laat dit leeg om actueel te blijven",
     "running": "Rennen…",
     "maintenance": "Onderhoud",
@@ -2317,5 +2312,12 @@
     "continue_as_this_account": "Doorgaan",
     "use_another_account": "Ander account gebruiken",
     "signed_in_as": "Je bent aangemeld als"
+  },
+  "time": {
+    "never": "Nooit",
+    "just_now": "zojuist",
+    "min_ago": "{{n}} min geleden",
+    "hour_ago": "{{n}} uur geleden",
+    "day_ago": "{{n}} d geleden"
   }
 }

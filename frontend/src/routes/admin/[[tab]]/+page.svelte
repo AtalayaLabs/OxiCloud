@@ -3,7 +3,6 @@
 	import { resolve } from '$app/paths';
 	import { errorMessage, errorToast } from '$lib/utils/errors';
 	import { isAtLeastAdmin, isOwner } from '$lib/utils/roles';
-	import { dateTimeFormatFor } from '$lib/utils/display';
 	import {
 		clearPluginLogs,
 		subscribePluginLogs,
@@ -95,7 +94,7 @@
 		User,
 		OpsBanner
 	} from '$lib/api/types';
-	import { shortUserAgent } from '$lib/utils/userAgent';
+	import { coarseTimeAgo } from '$lib/utils/time';
 	import { triggerJob } from '$lib/api/endpoints/adminJobs';
 	import { serverConfig } from '$lib/stores/serverConfig.svelte';
 	import { serverStatus } from '$lib/stores/serverStatus.svelte';
@@ -119,6 +118,7 @@
 	import DrivePoliciesModal from '$lib/components/DrivePoliciesModal.svelte';
 	import QuotaEditor from '$lib/components/QuotaEditor.svelte';
 	import UserVignette from '$lib/components/UserVignette.svelte';
+	import SessionsTable from '$lib/components/SessionsTable.svelte';
 	import { t, LANGUAGES } from '$lib/i18n/index.svelte';
 	import { session } from '$lib/stores/session.svelte';
 	import { drives as drivesStore } from '$lib/stores/drives.svelte';
@@ -130,29 +130,6 @@
 
 	/** The signed-in admin's id — used to disable destructive actions on self. */
 	const currentAdminId = $derived(session.user?.id ?? '');
-
-	/**
-	 * Render an ISO timestamp as a coarse relative time ("3 min ago"). Ported
-	 * from formatRelativeTime in static/js/core/formatters.js; an empty/missing
-	 * value reads as "Never" (matching the OLD admin user table).
-	 */
-	function timeAgo(dateStr?: string | null): string {
-		if (!dateStr) return t('admin.never', 'Never');
-		const then = new Date(dateStr).getTime();
-		if (!Number.isFinite(then)) return t('admin.never', 'Never');
-		const secs = Math.round((Date.now() - then) / 1000);
-		if (secs < 60) return t('admin.time_just_now', 'just now');
-		const mins = Math.round(secs / 60);
-		if (mins < 60) return t('admin.time_min_ago', { n: mins }, '{{n}} min ago');
-		const hours = Math.round(mins / 60);
-		if (hours < 24) return t('admin.time_hour_ago', { n: hours }, '{{n}} h ago');
-		const days = Math.round(hours / 24);
-		if (days < 30) return t('admin.time_day_ago', { n: days }, '{{n}} d ago');
-		// `toLocaleDateString()` constructs a fresh Intl.DateTimeFormat per
-		// call; the no-options cached formatter is the exact equivalent
-		// (both default to numeric year/month/day in the default locale).
-		return dateTimeFormatFor(undefined).format(new Date(dateStr));
-	}
 
 	/** Quota unit options (bytes per unit) for the quota/create modals. */
 	const QUOTA_UNITS = [
@@ -4312,7 +4289,7 @@
 									{/if}
 								</td>
 								<td class="muted" data-label={t('admin.last_login', 'Last login')}
-									>{timeAgo(u.last_login_at)}</td
+									>{coarseTimeAgo(u.last_login_at)}</td
 								>
 								<td>
 									<!-- One menu, not six icon buttons.
@@ -4364,175 +4341,14 @@
 		{#if sessionsError}
 			<EmptyState icon="exclamation-circle" title={sessionsError} error />
 		{:else}
-			<div class="section-table section-table--cards section-table--sessions">
-				<table data-testid="admin-sessions-table">
-					<thead>
-						<tr>
-							<th>{t('admin.sessions.col_user', 'User')}</th>
-							<th>{t('admin.sessions.col_origin', 'Origin')}</th>
-							<th>{t('admin.sessions.col_created', 'Created')}</th>
-							<th>{t('admin.sessions.col_expires', 'Expires')}</th>
-							<th>{t('admin.sessions.col_ip', 'IP')}</th>
-							<th>{t('admin.sessions.col_user_agent', 'User agent')}</th>
-							<th>{t('admin.sessions.col_bound', 'Bound')}</th>
-							<th class="col-center">{t('admin.sessions.col_status', 'Status')}</th>
-							<th></th>
-						</tr>
-					</thead>
-					<tbody>
-						{#each sessions as s (s.id)}
-							<tr
-								data-testid={`admin-sessions-row-${s.id}`}
-								class:muted={!s.is_active}
-								class:current-session={s.is_current}
-							>
-								<td>
-									<div class="user-vignette-cell">
-										<UserVignette userId={s.user_id} fallbackLabel={s.user_id} />
-									</div>
-								</td>
-								<td
-									data-label={t('admin.sessions.col_origin', 'Origin')}
-									data-testid={`admin-sessions-origin-${s.id}`}
-								>
-									<span class="section-chip section-chip--origin section-chip--origin-{s.origin}">
-										{t(`admin.sessions.origin.${s.origin}`, s.origin)}
-									</span>
-								</td>
-								<td data-label={t('admin.sessions.col_created', 'Created')}
-									>{dateTimeFormatFor(undefined, { dateStyle: 'short', timeStyle: 'short' }).format(
-										new Date(s.created_at)
-									)}</td
-								>
-								<td data-label={t('admin.sessions.col_expires', 'Expires')}
-									>{dateTimeFormatFor(undefined, { dateStyle: 'short', timeStyle: 'short' }).format(
-										new Date(s.expires_at)
-									)}</td
-								>
-								<td class="section-mono" data-label={t('admin.sessions.col_ip', 'IP')}>
-									{s.created_ip ?? '—'}
-									<!-- Both addresses, and only when they differ: the
-									     MISMATCH is the signal. A session authorised from
-									     one address and now used from another is the shape
-									     of a stolen credential, which neither column shows
-									     alone. Equal addresses stay quiet so the common
-									     case does not look like an alert. -->
-									{#if s.last_seen_ip && s.last_seen_ip !== s.created_ip}
-										<span
-											class="session-ip-roamed"
-											title={t(
-												'admin.sessions.ip_roamed_hint',
-												'Last used from a different address than it was created from. Normal for a roaming client; worth a look on a long-lived session.'
-											)}
-											data-testid={`admin-sessions-ip-roamed-${s.id}`}>→ {s.last_seen_ip}</span
-										>
-									{/if}
-								</td>
-								<td
-									class="section-truncate"
-									data-label={t('admin.sessions.col_user_agent', 'User agent')}
-									title={s.user_agent ?? ''}
-								>
-									{shortUserAgent(s.user_agent)}
-								</td>
-								<td data-label={t('admin.sessions.col_bound', 'Bound')}>
-									{#if s.is_bound}
-										<span
-											class="bound-cell"
-											title={t(
-												'admin.sessions.bound_tooltip',
-												{ prefix: s.dpop_jkt_prefix ?? '' },
-												'DPoP-bound (jkt {{prefix}}…)'
-											)}
-										>
-											<Icon name="lock" />
-											<span class="mono">{s.dpop_jkt_prefix ?? ''}</span>
-										</span>
-									{:else}
-										<span class="muted">{t('admin.sessions.unbound', 'unbound')}</span>
-									{/if}
-								</td>
-								<td class="col-center">
-									{#if s.is_revoked}
-										<span class="section-chip section-chip--inactive">
-											{t('admin.sessions.revoked', 'revoked')}
-										</span>
-									{:else if !s.is_active}
-										<span class="section-chip section-chip--inactive">
-											{t('admin.sessions.expired', 'expired')}
-										</span>
-									{:else}
-										<!--
-										Presence dot — filled green when the server saw a
-										request in the last 5 min (backend `is_online`),
-										outlined grey otherwise. Only rendered on active
-										rows: a revoked-but-recently-seen row would otherwise
-										flash green post-revocation. Tooltip carries the
-										human "last seen X ago" so admins don't have to
-										hover-hunt for the exact timestamp — the
-										`last_seen_at` DateTime is available as
-										`title` for the details-on-demand case.
-									-->
-										<span
-											class="presence-dot"
-											class:presence-dot--online={s.is_online}
-											class:presence-dot--idle={!s.is_online}
-											title={s.is_online
-												? t(
-														'admin.sessions.presence_online_tooltip',
-														{ ago: timeAgo(s.last_seen_at) },
-														'Online — last seen {{ago}}'
-													)
-												: t(
-														'admin.sessions.presence_idle_tooltip',
-														{ ago: timeAgo(s.last_seen_at) },
-														'Idle — last seen {{ago}}'
-													)}
-											aria-label={s.is_online
-												? t('admin.sessions.online', 'online')
-												: t('admin.sessions.idle', 'idle')}
-										></span>
-										<span class="section-chip section-chip--active">
-											{t('admin.sessions.active', 'active')}
-										</span>
-									{/if}
-									{#if s.is_current}
-										<span
-											class="section-chip section-chip--self"
-											title={t(
-												'admin.sessions.current_tooltip',
-												"This is the session you're using right now — revoking it will log you out."
-											)}
-										>
-											{t('admin.you_badge', 'you')}
-										</span>
-									{/if}
-								</td>
-								<td>
-									{#if !s.is_revoked}
-										<button
-											class="admin-revoke-btn"
-											data-testid={`admin-sessions-revoke-btn-${s.id}`}
-											title={t('admin.sessions.revoke', 'Revoke')}
-											aria-label={t('admin.sessions.revoke', 'Revoke')}
-											onclick={() => void onRevokeSession(s.id, s.is_current)}
-											disabled={sessionRevokingId === s.id}
-										>
-											<Icon name="trash-alt" />
-										</button>
-									{/if}
-								</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-			</div>
-			{#if sessions.length === 0 && !sessionsLoading}
-				<EmptyState
-					icon="key"
-					title={t('admin.sessions.empty', 'No sessions match the current filter.')}
-				/>
-			{/if}
+			<SessionsTable
+				rows={sessions}
+				showUser
+				loading={sessionsLoading}
+				revokingId={sessionRevokingId}
+				onRevoke={(id, isCurrent) => void onRevokeSession(id, isCurrent)}
+				testIdPrefix="admin-sessions"
+			/>
 		{/if}
 	{:else if tab === 'mounts'}
 		<!-- External mounts tab — same vocabulary as the sibling admin tabs:
@@ -4763,7 +4579,7 @@
 									</div>
 								</td>
 								<td class="muted" data-label={t('admin.drive_created_at', 'Created')}
-									>{timeAgo(d.created_at)}</td
+									>{coarseTimeAgo(d.created_at)}</td
 								>
 								<td>
 									<!-- Wrapper div carries the `actions` flex layout; the
@@ -5569,7 +5385,7 @@
 					<tbody>
 						{#each logs as entry, i (i)}
 							<tr class="log-row log-row--{(entry.level ?? 'info').toLowerCase()}">
-								<td class="log-time">{timeAgo(entry.ts ?? entry.timestamp)}</td>
+								<td class="log-time">{coarseTimeAgo(entry.ts ?? entry.timestamp)}</td>
 								<td>
 									<span class="log-level log-level--{(entry.level ?? 'info').toLowerCase()}"
 										>{entry.level ?? 'info'}</span
@@ -5633,23 +5449,6 @@
 </ContentSection>
 
 <style>
-	/* Accent the caller's own session row so revoking it can't happen by
-	   muscle memory. */
-	.current-session td:first-child {
-		border-left: 3px solid var(--color-accent);
-	}
-
-	/* The used-from address, shown only when it differs from the
-	   created-from one. Warning-coloured rather than danger: a roaming
-	   phone trips this constantly and legitimately, so it is a "look at
-	   this", not a "something is wrong". */
-	.session-ip-roamed {
-		display: inline-block;
-		margin-left: 0.35rem;
-		color: var(--color-warning-text);
-		white-space: nowrap;
-	}
-
 	.col-center {
 		text-align: center;
 	}
@@ -5799,25 +5598,6 @@
 
 	.ds-flag--on {
 		color: var(--color-success-text);
-	}
-
-	.presence-dot {
-		display: inline-block;
-		width: 8px;
-		height: 8px;
-		border-radius: 50%;
-		margin-right: var(--space-1);
-		vertical-align: middle;
-		box-sizing: border-box;
-	}
-
-	.presence-dot--online {
-		background: var(--color-success-alt);
-	}
-
-	.presence-dot--idle {
-		background: transparent;
-		border: 1px solid var(--color-border);
 	}
 
 	.storage-cards {
@@ -6576,13 +6356,6 @@
 		flex-direction: column;
 	}
 
-	.user-vignette-cell {
-		display: flex;
-		align-items: center;
-		gap: var(--space-2);
-		flex-wrap: wrap;
-	}
-
 	/* Auth chips used to be capped at 12ch/8ch, which ellipsised
 	   "password" to "PASSW…" in every row. The cap protected nothing —
 	   the OIDC label is the literal string "oidc" — so the cell wraps
@@ -6606,13 +6379,6 @@
 
 	.role-badges .section-chip {
 		white-space: nowrap;
-	}
-
-	.bound-cell {
-		display: inline-flex;
-		align-items: center;
-		gap: var(--space-1);
-		font-size: var(--text-sm);
 	}
 
 	.drive-kind-cell {
@@ -6859,26 +6625,6 @@
 		.mount-form select {
 			flex: 1 1 100%;
 		}
-	}
-
-	.admin-revoke-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		flex-shrink: 0;
-		width: 2rem;
-		height: 2rem;
-		padding: 0;
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-md);
-		background: var(--color-bg-surface);
-		color: var(--color-danger-alt);
-		cursor: pointer;
-	}
-
-	.admin-revoke-btn:disabled {
-		opacity: 0.45;
-		cursor: not-allowed;
 	}
 
 	.section-form {

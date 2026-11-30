@@ -997,7 +997,6 @@
     "inactive": "निष्क्रिय",
     "you_badge": "(आप)",
     "local": "स्थानीय",
-    "never": "कभी नहीं",
     "just_now": "अभी",
     "minutes_ago": "{{n}} मिनट पहले",
     "hours_ago": "{{n}} घंटे पहले",
@@ -1154,7 +1153,6 @@
     "storage": "स्टोरेज",
     "storage_endpoint": "एंडपॉइंट URL",
     "storage_tab": "स्टोरेज",
-    "time_min_ago": "{{n}} मिनट पहले",
     "title": "व्यवस्थापक",
     "user": "उपयोगकर्ता",
     "username": "उपयोगकर्ता नाम",
@@ -1364,9 +1362,6 @@
     "storage_size": "संग्रहित",
     "storage_test": "परीक्षा",
     "storage_backend_audit": "बैकएंड संगति",
-    "time_day_ago": "{{n}} पहले",
-    "time_hour_ago": "{{n}} घंटे पहले",
-    "time_just_now": "बस अब",
     "unchanged": "चालू रखने के लिए खाली छोड़ें",
     "running": "दौड़ना…",
     "maintenance": "रखरखाव",
@@ -2317,5 +2312,12 @@
     "continue_as_this_account": "जारी रखें",
     "use_another_account": "दूसरा खाता उपयोग करें",
     "signed_in_as": "आप इस रूप में साइन इन हैं"
+  },
+  "time": {
+    "never": "कभी नहीं",
+    "just_now": "बस अब",
+    "min_ago": "{{n}} मिनट पहले",
+    "hour_ago": "{{n}} घंटे पहले",
+    "day_ago": "{{n}} पहले"
   }
 }

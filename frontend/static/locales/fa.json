@@ -977,7 +977,6 @@
     "inactive": "غیرفعال",
     "you_badge": "(شما)",
     "local": "محلی",
-    "never": "هرگز",
     "just_now": "همین الان",
     "minutes_ago": "{{n}} دقیقه پیش",
     "hours_ago": "{{n}} ساعت پیش",
@@ -1134,7 +1133,6 @@
     "storage": "فضا",
     "storage_endpoint": "آدرس نقطه پایانی",
     "storage_tab": "فضا",
-    "time_min_ago": "{{n}} دقیقه پیش",
     "title": "مدیر",
     "user": "کاربر",
     "username": "نام کاربری",
@@ -1344,9 +1342,6 @@
     "storage_size": "ذخیره شده",
     "storage_test": "تست کنید",
     "storage_backend_audit": "سازگاری باطن",
-    "time_day_ago": "{{n}} روز پیش",
-    "time_hour_ago": "{{n}} ساعت پیش",
-    "time_just_now": "همین الان",
     "unchanged": "برای حفظ جریان، خالی بگذارید",
     "running": "در حال دویدن…",
     "maintenance": "تعمیر و نگهداری",
@@ -2317,5 +2312,12 @@
     "continue_as_this_account": "ادامه",
     "use_another_account": "استفاده از حساب دیگر",
     "signed_in_as": "شما وارد شده‌اید با نام"
+  },
+  "time": {
+    "never": "هرگز",
+    "just_now": "همین الان",
+    "min_ago": "{{n}} دقیقه پیش",
+    "hour_ago": "{{n}} ساعت پیش",
+    "day_ago": "{{n}} روز پیش"
   }
 }

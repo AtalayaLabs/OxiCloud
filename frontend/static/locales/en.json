@@ -1132,7 +1132,6 @@
     "inactive": "Inactive",
     "you_badge": "(you)",
     "local": "Local",
-    "never": "Never",
     "just_now": "Just now",
     "minutes_ago": "{{n}}m ago",
     "hours_ago": "{{n}}h ago",
@@ -1473,10 +1472,6 @@
     "storage_test": "Test",
     "storage_backend_audit": "Backend consistency",
     "storage_backend_audit_triggered": "backend_consistency triggered for `{{name}}` — watch it on the Background tasks tab.",
-    "time_day_ago": "{{n}} d ago",
-    "time_hour_ago": "{{n}} h ago",
-    "time_just_now": "just now",
-    "time_min_ago": "{{n}} min ago",
     "title": "Admin",
     "unchanged": "Leave blank to keep current",
     "user": "User",
@@ -2369,5 +2364,12 @@
     "flow_nextcloud_pairing": "Sign in to finish connecting your Nextcloud client.",
     "signed_in_as": "You are signed in as",
     "use_another_account": "Use another account"
+  },
+  "time": {
+    "never": "Never",
+    "just_now": "just now",
+    "min_ago": "{{n}} min ago",
+    "hour_ago": "{{n}} h ago",
+    "day_ago": "{{n}} d ago"
   }
 }

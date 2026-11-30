@@ -977,7 +977,6 @@
     "inactive": "未啟用",
     "you_badge": "(你)",
     "local": "本地",
-    "never": "從未",
     "just_now": "剛剛",
     "minutes_ago": "{{n}}分鐘前",
     "hours_ago": "{{n}}小時前",
@@ -1134,7 +1133,6 @@
     "storage": "儲存",
     "storage_endpoint": "端點 URL",
     "storage_tab": "儲存",
-    "time_min_ago": "{{n}}分鐘前",
     "title": "管理員",
     "user": "使用者",
     "username": "使用者名稱",
@@ -1344,9 +1342,6 @@
     "storage_size": "已儲存",
     "storage_test": "測試",
     "storage_backend_audit": "後端一致性",
-    "time_day_ago": "{{n}} d 前",
-    "time_hour_ago": "{{n}} 小時前",
-    "time_just_now": "現在",
     "unchanged": "留空以保持最新",
     "running": "跑步…",
     "maintenance": "維護",
@@ -2317,5 +2312,12 @@
     "continue_as_this_account": "繼續",
     "use_another_account": "使用其他帳號",
     "signed_in_as": "您目前的登入帳號是"
+  },
+  "time": {
+    "never": "從未",
+    "just_now": "現在",
+    "min_ago": "{{n}}分鐘前",
+    "hour_ago": "{{n}} 小時前",
+    "day_ago": "{{n}} d 前"
   }
 }
