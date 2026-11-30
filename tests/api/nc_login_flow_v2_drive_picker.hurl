@@ -339,6 +339,81 @@ HTTP 207
 
 
 # ─────────────────────────────────────────────────────────────
+# Step K — The HOME drive must NOT get a chroot marker.
+#
+#          **The case a real client actually produces, and the one
+#          that broke in Ed's sandbox.** The grant page used to
+#          send a drive id unconditionally, including for the
+#          default drive. That put `~{uuid}` in the login name,
+#          and `SharedNcSession` then requires the DAV path's user
+#          segment to equal the whole composite — which a client
+#          never sends. It asks for `/remote.php/dav/files/<user>/`
+#          using the plain name: it is never told the composite
+#          (OCS reports `user@drivename`), and an existing account
+#          keeps whatever name it was configured with.
+#
+#          So the credential authenticated, resolved its chroot,
+#          and was refused 403 on every request — "pairing
+#          completed but credentials not working".
+#
+#          Steps E–J above could not catch it: they pick
+#          `drives[1]`, the NON-home drive, where the composite is
+#          correct and the test supplies it in the path itself.
+#          Only the default-drive case distinguishes the two, which
+#          is why this leg exists.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/index.php/login/v2
+
+HTTP 200
+[Captures]
+home_poll_token: jsonpath "$.poll.token"
+home_flow_token: jsonpath "$.login" regex "/login/v2/flow/([a-f0-9]+)"
+
+
+GET {{base_url}}/api/auth/pending-flow/{{home_flow_token}}/options
+
+HTTP 200
+[Asserts]
+jsonpath "$.drives[0].is_home" == true
+
+
+# No `drive_id`: what the grant page sends when the chosen drive is
+# the default one.
+POST {{base_url}}/api/auth/pending-flow/{{home_flow_token}}/grant
+Content-Type: application/json
+X-CSRF-Token: {{csrf_token}}
+{}
+
+HTTP 200
+[Asserts]
+# BARE, no `~`. The assertion that would have caught the regression.
+jsonpath "$.login_name" == "{{username}}"
+jsonpath "$.login_name" not contains "~"
+
+
+POST {{base_url}}/login/v2/poll
+[FormParams]
+token: {{home_poll_token}}
+
+HTTP 200
+[Captures]
+home_app_password: jsonpath "$.appPassword"
+home_login_name: jsonpath "$.loginName"
+[Asserts]
+jsonpath "$.loginName" not contains "~"
+
+
+# The client's real first request: the plain user segment in the path,
+# which is the shape that 403'd.
+PROPFIND {{base_url}}/remote.php/dav/files/{{username}}/
+Depth: 0
+[BasicAuth]
+{{home_login_name}}: {{home_app_password}}
+
+HTTP 207
+
+
+# ─────────────────────────────────────────────────────────────
 # Teardown — remove the fixture shared drive.
 #
 # CRITICAL: individual Hurl files inside `tests/api/run.sh`

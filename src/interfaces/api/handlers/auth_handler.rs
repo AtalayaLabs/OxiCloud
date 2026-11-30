@@ -2380,7 +2380,6 @@ pub async fn pending_flow_options(
     headers: axum::http::HeaderMap,
 ) -> Result<axum::response::Response, AppError> {
     // The trait that carries `list_folders_with_perms`.
-    use crate::application::ports::folder_ports::FolderUseCase;
     use crate::application::services::nextcloud_login_flow_service::BrowserClaim;
 
     let nextcloud = state.nextcloud.as_ref().ok_or_else(|| {
@@ -2416,21 +2415,7 @@ pub async fn pending_flow_options(
         _ => None,
     };
 
-    let drives = state
-        .applications
-        .folder_service
-        .list_folders_with_perms(None, user.id)
-        .await
-        .map_err(AppError::from)?;
-
-    let home_idx =
-        crate::domain::repositories::drive_repository::position_of_user_home_root_folder(
-            state.drive_repo.as_ref(),
-            user.id,
-            &drives,
-            |f| uuid::Uuid::parse_str(&f.id).ok(),
-        )
-        .await;
+    let (drives, home_idx) = drives_and_home(&state, user.id).await?;
 
     let mut out: Vec<crate::application::dtos::user_dto::PendingFlowDriveDto> = drives
         .iter()
@@ -2493,6 +2478,44 @@ pub async fn pending_flow_options(
 fn flow_cookie(token: &str, nonce: &str) -> String {
     let name = format!("oxicloud_flow_{}", &token[..token.len().min(16)]);
     format!("{name}={nonce}; Path=/api/auth/pending-flow; HttpOnly; SameSite=Lax; Max-Age=900")
+}
+
+/// The caller's default drive, and the drives they can reach.
+///
+/// One home answer shared by the two pairing endpoints: the options
+/// listing marks `is_home` with it, and the grant NORMALISES against it.
+/// Two copies would be two chances for them to disagree about which drive
+/// needs a chroot marker, and disagreeing is what produces a credential
+/// that authenticates and is then refused on every request.
+async fn drives_and_home(
+    state: &Arc<AppState>,
+    user_id: uuid::Uuid,
+) -> Result<
+    (
+        Vec<crate::application::dtos::folder_dto::FolderDto>,
+        Option<usize>,
+    ),
+    AppError,
+> {
+    use crate::application::ports::folder_ports::FolderUseCase;
+
+    let drives = state
+        .applications
+        .folder_service
+        .list_folders_with_perms(None, user_id)
+        .await
+        .map_err(AppError::from)?;
+
+    let home_idx =
+        crate::domain::repositories::drive_repository::position_of_user_home_root_folder(
+            state.drive_repo.as_ref(),
+            user_id,
+            &drives,
+            |f| uuid::Uuid::parse_str(&f.id).ok(),
+        )
+        .await;
+
+    Ok((drives, home_idx))
 }
 
 /// Read this flow's browser nonce from the cookie jar.
@@ -2581,6 +2604,35 @@ pub async fn grant_pending_flow(
         ));
     }
 
+    // **The default drive gets NO chroot marker**, whether or not the
+    // caller asked for one.
+    //
+    // A drive id puts `~{uuid}` in the Basic-auth login name, and
+    // `SharedNcSession` then requires the DAV path's user segment to equal
+    // that whole composite. A client never sends it: it asks for
+    // `/remote.php/dav/files/<user>/` with the plain name, is told
+    // `user@drivename` by OCS, and an already-configured account keeps the
+    // name it was set up with. So marking the default drive mints a
+    // credential that authenticates, resolves its chroot, and is then
+    // refused 403 on every request.
+    //
+    // Normalised HERE rather than trusted from the caller because that is
+    // the mistake that already happened: the server-side picker passed
+    // `None` for the home choice, the replacement grant page sent the id
+    // unconditionally, and nothing in between could notice. A caller that
+    // sends the home drive now gets the same credential as one that sends
+    // nothing.
+    let drive_id = match request.drive_id.as_deref() {
+        Some(requested) => {
+            let (drives, home_idx) = drives_and_home(&state, user.id).await?;
+            let is_home = home_idx
+                .and_then(|i| drives.get(i))
+                .is_some_and(|home| home.id == requested);
+            if is_home { None } else { Some(requested) }
+        }
+        None => None,
+    };
+
     // The label comes from the client's agent, captured on the
     // backchannel; `"Nextcloud"` is the provenance fallback for a client
     // we do not recognise.
@@ -2597,7 +2649,7 @@ pub async fn grant_pending_flow(
             token: &token,
             username: &user.username,
             user_id: user.id,
-            drive_id: request.drive_id.as_deref(),
+            drive_id,
             label: &label,
             scopes: request.scopes.as_deref(),
         },

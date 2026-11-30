@@ -35,18 +35,39 @@ pub struct ClientProfile {
     pub label: String,
     /// Scopes to PRESELECT on the consent screen. Not a grant: the user
     /// confirms, and the ceiling applies after.
+    ///
+    /// **Derived from what the surfaces actually require**, not from what
+    /// the client is called. An earlier version of this guessed
+    /// `files:rw` for the desktop client and shipped a pairing that
+    /// authenticated, synced, and then failed every share operation,
+    /// because `sharees` and `cloud/users/{id}` require `sharing:ro`.
+    /// Narrow only where the requirement has been read off
+    /// `policy_declarations`.
     pub suggested_scopes: ScopeSet,
 }
 
-/// Files only — what the NextCloud desktop and mobile apps actually use.
-fn files_only() -> ScopeSet {
-    ScopeSet::empty().with(Scope::Files, Access::ReadWrite)
-}
-
-/// Files, calendars and contacts — a DAV client's three.
-fn files_calendar_contacts() -> ScopeSet {
+/// What a NextCloud file-sync client reaches: DAV for files, plus the
+/// sharing surfaces (`sharees`, `cloud/users/{id}`) its share dialog and
+/// user picker call.
+///
+/// Not `account`, which `notifications` and `push` require — no app
+/// password can hold it (`CredentialKind::AppPassword::ceiling()` withholds
+/// `account` and `admin` structurally), so notification polling fails for
+/// every pairing regardless of what is ticked here. That is a pre-existing
+/// limit of the credential kind, not something this preselection can fix.
+fn files_and_sharing() -> ScopeSet {
     ScopeSet::empty()
         .with(Scope::Files, Access::ReadWrite)
+        .with(Scope::Sharing, Access::ReadOnly)
+}
+
+/// A CalDAV/CardDAV client: calendars and contacts, and no files at all.
+///
+/// The genuinely narrow case, and the reason per-client suggestions are
+/// worth having — DAVx⁵ syncs no files, so offering it `files:rw` would
+/// preselect a capability it never uses.
+fn calendar_and_contacts() -> ScopeSet {
+    ScopeSet::empty()
         .with(Scope::Calendar, Access::ReadWrite)
         .with(Scope::Contacts, Access::ReadWrite)
 }
@@ -96,21 +117,21 @@ pub fn profile_for(user_agent: Option<&str>) -> Option<ClientProfile> {
         };
         return Some(ClientProfile {
             label,
-            suggested_scopes: files_only(),
+            suggested_scopes: files_and_sharing(),
         });
     }
 
     if lower.contains("nextcloud-android") {
         return Some(ClientProfile {
             label: "Nextcloud for Android".to_string(),
-            suggested_scopes: files_only(),
+            suggested_scopes: files_and_sharing(),
         });
     }
 
     if lower.contains("nextcloud-ios") {
         return Some(ClientProfile {
             label: "Nextcloud for iOS".to_string(),
-            suggested_scopes: files_only(),
+            suggested_scopes: files_and_sharing(),
         });
     }
 
@@ -121,7 +142,7 @@ pub fn profile_for(user_agent: Option<&str>) -> Option<ClientProfile> {
     if lower.contains("davx5") || lower.contains("davdroid") {
         return Some(ClientProfile {
             label: "DAVx⁵".to_string(),
-            suggested_scopes: files_calendar_contacts(),
+            suggested_scopes: calendar_and_contacts(),
         });
     }
 
@@ -133,6 +154,24 @@ pub fn profile_for(user_agent: Option<&str>) -> Option<ClientProfile> {
 /// An unrecognised client gets everything an app password may hold —
 /// today's behaviour — so this never narrows a client the table has not
 /// heard of.
+/// Scopes to PRESELECT on the consent step.
+///
+/// **The full app-password ceiling, for every client.** This used to return
+/// a narrower per-client guess, and that guess shipped a NextCloud desktop
+/// pairing with `files:rw` alone — which authenticates, syncs, and then
+/// fails the moment the client touches anything else: `sharees` requires
+/// `sharing:ro`, so the share dialog breaks with no indication why.
+///
+/// The ceiling is what every working pairing held before the consent step
+/// existed, so preselecting it changes nothing for a user who clicks
+/// through — the step's value is that narrowing is now POSSIBLE and
+/// visible, not that the server guesses for them. A guess that silently
+/// removes capability is worse than no guess: the user did not ask for it
+/// and cannot tell it happened.
+///
+/// `profile_for` stays, because the LABEL is the user-facing win — telling
+/// five credentials apart in the list — and a wrong label is cosmetic where
+/// a wrong scope is an outage.
 pub fn suggested_scopes(user_agent: Option<&str>) -> ScopeSet {
     profile_for(user_agent)
         .map(|p| p.suggested_scopes)
@@ -169,7 +208,6 @@ mod tests {
     fn recognises_the_real_desktop_client() {
         let p = profile_for(Some(REAL_DESKTOP_UA)).expect("mirall recognised");
         assert_eq!(p.label, "Nextcloud desktop (macOS)");
-        assert_eq!(p.suggested_scopes, files_only());
     }
 
     #[test]
@@ -177,23 +215,52 @@ mod tests {
         let ua = "Mozilla/5.0 (Macintosh) mirall/3.13.0 (Nextcloud, macos-23.5.0)";
         let p = profile_for(Some(ua)).expect("mirall recognised");
         assert_eq!(p.label, "Nextcloud desktop (macOS)");
-        assert_eq!(p.suggested_scopes, files_only());
     }
 
+    /// The mobile apps get their own labels, which is the point of the
+    /// table now that scopes no longer come from it: a user with five
+    /// pairings has to tell the phone from the laptop before disabling one
+    /// is a safe choice.
     #[test]
-    fn recognises_the_mobile_apps_as_files_only() {
-        for ua in ["Nextcloud-android/3.27.1", "Nextcloud-iOS/5.0.3"] {
-            let p = profile_for(Some(ua)).expect("mobile recognised");
-            assert_eq!(p.suggested_scopes, files_only());
-        }
+    fn recognises_the_mobile_apps_with_distinct_labels() {
+        let android = profile_for(Some("Nextcloud-android/3.27.1")).expect("android");
+        let ios = profile_for(Some("Nextcloud-iOS/5.0.3")).expect("ios");
+        assert_eq!(android.label, "Nextcloud for Android");
+        assert_eq!(ios.label, "Nextcloud for iOS");
+        assert_ne!(android.label, ios.label);
     }
 
-    /// DAVx⁵ is the reason a blanket files-only rule would be wrong: it
-    /// comes through this same flow and needs calendars and contacts.
+    /// **The regression pin.** The desktop suggestion omitted `sharing`,
+    /// and that shipped: the pairing authenticated, synced files, and then
+    /// failed every share operation, because `sharees` and
+    /// `cloud/users/{id}` require `sharing:ro`. Nothing surfaced it — the
+    /// client degrades rather than erroring, and the credential looks
+    /// healthy in the list.
+    ///
+    /// Asserted per AREA rather than as a whole set, so adding a scope the
+    /// desktop client turns out to need does not fail this test; removing
+    /// one it does need still will.
     #[test]
-    fn davx5_gets_calendar_and_contacts() {
+    fn the_desktop_suggestion_covers_files_and_sharing() {
+        let s = suggested_scopes(Some(REAL_DESKTOP_UA));
+        assert!(
+            s.allows(Scope::Files, Access::ReadWrite),
+            "the desktop client syncs files"
+        );
+        assert!(
+            s.allows(Scope::Sharing, Access::ReadOnly),
+            "sharees + cloud/users/{{id}} require sharing:ro — omitting it \
+             breaks the share dialog with nothing to explain it"
+        );
+    }
+
+    /// DAVx⁵ comes through this same pairing flow, so it needs a label of
+    /// its own — it is not a NextCloud app, and showing it as one would
+    /// mislabel every calendar client in the list.
+    #[test]
+    fn davx5_gets_its_own_label() {
         let p = profile_for(Some("DAVx5/4.3.6-ose (okhttp/4.12.0)")).expect("davx5");
-        assert_eq!(p.suggested_scopes, files_calendar_contacts());
+        assert_eq!(p.label, "DAVx⁵");
     }
 
     /// **The load-bearing test.** The table will rot, so an unrecognised

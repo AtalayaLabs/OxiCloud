@@ -2138,6 +2138,7 @@
     "week": "In less than 7 days"
   },
   "nextcloud": {
+    "change_access": "Change",
     "choose_access": "What may it reach?",
     "choose_drive": "Which drive?",
     "close_window": "Close Window",

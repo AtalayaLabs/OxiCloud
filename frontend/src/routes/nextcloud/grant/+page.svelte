@@ -20,6 +20,7 @@
 	import Icon from '$lib/icons/Icon.svelte';
 	import {
 		ceilingByArea,
+		groupScopesByAccess,
 		parseScopes,
 		toScopeString,
 		type ParsedScope
@@ -43,8 +44,39 @@
 	let error = $state<string | null>(null);
 	/** Set once the user has been told the request came from elsewhere. */
 	let confirmedOtherBrowser = $state(false);
+	/**
+	 * The access list starts FOLDED.
+	 *
+	 * Almost nobody edits scopes — they came here to connect a client, and
+	 * the preselection is already what that client needs. So the default
+	 * view states what is being granted in two lines and gets out of the
+	 * way; unfolding is for the few who want to narrow it.
+	 *
+	 * Folded still SHOWS the grant. Hiding it behind the button would make
+	 * this a consent screen that does not say what it is consenting to.
+	 */
+	let editingScopes = $state(false);
+
+	/**
+	 * The same grouped summary the credential list uses — one row per
+	 * access level, areas named, the picker's own icons. Reused rather than
+	 * reworded so the consent step and the list that outlives it cannot
+	 * describe the same credential differently.
+	 */
+	const scopeSummary = $derived(groupScopesByAccess(toScopeString(scopes)));
 
 	const ceiling = $derived(ceilingByArea(serverConfig.auth.credential_scopes?.app_password));
+
+	/**
+	 * Is the chosen drive the user's default one?
+	 *
+	 * Decides whether the credential gets a chroot marker at all — see the
+	 * comment on `driveId` in `grant()` for why marking the home drive
+	 * breaks every subsequent request.
+	 */
+	const homeSelected = $derived(
+		options?.drives.find((d) => d.id === selectedDrive)?.is_home ?? false
+	);
 
 	/**
 	 * How the client identifies itself, for the user to recognise.
@@ -88,7 +120,21 @@
 		error = null;
 		try {
 			await grantPendingFlow(token, {
-				driveId: selectedDrive ?? undefined,
+				// **Omitted for the home drive, deliberately.** A drive id
+				// puts a `~{uuid}` chroot marker in the Basic-auth login
+				// name, and `SharedNcSession` then requires the DAV path's
+				// user segment to equal that whole composite. A real client
+				// asks for `/remote.php/dav/files/<user>/` — it is never
+				// told the composite (OCS reports `user@drivename`) and an
+				// already-configured account keeps the plain name it was
+				// set up with. So marking the DEFAULT drive produces a
+				// credential that authenticates and is then refused 403 on
+				// every request.
+				//
+				// The server-side picker encoded this too: it passed `None`
+				// both for the single-drive shortcut AND for the home
+				// choice. Sending it unconditionally is what broke pairing.
+				driveId: homeSelected ? undefined : (selectedDrive ?? undefined),
 				scopes: scopes.length > 0 ? toScopeString(scopes) : undefined,
 				confirmedOtherBrowser
 			});
@@ -183,12 +229,37 @@
 
 			<fieldset class="auth-fieldset">
 				<legend>{t('nextcloud.choose_access', 'What may it reach?')}</legend>
-				<!-- The same picker as the profile page and the device screen. -->
-				<ScopePicker grantable={ceiling} bind:value={scopes} />
+				{#if editingScopes}
+					<!-- The same picker as the profile page and the device screen. -->
+					<ScopePicker grantable={ceiling} bind:value={scopes} />
+				{:else}
+					<ul class="scope-summary" data-testid="nextcloud-grant-scope-summary">
+						{#each scopeSummary as group (group.access)}
+							<li class="scope-summary__row">
+								<Icon name={group.icon} />
+								<span>{group.areas.join(', ')}</span>
+							</li>
+						{/each}
+						{#if scopeSummary.length === 0}
+							<li class="scope-summary__row scope-summary__row--empty">
+								{t('scopes.not_granted', 'Not granted')}
+							</li>
+						{/if}
+					</ul>
+					<button
+						type="button"
+						class="scope-summary__edit"
+						data-testid="nextcloud-grant-scope-edit"
+						onclick={() => (editingScopes = true)}
+					>
+						<Icon name="pencil-alt" />
+						{t('nextcloud.change_access', 'Change')}
+					</button>
+				{/if}
 			</fieldset>
 
 			<button
-				class="auth-submit"
+				class="auth-button"
 				data-testid="nextcloud-grant-btn"
 				disabled={busy || (!options.browser_matches && !confirmedOtherBrowser)}
 				onclick={grant}
@@ -203,6 +274,133 @@
 </div>
 
 <style>
+	/* The shared panel is 420px — right for a login form, too narrow for a
+	   drive list beside three-segment access switches, which wrap into an
+	   unreadable column at that width. */
+
+	/* `body` is `height: 100dvh; overflow: hidden` (base/reset.css), so the
+	   page itself can never scroll — the scroll has to live here.
+	   `align-items: center` additionally CLIPS an overflowing child in a
+	   flex column, which is why the Grant button was unreachable on a short
+	   viewport rather than merely below the fold. `margin: auto` on the
+	   panel still centres it when it fits and lets it scroll when it does
+	   not, which `align-items` cannot do. */
+	.auth-container {
+		align-items: flex-start;
+		padding: var(--space-6) var(--space-4);
+		overflow-y: auto;
+	}
+
+	.auth-container :global(.auth-panel) {
+		/* `margin: auto` centres it when it fits and still lets it scroll
+		   when it does not, which `align-items` cannot do. */
+		width: 640px;
+		margin: auto;
+	}
+
+	/* `.auth-panel` centres its text — right for a login form, wrong for a
+	   list of settings. The app's own scope list is left-aligned, and a
+	   centred label above a left-aligned control reads as a mistake. */
+	.auth-fieldset,
+	.auth-fieldset :global(.scope-picker__row) {
+		text-align: left;
+	}
+
+	/* Stack every row the same way: label and help on one line, the access
+	   switch beneath.
+
+	   The shared row is `flex-wrap: wrap` with `justify-content:
+	   space-between`, so whether the switch lands beside its label or below
+	   it depends on the switch's WIDTH — and `sharing` has two segments
+	   where the others have three (an app password may read who a file is
+	   shared with, never change it). So `sharing` alone sat on the right
+	   while the rest wrapped underneath, which looks like a bug in the
+	   list rather than a difference in the data. Forcing the column makes
+	   the arrangement independent of segment count. */
+	.auth-fieldset :global(.scope-picker__row) {
+		flex-direction: column;
+		align-items: stretch;
+	}
+
+	/* The folded access view: one line per access level, the picker's own
+	   icons so the two views read as the same control. */
+	.scope-summary {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+		margin: 0;
+		padding: 0;
+		list-style: none;
+	}
+
+	.scope-summary__row {
+		display: flex;
+		gap: var(--space-2);
+		align-items: center;
+		color: var(--color-text);
+	}
+
+	.scope-summary__row--empty {
+		color: var(--color-text-subtle);
+	}
+
+	.scope-summary__edit {
+		display: inline-flex;
+		gap: var(--space-2);
+		align-items: center;
+		margin-top: var(--space-3);
+		padding: var(--space-1-5) var(--space-3);
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-md);
+		background: var(--color-bg-muted);
+		color: var(--color-text);
+		font-size: var(--text-sm);
+		cursor: pointer;
+	}
+
+	.scope-summary__edit:hover {
+		background: var(--color-bg-subtle);
+	}
+
+	/* One drive per line, selectable as a whole row — the shape the
+	   server-rendered picker had. Its CSS lived with that template and went
+	   when the template did, which is why these rows needed restyling
+	   rather than inheriting. */
+	.auth-drive-option {
+		display: flex;
+		gap: var(--space-2);
+		align-items: center;
+		width: 100%;
+		margin-bottom: var(--space-2);
+		padding: var(--space-2-5) var(--space-3);
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-md);
+		background: var(--bg-secondary);
+		cursor: pointer;
+	}
+
+	.auth-drive-option:hover {
+		border-color: var(--color-accent);
+	}
+
+	.auth-drive-option:has(input:checked) {
+		border-color: var(--color-accent);
+		background: var(--color-accent-bg-sm);
+	}
+
+	.auth-drive-name {
+		flex: 1;
+		text-align: left;
+	}
+
+	.auth-drive-badge {
+		padding: 0 var(--space-2);
+		border-radius: var(--radius-full);
+		background: var(--color-bg-muted);
+		color: var(--color-text-subtle);
+		font-size: var(--text-xs);
+	}
+
 	.auth-fieldset {
 		border: 1px solid var(--color-border);
 		border-radius: var(--radius-md);
