@@ -108,15 +108,27 @@ HTTP 404
 #          token would otherwise mint against whatever account
 #          the server felt like.
 #
-#          401, not 404 — the flow EXISTS, and the caller is
-#          simply not signed in. (A nonexistent flow is pinned
-#          at the end of this file.)
+#          403, and deliberately pinned as 403 rather than the
+#          401 you might expect: this codebase answers a
+#          credential-less request to an authenticated endpoint
+#          with FORBIDDEN, because the refusal is a policy
+#          denial rather than a challenge to authenticate. The
+#          naming around it is a trap worth knowing —
+#          `ErrorKind::AccessDenied` and
+#          `DomainError::unauthorized` both land on 403, while
+#          `AppError::unauthorized` is the 401.
+#
+#          Not 404: the flow EXISTS and the caller simply has no
+#          standing. What matters for this pin is only that it is
+#          refused — a 2xx here would mean anyone holding a flow
+#          token could mint against an account of the server's
+#          choosing.
 # ─────────────────────────────────────────────────────────────
 POST {{base_url}}/api/auth/pending-flow/{{flow_token}}/grant
 Content-Type: application/json
 {}
 
-HTTP 401
+HTTP 403
 
 
 # ─────────────────────────────────────────────────────────────

@@ -215,12 +215,13 @@ HTTP 401
 #      account meets is the ordinary password door below.
 #
 #      **That door answers differently**, and the difference is
-#      deliberate rather than overlooked: the deleted form
-#      collapsed every failure into one generic 303, while
-#      `/api/auth/login` distinguishes a deactivated account
-#      (403) from a bad password (401). No information became
-#      reachable that was not already — an attacker could
-#      always post to `/api/auth/login` directly — the pairing
+#      narrower than it looks: the deleted form collapsed every
+#      failure into one generic 303, while `/api/auth/login`
+#      answers 403 for both a bad password and a deactivated
+#      account, distinguishing them only in `error_type` — and
+#      only once the password is correct (§12). No information
+#      became reachable that was not already: an attacker could
+#      always post to `/api/auth/login` directly. The pairing
 #      door simply stopped being a less-informative duplicate
 #      of it.
 # ─────────────────────────────────────────────────────────────
@@ -256,31 +257,47 @@ jsonpath "$.error_type" == "AccountDeactivated"
 
 # ─────────────────────────────────────────────────────────────
 # 12 — Anti-enumeration half: a WRONG password on the same
-#      deactivated account answers 401, like any bad credential.
+#      deactivated account must NOT disclose the deactivation.
 #
-#      So the 403 above is reached only by someone who ALREADY
-#      has the password. Without this leg, §11 would assert a
-#      status without establishing that the deactivated state is
-#      disclosed only to whoever could already authenticate.
+#      Both answers are 403 — "Invalid credentials" is
+#      `ErrorKind::AccessDenied` in this codebase, which maps to
+#      FORBIDDEN, not 401. So the STATUS cannot carry the claim,
+#      and asserting it would pin nothing: the distinction lives
+#      entirely in `error_type`.
+#
+#      That is what this leg pins. `AccountDeactivated` is
+#      reachable only by someone who ALREADY has the password,
+#      because `check_user_is_active` fires AFTER the credential
+#      match — it used to run before, which leaked "this account
+#      exists AND is deactivated" to any password-guesser. A
+#      regression moving it back would show up right here as
+#      `AccountDeactivated` on a wrong password.
 # ─────────────────────────────────────────────────────────────
 POST {{base_url}}/api/auth/login
 Content-Type: application/json
 { "username": "doors-deactivated", "password": "WrongPassword9!" }
 
-HTTP 401
+HTTP 403
+[Asserts]
+jsonpath "$.error_type" == "AccessDenied"
+jsonpath "$.error_type" != "AccountDeactivated"
 
 
 # ─────────────────────────────────────────────────────────────
 # 13 — The parity row: a wrong password on the ACTIVE admin
-#      account answers identically to §12. That is what makes
-#      §12 a statement about the PASSWORD rather than about the
-#      account's state.
+#      account answers identically to §12, down to the
+#      `error_type`. That is what makes §12 a statement about
+#      the PASSWORD rather than about the account's state — on
+#      its own, §12 could pass on a response shape unique to
+#      deactivated accounts.
 # ─────────────────────────────────────────────────────────────
 POST {{base_url}}/api/auth/login
 Content-Type: application/json
 { "username": "{{username}}", "password": "WrongPassword9!" }
 
-HTTP 401
+HTTP 403
+[Asserts]
+jsonpath "$.error_type" == "AccessDenied"
 
 
 # ─────────────────────────────────────────────────────────────
