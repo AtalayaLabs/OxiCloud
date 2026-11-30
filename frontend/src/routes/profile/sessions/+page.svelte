@@ -10,6 +10,7 @@
 	 */
 	import ContentSection from '$lib/components/ContentSection.svelte';
 	import SessionsTable from '$lib/components/SessionsTable.svelte';
+	import SessionsFilters from '$lib/components/SessionsFilters.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import Icon from '$lib/icons/Icon.svelte';
 	import { t } from '$lib/i18n/index.svelte';
@@ -100,43 +101,12 @@
 
 <ContentSection title={t('profile.section_sessions', 'Sessions')} filters>
 	{#snippet actions()}
-		<!--
-		  A toggle, not a checkbox: this is a STATE, so the icon shows what is
-		  currently shown and the label stays fixed. That inverts the
-		  convention the credential list documents, where the icon names the
-		  ACTION and the label disambiguates — correct there, because those are
-		  two opposed actions rather than one state.
-
-		  `aria-pressed` carries the state for a screen reader, since the label
-		  alone cannot.
-		-->
-		<button
-			class="btn btn-secondary"
-			type="button"
-			aria-pressed={includeRevoked}
-			data-testid="profile-sessions-include-revoked-toggle"
-			title={t(
-				'profile.sessions.include_revoked_hint',
-				'Also list sessions that have been revoked or have expired.'
-			)}
-			onclick={() => {
-				includeRevoked = !includeRevoked;
-				void load();
-			}}
-		>
-			<Icon name={includeRevoked ? 'eye' : 'eye-slash'} />
-			<span>{t('profile.sessions.include_revoked', 'Show revoked')}</span>
-		</button>
-		<button
-			class="btn btn-secondary"
-			type="button"
-			data-testid="profile-sessions-refresh-btn"
-			onclick={() => void load()}
-			disabled={loading}
-		>
-			<Icon name="sync-alt" />
-			{loading ? t('common.loading', 'Loading…') : t('admin.sessions.refresh', 'Refresh')}
-		</button>
+		<SessionsFilters
+			bind:includeRevoked
+			{loading}
+			onChange={() => void load()}
+			testIdPrefix="profile-sessions"
+		/>
 	{/snippet}
 
 	<p class="section-meta">

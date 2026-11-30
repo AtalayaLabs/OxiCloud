@@ -1,6 +1,12 @@
 # My Profile — four sections in the sidebar
 
-**Status: PLANNED.** Nothing implemented. Written for review first.
+**Status: IMPLEMENTED.** Shipped on `feat/my-profile` in six commits
+(`c3afed75a` … `a7943bc42`, plus step 6). Every gate green, including
+`spa/admin.spec.ts`, `spa/profile.spec.ts`, `spa/navigation.spec.ts`,
+`tests/api/auth_own_sessions.hurl` and `tests/oidc/run.sh`.
+
+The sections below describe the design as built. **What differed from it is
+recorded at the end** — read that before trusting a detail here.
 
 Give `/profile` the same shape the admin panel has: a sidebar listing the
 sections, a `← Back to OxiCloud` escape hatch, one section on screen at a
@@ -276,7 +282,9 @@ Six commits, each verifiable alone:
 6. **The include-revoked control becomes a toggle** — the one commit that
    deliberately changes what admin renders, kept separate so the diff
    shows exactly that and `admin.spec.ts` can be updated with it rather
-   than around it.
+   than around it. In the event `admin.spec.ts` needed no change at all:
+   no spec selected the checkbox, and the shared component keeps admin's
+   `admin-sessions-*` testid prefix.
 
 Splitting 2 and 3 from 4 is the point: both refactor a surface that works
 today, and if either breaks it breaks in a commit that touched nothing
@@ -344,6 +352,58 @@ The order also matters for the e2e suite: it reuses a prebuilt
 `target/debug/oxicloud` and a built SPA, so a run against a stale bundle
 tests the OLD routes and passes. `E2E_BUILD=cargo` and a fresh
 `npm run build` before judging step 4.
+
+## What differed from this design
+
+Six things. Each is a decision taken while building, not a deviation to
+tidy up later.
+
+- **Both session listings were untyped, not just the self one.** Step 1
+  grew from "fix the self annotation" to one `SessionsPageDto` serving
+  `/api/admin/sessions` and `/api/auth/sessions`, because the admin path
+  declared `body = Object` too and `types.ts` hand-wrote the envelope to
+  compensate. `AdminSessionsPage` is now an alias of the generated type.
+- **`GET /api/auth/sessions` declared no query parameters at all**, though
+  its handler reads `include_revoked`, `limit` and `offset`. The generated
+  client typed the query `never`, so no SDK caller could page or ask for
+  revoked rows. Declared while building the Sessions section, which is what
+  needed them.
+- **Sessions shipped with the routes, not as its own commit.** The sidebar
+  link and the route have to land together or the menu has a dead entry.
+  Steps 2 and 3 still landed separately, which is what the sequencing was
+  actually for.
+- **The chrome rename needed a second pass.** Rewriting class attributes
+  left the consumers' own scoped `<style>` blocks naming the old classes —
+  ten rules silently broken, which `svelte-check` reported as "unused
+  selector". Verified afterwards by comparing each file's class-token set
+  against HEAD's, mapped back through the prefix.
+- **`timeAgo` existed twice and in two flavours.** The admin page had a
+  local one (four buckets then a date), the profile page another (a thin
+  wrapper over `relativeTimeAgo`). Both moved to `utils/time.ts` as
+  `coarseTimeAgo` and `lastSeenAgo`, and `coarseTimeAgo`'s keys moved from
+  `admin.*` to a neutral `time.*` section across all 16 locales, per Ed:
+  app passwords and anything else with a "last used" column render through
+  it. NOT folded into `relativeTimeAgo`'s defaults — its `empty: ''` is a
+  contract `time.test.ts` pins, and that pin is what caught the attempt.
+- **The filter controls became their own component.** The plan had the
+  table owning `showUserFilter` and `showIncludeRevoked`, but those
+  controls live in the sticky header, not the table — so
+  `SessionsFilters.svelte` carries them and `SessionsTable.svelte` carries
+  the rows. Making the control shared is what turned admin's checkbox into
+  the same toggle the profile section uses.
+
+Two plan items were dropped as written, both because the thing they
+described already existed:
+
+- **`showBound` was never built.** Ed reversed it: the binding column is
+  shown to users as well, since "signed by this browser" is what DPoP
+  actually means and a user can act on it. A prop no caller turns off is
+  speculative generality, so there is none — the thumbprint prefix stays
+  admin-only.
+- **The action-button alignment was already a rule in one place.** The
+  app-password list's `.app-pw-create` was right-aligned with the rationale
+  in a comment; it became `.section-card__actions` in the shared sheet and
+  the norm now lives in `docs/architecture/ui-conventions.md`.
 
 ## Deliberately not in scope
 

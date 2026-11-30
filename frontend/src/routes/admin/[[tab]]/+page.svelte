@@ -119,6 +119,7 @@
 	import QuotaEditor from '$lib/components/QuotaEditor.svelte';
 	import UserVignette from '$lib/components/UserVignette.svelte';
 	import SessionsTable from '$lib/components/SessionsTable.svelte';
+	import SessionsFilters from '$lib/components/SessionsFilters.svelte';
 	import { t, LANGUAGES } from '$lib/i18n/index.svelte';
 	import { session } from '$lib/stores/session.svelte';
 	import { drives as drivesStore } from '$lib/stores/drives.svelte';
@@ -2310,33 +2311,14 @@
 				</span>
 			</button>
 		{:else if tab === 'sessions'}
-			<label class="section-filter">
-				{t('admin.sessions.filter_user', 'User (UUID)')}
-				<input
-					class="section-mono"
-					type="text"
-					placeholder="00000000-…"
-					data-testid="admin-sessions-user-filter-input"
-					bind:value={sessionsFilterUserId}
-				/>
-			</label>
-			<label class="section-toggle">
-				<input
-					type="checkbox"
-					data-testid="admin-sessions-include-revoked-checkbox"
-					bind:checked={sessionsIncludeRevoked}
-				/>
-				{t('admin.sessions.include_revoked', 'Include revoked / expired')}
-			</label>
-			<button
-				class="btn btn-secondary"
-				data-testid="admin-sessions-refresh-btn"
-				onclick={() => void loadSessions()}
-				disabled={sessionsLoading}
-			>
-				<Icon name="sync-alt" />
-				{sessionsLoading ? t('common.loading', 'Loading…') : t('admin.sessions.refresh', 'Refresh')}
-			</button>
+			<SessionsFilters
+				bind:includeRevoked={sessionsIncludeRevoked}
+				bind:userId={sessionsFilterUserId}
+				showUserFilter
+				loading={sessionsLoading}
+				onChange={() => void loadSessions()}
+				testIdPrefix="admin-sessions"
+			/>
 		{/if}
 	{/snippet}
 
