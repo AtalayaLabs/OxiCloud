@@ -178,17 +178,28 @@ where a DTO belongs.
 
 The component takes the rows plus explicit props, NOT a
 `mode: 'admin' | 'user'` flag. A mode flag hides what actually differs and
-invites a second meaning later; props say it at the call site.
+invites a second meaning later; props say it at the call site — and only
+for things a caller genuinely varies, so a prop with one possible value
+does not survive into the implementation.
 
 - **always**: origin, created, expires, IP, user agent, status, the online
   dot (`is_online`, a request within 5 minutes), the current-session
   highlight (`is_current`), and revoke;
 - **`showUser`** — the user column (`col_user`). Meaningless where every
   row is the caller's;
-- **`showBound`** — the DPoP binding column (`is_bound`,
-  `dpop_jkt_prefix`). Off for users, per Ed: it is proof-of-possession
-  plumbing, and a column a user cannot act on or interpret is worse than
-  no column;
+- **the binding column is shown to users too**, per Ed, so there is NO
+  `showBound` prop: a parameter no caller ever turns off is speculative
+  generality and would ship untested.
+
+  But the original objection does not disappear by showing it — it moves
+  into the WORDING. `is_bound` is proof-of-possession, and "Bound" plus a
+  `dpop_jkt_prefix` thumbprint is admin vocabulary. What it means to a
+  user is that the session is tied to this device's key, so a stolen token
+  cannot be replayed elsewhere — which is genuinely useful, and the reason
+  to show it. So: render the boolean in user terms with an explanatory
+  title, and leave the thumbprint prefix to the admin view, where
+  correlating two sessions to one key is an actual task. A column a user
+  cannot interpret stays worse than no column, whoever asked for it;
 - **`showUserFilter`** — the cross-user dropdown
   (`sessionsFilterUserId`), which has nothing to narrow on one user;
 - **`showIncludeRevoked`** — on for both callers, decided. The control
@@ -272,11 +283,13 @@ review anyone can perform on a combined diff.
   easiest thing to get wrong.
 - **The shared components** once each, against both callers:
   `SessionsTable` with every prop off (the profile shape — no user column,
-  no Bound) and with them on (the admin shape), plus the escalated
-  confirmation on the current session. Asserting the ABSENCE of the user
-  and Bound columns is the half that matters: a later default flipped to
-  `true` would otherwise show DPoP internals on a user's page and no test
-  would notice; and
+  no cross-user filter) and with them on (the admin shape), plus the
+  escalated confirmation on the current session. Asserting the ABSENCE of
+  the user column is the half that matters: a later default flipped to
+  `true` would otherwise leak other people's sessions onto a user's page
+  and no test would notice. The binding column is present for both, so it
+  is asserted as present — including that the thumbprint prefix is NOT
+  rendered in the user shape; and
   `ContentSection` rendering its title and actions, which is what stops a
   later "improve the section chrome" change reaching one caller only.
 
