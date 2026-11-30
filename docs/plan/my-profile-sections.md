@@ -1,0 +1,195 @@
+# My Profile — four sections in the sidebar
+
+**Status: PLANNED.** Nothing implemented. Written for review first.
+
+Give `/profile` the same shape the admin panel has: a sidebar listing the
+sections, a `← Back to OxiCloud` escape hatch, one section on screen at a
+time. Same UX as admin; the implementation differs where that buys
+something, which Ed approved explicitly.
+
+## The four sections
+
+| section | what moves into it | route |
+|---|---|---|
+| **Account** | usage summary, account details, storage, profile edit (name, avatar) | `/profile` |
+| **Authentication** | password change, SSO connect / disconnect | `/profile/authentication` |
+| **App passwords** | the merged credential list, scope editing, rotate, delete | `/profile/app-passwords` |
+| **Sessions** | the admin sessions view, limited to the caller | `/profile/sessions` |
+
+## Routes, not a tab parameter
+
+Admin uses `admin/[[tab]]` and one 6938-line file. **The UX will match; the
+file layout will not**, and the reason is that the tab parameter is not what
+produces the UX.
+
+- **The sidebar is URL-prefix driven.** `isAdminSection` is
+  `appPath(page.url.pathname).startsWith('/admin')`, and the swap is
+  `navGroups = isAdminSection ? [{label: null, links: ADMIN_LINKS}] :
+  NAV_GROUPS` (`AppShell.svelte`). A prefix test works identically for real
+  routes, so `PROFILE_LINKS` + `isProfileSection` gives the same menu, the
+  same back link and the same collapse behaviour with no tab parameter
+  anywhere.
+- **The parameter in admin is a leftover.** That file says so: the
+  horizontal tab-bar "was displaced into the shared AppShell sidebar",
+  leaving `[[tab]]` behind as the thing the old bar used to set.
+- **6938 lines is where one-file-four-sections ends up.** Profile is 1948
+  today. Four routes are four files a person can read, and SvelteKit
+  code-splits them, so the sessions table and the app-password dialogs stay
+  out of the bundle someone loads to change their display name.
+- **Testability.** A route per section gets a spec like
+  `login/page.test.ts`. Reaching one section of a four-way switch means
+  rendering the whole page and driving a parameter.
+
+The counter-argument is keeping shared state in one file, and it does not
+apply: `session` is already a global rune store, so there is nothing to
+hoist. Anything genuinely shared goes in `profile/+layout.svelte`.
+
+## Sidebar wiring
+
+Mirror `ADMIN_LINKS` exactly:
+
+```
+PROFILE_LINKS = [
+  { href: '/profile',                label: Account,       icon: 'id-card' },
+  { href: '/profile/authentication', label: Authentication, icon: 'lock'    },
+  { href: '/profile/app-passwords',  label: App passwords,  icon: 'key'     },
+  { href: '/profile/sessions',       label: Sessions,       icon: 'desktop' },
+]
+```
+
+**`activeLink` needs the same exact-match carve-out `/admin` has.** It
+reads:
+
+```rust
+if href === '/admin' return appPath(...) === '/admin';
+```
+
+Without the equivalent for `/profile`, Account stays lit on every
+sub-section, because `active()` matches `href` plus any subpath. This is a
+one-line change in an existing function and the single easiest thing to
+miss.
+
+The `← Back to OxiCloud` row already exists in `AppShell` and renders in
+section mode; it needs its condition widened from admin to "either
+section", not a second copy.
+
+## Four redirect targets land on `/profile`, and three belong to Authentication
+
+This is the constraint that most shapes the work, because external callers
+aim at them and they must keep working:
+
+| URL | set by | section it needs |
+|---|---|---|
+| `?forcePasswordChange=1&next=<path>` | `transport.ts` 403 interceptor (`window.location.href`) and the nav guard in `+layout.svelte` (`goto`) | Authentication |
+| `?linked=1` | OIDC link success, server redirect (`auth_handler.rs`) | Authentication |
+| `?link_error=<reason>` | OIDC link refused, server redirect | Authentication |
+| `?next=<path>` | where to return after a forced change | Authentication |
+
+Handled in `profile/+layout.svelte`, which redirects to
+`/profile/authentication` preserving the query. Changing the emitters
+instead would be the wrong order: a user mid-redirect from an older build,
+or an operator's bookmark, still arrives at `/profile`.
+
+**`mandatoryMode` then needs a deliberate landing.** Today it banners above
+a single page, so the password form is always in view. With sections, a
+forced change must land ON Authentication or the user reads "change your
+password to continue" with the form one click away and no indication which
+click. The obligation itself is not UI-enforced — the backend refuses every
+non-allowlisted endpoint with 403 `PasswordChangeRequired` — so sections
+cannot break it; this is only about not sending someone hunting.
+
+## Seven conditionals must survive the split
+
+Each currently sits in one file and will land in four. This is how one gets
+dropped, so the mapping is written down rather than inferred:
+
+| condition | derived from | section |
+|---|---|---|
+| `isOidc` | `me.full.federation_kind === 'oidc'` | Account (avatar), Authentication (SSO) |
+| `isLocal` | `!me.full.federation_kind` | Account |
+| `canEditImage` | `me.can_edit_image === true && isLocal` | Account |
+| `usernameClaimed` | `!!user.username` | Account |
+| `showPasswordCard` | `me.full.has_password && passwordLoginEnabled` | Authentication |
+| `canConnectSso` | `oidcEnabled && !me.full.federation_kind` | Authentication |
+| `mandatoryMode` | `session.mustChangePassword \|\| ?forcePasswordChange` | Authentication + layout |
+
+`isAdmin` is also derived today and used for admin-only affordances; it
+stays wherever those land.
+
+Two of these are feature flags from `serverConfig.auth`
+(`passwordLoginEnabled`, `oidcEnabled`) and must keep gating, or a
+deployment with password login disabled grows a password form.
+
+## Sessions: one component, two callers
+
+**The data layer is already DRY and nobody noticed**, which changes the
+work: `list_own_sessions` returns `Vec<SessionSummaryDto>` — the same type
+the admin listing returns. `GET /api/auth/sessions` and
+`DELETE /api/auth/sessions/{id}` both exist and **no frontend code calls
+them**, so this section adds no API surface.
+
+What is not shared is the spec annotation: the self path declares
+`body = Object`, so the TypeScript SDK types that response as
+`{[key: string]: unknown}`. Fix the annotation and regenerate rather than
+hand-writing an interface in the component — a hand-written copy of
+`SessionSummary` is the drift this section is supposed to avoid. The
+handler also returns an ad-hoc `json!({sessions, limit, offset})` envelope
+where a DTO belongs.
+
+The component takes the rows and a mode:
+
+- **shared**: origin, created, expires, IP, user agent, bound, status, the
+  online dot (`is_online`, a request within 5 minutes), the current-session
+  highlight (`is_current`), and revoke;
+- **admin only**: the user column (`col_user`), the user filter
+  (`sessionsFilterUserId`) and the include-revoked checkbox
+  (`sessionsIncludeRevoked`). The last is arguably useful on profile too —
+  decide, do not inherit by accident.
+
+**`is_current` matters more on profile than in admin.** The admin view
+escalates the confirmation for the caller's own row ("this will log YOU
+out"); on a page listing only the caller's sessions, every row is theirs
+and one of them is the browser they are reading in. The escalated wording
+is not optional there.
+
+## Sequencing
+
+Four commits, each verifiable alone:
+
+1. **Type the self-sessions response** — annotation, DTO for the envelope,
+   `just gen-openapi`. No UI.
+2. **Extract `SessionsTable`** from the admin page and have admin use it.
+   A refactor of a working surface, so it lands on its own with the admin
+   behaviour unchanged — `tests/e2e/spa` and the admin Hurl scenarios are
+   the check.
+3. **Sidebar + routes** — `PROFILE_LINKS`, `isProfileSection`, the
+   `activeLink` carve-out, the four routes, the layout with its redirect
+   handling, and the existing sections moved across unchanged.
+4. **Sessions section** — the component's second caller.
+
+Splitting 2 from 3 is the point: if the admin sessions view breaks, it
+breaks in a commit that touched only that.
+
+## Tests
+
+- **Per-route specs** for the four sections, each asserting its own
+  conditionals: a deployment with password login disabled shows no password
+  form; an OIDC-linked account shows disconnect and not connect; a local
+  account the reverse.
+- **The redirect params**, which is where this restructure can silently
+  regress an external caller: `/profile?forcePasswordChange=1` must land on
+  Authentication with the form focused, and `?linked=1` / `?link_error=`
+  must land there showing their notice.
+- **`activeLink`** — Account not lit while on a sub-section. Cheap, and the
+  easiest thing to get wrong.
+- **The shared component** once, against both shapes: the admin columns
+  present with a user column, the profile ones without, and the escalated
+  confirmation on the current session.
+
+## Deliberately not in scope
+
+- Rewriting the admin page beyond the sessions extraction. It is 6938
+  lines and that is its own piece of work.
+- Changing what any section DOES. This moves existing UI behind a sidebar
+  and adds one new section; a behaviour change hidden in a restructure is
+  a behaviour change nobody reviewed.
