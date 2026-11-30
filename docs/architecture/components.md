@@ -9,6 +9,11 @@ first existed. So: **read this before building any UI, and add to it when you
 build something reusable.** A component that is not listed here will be
 rewritten by the next person.
 
+For *how a surface should behave* — where action buttons sit, where a
+dialog's errors are rendered — see
+[UI Conventions](/architecture/ui-conventions). This file is the inventory;
+that one is the norms.
+
 Two rules follow from that:
 
 - **Reuse beats writing.** If something here is 80% right, extend it with a

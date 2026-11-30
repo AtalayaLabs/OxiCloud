@@ -523,6 +523,10 @@ Never duplicate logic across modules/components. Extract shared behaviour:
 - **All colors must use `var(--*)`** — no raw hex, rgb, or named colors (Stylelint enforces `function-disallowed-list`); define tokens in `lib/styles/base/variables.css`.
 - Mobile-first: media queries expand, they don't restrict.
 - Dark mode keys off `<html data-color-scheme="dark">`.
+- **Product norms live in `docs/architecture/ui-conventions.md`** — where a
+  card's action buttons sit, where a dialog's errors are rendered. Read it
+  before building a surface; add to it when two surfaces disagree and you
+  have to pick.
 
 ## Frontend Pre-commit checks
 
