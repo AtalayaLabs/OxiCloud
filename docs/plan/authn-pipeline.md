@@ -324,6 +324,51 @@ credential cannot ask for more than its kind allows.
 Scope comes **before** admission so that admission can only narrow
 further — it never widens what the credential kind already bounded.
 
+#### Option: derive a narrower scope set for external users
+
+Ed's, to be weighed when this plan's part B is built rather than decided
+now. The question it answers is issue #900's side finding — the REST
+Basic-auth door has no external-user check where the NextCloud one does —
+and the proposal is to express "external" on the SCOPE axis instead of the
+role axis, so the door refuses them through the mechanism it already
+enforces.
+
+It has precedent in this codebase: a public-share visitor carries exactly
+`ScopeSet::ring()` rather than passing a role check, so a principal kind
+already determines a scope set. It would also compose with credential
+ceilings for nothing — an external's app password would hold
+`min(external set, kind ceiling, request)` — and it would close the Basic
+door without every operation declaring a role condition.
+
+Three things to settle first, because they are why `MinRole::Internal`
+exists on the role axis today:
+
+- **scopes are AREAS; external is a SURFACE question.** The vocabulary is
+  files / calendar / contacts / sharing / account / admin / security.
+  "An external may read a shared file but may not use WebDAV" is not
+  expressible in it — the area is `files` either way, and withholding
+  `files` breaks the share access externals exist for.
+- **the axes fold differently.** `MinRole` is ORDERED so the fold is a
+  `max`; scopes fold by INTERSECTION. An external restriction expressed as
+  scope intersects, and intersection cannot say "this surface is off
+  limits, that area is fine".
+- **one guarantee weakens.** `admin ⇒ internal` is provable: the
+  `users_external_not_privileged` CHECK forbids
+  `is_external AND role <> 'user'`, and
+  `admin_implies_internal_depends_on_a_db_check` pins the dependency.
+  Nothing equivalent would tie a scope set to `is_external`, so the
+  property moves from schema-enforced to derivation-time.
+
+So the shape that survives all three is COMPLEMENTARY rather than a
+replacement: a narrower derived set as defence in depth on the Basic door,
+with `MinRole::Internal` still carrying the surface exclusion. If part B
+adopts it, Stage 2 is where the derivation belongs — the scope set is
+forced from the credential and the principal, which is already what that
+stage says.
+
+The lockout half of that side finding is unaffected by this choice and is
+recorded in `app-password-lifecycle.md`.
+
 ### Stage 3 — admission: reject or narrow
 
 One function, every path:

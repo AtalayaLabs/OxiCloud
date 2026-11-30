@@ -991,6 +991,13 @@ is not a door-level test at all: whether a given `/api` operation admits
 an external is a per-operation policy decision, which the engine already
 expresses.
 
+Ed's alternative — express "external" as a narrower SCOPE set rather than
+a role condition, so the Basic door refuses them through the mechanism it
+already enforces — is kept for when `authn-pipeline.md` part B is built,
+and recorded there under § Stage 2 with the three things to settle first.
+It belongs to that plan because the derivation is a login-phase decision,
+not a credential-lifecycle one.
+
 #### Open: Basic auth resolves usernames only
 
 An account registered by email alone has `users.username = NULL`. It can
