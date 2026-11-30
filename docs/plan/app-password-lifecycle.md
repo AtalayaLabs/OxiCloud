@@ -491,17 +491,19 @@ discovered.
 
 ### The NextCloud login flow folds into the single SPA login
 
-**ON HOLD pending implementation; design converged 2026-11-29.**
+**IMPLEMENTED** (`2066414e3`…`d5d4d09da`). The duplicate form is deleted;
+the design below is kept as the rationale, and the deltas found while
+building it are recorded under *What differed from this design*.
 
-The pairing flow keeps its own login form —
+The pairing flow used to keep its own login form —
 `templates/nextcloud/login.html`, rendered by `handle_login_page` /
-`handle_login_submit`. That form offers **username and password only**: no
-OIDC, no magic link, no OPAQUE, no passkey. So a NextCloud client can pair
+`handle_login_submit`. That form offered **username and password only**: no
+OIDC, no magic link, no OPAQUE, no passkey. So a NextCloud client could pair
 by password and nothing else, except through a separately bolted-on OIDC
 route (`handle_login_oidc`, `handle_oidc_login_completion`) — which is why
-there are two and a half login paths rather than one.
+there were two and a half login paths rather than one.
 
-The flow becomes:
+The flow is now:
 
 ```
 client → POST /index.php/login/v2        (captures the CLIENT's user agent)
@@ -511,13 +513,13 @@ client → POST /index.php/login/v2        (captures the CLIENT's user agent)
        → app password minted, client's poll succeeds
 ```
 
-**And the duplicate form does not merely lag the operator's configuration —
-it ignores it.** `is_password_login_allowed()` is enforced in
+**And the duplicate form did not merely lag the operator's configuration —
+it ignored it.** `is_password_login_allowed()` is enforced in
 `auth_handler.rs` (the SPA login and register paths) and **nowhere** under
-`interfaces/nextcloud/`: the NC form calls `verify_credentials` directly,
+`interfaces/nextcloud/`: the NC form called `verify_credentials` directly,
 which is the raw primitive and checks no policy. So an operator who
-disables password login still has a working password login, on the pairing
-form.
+disabled password login still had a working password login, on the pairing
+form. Deleting the form closed it — there is no second door left to gate.
 
 Severity depends on the deployment. An instance that was always OIDC-only
 has no password hashes, so the attempt fails regardless. One that MIGRATED
@@ -526,9 +528,8 @@ while a password login remains reachable at `/login/v2/flow/{token}`. That
 is a policy bypass rather than a missing feature, and it is the kind of
 exception to a gate that nobody remembers exists.
 
-Unifying removes the surface and the bypass together. **If this work slips,
-that wants a stopgap gate in `handle_login_submit` in the meantime** —
-three lines returning the refusal the SPA path already gives.
+Unifying removed the surface and the bypass together, so the stopgap gate
+this section once called for is moot.
 
 Four things make this worth doing rather than tidying:
 
@@ -539,9 +540,8 @@ Four things make this worth doing rather than tidying:
   when one was typed minutes ago.
 - **The operator's `AUTH_METHODS` finally applies to pairing**, and the
   `is_password_login_allowed` gate stops having an exception.
-- **It finishes a migration already under way**: the grant page is already a
-  Svelte route (`login_v2_handler.rs:157` redirects to
-  `{base}/nextcloud/login?token=…`), so only the login form is server-rendered.
+- **It finished a migration already under way**: the grant page was already a
+  Svelte route, so only the login form was server-rendered.
 
 #### The continuation, and why the email case works
 
@@ -762,7 +762,13 @@ That independence is the detail to get right in the copy. A user who signs
 out here must not wonder whether they have just broken the sync they came to
 set up.
 
-#### A one-click grant exists TODAY on the OIDC path
+#### A one-click grant existed on the OIDC path
+
+**Closed** — the route in the sketch below is deleted, SSO now lands on the
+POST-only grant step, and the flow is bound to the browser that first loads
+it. Kept because it is the reason the grant is a POST and the binding
+exists at all, and because the shape recurs: any GET that mints a
+credential behind a live IdP session is this bug again.
 
 Worth stating before the mitigation, because it changes what the fix is
 for. `handle_login_page` takes no authenticated caller, so the password path
@@ -885,11 +891,63 @@ Two things are deliberately NOT counted as login surfaces:
   itself, server-side — which is the concrete reason the continuation is new
   work rather than reuse of something the SPA already holds.
 
+#### What differed from this design
+
+Five things the design above did not anticipate, each found while building
+rather than while planning.
+
+**A magic-link sign-in dropped the pairing entirely.** The design assumed
+the email path worked and only needed a continuation; it did not.
+`SendMagicLinkDto` took an email and nothing else, and redemption
+hard-coded its destination to `/files/{id}` or `/files`. The user clicked
+the link, got a session, landed on their files, and the client went on
+polling a pairing nobody would ever complete — no error, indistinguishable
+from a slow user. Found by writing the test for it.
+
+The flow token now lives on `auth.magic_link_tokens.pending_flow`, set at
+send time, and redemption lands on `/login?flow=`. **Stored rather than
+put in the emailed URL**, which is the security property: a flow token in
+the URL would let anyone who learned a victim's flow redeem their OWN link
+against it and complete the pairing as themselves, handing the victim's
+client a credential for the attacker's account. Associating it with the row
+that already names the recipient leaves nothing for a crafted URL to carry.
+A DB CHECK keeps one link to one destination, so redemption never chooses
+between a resource deep-link and a flow.
+
+**The OIDC arm returned before session issuance**, which is the mechanism
+behind the one-click grant the next subsection describes. It is not merely
+that the OIDC path skipped a prompt — it never established a browser
+session at all, and minted the credential itself. Collapsing it into the
+ordinary `WebLogin` result fixed both halves and is what makes the success
+page's "Continue to OxiCloud" possible under SSO.
+
+**`prepare_oidc_authorize_for_nextcloud` was a 28-line copy** of
+`prepare_oidc_authorize` differing only by passing `Some(token)` instead of
+`None`. Unified; the flow rides in the OIDC state, never in a redirect
+parameter, so the browser cannot swap one pairing for another on the return
+leg.
+
+**The grant is a POST, and that costs a CSRF header.** Cookie-authenticated
+writes require the double-submit `X-CSRF-Token`; safe methods are exempt.
+The scenarios send cookie + header rather than a Bearer token (which is
+CSRF-exempt) because the SPA is this endpoint's only caller — a Bearer
+request would pass a test the real client shape could still fail.
+
+**Statuses are 403 where 401 reads more naturally.** A credential-less
+request to the grant endpoint is a policy denial, not a challenge to
+authenticate. `ErrorKind::AccessDenied` and `DomainError::unauthorized`
+both map to 403; only `AppError::unauthorized` is the 401. Consequently a
+wrong password and a deactivated account answer the SAME status at
+`/api/auth/login`, and the anti-enumeration property lives entirely in
+`error_type` — which is what `auth_doors_deactivated_account.hurl` now
+asserts, a stronger pin than the status check it replaced.
+
 #### Sequencing
 
-This overlaps a separate plan Ed wants: reviewing the NC login page to
-unify it with the main login flow. They are the same change seen from two
-sides, so this section IS that work — a separate plan would duplicate it.
+This overlapped a separate plan Ed wanted: reviewing the NC login page to
+unify it with the main login flow. They were the same change seen from two
+sides, so this section IS that work — a separate plan would have duplicated
+it.
 ### Also in scope: the OCS logout path
 
 `DELETE /ocs/v2.php/core/apppassword` is what a NextCloud client calls on
