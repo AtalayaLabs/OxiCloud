@@ -50,9 +50,13 @@ impl MagicLinkTokenPgRepository {
             resource_kind,
             resource_id,
             request_challenge,
-            // `try_get(...).ok()` like its neighbours: a row read back from
-            // an instance that has not yet applied the migration yields
-            // None rather than failing the redemption.
+            // `.ok()` like its neighbours — but note what it costs: it maps
+            // "this column is not in the SELECT" to the same `None` as
+            // "this column is NULL". That is exactly how the column was
+            // added to the INSERT and left out of the query above, and the
+            // only symptom was a pairing landing on /files instead of its
+            // consent step. `nc_pairing_via_magic_link.hurl` is what
+            // caught it; nothing in this layer could.
             row.try_get("pending_flow").ok(),
         ))
     }
@@ -99,7 +103,7 @@ impl MagicLinkTokenRepository for MagicLinkTokenPgRepository {
             SELECT id, token, user_id, status::text AS status,
                    issued_at, expires_at, used_at,
                    resource_type, resource_id,
-                   request_challenge
+                   request_challenge, pending_flow
               FROM auth.magic_link_tokens
              WHERE token = $1
             "#,

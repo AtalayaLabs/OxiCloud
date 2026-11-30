@@ -709,34 +709,37 @@ header "Location" not contains "{{nc_flow_token}}"
 #            lands on `/login?oidc_code=…&flow=…` like any other
 #            SSO login, and the pairing continues from there.
 # ─────────────────────────────────────────────────────────────
+# The chain is FOLLOWED, and the assertions read the final effective
+# URL rather than one `Location` header. The fake IdP auto-approves
+# in more than one hop, so the first response's `Location` points at
+# our callback and carries no code yet — asserting on it fails with
+# "query didn't return any result", which is exactly what it did.
 GET {{nc_idp_url}}
 [Options]
-location: false
+location: true
 location-trusted: true
 
-HTTP *
+HTTP 200
 [Captures]
-# The exchange code, for the session step below. Captured rather
-# than followed: the SPA is what exchanges it, and this scenario
-# stands in for the SPA.
-nc_oidc_code: header "Location" regex "oidc_code=([^&]+)"
+# The exchange code, from the URL the chain came to rest on. The SPA
+# is what exchanges it, and this scenario stands in for the SPA.
+nc_oidc_code: url regex "oidc_code=([a-f0-9]+)"
 [Asserts]
-status >= 300
-status <  400
-# The exchange code — an ordinary web login.
-header "Location" contains "oidc_code="
+# An ordinary web login landing on the SPA.
+url contains "/login?"
+url contains "oidc_code="
 # **The load-bearing pin of this whole rewrite.** The pairing has
 # to survive the IdP round trip, and nothing else would notice if
 # it stopped: the user would simply land on /files, signed in,
 # with the client still polling. Silent, and indistinguishable
 # from a slow client.
-header "Location" contains "flow={{nc_flow_token}}"
-# No frontchannel handoff. NC clients collect credentials through
-# the poll backchannel; `nc://` could never be followed by a
-# browser and produced a stuck tab plus a spurious "could not
-# validate the request" dialog on clients that had already
-# polled.
-header "Location" not contains "nc://login"
+url contains "flow={{nc_flow_token}}"
+# No frontchannel handoff anywhere on the chain. NC clients collect
+# credentials through the poll backchannel; `nc://` could never be
+# followed by a browser and produced a stuck tab plus a spurious
+# "could not validate the request" dialog on clients that had
+# already polled.
+url not contains "nc://login"
 
 
 # ─────────────────────────────────────────────────────────────

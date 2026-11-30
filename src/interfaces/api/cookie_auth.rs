@@ -241,17 +241,32 @@ pub fn generate_magic_request_challenge() -> String {
 
 /// Append the `oxicloud_magic_request` cookie that binds a
 /// login-via-email magic-link to the originating browser (PR 22).
-/// HttpOnly + SameSite=Strict + Path=/magic — only sent back when
-/// the user clicks the redemption link, never on cross-site
-/// navigations. `value` is a random URL-safe string the handler
-/// also mirrors into `auth.magic_link_tokens.request_challenge`.
+///
+/// HttpOnly + **SameSite=Lax** + Path=/magic. `value` is a random
+/// URL-safe string the handler also mirrors into
+/// `auth.magic_link_tokens.request_challenge`.
+///
+/// **Lax, not Strict — Strict broke the only journey this cookie has.**
+/// A redemption link is clicked in a mail client, which the browser treats
+/// as a cross-site top-level navigation, so a Strict cookie is withheld.
+/// The browser that requested the link then looked like a different one and
+/// every legitimate email click hit the cross-browser confirmation screen —
+/// a warning that fires every time teaches people to click through it,
+/// which is worse than not having it.
+///
+/// Lax costs the binding nothing. It is sent on top-level navigations and
+/// withheld from cross-site subresource loads and form POSTs, and the
+/// property that matters is simply that the cookie EXISTS only in the
+/// browser that asked: another browser has none, mismatches, and still gets
+/// the confirmation. The same reasoning picks Lax for the access-token
+/// cookie above and for the pending-flow binding.
 pub fn append_magic_request_cookie(headers: &mut HeaderMap, value: &str, max_age_secs: i64) {
     if let Ok(val) = HeaderValue::from_str(&build_cookie(
         MAGIC_REQUEST_COOKIE,
         value,
         "/magic",
         max_age_secs,
-        "Strict",
+        "Lax",
     )) {
         headers.append(SET_COOKIE, val);
     }
@@ -263,9 +278,8 @@ pub fn append_magic_request_cookie(headers: &mut HeaderMap, value: &str, max_age
 pub fn append_clear_magic_request_cookie(headers: &mut HeaderMap) {
     let secure = if cookie_secure() { "; Secure" } else { "" };
     let path = cookie_path("/magic");
-    let val = format!(
-        "{MAGIC_REQUEST_COOKIE}=; HttpOnly; SameSite=Strict; Path={path}; Max-Age=0{secure}",
-    );
+    let val =
+        format!("{MAGIC_REQUEST_COOKIE}=; HttpOnly; SameSite=Lax; Path={path}; Max-Age=0{secure}",);
     if let Ok(hv) = HeaderValue::from_str(&val) {
         headers.append(SET_COOKIE, hv);
     }
@@ -315,6 +329,42 @@ pub fn append_clear_csrf_cookie(headers: &mut HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Lax, and it matters.** This cookie was `SameSite=Strict`, whose
+    /// own comment described withholding it on cross-site navigations as
+    /// the point — but the only journey it has is a click in a mail
+    /// client, which IS a cross-site top-level navigation. So it was never
+    /// sent back, the requesting browser looked like a different one, and
+    /// every legitimate email sign-in hit the cross-browser confirmation
+    /// screen. A warning that fires every time trains people to click
+    /// through it.
+    ///
+    /// Nothing caught it because no test rendered that page and the
+    /// confirmation is a legitimate state — the bug was that it was
+    /// ALWAYS reached. Pinned here, at the only layer that can see the
+    /// attribute.
+    #[test]
+    fn the_magic_request_cookie_is_lax_so_an_email_click_returns_it() {
+        let mut h = HeaderMap::new();
+        append_magic_request_cookie(&mut h, "challenge-value", 600);
+        let set = h
+            .get(SET_COOKIE)
+            .expect("cookie set")
+            .to_str()
+            .expect("ascii");
+        assert!(set.contains("SameSite=Lax"), "got: {set}");
+        assert!(
+            !set.contains("SameSite=Strict"),
+            "Strict withholds it on the email click"
+        );
+        // The rest of the binding's properties, so a future edit cannot
+        // trade one for another silently.
+        assert!(
+            set.contains("HttpOnly"),
+            "the nonce is never read by script"
+        );
+        assert!(set.contains("challenge-value"));
+    }
 
     /// RFC 6265 path-matching drives these shapes: under a base path the
     /// root-scoped cookies must scope to the app (`/oxicloud`, matching
