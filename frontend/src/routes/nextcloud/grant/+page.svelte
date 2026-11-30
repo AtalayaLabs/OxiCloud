@@ -291,11 +291,16 @@
 
 	/* `body` is `height: 100dvh; overflow: hidden` (base/reset.css), so the
 	   page itself can never scroll — the scroll has to live here.
-	   `align-items: center` additionally CLIPS an overflowing child in a
-	   flex column, which is why the Grant button was unreachable on a short
-	   viewport rather than merely below the fold. `margin: auto` on the
-	   panel still centres it when it fits and lets it scroll when it does
-	   not, which `align-items` cannot do. */
+	   `align-items: center` additionally CLIPS an overflowing child instead
+	   of pushing it below the fold, which is what made the Grant button
+	   unreachable.
+	   
+	   Top-aligned rather than centred-with-`margin: auto`. That trick keeps
+	   a short panel centred, but once the panel is taller than the viewport
+	   the resolved top margin leaves content ABOVE the scroll origin, so the
+	   header could not be scrolled back to after unfolding the scope list.
+	   This page is a long form in its usual state, so vertical centring is
+	   the thing worth giving up to make the whole panel always reachable. */
 	.auth-container {
 		align-items: flex-start;
 		padding: var(--space-6) var(--space-4);
@@ -303,10 +308,10 @@
 	}
 
 	.auth-container :global(.auth-panel) {
-		/* `margin: auto` centres it when it fits and still lets it scroll
-		   when it does not, which `align-items` cannot do. */
 		width: 640px;
-		margin: auto;
+		/* Horizontal only — a vertical auto margin is what put the header
+		   out of scroll reach. */
+		margin-inline: auto;
 	}
 
 	/* `.auth-panel` centres its text — right for a login form, wrong for a
@@ -331,6 +336,15 @@
 	.auth-fieldset :global(.scope-picker__row) {
 		flex-direction: column;
 		align-items: stretch;
+	}
+
+	/* The shared text block is `flex: 1 1 14rem`, sized for the row's
+	   default ROW direction where 14rem is a width. Turning the row into a
+	   column reinterprets that basis as a HEIGHT, which is what opened a
+	   14rem gap between each label and its switch. */
+	.auth-fieldset :global(.scope-picker__text) {
+		flex: 0 0 auto;
+		min-width: 0;
 	}
 
 	/* The folded access view: one line per access level, the picker's own
