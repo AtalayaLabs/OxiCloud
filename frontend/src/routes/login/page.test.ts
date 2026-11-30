@@ -20,6 +20,18 @@ const { goto, pageState, session } = vi.hoisted(() => {
 vi.mock('$app/navigation', () => ({ goto }));
 vi.mock('$app/state', () => ({ page: pageState }));
 vi.mock('$lib/stores/session.svelte', () => ({ session }));
+vi.mock('$lib/api/endpoints/pendingFlow', () => ({
+	describePendingFlow: vi.fn().mockResolvedValue({
+		kind: 'nextcloud_pairing',
+		expires_in_secs: 600
+	}),
+	flowDestination: (kind: string, token: string) =>
+		kind === 'nextcloud_pairing' ? `/nextcloud/grant?flow=${token}` : null
+}));
+vi.mock('$lib/auth/logout', () => ({
+	clearLocalSession: vi.fn().mockResolvedValue({}),
+	performLogout: vi.fn()
+}));
 vi.mock('$lib/api/endpoints/auth', () => ({
 	bindDpopIfPossible: vi.fn().mockResolvedValue(false),
 	exchangeOidcCode: vi.fn(),
@@ -31,6 +43,8 @@ vi.mock('$lib/api/endpoints/auth', () => ({
 }));
 
 import * as auth from '$lib/api/endpoints/auth';
+import * as logoutMod from '$lib/auth/logout';
+import { peekStashedFlow, stashPendingFlow } from '$lib/utils/pendingFlowStash';
 import { serverConfig } from '$lib/stores/serverConfig.svelte';
 import LoginPage from './+page.svelte';
 
@@ -467,4 +481,64 @@ it('does not auto-redirect during first-run setup', async () => {
 	render(LoginPage);
 	await screen.findByTestId('login-setup-form');
 	expect(replaceSpy).not.toHaveBeenCalled();
+});
+
+/**
+ * **The journey Ed verified by hand, pinned.**
+ *
+ * A pairing continues through `/login?flow=`, and twice it was lost on the
+ * way: once because reading the parked token consumed it, once because the
+ * carrier was a cookie that did not survive a front-channel OIDC logout.
+ * `pendingFlowStash.test.ts` covers the carrier; these two cover the
+ * WIRING, which is where both faults actually lived — the switch must park
+ * the token, and the page must recover it.
+ */
+it('parks the pairing before handing the browser to an identity provider', async () => {
+	sessionStorage.clear();
+	pageState.url = new URL('http://localhost/login?flow=deadbeef');
+	document.cookie = 'oxicloud_csrf=test-token; Path=/';
+	m(auth.fetchMe).mockResolvedValue({ id: '1', username: 'admin', email: 'a@b.test' });
+	// A federated session: the teardown hands back an end-session URL, and
+	// following it is what loses anything held in the page.
+	vi.mocked(logoutMod.clearLocalSession).mockResolvedValue({
+		postLogoutUrl: 'https://idp.test/logout'
+	});
+	const replace = vi.fn();
+	const realLocation = window.location;
+	Object.defineProperty(window, 'location', {
+		configurable: true,
+		value: { ...realLocation, replace }
+	});
+
+	render(LoginPage);
+	// Already signed in with a continuation waiting: confirm, do not
+	// continue silently.
+	await screen.findByTestId('login-identity-confirm');
+	await fireEvent.click(screen.getByTestId('login-identity-switch'));
+
+	await waitFor(() => expect(replace).toHaveBeenCalledWith('https://idp.test/logout'));
+	// The token must be parked BEFORE the navigation, or the provider's
+	// return leg has nothing to recover.
+	expect(peekStashedFlow()).toBe('deadbeef');
+
+	Object.defineProperty(window, 'location', { configurable: true, value: realLocation });
+	document.cookie = 'oxicloud_csrf=; Path=/; Max-Age=0';
+	sessionStorage.clear();
+});
+
+it('recovers a parked pairing when the URL carries none', async () => {
+	sessionStorage.clear();
+	// What the provider's post-logout redirect leaves us with: its own
+	// configured URI, which cannot carry `?flow=`.
+	stashPendingFlow('deadbeef');
+	pageState.url = new URL('http://localhost/login');
+	m(auth.fetchMe).mockResolvedValue(null);
+
+	render(LoginPage);
+
+	// The banner and the countdown are the user-visible proof the
+	// continuation survived — Ed's "the countdown remains".
+	await screen.findByTestId('login-flow-notice');
+	expect(screen.getByTestId('login-flow-clock')).toBeTruthy();
+	sessionStorage.clear();
 });
