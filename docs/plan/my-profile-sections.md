@@ -127,6 +127,39 @@ Two of these are feature flags from `serverConfig.auth`
 (`passwordLoginEnabled`, `oidcEnabled`) and must keep gating, or a
 deployment with password login disabled grows a password form.
 
+## The section chrome is a shared COMPONENT, not a copied class name
+
+Ed's requirement, and the one that decides whether this ages well:
+improving a section in one place must improve it in the other. Copying
+markup or class names gives today's look and tomorrow's drift.
+
+What is already shared, and needs nothing: `page-sticky-header` and
+`actions-bar` live in global `content.css`, and the admin page says so —
+"the same sticky toolbar as /files, /photos and /contacts". The header is
+not an admin invention.
+
+What is NOT shared: the page wrapper and the table. `admin.css` is
+imported by the admin route alone, and every rule is written as a
+descendant — `.admin-page .admin-table`, three times over. Profile cannot
+reuse that without either rendering inside a class called `admin-page` or
+copying the rules, and both are the drift this section exists to prevent.
+
+So:
+
+- **`ContentSection.svelte`** — the wrapper plus the sticky header, taking
+  a title and an actions snippet. Admin's per-tab chrome becomes a call to
+  it; each profile section calls it too. Markup improvements then reach
+  both, which a shared stylesheet alone would not give.
+- **The table rules move off the `admin-` prefix** to the shared class the
+  component renders, with `.admin-page` kept working through the migration
+  so the admin page can move tab by tab rather than in one edit.
+
+This touches a working admin surface, so it is its own commit (step 2
+below) and is verified by the admin e2e and Hurl scenarios before anything
+profile-shaped is built on it. The name `admin-table` is also simply wrong
+once two sections use it, and leaving it would have the next reader
+believe profile is borrowing admin's internals.
+
 ## Sessions: one component, two callers
 
 **The data layer is already DRY and nobody noticed**, which changes the
@@ -161,21 +194,26 @@ is not optional there.
 
 ## Sequencing
 
-Four commits, each verifiable alone:
+Five commits, each verifiable alone:
 
 1. **Type the self-sessions response** — annotation, DTO for the envelope,
    `just gen-openapi`. No UI.
-2. **Extract `SessionsTable`** from the admin page and have admin use it.
+2. **Extract `ContentSection`** — the wrapper and sticky header, with the
+   table rules moved off the `admin-` prefix, and admin migrated onto it.
+   Chrome only; no behaviour.
+3. **Extract `SessionsTable`** from the admin page and have admin use it.
    A refactor of a working surface, so it lands on its own with the admin
    behaviour unchanged — `tests/e2e/spa` and the admin Hurl scenarios are
    the check.
-3. **Sidebar + routes** — `PROFILE_LINKS`, `isProfileSection`, the
+4. **Sidebar + routes** — `PROFILE_LINKS`, `isProfileSection`, the
    `activeLink` carve-out, the four routes, the layout with its redirect
    handling, and the existing sections moved across unchanged.
-4. **Sessions section** — the component's second caller.
+5. **Sessions section** — the second caller of both components.
 
-Splitting 2 from 3 is the point: if the admin sessions view breaks, it
-breaks in a commit that touched only that.
+Splitting 2 and 3 from 4 is the point: both refactor a surface that works
+today, and if either breaks it breaks in a commit that touched nothing
+else. The admin page is 6938 lines, so "it still looked fine" is not a
+review anyone can perform on a combined diff.
 
 ## Tests
 
@@ -189,9 +227,11 @@ breaks in a commit that touched only that.
   must land there showing their notice.
 - **`activeLink`** — Account not lit while on a sub-section. Cheap, and the
   easiest thing to get wrong.
-- **The shared component** once, against both shapes: the admin columns
-  present with a user column, the profile ones without, and the escalated
-  confirmation on the current session.
+- **The shared components** once each, against both callers:
+  `SessionsTable` with the admin columns including the user column and
+  without it, plus the escalated confirmation on the current session; and
+  `ContentSection` rendering its title and actions, which is what stops a
+  later "improve the section chrome" change reaching one caller only.
 
 ## Deliberately not in scope
 
