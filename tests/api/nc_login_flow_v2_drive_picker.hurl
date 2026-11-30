@@ -36,6 +36,10 @@
 #      drive choice must round-trip into the app-password's
 #      login name so NC uploads land on the chosen drive.
 #   I. Poll again → 404 (single-use consumed).
+#   J. USE the credential over WebDAV.
+#   K. The HOME drive gets no chroot marker (bare login name).
+#   L. Deny REVOKES: a refused flow cannot be granted.
+#   M. RETRY after a refusal works, end to end.
 # =============================================================
 
 
@@ -472,6 +476,87 @@ POST {{base_url}}/api/auth/pending-flow/{{deny_flow_token}}/deny
 X-CSRF-Token: {{csrf_token}}
 
 HTTP 204
+
+
+# ─────────────────────────────────────────────────────────────
+# Step M — RETRY after a refusal, end to end.
+#
+#          What a user actually does after denying: try again,
+#          usually from the same client seconds later. A refusal
+#          must leave nothing behind that breaks it, and there are
+#          two ways it could.
+#
+#          **The browser binding.** Each flow's nonce lives in its
+#          own cookie, `oxicloud_flow_<first16>`, precisely so a
+#          previous flow cannot answer for this one. Were it a single
+#          shared name, the stale nonce from the denied flow would
+#          make this one look foreign and every retry would meet the
+#          cross-browser confirmation — the habituation failure that
+#          the Strict-cookie bug already caused once on the magic
+#          link. `browser_matches` below is that assertion.
+#
+#          **The flow map.** `deny` must remove ONE entry. A
+#          `clear()` where a `remove()` belonged would pass every
+#          other leg in this file, because each works with a single
+#          flow at a time. Reaching a fresh grant at all is what
+#          catches it.
+#
+#          Ends with a real request, because a retry that mints an
+#          unusable credential is the failure this whole file exists
+#          to catch.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/index.php/login/v2
+
+HTTP 200
+[Captures]
+retry_poll_token: jsonpath "$.poll.token"
+retry_flow_token: jsonpath "$.login" regex "/login/v2/flow/([a-f0-9]+)"
+
+
+GET {{base_url}}/api/auth/pending-flow/{{retry_flow_token}}/options
+
+HTTP 200
+[Asserts]
+# Not poisoned by the refused flow's binding.
+jsonpath "$.browser_matches" == true
+jsonpath "$.expires_in_secs" > 0
+# The refusal did not narrow what a later pairing may be granted.
+jsonpath "$.suggested_scopes" matches "^oxicloud:"
+
+
+POST {{base_url}}/api/auth/pending-flow/{{retry_flow_token}}/grant
+Content-Type: application/json
+X-CSRF-Token: {{csrf_token}}
+{}
+
+HTTP 200
+[Asserts]
+# Home drive, so bare — the same invariant Step K pins, checked here
+# on the path a user reaches by retrying.
+jsonpath "$.login_name" == "{{username}}"
+
+
+POST {{base_url}}/login/v2/poll
+[FormParams]
+token: {{retry_poll_token}}
+
+HTTP 200
+[Captures]
+retry_app_password: jsonpath "$.appPassword"
+retry_login_name: jsonpath "$.loginName"
+[Asserts]
+jsonpath "$.appPassword" isString
+
+
+# The credential works. A retry that paired "successfully" and then
+# 401'd would be indistinguishable, from the user's side, from the
+# refusal having broken something.
+PROPFIND {{base_url}}/remote.php/dav/files/{{retry_login_name}}/
+Depth: 0
+[BasicAuth]
+{{retry_login_name}}: {{retry_app_password}}
+
+HTTP 207
 
 
 # ─────────────────────────────────────────────────────────────

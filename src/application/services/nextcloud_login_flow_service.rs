@@ -507,6 +507,30 @@ mod tests {
         );
     }
 
+    /// **A refusal must not poison the next attempt.**
+    ///
+    /// The natural thing a user does after refusing is try again — often
+    /// from the same client, seconds later. So denying has to remove ONE
+    /// flow, not disturb the map: a `clear()` where a `remove()` belonged
+    /// would pass every other test here, because each one works with a
+    /// single flow.
+    #[test]
+    fn deny_leaves_other_flows_alone_and_a_retry_succeeds() {
+        let svc = service();
+        let first = svc.initiate("https://cloud.example.com", None).unwrap();
+        let second = svc.initiate("https://cloud.example.com", None).unwrap();
+        let t1 = first.login_url.rsplit('/').next().unwrap().to_string();
+        let t2 = second.login_url.rsplit('/').next().unwrap().to_string();
+        assert_ne!(t1, t2, "each initiate mints its own flow");
+
+        assert!(svc.deny(&t1));
+
+        // The untouched flow is still live and still completable — the
+        // retry case, and the one a `clear()` would break.
+        assert!(svc.flow_exists(&t2));
+        assert!(svc.complete(&t2, "user", "https://cloud.example.com", "secret"));
+    }
+
     /// Denying twice, or denying something already gone, is not an error —
     /// but it must report `false` so a caller can tell the two apart. The
     /// HTTP layer deliberately answers 200 either way, to avoid telling a
