@@ -2650,14 +2650,14 @@ mod mount_authz_integration {
         // Stranger may not delete.
         let stranger = make_user(&pool, "stranger").await;
         assert!(
-            mgmt.delete_file_with_perms(&renamed.id, stranger)
+            mgmt.delete_file_with_perms(&renamed.id, stranger, None)
                 .await
                 .is_err()
         );
         assert!(host.path().join("b.txt").exists());
 
         // Owner deletes (permanent — no trash).
-        mgmt.delete_file_with_perms(&renamed.id, p.owner_id)
+        mgmt.delete_file_with_perms(&renamed.id, p.owner_id, None)
             .await
             .expect("owner may delete");
         assert!(!host.path().join("b.txt").exists());

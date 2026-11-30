@@ -340,7 +340,18 @@ pub trait FileWritePort: Send + Sync + 'static {
     ) -> Result<File, DomainError>;
 
     /// Deletes a file.
-    async fn delete_file(&self, id: &str) -> Result<(), DomainError>;
+    ///
+    /// `expected_blob_hash` is a compare-and-delete guard: when `Some`,
+    /// the row is deleted only if its `blob_hash` still equals it, in the
+    /// same statement, and a mismatch is `PreconditionFailed`. A
+    /// conditional DELETE (`If-Match`) passes the hash it validated, so
+    /// a write landing between that check and the delete is not
+    /// destroyed. `None` deletes unconditionally.
+    async fn delete_file(
+        &self,
+        id: &str,
+        expected_blob_hash: Option<&str>,
+    ) -> Result<(), DomainError>;
 
     /// Atomically swap a file's content to a blob already stored in the
     /// content-addressable chunk store.
@@ -434,8 +445,14 @@ pub trait FileWritePort: Send + Sync + 'static {
     // ── Trash operations ──
 
     /// Moves a file to the trash. `caller_id` is stamped into
-    /// `updated_by` (§14 provenance).
-    async fn move_to_trash(&self, file_id: &str, caller_id: Uuid) -> Result<(), DomainError>;
+    /// `updated_by` (§14 provenance). `expected_blob_hash` is the same
+    /// compare-and-swap guard as on [`Self::delete_file`].
+    async fn move_to_trash(
+        &self,
+        file_id: &str,
+        caller_id: Uuid,
+        expected_blob_hash: Option<&str>,
+    ) -> Result<(), DomainError>;
 
     /// Restores a file from the trash to its original location.
     /// `caller_id` is stamped into `updated_by` (§14 provenance).

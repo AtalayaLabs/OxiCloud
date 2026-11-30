@@ -42,6 +42,17 @@ impl DavPreconditions {
         self.if_match.is_none() && self.if_none_match.is_none()
     }
 
+    /// `true` when `If-Match` names a specific version rather than `*`.
+    /// Only then does a passing check pin the write to that version: the
+    /// caller must carry the validated state into the write as a
+    /// compare-and-swap guard, or a concurrent writer that lands between
+    /// check and write is overwritten anyway. `If-Match: *` asserts
+    /// existence only, and the guarded write refuses a missing row by
+    /// itself. The `*` test mirrors `if_match_precondition_fails`.
+    pub(super) fn pins_version(&self) -> bool {
+        self.if_match.as_deref().is_some_and(|v| v.trim() != "*")
+    }
+
     /// Evaluate against the target object's current ETag (`None` when the
     /// object does not exist). Order per RFC 7232 §6: `If-Match` first,
     /// then `If-None-Match`; for the unsafe methods handled here either
@@ -165,6 +176,17 @@ mod tests {
         assert!(pre.is_empty());
         assert!(pre.check(None).is_ok());
         assert!(pre.check(Some(ETAG)).is_ok());
+    }
+
+    #[test]
+    fn only_a_specific_if_match_pins_the_version() {
+        assert!(!headers(&[]).pins_version());
+        assert!(!headers(&[(header::IF_MATCH, "*")]).pins_version());
+        assert!(!headers(&[(header::IF_MATCH, " * ")]).pins_version());
+        assert!(!headers(&[(header::IF_NONE_MATCH, "\"x\"")]).pins_version());
+        assert!(headers(&[(header::IF_MATCH, "\"x\"")]).pins_version());
+        // Split over two lines: the joined list is not `*`.
+        assert!(headers(&[(header::IF_MATCH, "*"), (header::IF_MATCH, "\"x\"")]).pins_version());
     }
 
     #[test]

@@ -576,7 +576,18 @@ pub trait FileManagementUseCase: Send + Sync + 'static {
     ) -> Result<FileDto, DomainError>;
 
     /// Deletes a file, enforcing that `caller_id` is the owner.
-    async fn delete_file_with_perms(&self, id: &str, caller_id: Uuid) -> Result<(), DomainError>;
+    ///
+    /// `expected_blob_hash`: when `Some`, the delete happens only if the
+    /// file's content hash still equals it, checked in the same statement
+    /// as the delete (`PreconditionFailed` otherwise). A conditional
+    /// DELETE passes the hash of the version its `If-Match` validated.
+    /// Ignored for external-mount children, which have no hash to guard.
+    async fn delete_file_with_perms(
+        &self,
+        id: &str,
+        caller_id: Uuid,
+        expected_blob_hash: Option<&str>,
+    ) -> Result<(), DomainError>;
 
     /// Smart delete: trash-first with dedup reference cleanup.
     ///

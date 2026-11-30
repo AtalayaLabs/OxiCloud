@@ -2236,12 +2236,39 @@ pub(crate) fn if_match_precondition_fails(header: &str, current_etag: Option<&st
     })
 }
 
+/// Outcome of [`delete_preconditions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeletePrecondition {
+    /// Refuse the delete with `412 Precondition Failed`.
+    Failed,
+    /// Go ahead. `pin_version`: `If-Match` named a specific version, so a
+    /// file delete must carry the content hash it was validated against
+    /// (`expected_blob_hash`), which the store checks in the same
+    /// statement as the delete. See [`DeletePrecondition::expected_blob_hash`].
+    Holds { pin_version: bool },
+}
+
+impl DeletePrecondition {
+    /// The compare-and-delete guard for a file whose resolved content
+    /// hash is `content_hash`: `Some` only when the version is pinned.
+    /// An empty hash (a row the resolver could not hash, e.g. an
+    /// external-mount child) is never pinned, since it would refuse
+    /// every delete.
+    pub(crate) fn expected_blob_hash(self, content_hash: &str) -> Option<&str> {
+        match self {
+            DeletePrecondition::Holds { pin_version: true } if !content_hash.is_empty() => {
+                Some(content_hash)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// RFC 7232 §3.1/§3.2 preconditions on DELETE (`If-Match` /
-/// `If-None-Match`). Returns `Ok(true)` when the delete must be refused
-/// with `412 Precondition Failed`.
+/// `If-None-Match`).
 ///
 /// `pub(crate)` so the plain and NextCloud-surface DELETE handlers share
-/// one implementation. Two ordering rules make it safe to call:
+/// one implementation. Ordering rules that make it safe to call:
 ///
 /// - The caller has already resolved the resource. A MISSING resource
 ///   never reaches here and keeps its `404`: RFC 7232 §5 says
@@ -2250,6 +2277,14 @@ pub(crate) fn if_match_precondition_fails(header: &str, current_etag: Option<&st
 /// - `Permission::Delete` is required BEFORE the ETag comparison. A
 ///   caller who may not delete gets `404` without the headers, so a `412`
 ///   would tell them the resource exists (anti-enumeration).
+/// - Passing here is a check, not a lock. For a FILE the handler passes
+///   [`DeletePrecondition::expected_blob_hash`] into the delete, which
+///   then refuses (412) if a write landed after this check — the same
+///   compare-and-swap PUT and PATCH use. A FOLDER is not guarded: its
+///   ETag is the tree clock that `TreeEtagFlushService` bumps
+///   asynchronously, so there is no committed value to compare against.
+///   Nor is a specific `If-None-Match` (delete unless it is version X):
+///   no client relies on it, and it would need a not-equal guard.
 ///
 /// Header parsing and comparison are `DavPreconditions`, shared with the
 /// CalDAV / CardDAV object writes, so every DAV surface reads a list split
@@ -2258,22 +2293,28 @@ pub(crate) fn if_match_precondition_fails(header: &str, current_etag: Option<&st
 ///
 /// Requests carrying neither header return early, so unconditional
 /// DELETEs pay no extra authz round trip.
-pub(crate) async fn delete_preconditions_fail(
+pub(crate) async fn delete_preconditions(
     state: &AppState,
     headers: &HeaderMap,
     caller_id: Uuid,
     resource: Resource,
     current_etag: &str,
-) -> Result<bool, AppError> {
+) -> Result<DeletePrecondition, AppError> {
     let preconditions = super::dav_preconditions::DavPreconditions::from_headers(headers);
     if preconditions.is_empty() {
-        return Ok(false);
+        return Ok(DeletePrecondition::Holds { pin_version: false });
     }
     state
         .authorization
         .require(Subject::User(caller_id), Permission::Delete, resource)
         .await?;
-    Ok(preconditions.check(Some(current_etag)).is_err())
+    Ok(if preconditions.check(Some(current_etag)).is_err() {
+        DeletePrecondition::Failed
+    } else {
+        DeletePrecondition::Holds {
+            pin_version: preconditions.pins_version(),
+        }
+    })
 }
 
 /// Build the untouched prefix/suffix byte-range streams either side of a
@@ -2903,7 +2944,7 @@ async fn handle_delete(
         Some(ResolvedResource::Folder(folder)) => {
             let folder_uuid = Uuid::parse_str(&folder.id)
                 .map_err(|_| AppError::not_found(format!("Resource not found: {}", path)))?;
-            if delete_preconditions_fail(
+            if delete_preconditions(
                 &state,
                 req.headers(),
                 user.id,
@@ -2911,6 +2952,7 @@ async fn handle_delete(
                 &folder.etag,
             )
             .await?
+                == DeletePrecondition::Failed
             {
                 return Err(AppError::precondition_failed(
                     "DELETE precondition (If-Match / If-None-Match) failed",
@@ -2924,21 +2966,25 @@ async fn handle_delete(
         Some(ResolvedResource::File(file)) => {
             let file_uuid = Uuid::parse_str(&file.id)
                 .map_err(|_| AppError::not_found(format!("Resource not found: {}", path)))?;
-            if delete_preconditions_fail(
+            let precondition = delete_preconditions(
                 &state,
                 req.headers(),
                 user.id,
                 Resource::File(file_uuid),
                 &file.etag,
             )
-            .await?
-            {
+            .await?;
+            if precondition == DeletePrecondition::Failed {
                 return Err(AppError::precondition_failed(
                     "DELETE precondition (If-Match / If-None-Match) failed",
                 ));
             }
             file_management_service
-                .delete_file_with_perms(&file.id, user.id)
+                .delete_file_with_perms(
+                    &file.id,
+                    user.id,
+                    precondition.expected_blob_hash(&file.content_hash),
+                )
                 .await
                 .map_err(AppError::from)?;
         }
@@ -3112,7 +3158,7 @@ async fn handle_move(
             }
             Some(ResolvedResource::File(f)) => {
                 file_management_service
-                    .delete_file_with_perms(&f.id, user.id)
+                    .delete_file_with_perms(&f.id, user.id, None)
                     .await
                     .map_err(AppError::from)?;
             }
@@ -3413,7 +3459,7 @@ async fn handle_copy(
             }
             Some(ResolvedResource::File(f)) => {
                 file_management_service
-                    .delete_file_with_perms(&f.id, user.id)
+                    .delete_file_with_perms(&f.id, user.id, None)
                     .await
                     .map_err(AppError::from)?;
             }

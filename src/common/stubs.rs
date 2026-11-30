@@ -186,7 +186,11 @@ impl FileWritePort for StubFileWritePort {
         Ok(File::default())
     }
 
-    async fn delete_file(&self, _id: &str) -> Result<(), DomainError> {
+    async fn delete_file(
+        &self,
+        _id: &str,
+        _expected_blob_hash: Option<&str>,
+    ) -> Result<(), DomainError> {
         Ok(())
     }
 
@@ -213,7 +217,12 @@ impl FileWritePort for StubFileWritePort {
         Ok((File::default(), PathBuf::from("/tmp/dummy")))
     }
 
-    async fn move_to_trash(&self, _file_id: &str, _caller_id: Uuid) -> Result<(), DomainError> {
+    async fn move_to_trash(
+        &self,
+        _file_id: &str,
+        _caller_id: Uuid,
+        _expected_blob_hash: Option<&str>,
+    ) -> Result<(), DomainError> {
         Ok(())
     }
 
@@ -671,7 +680,12 @@ impl FileManagementUseCase for StubFileManagementUseCase {
         Ok(FileDto::default())
     }
 
-    async fn delete_file_with_perms(&self, _id: &str, _caller_id: Uuid) -> Result<(), DomainError> {
+    async fn delete_file_with_perms(
+        &self,
+        _id: &str,
+        _caller_id: Uuid,
+        _expected_blob_hash: Option<&str>,
+    ) -> Result<(), DomainError> {
         Ok(())
     }
 

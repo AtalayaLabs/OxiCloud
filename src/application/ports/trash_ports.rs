@@ -11,6 +11,20 @@ pub trait TrashUseCase: Send + Sync {
     /// Move a file or folder to trash
     async fn move_to_trash(&self, item_id: &str, item_type: &str, user_id: Uuid) -> Result<()>;
 
+    /// Move a file to trash, optionally only if its content is unchanged.
+    ///
+    /// `expected_blob_hash`: when `Some`, the trash UPDATE carries the
+    /// hash as a guard in the same statement, and a file whose content has
+    /// changed since is refused with `PreconditionFailed` (a conditional
+    /// DELETE with `If-Match` passes the version it validated). `None` is
+    /// `move_to_trash(item_id, "file", user_id)`.
+    async fn move_file_to_trash(
+        &self,
+        item_id: &str,
+        user_id: Uuid,
+        expected_blob_hash: Option<&str>,
+    ) -> Result<()>;
+
     /// Restore an item from trash to its original location
     async fn restore_item(&self, trash_id: &str, user_id: Uuid) -> Result<()>;
 

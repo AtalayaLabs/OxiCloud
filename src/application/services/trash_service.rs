@@ -191,6 +191,59 @@ impl TrashUseCase for TrashService {
         Ok(dtos)
     }
 
+    #[instrument(skip(self))]
+    async fn move_file_to_trash(
+        &self,
+        item_id: &str,
+        user_id: Uuid,
+        expected_blob_hash: Option<&str>,
+    ) -> Result<()> {
+        info!("Processing file to move to trash: {}", item_id);
+
+        let file_id =
+            Uuid::parse_str(item_id).map_err(|_| DomainError::not_found("File", item_id))?;
+        self.authz
+            .require(
+                Subject::User(user_id),
+                Permission::Delete,
+                Resource::File(file_id),
+            )
+            .await?;
+
+        // Soft-delete model: the is_trashed flag on the row IS the
+        // trash membership — there is no separate trash index to
+        // register into (`TrashRepository::add_to_trash` is a
+        // documented no-op). The previous shape still fetched the
+        // full file entity and built a `TrashedItem` only to feed
+        // that no-op: one wasted SELECT per trash operation.
+        //
+        // §14: caller_id stamps `updated_by` on the trashed row.
+        info!("Physically moving file to trash: {}", item_id);
+        match self
+            .file_write_port
+            .move_to_trash(item_id, user_id, expected_blob_hash)
+            .await
+        {
+            Ok(_) => {
+                debug!("File physically moved to trash successfully: {}", item_id);
+            }
+            // A lost compare-and-swap is the caller's answer (412), not
+            // a server fault: pass it through unwrapped.
+            Err(e) if e.kind == ErrorKind::PreconditionFailed => return Err(e),
+            Err(e) => {
+                error!("Error physically moving file to trash: {} - {}", item_id, e);
+                return Err(DomainError::new(
+                    ErrorKind::InternalError,
+                    "File",
+                    format!("Error moving file {} to trash: {}", item_id, e),
+                ));
+            }
+        }
+
+        info!("File completely moved to trash: {}", item_id);
+        Ok(())
+    }
+
     // TODO: change item_type into Resource enum
     #[instrument(skip(self))]
     async fn move_to_trash(&self, item_id: &str, item_type: &str, user_id: Uuid) -> Result<()> {
@@ -216,45 +269,7 @@ impl TrashUseCase for TrashService {
         }
 
         match item_type {
-            "file" => {
-                info!("Processing file to move to trash: {}", item_id);
-
-                let file_id = Uuid::parse_str(item_id)
-                    .map_err(|_| DomainError::not_found("File", item_id))?;
-                self.authz
-                    .require(
-                        Subject::User(user_id),
-                        Permission::Delete,
-                        Resource::File(file_id),
-                    )
-                    .await?;
-
-                // Soft-delete model: the is_trashed flag on the row IS the
-                // trash membership — there is no separate trash index to
-                // register into (`TrashRepository::add_to_trash` is a
-                // documented no-op). The previous shape still fetched the
-                // full file entity and built a `TrashedItem` only to feed
-                // that no-op: one wasted SELECT per trash operation.
-                //
-                // §14: caller_id stamps `updated_by` on the trashed row.
-                info!("Physically moving file to trash: {}", item_id);
-                match self.file_write_port.move_to_trash(item_id, user_id).await {
-                    Ok(_) => {
-                        debug!("File physically moved to trash successfully: {}", item_id);
-                    }
-                    Err(e) => {
-                        error!("Error physically moving file to trash: {} - {}", item_id, e);
-                        return Err(DomainError::new(
-                            ErrorKind::InternalError,
-                            "File",
-                            format!("Error moving file {} to trash: {}", item_id, e),
-                        ));
-                    }
-                }
-
-                info!("File completely moved to trash: {}", item_id);
-                Ok(())
-            }
+            "file" => self.move_file_to_trash(item_id, user_id, None).await,
             "folder" => {
                 // check deletion permition
                 let folder_id = Uuid::parse_str(item_id)
