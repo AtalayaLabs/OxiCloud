@@ -408,6 +408,7 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
         // plaintext secret is returned ONCE at creation and never again.
         handlers::app_password_handler::create_app_password,
         handlers::app_password_handler::list_app_passwords,
+        handlers::auth_handler::describe_pending_flow,
         handlers::app_password_handler::delete_app_password,
         handlers::app_password_handler::update_app_password,
         handlers::app_password_handler::rotate_app_password,
@@ -544,6 +545,7 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
             // Registered explicitly: an enum that is not listed here
             // serialises as a bare `string` in the spec, so the TS SDK
             // gets no union type and the drift is invisible.
+            crate::application::dtos::user_dto::PendingFlowDto,
             crate::application::dtos::app_password_dto::AppPasswordStatus,
             crate::application::dtos::app_password_dto::AppPasswordOriginDto,
             // The scope vocabulary, so the TS SDK gets a union over the

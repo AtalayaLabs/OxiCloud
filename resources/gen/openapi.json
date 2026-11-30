@@ -7267,6 +7267,65 @@
         }
       }
     },
+    "/api/auth/pending-flow/{token}": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "GET /api/auth/pending-flow/{token} — what a pending flow is, and its deadline.",
+        "description": "The SPA calls this when it sees `?flow=<token>` on the login page, and\nuses `kind` to pick a destination from a CLOSED map in its own code.\nThat is the security property: the caller controls which flow, never\nwhere the browser lands. Returning a URL here instead would put a\nserver-supplied navigation target in the response, which is safe today\nand one refactor away from not being.\n\n`expires_in_secs` is what the deadline copy needs. An expired or unknown\nflow is a 404, and the SPA must present that as \"start again from your\nclient\" rather than offering a retry — the client polls the OLD token\nand cannot be told about a new one, because this flow has no\nfront-channel back to it.\n\n**Deliberately says nothing about who started the flow**, since the\ncaller is unauthenticated. It reveals only that a pairing is pending and\nhow long it has, which the holder of the token already knows.\n\nReachable with NO credential at all.",
+        "operationId": "describe_pending_flow",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "description": "Pending-flow token from the client",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The flow's kind and remaining lifetime",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PendingFlowDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such flow, or it expired — start again from the client",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "NextCloud compatibility is disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "x-oxicloud-policy": {
+          "principal": "public",
+          "role": null,
+          "scope": "none"
+        }
+      }
+    },
     "/api/auth/refresh": {
       "post": {
         "tags": [
@@ -23633,6 +23692,26 @@
             ],
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "PendingFlowDto": {
+        "type": "object",
+        "description": "What a pending flow is, for a caller mid-login.\n\n`kind` is a stable wire name the SPA keys a CLOSED destination map on —\ndeliberately not a URL, so nothing in this response can aim a browser.",
+        "required": [
+          "kind",
+          "expires_in_secs"
+        ],
+        "properties": {
+          "expires_in_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds before the flow expires. Shown to the user, because the\nemail path can easily outlive it and an expired flow cannot be\nrecovered in the browser.",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string",
+            "description": "e.g. `\"nextcloud_pairing\"`."
           }
         }
       },

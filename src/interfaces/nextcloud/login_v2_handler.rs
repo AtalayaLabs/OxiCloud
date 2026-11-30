@@ -275,9 +275,27 @@ async fn resolve_drive_or_complete(
     nextcloud: &crate::common::di::NextcloudServices,
     token: &str,
     current_user: &CurrentCaller,
-    label: &'static str,
+    // Provenance default, used when the client's agent means nothing to
+    // us: `"Nextcloud"` for the password path, `"Nextcloud (OIDC)"` for
+    // the OIDC one. A recognised client gets a name instead.
+    label_fallback: &'static str,
     mut drives: Vec<crate::application::dtos::folder_dto::FolderDto>,
 ) -> Response {
+    // Derived HERE because this is where the flow token is in hand, and
+    // the token is the only route to the client's agent — captured on the
+    // backchannel at initiate, since every request from here on is the
+    // browser's.
+    //
+    // Why it matters: every pairing used to be labelled `"Nextcloud"`, so
+    // five of them produced five identical rows and a user could not tell
+    // which was their old phone. That has to be answerable before
+    // disabling or deleting one is a safe choice.
+    let client_ua = nextcloud.login_flow.client_user_agent(token);
+    let label = crate::application::services::nextcloud_client_profile::label_for(
+        client_ua.as_deref(),
+        label_fallback,
+    );
+    let label = label.as_str();
     if drives.len() >= 2 {
         // Reorder so home is at index 0. The picker template ties
         // both the default-checked radio and the "Home" badge to

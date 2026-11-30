@@ -4475,6 +4475,25 @@ export type PausedRunBrief = {
     total?: number | null;
 };
 
+/**
+ * What a pending flow is, for a caller mid-login.
+ *
+ * `kind` is a stable wire name the SPA keys a CLOSED destination map on —
+ * deliberately not a URL, so nothing in this response can aim a browser.
+ */
+export type PendingFlowDto = {
+    /**
+     * Seconds before the flow expires. Shown to the user, because the
+     * email path can easily outlive it and an expired flow cannot be
+     * recovered in the browser.
+     */
+    expires_in_secs: number;
+    /**
+     * e.g. `"nextcloud_pairing"`.
+     */
+    kind: string;
+};
+
 export type PermissionDto = 'read' | 'create' | 'share' | 'comment' | 'delete' | 'update' | 'manage';
 
 /**
@@ -10651,6 +10670,40 @@ export type RegisterStartResponses = {
 };
 
 export type RegisterStartResponse = RegisterStartResponses[keyof RegisterStartResponses];
+
+export type DescribePendingFlowData = {
+    body?: never;
+    path: {
+        /**
+         * Pending-flow token from the client
+         */
+        token: string;
+    };
+    query?: never;
+    url: '/api/auth/pending-flow/{token}';
+};
+
+export type DescribePendingFlowErrors = {
+    /**
+     * No such flow, or it expired — start again from the client
+     */
+    404: ApiErrorBody;
+    /**
+     * NextCloud compatibility is disabled
+     */
+    503: ApiErrorBody;
+};
+
+export type DescribePendingFlowError = DescribePendingFlowErrors[keyof DescribePendingFlowErrors];
+
+export type DescribePendingFlowResponses = {
+    /**
+     * The flow's kind and remaining lifetime
+     */
+    200: PendingFlowDto;
+};
+
+export type DescribePendingFlowResponse = DescribePendingFlowResponses[keyof DescribePendingFlowResponses];
 
 export type RefreshTokenData = {
     /**

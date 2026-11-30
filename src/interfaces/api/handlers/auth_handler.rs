@@ -60,6 +60,13 @@ pub fn auth_public_routes() -> GatedRouter<Arc<AppState>> {
         // at `/oidc/providers`; it was retired on feat/registration —
         // the same payload (plus `password`/`magic_link`/`registration`
         // sibling blocks) is now carried by `GET /api/config.auth.oidc`.
+        // Resolve a pending flow so the SPA knows where to continue after
+        // login, and how long it has. PUBLIC by necessity: the caller is
+        // mid-login and holds no credential yet.
+        .route(
+            "/pending-flow/{token}",
+            get(describe_pending_flow).policy(PUBLIC_SCOPELESS),
+        )
         .route(
             "/oidc/authorize",
             get(oidc_authorize).policy(PUBLIC_SCOPELESS),
@@ -2269,4 +2276,59 @@ mod registration_domain_gate_tests {
         assert_eq!(err.status_code, axum::http::StatusCode::FORBIDDEN);
         assert_eq!(err.error_type, "RegistrationDomainNotAllowed");
     }
+}
+
+/// GET /api/auth/pending-flow/{token} — what a pending flow is, and its deadline.
+///
+/// The SPA calls this when it sees `?flow=<token>` on the login page, and
+/// uses `kind` to pick a destination from a CLOSED map in its own code.
+/// That is the security property: the caller controls which flow, never
+/// where the browser lands. Returning a URL here instead would put a
+/// server-supplied navigation target in the response, which is safe today
+/// and one refactor away from not being.
+///
+/// `expires_in_secs` is what the deadline copy needs. An expired or unknown
+/// flow is a 404, and the SPA must present that as "start again from your
+/// client" rather than offering a retry — the client polls the OLD token
+/// and cannot be told about a new one, because this flow has no
+/// front-channel back to it.
+///
+/// **Deliberately says nothing about who started the flow**, since the
+/// caller is unauthenticated. It reveals only that a pairing is pending and
+/// how long it has, which the holder of the token already knows.
+#[utoipa::path(
+    get,
+    path = "/api/auth/pending-flow/{token}",
+    params(("token" = String, Path, description = "Pending-flow token from the client")),
+    responses(
+        (status = 200, description = "The flow's kind and remaining lifetime", body = crate::application::dtos::user_dto::PendingFlowDto),
+        (status = 404, description = "No such flow, or it expired — start again from the client", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 503, description = "NextCloud compatibility is disabled", body = crate::interfaces::errors::ApiErrorBody),
+    ),
+    tag = "auth"
+)]
+pub async fn describe_pending_flow(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+) -> Result<Json<crate::application::dtos::user_dto::PendingFlowDto>, AppError> {
+    let nextcloud = state.nextcloud.as_ref().ok_or_else(|| {
+        AppError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "NextCloud compatibility is not enabled.",
+            "NextcloudDisabled",
+        )
+    })?;
+
+    let info = nextcloud.login_flow.describe(&token).ok_or_else(|| {
+        AppError::new(
+            axum::http::StatusCode::NOT_FOUND,
+            "This request has expired. Start again from your client.",
+            "PendingFlowNotFound",
+        )
+    })?;
+
+    Ok(Json(crate::application::dtos::user_dto::PendingFlowDto {
+        kind: info.kind.as_str().to_string(),
+        expires_in_secs: info.expires_in_secs,
+    }))
 }

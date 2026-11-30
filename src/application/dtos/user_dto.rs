@@ -987,3 +987,17 @@ mod wire_shape_tests {
         assert_eq!(json["last_login_at"], serde_json::Value::Null);
     }
 }
+
+/// What a pending flow is, for a caller mid-login.
+///
+/// `kind` is a stable wire name the SPA keys a CLOSED destination map on —
+/// deliberately not a URL, so nothing in this response can aim a browser.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PendingFlowDto {
+    /// e.g. `"nextcloud_pairing"`.
+    pub kind: String,
+    /// Seconds before the flow expires. Shown to the user, because the
+    /// email path can easily outlive it and an expired flow cannot be
+    /// recovered in the browser.
+    pub expires_in_secs: u64,
+}
