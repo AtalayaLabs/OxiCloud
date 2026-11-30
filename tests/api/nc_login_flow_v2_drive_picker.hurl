@@ -106,21 +106,23 @@ HTTP 404
 
 
 # ─────────────────────────────────────────────────────────────
-# Step E — The grant endpoint REFUSES an anonymous caller.
+# Step E — The grant endpoint REFUSES a request without CSRF.
 #
-#          First, before signing in. Completing a pairing mints
-#          a credential, so the one thing that must never work
-#          is an unauthenticated grant: whoever holds the flow
-#          token would otherwise mint against whatever account
-#          the server felt like.
+#          **Not an anonymous caller, despite where it sits.**
+#          Step A signed in, so the cookie jar already holds a
+#          session here — this request carries it and omits
+#          `X-CSRF-Token`, which is the CSRF gate refusing, not
+#          an authorization one. Worth having either way:
+#          completing a pairing mints a credential, so the
+#          cookie-authenticated write must demand the
+#          double-submit header like any other.
 #
-#          403, and deliberately pinned as 403 rather than the
-#          401 you might expect: this codebase answers a
-#          credential-less request to an authenticated endpoint
-#          with FORBIDDEN, because the refusal is a policy
-#          denial rather than a challenge to authenticate. The
-#          naming around it is a trap worth knowing —
-#          `ErrorKind::AccessDenied` and
+#          The genuinely credential-less case is Step N's canary,
+#          where a logout has emptied the jar — and it answers
+#          401, not 403. That difference is the rule: a missing
+#          credential is a challenge to authenticate, a present
+#          one failing a check is a refusal. The naming is still
+#          a trap worth knowing — `ErrorKind::AccessDenied` and
 #          `DomainError::unauthorized` both land on 403, while
 #          `AppError::unauthorized` is the 401.
 #
@@ -631,11 +633,17 @@ Authorization: Bearer {{admin_token}}
 HTTP 200
 
 
-# CANARY. If the session survived, every assertion below would test
-# the admin's pairing again and pass for the wrong reason.
+# CANARY, and the file's only genuinely credential-less request: the
+# logout above emptied the jar. 401 rather than the 403 of Step E,
+# which carried a session and merely lacked CSRF — a missing
+# credential is a challenge to authenticate, a present one failing a
+# check is a refusal.
+#
+# Without this leg a surviving session cookie would make everything
+# below re-test admin's own pairing and pass for the wrong reason.
 GET {{base_url}}/api/auth/pending-flow/{{switch_flow_token}}/options
 
-HTTP 403
+HTTP 401
 
 
 # Back as somebody else, the way the login page returns with
