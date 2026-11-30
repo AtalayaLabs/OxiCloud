@@ -23,13 +23,13 @@ use crate::interfaces::errors::AppError;
 /// The conditional headers of one request, captured before the body is
 /// consumed.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct DavPreconditions {
+pub(crate) struct DavPreconditions {
     if_match: Option<String>,
     if_none_match: Option<String>,
 }
 
 impl DavPreconditions {
-    pub(super) fn from_headers(headers: &HeaderMap) -> Self {
+    pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
         Self {
             if_match: joined_header(headers, header::IF_MATCH),
             if_none_match: joined_header(headers, header::IF_NONE_MATCH),
@@ -38,7 +38,7 @@ impl DavPreconditions {
 
     /// `true` when the request carries no conditional header — the caller
     /// can then skip resolving the current ETag entirely.
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.if_match.is_none() && self.if_none_match.is_none()
     }
 
@@ -49,7 +49,7 @@ impl DavPreconditions {
     /// check and write is overwritten anyway. `If-Match: *` asserts
     /// existence only, and the guarded write refuses a missing row by
     /// itself. The `*` test mirrors `if_match_precondition_fails`.
-    pub(super) fn pins_version(&self) -> bool {
+    pub(crate) fn pins_version(&self) -> bool {
         self.if_match.as_deref().is_some_and(|v| v.trim() != "*")
     }
 
@@ -57,7 +57,7 @@ impl DavPreconditions {
     /// object does not exist). Order per RFC 7232 §6: `If-Match` first,
     /// then `If-None-Match`; for the unsafe methods handled here either
     /// failure is `412 Precondition Failed`.
-    pub(super) fn check(&self, current_etag: Option<&str>) -> Result<(), AppError> {
+    pub(crate) fn check(&self, current_etag: Option<&str>) -> Result<(), AppError> {
         if let Some(if_match) = &self.if_match
             && if_match_precondition_fails(if_match, current_etag)
         {

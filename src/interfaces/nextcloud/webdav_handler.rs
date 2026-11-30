@@ -31,6 +31,7 @@ use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::path_service::normalize_storage_name;
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
 use crate::infrastructure::services::webdav_dead_property_store::ResourceRef;
+use crate::interfaces::api::handlers::dav_preconditions::DavPreconditions;
 use crate::interfaces::api::handlers::webdav_handler::{
     DeletePrecondition, PROPFIND_BATCH_SIZE, cas_write_patch, dead_props_for, delete_preconditions,
     enforce_native_lock, file_dead_props, files_dead_props_map, folder_dead_props,
@@ -895,11 +896,11 @@ async fn handle_put(
         .get("If")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let if_match = req
-        .headers()
-        .get(header::IF_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
+    // Shared parsing with DELETE, the native PUT and the CalDAV / CardDAV
+    // writes: a list split over several header lines is read whole, and a
+    // non-ASCII value fails closed (412) instead of turning the PUT into
+    // an unconditional overwrite.
+    let preconditions = DavPreconditions::from_headers(req.headers());
 
     // ── Conditional preconditions (RFC 7232 §3.1 / §3.2) ─────────────
     // Evaluated BEFORE body ingestion so a rejected PUT doesn't waste
@@ -912,17 +913,7 @@ async fn handle_put(
         .ok();
     let current_etag = existing.as_ref().map(|f| f.etag.as_str());
 
-    if let Some(value) = req
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        && if_none_match_precondition_fails(value, current_etag)
-    {
-        return Ok(precondition_failed_response());
-    }
-    if let Some(value) = if_match.as_deref()
-        && if_match_precondition_fails(value, current_etag)
-    {
+    if preconditions.check(current_etag).is_err() {
         return Ok(precondition_failed_response());
     }
 
@@ -1003,7 +994,7 @@ async fn handle_put(
     // Carry a specific validator's pre-body snapshot into the row-swap CAS.
     // `If-Match: *` only asserts that the resource exists, and unconditional
     // PUT remains last-write-wins.
-    let expected_hash = if if_match.as_deref().is_some_and(|value| value != "*") {
+    let expected_hash = if preconditions.pins_version() {
         existing.as_ref().map(|file| file.content_hash.as_str())
     } else {
         None

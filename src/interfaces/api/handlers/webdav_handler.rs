@@ -6,6 +6,7 @@
  * perform file operations over HTTP, including reading, writing, and manipulating
  * files and directories.
  */
+use super::dav_preconditions::DavPreconditions;
 use axum::{
     Router,
     body::{self, Body},
@@ -1939,16 +1940,11 @@ async fn handle_put(
         .get("If")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let if_none_match = req
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
-    let if_match = req
-        .headers()
-        .get(header::IF_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
+    // Captured before the body is consumed. Shared parsing with DELETE and
+    // the CalDAV / CardDAV writes: a list split over several header lines
+    // is read whole, and a non-ASCII value fails closed (412) instead of
+    // turning the PUT into an unconditional overwrite.
+    let preconditions = DavPreconditions::from_headers(req.headers());
     let content_type = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -2053,28 +2049,16 @@ async fn handle_put(
 
     // ── RFC 7232 conditional preconditions ────────────────────────────
     // Evaluated before ingesting the body to save bandwidth on doomed requests.
-    // Shared with `handle_patch` (both surfaces) — handles comma-separated
-    // multi-value lists and the weak/strong distinction the previous
-    // hand-rolled single-tag comparison here didn't.
-    if let Some(ref value) = if_none_match
-        && if_none_match_precondition_fails(value, current_etag.as_deref())
-    {
-        return Err(AppError::precondition_failed(
-            "If-None-Match — resource already exists with that ETag",
-        ));
-    }
-    if let Some(ref value) = if_match
-        && if_match_precondition_fails(value, current_etag.as_deref())
-    {
-        return Err(AppError::precondition_failed("If-Match — ETag mismatch"));
-    }
+    // Same RFC 7232 comparison as `handle_patch` (both surfaces):
+    // comma-separated lists and the weak/strong distinction.
+    preconditions.check(current_etag.as_deref())?;
 
     // Preserve the pre-ingest content snapshot for a specific If-Match
     // validator. The repository checks it in the same transaction as the
     // row swap, so concurrent writers cannot both pass the earlier ETag test.
     // `If-Match: *` only asserts existence; unconditional PUT remains
     // last-write-wins.
-    let expected_hash = if if_match.as_deref().is_some_and(|value| value != "*") {
+    let expected_hash = if preconditions.pins_version() {
         current_content_hash.as_deref()
     } else {
         None
@@ -2313,7 +2297,7 @@ pub(crate) async fn delete_preconditions(
     resource: Resource,
     current_etag: &str,
 ) -> Result<DeletePrecondition, AppError> {
-    let preconditions = super::dav_preconditions::DavPreconditions::from_headers(headers);
+    let preconditions = DavPreconditions::from_headers(headers);
     if preconditions.is_empty() {
         return Ok(DeletePrecondition::Holds { pin_version: false });
     }
