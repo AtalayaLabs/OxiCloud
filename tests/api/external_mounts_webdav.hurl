@@ -252,6 +252,20 @@ Depth: 0
 HTTP 404
 
 
+# Conditional DELETE on a mount child. Mount ids are `ext:…`, not
+# UUIDs: the first conditional-DELETE draft parsed every id as a UUID
+# and turned EVERY native DELETE on a mount file into 404, which the
+# plain DELETE below caught. The precondition gates a mount child on
+# its mount root, like the delete itself, so a stale If-Match is 412
+# and the file survives for the cleanup.
+DELETE {{base_url}}/webdav/hurl-dav-mount/hello.txt
+If-Match: "stale-mount-etag"
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 412
+
+
 # ─────────────────────────────────────────────────────────────
 # Cleanup — mount content first, through native WebDAV DELETE
 # (`resolve_or_legacy` + `delete_*_with_perms`, mount-aware; mounts

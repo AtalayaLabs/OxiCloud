@@ -1426,14 +1426,8 @@ async fn handle_delete(
                     Resource::Folder(folder_uuid),
                 )
                 .await?;
-            if delete_preconditions(
-                &state,
-                headers,
-                user.id,
-                Resource::Folder(folder_uuid),
-                &folder.etag,
-            )
-            .await?
+            if delete_preconditions(&state, headers, user.id, &folder.id, true, &folder.etag)
+                .await?
                 == DeletePrecondition::Failed
             {
                 return Ok(precondition_failed_response());
@@ -1467,14 +1461,8 @@ async fn handle_delete(
                     Resource::File(file_uuid),
                 )
                 .await?;
-            let precondition = delete_preconditions(
-                &state,
-                headers,
-                user.id,
-                Resource::File(file_uuid),
-                &file.etag,
-            )
-            .await?;
+            let precondition =
+                delete_preconditions(&state, headers, user.id, &file.id, false, &file.etag).await?;
             if precondition == DeletePrecondition::Failed {
                 return Ok(precondition_failed_response());
             }

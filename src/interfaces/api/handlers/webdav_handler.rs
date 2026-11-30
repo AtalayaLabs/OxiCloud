@@ -2289,18 +2289,31 @@ impl DeletePrecondition {
 /// closed instead of being treated as absent.
 ///
 /// Requests carrying neither header return early, so unconditional
-/// DELETEs pay no extra authz round trip.
+/// DELETEs pay no extra authz round trip and never parse the id.
+///
+/// `id` is the resolved resource id: a UUID, or an external-mount child
+/// id (`ext:<mount>:<token>`), which is gated on its mount root exactly
+/// as `FileManagementService::require_mount_perm` gates the delete.
 pub(crate) async fn delete_preconditions(
     state: &AppState,
     headers: &HeaderMap,
     caller_id: Uuid,
-    resource: Resource,
+    id: &str,
+    is_folder: bool,
     current_etag: &str,
 ) -> Result<DeletePrecondition, AppError> {
     let preconditions = DavPreconditions::from_headers(headers);
     if preconditions.is_empty() {
         return Ok(DeletePrecondition::Holds { pin_version: false });
     }
+    let resource = match Uuid::parse_str(id) {
+        Ok(uuid) if is_folder => Resource::Folder(uuid),
+        Ok(uuid) => Resource::File(uuid),
+        Err(_) => match crate::domain::services::external_mount_id::parse_child_id(id) {
+            Some(child) => Resource::Folder(child.mount_id),
+            None => return Err(AppError::not_found("Resource not found")),
+        },
+    };
     state
         .authorization
         .require(Subject::User(caller_id), Permission::Delete, resource)
@@ -2939,13 +2952,12 @@ async fn handle_delete(
     // through the standard error mapping.
     match resolve_or_legacy(&state, &path, drive_id).await {
         Some(ResolvedResource::Folder(folder)) => {
-            let folder_uuid = Uuid::parse_str(&folder.id)
-                .map_err(|_| AppError::not_found(format!("Resource not found: {}", path)))?;
             if delete_preconditions(
                 &state,
                 req.headers(),
                 user.id,
-                Resource::Folder(folder_uuid),
+                &folder.id,
+                true,
                 &folder.etag,
             )
             .await?
@@ -2961,16 +2973,9 @@ async fn handle_delete(
                 .map_err(AppError::from)?;
         }
         Some(ResolvedResource::File(file)) => {
-            let file_uuid = Uuid::parse_str(&file.id)
-                .map_err(|_| AppError::not_found(format!("Resource not found: {}", path)))?;
-            let precondition = delete_preconditions(
-                &state,
-                req.headers(),
-                user.id,
-                Resource::File(file_uuid),
-                &file.etag,
-            )
-            .await?;
+            let precondition =
+                delete_preconditions(&state, req.headers(), user.id, &file.id, false, &file.etag)
+                    .await?;
             if precondition == DeletePrecondition::Failed {
                 return Err(AppError::precondition_failed(
                     "DELETE precondition (If-Match / If-None-Match) failed",
