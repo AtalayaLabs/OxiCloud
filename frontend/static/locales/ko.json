@@ -94,7 +94,8 @@
     "account": "계정",
     "section_library": "라이브러리",
     "section_sharing": "공유",
-    "calendars": "캘린더"
+    "calendars": "캘린더",
+    "profile_sections": "프로필 섹션"
   },
   "photos": {
     "empty_state": "아직 사진이 없습니다",
@@ -1785,7 +1786,22 @@
     "origin_client": "클라이언트",
     "scopes_edit": "범위",
     "scopes_edit_title": "이 앱 비밀번호의 접근 범위",
-    "scopes_none": "없음"
+    "scopes_none": "없음",
+    "section_account": "계정",
+    "section_authentication": "인증",
+    "section_sessions": "세션",
+    "section_app_passwords": "앱 바밀번호",
+    "sessions": {
+      "intro": "계정에 로그인된 모든 브라우저입니다. 알 수 없는 항목은 취소하세요.",
+      "include_revoked": "취소된 항목 표시",
+      "include_revoked_hint": "취소되거나 만료된 세션도 함께 표시합니다.",
+      "revoke_title": "이 세션을 취소할까요?",
+      "revoke_body": "해당 브라우저는 다음 요청에서 로그아웃됩니다. 진행 중이던 작업도 중단됩니다.",
+      "revoke_current_title": "이 브라우저에서 로그아웃할까요?",
+      "revoke_current_body": "지금 사용 중인 세션입니다. 취소하면 즉시 로그아웃되며 다시 로그인해야 합니다.",
+      "revoked": "세션을 취소했습니다.",
+      "revoked_current": "이 브라우저에서 로그아웃했습니다."
+    }
   },
   "upload": {
     "uploading": "업로드 중...",

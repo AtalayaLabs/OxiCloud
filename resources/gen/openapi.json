@@ -7688,6 +7688,37 @@
         "summary": "GET /api/auth/sessions — the caller's own sessions.",
         "description": "The self-service half of `GET /api/admin/sessions`, and the same rows\nthrough the same DTO — `SessionSummaryDto` already withholds what a\nuser must not see (`dto_never_leaks_oidc_sid` pins that the IdP\ncorrelation handle stays out of the wire shape, not even a prefix), so\nno second projection is needed and none is introduced.",
         "operationId": "list_own_sessions",
+        "parameters": [
+          {
+            "name": "include_revoked",
+            "in": "query",
+            "description": "Include revoked / expired rows (default false)",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Max rows to return (default 100, max 500)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Pagination offset",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "The caller's sessions",

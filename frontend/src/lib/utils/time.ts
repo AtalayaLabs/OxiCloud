@@ -102,3 +102,19 @@ export function coarseTimeAgo(dateStr?: string | null): string {
 	// numeric year/month/day in the app locale).
 	return dateTimeFormatFor(undefined).format(new Date(dateStr));
 }
+
+/**
+ * "Last used" / "last signed in" rendering: a relative time where an ABSENT
+ * timestamp means it never happened, and an unparseable one is shown as-is
+ * rather than claimed to be "never".
+ *
+ * Two sections had this as an identical local wrapper (the account page's
+ * last-login row and the app-password list's last-used column), which is why
+ * it lives here. It is NOT folded into `relativeTimeAgo`'s defaults: that
+ * function's `empty: ''` and `invalidAsString: false` are a documented
+ * contract pinned by `time.test.ts`, and a caller that wants a blank cell is
+ * as legitimate as one that wants "Never".
+ */
+export function lastSeenAgo(value: string | null | undefined): string {
+	return relativeTimeAgo(value, { empty: t('time.never', 'Never'), invalidAsString: true });
+}

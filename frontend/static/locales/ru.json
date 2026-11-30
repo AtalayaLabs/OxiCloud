@@ -94,7 +94,8 @@
     "account": "Аккаунт",
     "section_library": "Библиотека",
     "section_sharing": "Общий доступ",
-    "calendars": "Календари"
+    "calendars": "Календари",
+    "profile_sections": "Разделы профиля"
   },
   "photos": {
     "empty_state": "Фотографий пока нет",
@@ -1785,7 +1786,22 @@
     "origin_client": "клиент",
     "scopes_edit": "Области",
     "scopes_edit_title": "Доступ для этого пароля приложения",
-    "scopes_none": "Нет"
+    "scopes_none": "Нет",
+    "section_account": "Аккаунт",
+    "section_authentication": "Аутентификация",
+    "section_sessions": "Сеансы",
+    "section_app_passwords": "Пароли приложений",
+    "sessions": {
+      "intro": "Все браузеры, в которых выполнен вход в вашу учётную запись. Отзовите всё, что вам незнакомо.",
+      "include_revoked": "Показать отозванные",
+      "include_revoked_hint": "Показывать также отозванные и истёкшие сеансы.",
+      "revoke_title": "Отозвать этот сеанс?",
+      "revoke_body": "Этот браузер выйдет из системы при следующем запросе. Всё, что он делал, прекратится.",
+      "revoke_current_title": "Выйти в этом браузере?",
+      "revoke_current_body": "Это сеанс, который вы используете сейчас. Отзыв немедленно завершит его, и потребуется войти снова.",
+      "revoked": "Сеанс отозван.",
+      "revoked_current": "Выход выполнен в этом браузере."
+    }
   },
   "upload": {
     "uploading": "Загрузка...",

@@ -94,7 +94,8 @@
     "account": "Cuenta",
     "section_library": "Biblioteca",
     "section_sharing": "Compartir",
-    "calendars": "Calendarios"
+    "calendars": "Calendarios",
+    "profile_sections": "Secciones del perfil"
   },
   "photos": {
     "empty_state": "Aún no hay fotos",
@@ -1785,7 +1786,22 @@
     "origin_client": "cliente",
     "scopes_edit": "Ámbitos",
     "scopes_edit_title": "Acceso de esta contraseña de aplicación",
-    "scopes_none": "Ninguno"
+    "scopes_none": "Ninguno",
+    "section_account": "Cuenta",
+    "section_authentication": "Autenticación",
+    "section_sessions": "Sesiones",
+    "section_app_passwords": "Contraseñas de aplicación",
+    "sessions": {
+      "intro": "Todos los navegadores con sesión iniciada en tu cuenta. Revoca lo que no reconozcas.",
+      "include_revoked": "Mostrar revocadas",
+      "include_revoked_hint": "Listar también las sesiones revocadas o caducadas.",
+      "revoke_title": "¿Revocar esta sesión?",
+      "revoke_body": "Ese navegador se cerrará en su próxima petición. Todo lo que estuviera haciendo se detiene.",
+      "revoke_current_title": "¿Cerrar la sesión de este navegador?",
+      "revoke_current_body": "Es la sesión que estás usando ahora mismo. Al revocarla se cerrará de inmediato y tendrás que iniciar sesión otra vez.",
+      "revoked": "Sesión revocada.",
+      "revoked_current": "Sesión cerrada en este navegador."
+    }
   },
   "upload": {
     "uploading": "Subiendo...",

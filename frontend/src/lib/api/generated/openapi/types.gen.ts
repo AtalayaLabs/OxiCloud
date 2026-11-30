@@ -11016,7 +11016,20 @@ export type RegisterResponse = RegisterResponses[keyof RegisterResponses];
 export type ListOwnSessionsData = {
     body?: never;
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * Include revoked / expired rows (default false)
+         */
+        include_revoked?: boolean;
+        /**
+         * Max rows to return (default 100, max 500)
+         */
+        limit?: number;
+        /**
+         * Pagination offset
+         */
+        offset?: number;
+    };
     url: '/api/auth/sessions';
 };
 

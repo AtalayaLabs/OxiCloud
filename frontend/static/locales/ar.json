@@ -94,7 +94,8 @@
     "account": "الحساب",
     "section_library": "المكتبة",
     "section_sharing": "المشاركة",
-    "calendars": "التقويمات"
+    "calendars": "التقويمات",
+    "profile_sections": "أقسام الملف الشخصي"
   },
   "photos": {
     "empty_state": "لا توجد صور بعد",
@@ -1785,7 +1786,22 @@
     "origin_client": "عميل",
     "scopes_edit": "النطاقات",
     "scopes_edit_title": "الوصول لكلمة مرور التطبيق هذه",
-    "scopes_none": "لا شيء"
+    "scopes_none": "لا شيء",
+    "section_account": "الحساب",
+    "section_authentication": "المصادقة",
+    "section_sessions": "الجلسات",
+    "section_app_passwords": "كلمات مرور التطبيقات",
+    "sessions": {
+      "intro": "كل المتصفحات المسجَّلة الدخول إلى حسابك. أبطِل أي شيء لا تعرفه.",
+      "include_revoked": "إظهار المُبطَلة",
+      "include_revoked_hint": "اعرض أيضًا الجلسات المُبطَلة أو المنتهية.",
+      "revoke_title": "إبطال هذه الجلسة؟",
+      "revoke_body": "سيُخرَج هذا المتصفح عند طلبه التالي، ويتوقف كل ما كان يفعله.",
+      "revoke_current_title": "تسجيل الخروج من هذا المتصفح؟",
+      "revoke_current_body": "هذه هي الجلسة التي تستخدمها الآن. إبطالها يخرجك فورًا وسيلزمك تسجيل الدخول مرة أخرى.",
+      "revoked": "تم إبطال الجلسة.",
+      "revoked_current": "تم تسجيل الخروج من هذا المتصفح."
+    }
   },
   "upload": {
     "uploading": "جارٍ الرفع...",

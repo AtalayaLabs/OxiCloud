@@ -94,7 +94,8 @@
     "account": "帳戶",
     "section_library": "資料庫",
     "section_sharing": "共用",
-    "calendars": "行事曆"
+    "calendars": "行事曆",
+    "profile_sections": "個人資料分區"
   },
   "photos": {
     "empty_state": "還沒有照片",
@@ -1765,7 +1766,22 @@
     "origin_client": "用戶端",
     "scopes_edit": "範圍",
     "scopes_edit_title": "此應用密碼的存取權",
-    "scopes_none": "無"
+    "scopes_none": "無",
+    "section_account": "帳戶",
+    "section_authentication": "身分驗証",
+    "section_sessions": "建立連線",
+    "section_app_passwords": "應用程式密碼",
+    "sessions": {
+      "intro": "已登入你帳號的所有瀏覽器。撤銷任何你不認識的連線。",
+      "include_revoked": "顯示已撤銷",
+      "include_revoked_hint": "同時列出已撤銷或已過期的連線。",
+      "revoke_title": "撤銷這個連線？",
+      "revoke_body": "該瀏覽器會在下一次請求時登出，正在進行的操作會中斷。",
+      "revoke_current_title": "登出這個瀏覽器？",
+      "revoke_current_body": "這是你目前正在使用的連線。撤銷後會立即登出，需要重新登入。",
+      "revoked": "已撤銷連線。",
+      "revoked_current": "已登出這個瀏覽器。"
+    }
   },
   "notifications": {
     "file_renamed": "檔案已重新命名",

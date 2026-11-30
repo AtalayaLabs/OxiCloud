@@ -94,7 +94,8 @@
     "account": "Account",
     "section_library": "Bibliotheek",
     "section_sharing": "Delen",
-    "calendars": "Agenda's"
+    "calendars": "Agenda's",
+    "profile_sections": "Profielonderdelen"
   },
   "photos": {
     "empty_state": "Nog geen foto's",
@@ -1785,7 +1786,22 @@
     "origin_client": "client",
     "scopes_edit": "Bereiken",
     "scopes_edit_title": "Toegang voor dit app-wachtwoord",
-    "scopes_none": "Geen"
+    "scopes_none": "Geen",
+    "section_account": "Account",
+    "section_authentication": "Authenticatie",
+    "section_sessions": "Sessies",
+    "section_app_passwords": "App-wachtwoorden",
+    "sessions": {
+      "intro": "Alle browsers die bij je account zijn aangemeld. Trek in wat je niet herkent.",
+      "include_revoked": "Ingetrokken weergeven",
+      "include_revoked_hint": "Toon ook ingetrokken of verlopen sessies.",
+      "revoke_title": "Deze sessie intrekken?",
+      "revoke_body": "Die browser wordt bij het volgende verzoek afgemeld. Alles wat die deed, stopt.",
+      "revoke_current_title": "Afmelden op deze browser?",
+      "revoke_current_body": "Dit is de sessie die je nu gebruikt. Intrekken meldt je direct af en je moet opnieuw inloggen.",
+      "revoked": "Sessie ingetrokken.",
+      "revoked_current": "Afgemeld op deze browser."
+    }
   },
   "upload": {
     "uploading": "Bezig met uploaden...",

@@ -94,7 +94,8 @@
     "account": "Compte",
     "section_library": "Bibliothèque",
     "section_sharing": "Partage",
-    "calendars": "Calendriers"
+    "calendars": "Calendriers",
+    "profile_sections": "Sections du profil"
   },
   "photos": {
     "empty_state": "Pas encore de photos",
@@ -1785,7 +1786,22 @@
     "origin_client": "client",
     "scopes_edit": "Portées",
     "scopes_edit_title": "Accès de ce mot de passe d'application",
-    "scopes_none": "Aucun"
+    "scopes_none": "Aucun",
+    "section_account": "Compte",
+    "section_authentication": "Authentification",
+    "section_sessions": "Sessions",
+    "section_app_passwords": "Mots de passe d’application",
+    "sessions": {
+      "intro": "Tous les navigateurs connectés à votre compte. Révoquez ce que vous ne reconnaissez pas.",
+      "include_revoked": "Afficher les révoquées",
+      "include_revoked_hint": "Lister aussi les sessions révoquées ou expirées.",
+      "revoke_title": "Révoquer cette session ?",
+      "revoke_body": "Ce navigateur sera déconnecté à sa prochaine requête. Tout ce qu’il faisait s’arrête.",
+      "revoke_current_title": "Se déconnecter de ce navigateur ?",
+      "revoke_current_body": "C’est la session que vous utilisez en ce moment. La révoquer vous déconnecte immédiatement et vous devrez vous reconnecter.",
+      "revoked": "Session révoquée.",
+      "revoked_current": "Déconnecté de ce navigateur."
+    }
   },
   "upload": {
     "uploading": "Téléchargement en cours...",

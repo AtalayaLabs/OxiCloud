@@ -1195,6 +1195,17 @@ pub async fn update_user_image(
 #[utoipa::path(
     get,
     path = "/api/auth/sessions",
+    // The handler reads all three off `ListOwnSessionsQueryDto` and always
+    // has; they were simply never declared, so the generated TypeScript
+    // typed this operation's query as `never` and no caller could page or
+    // ask for revoked rows without bypassing the SDK. There is deliberately
+    // no `user_id` here, unlike the admin twin: asking for someone else's
+    // sessions is not a parameter this endpoint has.
+    params(
+        ("include_revoked" = Option<bool>, Query, description = "Include revoked / expired rows (default false)"),
+        ("limit" = Option<i64>, Query, description = "Max rows to return (default 100, max 500)"),
+        ("offset" = Option<i64>, Query, description = "Pagination offset")
+    ),
     responses(
         (status = 200, body = SessionsPageDto, description = "The caller's sessions"),
         (status = 401, description = "Not authenticated", body = crate::interfaces::errors::ApiErrorBody),

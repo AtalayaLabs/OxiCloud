@@ -55,7 +55,15 @@ test.describe('SPA · change password end-to-end', () => {
 		await uiLogin(page);
 		await page.getByTestId('appshell-user-menu-btn').click();
 		await page.getByTestId('appshell-user-menu-profile-item').click();
-		await expect(page).toHaveURL(/\/profile/);
+		// The user menu lands on the Account section; the password form lives
+		// in Authentication. Reaching it through the sidebar link is also what
+		// pins that the menu swaps for /profile/* at all.
+		//
+		// Anchored with `$` on purpose: the old `/\/profile/` matched any
+		// sub-route, so it would have passed even if this click went nowhere.
+		await expect(page).toHaveURL(/\/profile$/);
+		await page.getByTestId('appshell-nav-profile-authentication-link').click();
+		await expect(page).toHaveURL(/\/profile\/authentication$/);
 		await expect(page.getByTestId('profile-password-form')).toBeVisible();
 
 		// Phase 2 — fill the three-field form and submit. The three
@@ -124,6 +132,13 @@ test.describe('SPA · change password end-to-end', () => {
 		// than silently poisoning other specs.
 		await page.getByTestId('appshell-user-menu-btn').click();
 		await page.getByTestId('appshell-user-menu-profile-item').click();
+		// The user menu lands on Account; the form is in Authentication. Same
+		// hop as Phase 1 — and this is the step whose failure leaves the
+		// shared admin ROTATED, so it gets the explicit URL assertion rather
+		// than relying on the form appearing.
+		await expect(page).toHaveURL(/\/profile$/);
+		await page.getByTestId('appshell-nav-profile-authentication-link').click();
+		await expect(page).toHaveURL(/\/profile\/authentication$/);
 		await expect(page.getByTestId('profile-password-form')).toBeVisible();
 		await page.getByTestId('profile-current-password-input').fill(ROTATED_PASSWORD);
 		await page.getByTestId('profile-new-password-input').fill(TEST_ADMIN.password);

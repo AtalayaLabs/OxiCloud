@@ -94,7 +94,8 @@
     "account": "Conta",
     "section_library": "Biblioteca",
     "section_sharing": "Compartilhamento",
-    "calendars": "Calendários"
+    "calendars": "Calendários",
+    "profile_sections": "Seções do perfil"
   },
   "photos": {
     "empty_state": "Nenhuma foto ainda",
@@ -1785,7 +1786,22 @@
     "origin_client": "cliente",
     "scopes_edit": "Âmbitos",
     "scopes_edit_title": "Acesso desta senha de aplicativo",
-    "scopes_none": "Nenhum"
+    "scopes_none": "Nenhum",
+    "section_account": "Conta",
+    "section_authentication": "Autenticação",
+    "section_sessions": "Sessões",
+    "section_app_passwords": "Senhas de aplicativo",
+    "sessions": {
+      "intro": "Todos os navegadores com sessão iniciada na sua conta. Revogue o que não reconhecer.",
+      "include_revoked": "Mostrar revogadas",
+      "include_revoked_hint": "Listar também as sessões revogadas ou expiradas.",
+      "revoke_title": "Revogar esta sessão?",
+      "revoke_body": "Esse navegador será desconectado no próximo pedido. Tudo o que estava a fazer para.",
+      "revoke_current_title": "Terminar a sessão neste navegador?",
+      "revoke_current_body": "É a sessão que está a usar agora. Revogá-la termina a sessão imediatamente e terá de entrar novamente.",
+      "revoked": "Sessão revogada.",
+      "revoked_current": "Sessão terminada neste navegador."
+    }
   },
   "upload": {
     "uploading": "A carregar...",

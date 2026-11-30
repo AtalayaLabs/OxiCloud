@@ -94,7 +94,8 @@
     "account": "Konto",
     "section_library": "Bibliothek",
     "section_sharing": "Freigaben",
-    "calendars": "Kalender"
+    "calendars": "Kalender",
+    "profile_sections": "Profilbereiche"
   },
   "photos": {
     "empty_state": "Noch keine Fotos",
@@ -1785,7 +1786,22 @@
     "origin_client": "Client",
     "scopes_edit": "Bereiche",
     "scopes_edit_title": "Zugriff für dieses App-Passwort",
-    "scopes_none": "Keine"
+    "scopes_none": "Keine",
+    "section_account": "Konto",
+    "section_authentication": "Authentifizierung",
+    "section_sessions": "Sitzungen",
+    "section_app_passwords": "App-Passwörter",
+    "sessions": {
+      "intro": "Alle Browser, die bei Ihrem Konto angemeldet sind. Widerrufen Sie alles, was Sie nicht kennen.",
+      "include_revoked": "Widerrufene anzeigen",
+      "include_revoked_hint": "Auch widerrufene oder abgelaufene Sitzungen auflisten.",
+      "revoke_title": "Diese Sitzung widerrufen?",
+      "revoke_body": "Dieser Browser wird bei der nächsten Anfrage abgemeldet. Alles, was er gerade tat, wird beendet.",
+      "revoke_current_title": "Von diesem Browser abmelden?",
+      "revoke_current_body": "Das ist die Sitzung, die Sie gerade verwenden. Ein Widerruf meldet Sie sofort ab und Sie müssen sich neu anmelden.",
+      "revoked": "Sitzung widerrufen.",
+      "revoked_current": "Von diesem Browser abgemeldet."
+    }
   },
   "upload": {
     "uploading": "Wird hochgeladen...",

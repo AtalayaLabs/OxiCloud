@@ -94,7 +94,8 @@
     "account": "Konto",
     "section_library": "Biblioteka",
     "section_sharing": "Udostępnianie",
-    "calendars": "Kalendarze"
+    "calendars": "Kalendarze",
+    "profile_sections": "Sekcje profilu"
   },
   "photos": {
     "empty_state": "Brak zdjęć",
@@ -1785,7 +1786,22 @@
     "origin_client": "klient",
     "scopes_edit": "Zakresy",
     "scopes_edit_title": "Dostęp dla tego hasła aplikacji",
-    "scopes_none": "Brak"
+    "scopes_none": "Brak",
+    "section_account": "Konto",
+    "section_authentication": "Uwierzytelnianie",
+    "section_sessions": "Sesje",
+    "section_app_passwords": "Hasła aplikacji",
+    "sessions": {
+      "intro": "Wszystkie przeglądarki zalogowane na Twoim koncie. Unieważnij to, czego nie rozpoznajesz.",
+      "include_revoked": "Pokaż unieważnione",
+      "include_revoked_hint": "Pokaż także sesje unieważnione lub wygasłe.",
+      "revoke_title": "Unieważnić tę sesję?",
+      "revoke_body": "Ta przeglądarka zostanie wylogowana przy następnym żądaniu. Wszystko, co robiła, zostanie przerwane.",
+      "revoke_current_title": "Wylogować z tej przeglądarki?",
+      "revoke_current_body": "To sesja, z której korzystasz teraz. Unieważnienie wyloguje Cię natychmiast i trzeba będzie zalogować się ponownie.",
+      "revoked": "Sesja unieważniona.",
+      "revoked_current": "Wylogowano z tej przeglądarki."
+    }
   },
   "upload": {
     "uploading": "Przesyłanie...",

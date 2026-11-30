@@ -184,7 +184,8 @@
     "shared_with_me": "Shared with me",
     "toggle": "Toggle navigation menu",
     "section_library": "Library",
-    "section_sharing": "Sharing"
+    "section_sharing": "Sharing",
+    "profile_sections": "Profile sections"
   },
   "photos": {
     "empty_state": "No photos yet",
@@ -1886,7 +1887,22 @@
     "app_pw_label_required": "Give the password a label.",
     "app_pw_created_title": "Copy this password now",
     "app_pw_saved_it": "I've saved it",
-    "copy": "Copy"
+    "copy": "Copy",
+    "section_account": "Account",
+    "section_authentication": "Authentication",
+    "section_sessions": "Sessions",
+    "section_app_passwords": "App passwords",
+    "sessions": {
+      "intro": "Every browser signed in to your account. Revoke anything you do not recognise.",
+      "include_revoked": "Show revoked",
+      "include_revoked_hint": "Also list sessions that have been revoked or have expired.",
+      "revoke_title": "Revoke this session?",
+      "revoke_body": "That browser will be signed out on its next request. Anything it was doing stops.",
+      "revoke_current_title": "Sign out of this browser?",
+      "revoke_current_body": "This is the session you are using right now. Revoking it signs you out immediately and you will have to sign in again.",
+      "revoked": "Session revoked.",
+      "revoked_current": "Signed out of this browser."
+    }
   },
   "upload": {
     "uploading": "Uploading...",
