@@ -1,6 +1,7 @@
 /** Display helpers shared across list views. */
 
 import { TEXTY_EXT_RE } from './textyExt';
+import { i18n } from '$lib/i18n/index.svelte';
 
 /**
  * Icon registry name for a file, from its MIME type and filename.
@@ -318,10 +319,28 @@ export function dateTimeFormatFor(
 	locale: string | undefined,
 	options?: Intl.DateTimeFormatOptions
 ): Intl.DateTimeFormat {
-	const key = `${locale ?? ''}|${options ? JSON.stringify(options) : ''}`;
+	// **`undefined` means the APP's language, not the browser's.**
+	//
+	// `Intl` reads `undefined` as the browser default, which is a
+	// different thing and the wrong one: a French browser showed
+	// "30 nov. 2026" and "il y a 39 secondes" to a user running the
+	// interface in English. The language a user CHOSE here is the one the
+	// dates beside that choice should be in.
+	//
+	// Every call site passed `undefined`, so defaulting here fixes them
+	// all at once; a caller that genuinely wants the browser locale can
+	// still pass it explicitly. The resolved locale goes into the cache
+	// key, so switching language builds a new formatter instead of
+	// reusing the old one.
+	//
+	// The TIME ZONE is deliberately left alone. With no `timeZone` option
+	// `Intl` uses the browser's, which is the zone the user is actually
+	// in — and there is no stored preference to honour instead.
+	const resolved = locale ?? i18n.locale;
+	const key = `${resolved}|${options ? JSON.stringify(options) : ''}`;
 	let fmt = dateTimeFormatCache.get(key);
 	if (!fmt) {
-		fmt = new Intl.DateTimeFormat(locale, options);
+		fmt = new Intl.DateTimeFormat(resolved, options);
 		dateTimeFormatCache.set(key, fmt);
 	}
 	return fmt;
