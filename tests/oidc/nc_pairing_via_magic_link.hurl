@@ -130,6 +130,12 @@ header "Location" contains "{{ml_flow_token}}"
 # NOT the default landing. That is what it used to be, for every
 # magic-link redemption including this one.
 header "Location" not contains "/shared-with-me"
+[Captures]
+# The CSRF half of the double-submit pair. The redemption mints a real
+# session — `append_csrf_cookie`, the same as a password login — and
+# this capture is what proves it: without a usable CSRF cookie the
+# grant below could not be made from a browser at all.
+csrf_token: cookie "oxicloud_csrf"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -166,6 +172,7 @@ jsonpath "$.suggested_scopes" not contains "all"
 
 POST {{base_url}}/api/auth/pending-flow/{{ml_flow_token}}/grant
 Content-Type: application/json
+X-CSRF-Token: {{csrf_token}}
 {}
 
 HTTP 200

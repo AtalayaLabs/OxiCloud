@@ -766,6 +766,10 @@ Content-Type: application/json
 { "code": "{{nc_oidc_code}}" }
 
 HTTP 200
+[Captures]
+# CSRF for the cookie-authenticated grant below. Safe methods are
+# exempt, so the options GET needs none.
+nc_csrf_token: cookie "oxicloud_csrf"
 
 
 GET {{base_url}}/api/auth/pending-flow/{{nc_flow_token}}/options
@@ -784,6 +788,7 @@ jsonpath "$.suggested_scopes" not contains "all"
 
 POST {{base_url}}/api/auth/pending-flow/{{nc_flow_token}}/grant
 Content-Type: application/json
+X-CSRF-Token: {{nc_csrf_token}}
 { "drive_id": "{{shared_folder_id}}" }
 
 HTTP 200

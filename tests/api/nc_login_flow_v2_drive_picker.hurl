@@ -148,6 +148,14 @@ Content-Type: application/json
 { "username": "{{username}}", "password": "{{password}}" }
 
 HTTP 200
+[Captures]
+# The CSRF half of the double-submit pair, read from the cookie the
+# login set. Needed because the grant below is a cookie-authenticated
+# POST, and this suite deliberately uses that shape rather than a
+# Bearer token: the SPA is the grant endpoint's only caller, so a
+# Bearer request would pass a test the real client shape could still
+# fail. Safe methods are exempt, which is why Step G needs nothing.
+csrf_token: cookie "oxicloud_csrf"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -221,6 +229,7 @@ HTTP 404
 # ─────────────────────────────────────────────────────────────
 POST {{base_url}}/api/auth/pending-flow/{{flow_token}}/grant
 Content-Type: application/json
+X-CSRF-Token: {{csrf_token}}
 {
   "drive_id": "{{shared_folder_id}}",
   "scopes": "oxicloud:files:rw,oxicloud:calendar:rw,oxicloud:contacts:rw,oxicloud:sharing:ro"
