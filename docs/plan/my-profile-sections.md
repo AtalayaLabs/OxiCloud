@@ -253,6 +253,44 @@ review anyone can perform on a combined diff.
   `ContentSection` rendering its title and actions, which is what stops a
   later "improve the section chrome" change reaching one caller only.
 
+## Existing tests this will break
+
+Counted, not guessed. Four specs and one unit file touch the two surfaces
+being moved, and every `goto('/profile')` that lands on a section other
+than Account breaks the moment the sections split.
+
+| file | what it does | what happens |
+|---|---|---|
+| `tests/e2e/spa/profile.spec.ts` | four `goto('/profile')`, then the edit form, the avatar panel, and the app-password add/delete flow | the Account-shaped tests survive; the app-password test must move to `/profile/app-passwords` |
+| `tests/e2e/spa/profile-password.spec.ts` | logs in, expects `toHaveURL(/\/profile/)`, changes the password | the URL regex still matches `/profile/authentication` by luck, not design. Make it explicit rather than leaving it to the regex |
+| `tests/e2e/spa/navigation.spec.ts` | `{ path: '/profile', name: 'profile' }` in a route table | `/profile` keeps resolving, so this passes — but it is now one of four and only covers the first |
+| `tests/e2e/spa/admin.spec.ts` | the admin tabs | the risk from steps 2 and 3, not from the profile work: both extractions change the chrome and the sessions table admin renders |
+| `frontend/src/routes/profile/page.test.ts` | 7 unit tests against the single page | must split with the page, one file per section |
+
+Rules for handling them, because the tempting shortcut is the wrong one:
+
+- **Do not relax an assertion to make it pass.** `toHaveURL(/\/profile/)`
+  matching a sub-route is exactly the kind of accidental green that hides a
+  broken redirect. Where a test now lands on a specific section, assert
+  THAT section.
+- **The redirect params get a test each**, since they are the part a user
+  meets after a 403 or an IdP round trip, and nothing currently covers
+  them at all: `?forcePasswordChange=1` → Authentication with the form
+  focused; `?linked=1` and `?link_error=` → Authentication showing the
+  notice.
+- **Steps 2 and 3 must leave `admin.spec.ts` untouched and green.** If
+  either extraction needs that spec edited, the extraction changed admin's
+  behaviour and the commit is wrong — that is the signal those steps are
+  split out to catch.
+- **Run the full frontend suite, not the moved files.** `page.test.ts`
+  splitting into four is where a conditional gets silently dropped, and
+  only the whole run shows a section that renders nothing.
+
+The order also matters for the e2e suite: it reuses a prebuilt
+`target/debug/oxicloud` and a built SPA, so a run against a stale bundle
+tests the OLD routes and passes. `E2E_BUILD=cargo` and a fresh
+`npm run build` before judging step 4.
+
 ## Deliberately not in scope
 
 - Rewriting the admin page beyond the sessions extraction. It is 6938
