@@ -584,15 +584,18 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
             HeaderPayload,
             ProgressHeader,
             OidcExchangeDto,
-            // Admin sessions panel — wire shape for `/api/admin/sessions`.
-            // `SessionOrigin` is the discriminated enum for the `origin`
-            // field, so it must ship separately for consumers to type
-            // the union.
-            // Imported by `frontend/src/lib/api/types.ts` — keep. Reported
-            // as "never used" because `/api/admin/sessions` documents
-            // `body = Object`; pointing that response at this DTO is the
-            // right fix, not deleting it.
+            // Session listings — the rows, their paged envelope, and the
+            // discriminated enum for `origin`, which must ship separately
+            // for a consumer to type that union.
+            //
+            // The note that used to sit here said `SessionSummaryDto` was
+            // reported "never used" because `/api/admin/sessions`
+            // documented `body = Object`, and that pointing the response at
+            // the DTO was the right fix rather than deleting it. That fix is
+            // now applied — to BOTH listings, since `/api/auth/sessions`
+            // documented `body = Object` too and returns the same rows.
             crate::application::dtos::session_dto::SessionSummaryDto,
+            crate::application::dtos::session_dto::SessionsPageDto,
             crate::domain::entities::session::SessionOrigin,
             // OPAQUE aPAKE — request/response shapes for every step in
             // the register + login handshake. Base64url-wrapped OPRF /

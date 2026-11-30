@@ -6042,6 +6042,30 @@ export type SessionSummaryDto = {
 };
 
 /**
+ * Paged envelope for the two session listings.
+ *
+ * ONE type for both `GET /api/admin/sessions` and
+ * `GET /api/auth/sessions`, because they return the same rows: the
+ * services behind them both yield `Vec<SessionSummaryDto>`, which was
+ * already true and invisible — both handlers built the envelope with an
+ * ad-hoc `json!` and both declared `body = Object`, so the generated
+ * TypeScript typed the response `{[key: string]: unknown}` and the
+ * frontend hand-wrote the shape to compensate.
+ *
+ * A hand-written copy of a wire shape is the thing that drifts: it
+ * compiles whatever the server does. Declaring it once means the SDK
+ * carries it and a field added here reaches both callers.
+ */
+export type SessionsPageDto = {
+    /**
+     * Echoed back so a caller can tell a short page from the last one.
+     */
+    limit: number;
+    offset: number;
+    sessions: Array<SessionSummaryDto>;
+};
+
+/**
  * DTO for the one-time initial admin setup endpoint (`/api/setup`).
  * Available only when the system is not yet initialized (no admin exists).
  */
@@ -8959,9 +8983,7 @@ export type SaveOidcSettingsResponses = {
     /**
      * OIDC settings saved
      */
-    200: {
-        [key: string]: unknown;
-    };
+    200: SessionsPageDto;
 };
 
 export type SaveOidcSettingsResponse = SaveOidcSettingsResponses[keyof SaveOidcSettingsResponses];
@@ -11011,9 +11033,7 @@ export type ListOwnSessionsResponses = {
     /**
      * The caller's sessions
      */
-    200: {
-        [key: string]: unknown;
-    };
+    200: SessionsPageDto;
 };
 
 export type ListOwnSessionsResponse = ListOwnSessionsResponses[keyof ListOwnSessionsResponses];

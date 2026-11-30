@@ -118,6 +118,17 @@ jsonpath "$.sessions[0].user_id" == "{{alice_id}}"
 # The row she is reading this through is flagged, so a UI can warn
 # before she revokes the session the click came from.
 jsonpath "$.sessions[0].is_current" == true
+# The ENVELOPE, not the rows. Both listings answered an ad-hoc
+# `json!({sessions, limit, offset})` and declared `body = Object`, so
+# the generated SDK typed the whole response `{[key: string]: unknown}`
+# and the frontend restated the shape by hand to have something to
+# compile against. They now declare `SessionsPageDto`, where both keys
+# are REQUIRED — and nothing above would have noticed either of them
+# disappearing, because every other assertion reaches through
+# `$.sessions`. A caller cannot tell a short page from the last one
+# without `limit`.
+jsonpath "$.limit" == 100
+jsonpath "$.offset" == 0
 
 
 # ─────────────────────────────────────────────────────────────

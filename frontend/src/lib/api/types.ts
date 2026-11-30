@@ -639,22 +639,31 @@ export interface Finding {
 // moves from an inline 6-string union to the generated `SessionOrigin`
 // alias (same 6 values). Local import so `AdminSessionsPage` below
 // keeps resolving the short name.
-import type { SessionSummaryDto as SessionSummary } from './generated/openapi/types.gen';
+import type {
+	SessionSummaryDto as SessionSummary,
+	SessionsPageDto
+} from './generated/openapi/types.gen';
 export type { SessionSummary };
 
-/** Wire response of `GET /api/admin/sessions`. */
-export interface AdminSessionsPage {
-	sessions: SessionSummary[];
-	limit: number;
-	offset: number;
-	/* `access_token_expiry_secs` was here, feeding a "revoke takes effect
-	 * within {N} seconds" notice. Per-session revocation removed the delay:
-	 * the server stamps `revoked_at`, carries the revoked sids on the cached
-	 * user flags and drops that cache on revoke, so the access token is
-	 * refused on the next request. The field is gone from the response —
-	 * advertising a delay that no longer exists would have an operator
-	 * responding to a compromise wait for nothing. */
-}
+/**
+ * Wire response of BOTH session listings — `GET /api/admin/sessions` and
+ * `GET /api/auth/sessions`, which return the same rows.
+ *
+ * Now the generated type. It was hand-written here because both responses
+ * documented `body = Object`, so the SDK typed them
+ * `{[key: string]: unknown}` and this file had to restate the shape to
+ * give the admin panel something to compile against. A restated wire
+ * shape compiles whatever the server actually does, which is the failure
+ * mode — so the server declares `SessionsPageDto` and this is an alias.
+ *
+ * `access_token_expiry_secs` was a field here, feeding a "revoke takes
+ * effect within {N} seconds" notice. Per-session revocation removed the
+ * delay: the server stamps `revoked_at`, carries the revoked sids on the
+ * cached user flags and drops that cache on revoke, so the access token is
+ * refused on the next request. Advertising a delay that no longer exists
+ * would have an operator responding to a compromise wait for nothing.
+ */
+export type AdminSessionsPage = SessionsPageDto;
 
 // ── /api/config — public server-configuration discovery ────────────────────
 

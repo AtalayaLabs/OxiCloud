@@ -81,6 +81,27 @@ pub struct SessionCaller<'a> {
     pub session_id: Option<Uuid>,
 }
 
+/// Paged envelope for the two session listings.
+///
+/// ONE type for both `GET /api/admin/sessions` and
+/// `GET /api/auth/sessions`, because they return the same rows: the
+/// services behind them both yield `Vec<SessionSummaryDto>`, which was
+/// already true and invisible — both handlers built the envelope with an
+/// ad-hoc `json!` and both declared `body = Object`, so the generated
+/// TypeScript typed the response `{[key: string]: unknown}` and the
+/// frontend hand-wrote the shape to compensate.
+///
+/// A hand-written copy of a wire shape is the thing that drifts: it
+/// compiles whatever the server does. Declaring it once means the SDK
+/// carries it and a field added here reaches both callers.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SessionsPageDto {
+    pub sessions: Vec<SessionSummaryDto>,
+    /// Echoed back so a caller can tell a short page from the last one.
+    pub limit: i64,
+    pub offset: i64,
+}
+
 /// Wire shape for `GET /api/admin/sessions`. Contains everything the
 /// admin table renders and **nothing the raw session entity would
 /// leak** (refresh token, OIDC ID-token, full DPoP thumbprint).

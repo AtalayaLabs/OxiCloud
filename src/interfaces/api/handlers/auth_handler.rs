@@ -8,6 +8,7 @@ use std::sync::Arc;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::application::dtos::session_dto::SessionsPageDto;
 use crate::application::dtos::user_dto::{
     AuthResponseDto, ChangePasswordDto, LoginDto, OidcCallbackQueryDto, OidcExchangeDto,
     PublicUserDto, RefreshTokenDto, RegisterDto, SelfUserDto, SetupAdminDto, UpgradeToInternalDto,
@@ -1195,7 +1196,7 @@ pub async fn update_user_image(
     get,
     path = "/api/auth/sessions",
     responses(
-        (status = 200, body = Object, description = "The caller's sessions"),
+        (status = 200, body = SessionsPageDto, description = "The caller's sessions"),
         (status = 401, description = "Not authenticated", body = crate::interfaces::errors::ApiErrorBody),
     ),
     tag = "auth"
@@ -1230,11 +1231,11 @@ pub async fn list_own_sessions(
         .await
         .map_err(AppError::from)?;
 
-    Ok(Json(serde_json::json!({
-        "sessions": sessions,
-        "limit": limit,
-        "offset": offset,
-    })))
+    Ok(Json(SessionsPageDto {
+        sessions,
+        limit,
+        offset,
+    }))
 }
 
 /// DELETE /api/auth/sessions/{id} — revoke one of the caller's own

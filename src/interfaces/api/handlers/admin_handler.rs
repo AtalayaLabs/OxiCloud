@@ -13,6 +13,7 @@ use crate::application::dtos::plugin_dto::{
     PluginInfoDto, PluginLogEntryDto, PluginLogPageDto, PluginLogQueryDto, PluginRetentionDto,
     SetEnabledDto,
 };
+use crate::application::dtos::session_dto::SessionsPageDto;
 use crate::application::dtos::settings_dto::{
     AdminCreateUserDto, AdminResetPasswordDto, DashboardStatsDto, DriveKindUsageDto,
     ListSessionsQueryDto, ListUsersQueryDto, MigrationStateDto, MigrationStatus, NotifyInfoDto,
@@ -332,7 +333,7 @@ pub async fn get_oidc_settings(
     put,
     path = "/api/admin/settings/oidc",
     responses(
-        (status = 200, body = Object, description = "OIDC settings saved"),
+        (status = 200, body = SessionsPageDto, description = "OIDC settings saved"),
         (status = 401, description = "Unauthorized", body = crate::interfaces::errors::ApiErrorBody),
         (status = 403, description = "Admin required", body = crate::interfaces::errors::ApiErrorBody),
         (status = 409, description = "A changed field is pinned by an OXICLOUD_OIDC_* env var", body = crate::interfaces::errors::ApiErrorBody),
@@ -1953,11 +1954,11 @@ pub async fn list_sessions(
     //
     // Removed rather than zeroed: a field meaning "no delay" is a field
     // every client still has to interpret. No UI read it.
-    Ok(Json(serde_json::json!({
-        "sessions": sessions,
-        "limit": limit,
-        "offset": offset,
-    })))
+    Ok(Json(SessionsPageDto {
+        sessions,
+        limit,
+        offset,
+    }))
 }
 
 /// DELETE /api/admin/sessions/:id — revoke a session
