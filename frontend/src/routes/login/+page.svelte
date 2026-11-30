@@ -203,8 +203,16 @@
 	/** Who the browser is signed in as, for the confirmation. */
 	const signedInAs = $derived(session.user);
 
+	/** True while the continuation navigation is in flight. */
+	let continuing = $state(false);
+
 	async function continueAsCurrent() {
-		confirmIdentity = false;
+		// **Do not clear `confirmIdentity` here.** Clearing it renders the
+		// `{:else}` branch — the entire login form — for the frame between
+		// the click and the navigation landing, which is the flash of a
+		// login page the user is not being asked for. The page is leaving;
+		// it should keep showing what it was showing until it does.
+		continuing = true;
 		// eslint-disable-next-line svelte/no-navigation-without-resolve
 		await goto(resolveDynamic(redirectTarget), { replaceState: true });
 	}
@@ -891,6 +899,7 @@
 								type="button"
 								class="auth-button"
 								data-testid="login-identity-continue"
+								disabled={continuing}
 								onclick={continueAsCurrent}
 							>
 								<Icon name="check" />
@@ -900,6 +909,7 @@
 								type="button"
 								class="login-identity__switch"
 								data-testid="login-identity-switch"
+								disabled={continuing}
 								onclick={switchAccount}
 							>
 								<Icon name="sign-out-alt" />
