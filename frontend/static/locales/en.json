@@ -2138,7 +2138,11 @@
     "week": "In less than 7 days"
   },
   "nextcloud": {
+    "choose_access": "What may it reach?",
+    "choose_drive": "Which drive?",
     "close_window": "Close Window",
+    "confirm_other_browser": "This request was started on another device or browser. I started it.",
+    "continue_to_app": "Continue to OxiCloud",
     "error_expired_body": "Your session has expired. Please try again.",
     "error_expired_title": "Session Expired",
     "error_generic_body": "An unexpected error occurred. Please try again.",
@@ -2147,13 +2151,23 @@
     "error_notfound_body": "The requested page was not found.",
     "error_notfound_title": "Not Found",
     "error_title": "Error",
+    "flow_expired": "This request has expired. Start again from your Nextcloud client.",
     "grant": "Grant access",
+    "grant_btn": "Grant access",
+    "grant_expires": "This request expires in",
+    "grant_failed": "Could not complete the request.",
+    "grant_minutes": "minutes",
     "grant_subtitle": "A Nextcloud client is requesting access to your account.",
+    "grant_subtitle_client": "Connecting",
     "grant_title": "Grant access",
+    "home": "Home",
     "invalid_token": "Invalid session token.",
+    "other_browser": "This request was started somewhere else. Only continue if you started it.",
     "sign_in_with": "Sign in with {{provider}}",
+    "sign_out_here": "Sign out of this browser",
     "success_body": "You can now return to your application — it is connected.",
-    "success_title": "Access granted"
+    "success_title": "Access granted",
+    "unknown_client": "A client"
   },
   "search": {
     "clear_filters": "Clear filters",
@@ -2343,5 +2357,8 @@
     "access_none": "No access",
     "not_granted": "Not granted",
     "none_available": "No areas are available for this credential type."
+  },
+  "login": {
+    "flow_nextcloud_pairing": "Sign in to finish connecting your Nextcloud client."
   }
 }
