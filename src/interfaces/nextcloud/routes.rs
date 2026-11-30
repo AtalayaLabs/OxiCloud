@@ -128,6 +128,16 @@ pub fn nextcloud_routes_with_state(state: Arc<AppState>) -> Router<Arc<AppState>
             "/ocs/v2.php/cloud/users/{userid}",
             get(ocs_handler::handle_user_provisioning_v2),
         )
+        // Both OCS versions, as upstream serves them and as
+        // `cloud/user` and `cloud/users/{userid}` already do here. The
+        // client deletes its own app password through this on disconnect,
+        // and a version we do not answer is a 404 it will not retry — the
+        // credential then outlives the account that was removed, which is
+        // exactly the leftover an operator later cannot explain.
+        .route(
+            "/ocs/v1.php/core/apppassword",
+            delete(ocs_handler::handle_revoke_apppassword),
+        )
         .route(
             "/ocs/v2.php/core/apppassword",
             delete(ocs_handler::handle_revoke_apppassword),

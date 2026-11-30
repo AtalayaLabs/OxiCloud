@@ -326,6 +326,56 @@ GET {{base_url}}/api/folders
 HTTP 401
 
 
+# ─────────────────────────────────────────────────────────────
+# Step 8b — The SAME delete under OCS v1.
+#
+#           Upstream serves this route under both versions, and so do
+#           `cloud/user` and `cloud/users/{userid}` here — only
+#           `apppassword` was v2-only. A version we answer with 404 is
+#           one the client will not retry, and the credential then
+#           outlives the account that was removed: the leftover an
+#           operator finds months later and cannot explain.
+#
+#           Added after a disconnect left a credential alive. That
+#           turned out to be the client never asking at all, not a
+#           missing route — but a route that exists under one version
+#           and not the other is a trap regardless, and the janitor's
+#           idle expiry is the backstop for clients that never ask.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/auth/app-passwords
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "label": "app-passwords hurl ocs v1" }
+
+HTTP 200
+[Captures]
+ap_v1_password: jsonpath "$.password"
+
+
+# It works before the delete, so the 401 below means something.
+GET {{base_url}}/api/folders
+[BasicAuth]
+{{admin_username}}: {{ap_v1_password}}
+
+HTTP 200
+
+
+DELETE {{base_url}}/ocs/v1.php/core/apppassword
+OCS-APIRequest: true
+[BasicAuth]
+{{admin_username}}: {{ap_v1_password}}
+
+HTTP 200
+
+
+# Gone, not merely reported gone — the same claim Step 8 makes for v2.
+GET {{base_url}}/api/folders
+[BasicAuth]
+{{admin_username}}: {{ap_v1_password}}
+
+HTTP 401
+
+
 # And it is a hard delete, so the row is absent from the list
 # rather than sitting there disabled.
 #

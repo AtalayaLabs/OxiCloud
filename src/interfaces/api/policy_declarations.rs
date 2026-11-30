@@ -263,6 +263,11 @@ pub fn declarations() -> PolicyRegistry {
         // break on a `files` requirement.
         (
             "DELETE",
+            "/ocs/v1.php/core/apppassword",
+            Condition::scopeless(),
+        ),
+        (
+            "DELETE",
             "/ocs/v2.php/core/apppassword",
             Condition::scopeless(),
         ),
@@ -371,6 +376,7 @@ mod tests {
             Op::Rest("GET", "/ocs/v1.php/cloud/users/{userid}"),
             Op::Rest("GET", "/ocs/v2.php/cloud/users/{userid}"),
             Op::Rest("GET", "/ocs/v2.php/apps/files_sharing/api/v1/sharees"),
+            Op::Rest("DELETE", "/ocs/v1.php/core/apppassword"),
             Op::Rest("DELETE", "/ocs/v2.php/core/apppassword"),
             Op::Rest("GET", "/ocs/v2.php/apps/notifications/api/v2/notifications"),
             Op::Rest("POST", "/ocs/v2.php/apps/notifications/api/v2/push"),
