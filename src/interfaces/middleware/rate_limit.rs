@@ -181,9 +181,15 @@ pub async fn rate_limit_share_verify(
 
 use axum::extract::State;
 
-/// Backs off a DAV client that is failing authentication in a loop.
+/// Backs off a client that is failing authentication in a loop.
 ///
-/// **Not NextCloud-specific.** A client that has lost its credential
+/// Named for the behaviour rather than the surface: nothing here is
+/// DAV-specific, and the knob (`OXICLOUD_RATE_LIMIT_AUTH_FAILURE_MAX`) is
+/// deliberately generic so another auth surface can adopt it without a
+/// second limit appearing beside this one. Applied today to the DAV doors,
+/// which are where the flooding happens.
+///
+/// **Not NextCloud-specific either.** A client that has lost its credential
 /// retries forever, and the shape is the same whichever door it knocks on:
 /// `/webdav`, `/caldav`, `/carddav` and `/remote.php/dav` all answer 401
 /// with a Basic challenge, and a client with nothing to send just asks
@@ -202,12 +208,12 @@ use axum::extract::State;
 /// costs an operator attention. Behind NAT this under-throttles, one
 /// working client exempting a broken one beside it, which is the right
 /// direction to be wrong in.
-pub struct DavAuthBackoff {
+pub struct AuthFailureBackoff {
     failures: RateLimiter,
     recent_success: moka::future::Cache<String, ()>,
 }
 
-impl DavAuthBackoff {
+impl AuthFailureBackoff {
     /// `window_secs` governs both halves, and must: an exemption that
     /// outlived the count it exempts would silently disable the limiter.
     pub fn new(max_failures: u32, window_secs: u64, max_entries: u64) -> Self {
@@ -256,7 +262,7 @@ mod dav_backoff_tests {
     #[tokio::test]
     async fn an_authenticating_address_is_never_backed_off() {
         // One failure allowed per window, so the second would trip it.
-        let b = DavAuthBackoff::new(1, 60, 100);
+        let b = AuthFailureBackoff::new(1, 60, 100);
         assert!(
             b.check("10.0.0.1").await.is_none(),
             "first failure is allowed"
@@ -276,7 +282,7 @@ mod dav_backoff_tests {
     /// The loop this exists for: never gets in, keeps asking.
     #[tokio::test]
     async fn an_address_that_never_succeeds_is_told_to_stop() {
-        let b = DavAuthBackoff::new(2, 60, 100);
+        let b = AuthFailureBackoff::new(2, 60, 100);
         assert!(b.check("10.0.0.2").await.is_none());
         assert!(b.check("10.0.0.2").await.is_none());
         let retry = b.check("10.0.0.2").await;
@@ -290,7 +296,7 @@ mod dav_backoff_tests {
     /// Per address, so one broken client cannot silence another.
     #[tokio::test]
     async fn the_backoff_is_per_address() {
-        let b = DavAuthBackoff::new(1, 60, 100);
+        let b = AuthFailureBackoff::new(1, 60, 100);
         assert!(b.check("10.0.0.3").await.is_none());
         assert!(b.check("10.0.0.3").await.is_some(), "this one is over");
         assert!(

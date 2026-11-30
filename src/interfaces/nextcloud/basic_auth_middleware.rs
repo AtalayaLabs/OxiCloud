@@ -83,14 +83,14 @@ pub async fn basic_auth_middleware(
     // except a 429 with `Retry-After`.
     //
     // Only an address with NO recent success is ever counted — the
-    // exemption lives in `DavAuthBackoff` and is checked before the count,
+    // exemption lives in `AuthFailureBackoff` and is checked before the count,
     // so a client that is authenticating never accumulates toward a limit
     // it cannot reach.
     let client_ip = crate::interfaces::middleware::rate_limit::extract_client_ip(&request);
-    if let Some(retry_after) = state.core.dav_auth_backoff.check(&client_ip).await {
+    if let Some(retry_after) = state.core.auth_failure_backoff.check(&client_ip).await {
         tracing::info!(
             target: "audit",
-            event = "dav.auth_throttled",
+            event = "auth.failure_throttled",
             reason = "repeated_failures_no_recent_success",
             protocol = "nextcloud",
             client_ip = %client_ip,
@@ -422,7 +422,11 @@ pub async fn basic_auth_middleware(
             // Getting in is what grants the exemption above. The
             // probe-then-authenticate clients depend on it, and so does any
             // client whose first request in a window is unauthenticated.
-            state.core.dav_auth_backoff.note_success(&client_ip).await;
+            state
+                .core
+                .auth_failure_backoff
+                .note_success(&client_ip)
+                .await;
             Ok(next.run(request).await)
         }
         Err(_) => {

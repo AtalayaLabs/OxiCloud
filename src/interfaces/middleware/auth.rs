@@ -372,16 +372,18 @@ pub async fn auth_middleware(
     // DAV only. A browser on a JSON route still gets its redirect to
     // `/login` — that is a person clicking, not a loop.
     //
-    // An address that is AUTHENTICATING is exempt (see `DavAuthBackoff`),
+    // An address that is AUTHENTICATING is exempt (see `AuthFailureBackoff`),
     // which is what keeps the probe-then-authenticate clients this module
     // already documents — Thunderbird, DAVx⁵, Apple Calendar, file
     // managers — out of the limiter entirely.
     let dav_request = is_dav_path(request.uri().path());
     let backoff_ip = observed_ip.clone().unwrap_or_else(|| "unknown".to_string());
-    if dav_request && let Some(retry_after) = state.core.dav_auth_backoff.check(&backoff_ip).await {
+    if dav_request
+        && let Some(retry_after) = state.core.auth_failure_backoff.check(&backoff_ip).await
+    {
         tracing::info!(
             target: "audit",
-            event = "dav.auth_throttled",
+            event = "auth.failure_throttled",
             reason = "repeated_failures_no_recent_success",
             protocol = "native",
             client_ip = %backoff_ip,
@@ -513,7 +515,11 @@ pub async fn auth_middleware(
                             }
                             // Getting in exempts this address from the DAV backoff above.
                             if dav_request {
-                                state.core.dav_auth_backoff.note_success(&backoff_ip).await;
+                                state
+                                    .core
+                                    .auth_failure_backoff
+                                    .note_success(&backoff_ip)
+                                    .await;
                             }
                             return Ok(next.run(request).await);
                         }
@@ -713,7 +719,11 @@ pub async fn auth_middleware(
                             request.extensions_mut().insert(current_user);
                             // Getting in exempts this address from the DAV backoff above.
                             if dav_request {
-                                state.core.dav_auth_backoff.note_success(&backoff_ip).await;
+                                state
+                                    .core
+                                    .auth_failure_backoff
+                                    .note_success(&backoff_ip)
+                                    .await;
                             }
                             return Ok(next.run(request).await);
                         }
@@ -809,7 +819,11 @@ pub async fn auth_middleware(
                                 }
                                 // Getting in exempts this address from the DAV backoff above.
                                 if dav_request {
-                                    state.core.dav_auth_backoff.note_success(&backoff_ip).await;
+                                    state
+                                        .core
+                                        .auth_failure_backoff
+                                        .note_success(&backoff_ip)
+                                        .await;
                                 }
                                 return Ok(next.run(request).await);
                             }
@@ -900,7 +914,11 @@ pub async fn auth_middleware(
         request.extensions_mut().insert(current_user);
         // Getting in exempts this address from the DAV backoff above.
         if dav_request {
-            state.core.dav_auth_backoff.note_success(&backoff_ip).await;
+            state
+                .core
+                .auth_failure_backoff
+                .note_success(&backoff_ip)
+                .await;
         }
         return Ok(next.run(request).await);
     }

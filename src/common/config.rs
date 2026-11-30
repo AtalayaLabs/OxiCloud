@@ -1785,9 +1785,9 @@ pub struct RateLimitConfig {
     /// would lock a client out for the whole window after a transient
     /// blip, and this limiter sits in front of file sync rather than a
     /// human typing a password.
-    pub dav_auth_failure_max_requests: u32,
+    pub auth_failure_max_requests: u32,
     /// Window for the DAV auth-failure limiter, seconds (default: 60)
-    pub dav_auth_failure_window_secs: u64,
+    pub auth_failure_window_secs: u64,
     /// Max token refresh attempts per IP per window (default: 20)
     pub refresh_max_requests: u32,
     /// Refresh rate-limit window in seconds (default: 60)
@@ -1834,8 +1834,8 @@ impl Default for RateLimitConfig {
             register_window_secs: 3600,
             refresh_max_requests: 20,
             refresh_window_secs: 60,
-            dav_auth_failure_max_requests: 30,
-            dav_auth_failure_window_secs: 60,
+            auth_failure_max_requests: 30,
+            auth_failure_window_secs: 60,
             lockout_max_failures: 5,
             lockout_duration_secs: 900,
             // Unchanged from the literals these replaced in `di.rs`, so
@@ -4529,17 +4529,16 @@ impl AppConfig {
         {
             config.auth.rate_limit.refresh_window_secs = val;
         }
-        if let Ok(v) =
-            env::var("OXICLOUD_RATE_LIMIT_DAV_AUTH_FAILURE_MAX").map(|v| v.parse::<u32>())
+        if let Ok(v) = env::var("OXICLOUD_RATE_LIMIT_AUTH_FAILURE_MAX").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
-            config.auth.rate_limit.dav_auth_failure_max_requests = val;
+            config.auth.rate_limit.auth_failure_max_requests = val;
         }
         if let Ok(v) =
-            env::var("OXICLOUD_RATE_LIMIT_DAV_AUTH_FAILURE_WINDOW_SECS").map(|v| v.parse::<u64>())
+            env::var("OXICLOUD_RATE_LIMIT_AUTH_FAILURE_WINDOW_SECS").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
-            config.auth.rate_limit.dav_auth_failure_window_secs = val;
+            config.auth.rate_limit.auth_failure_window_secs = val;
         }
         if let Ok(v) = env::var("OXICLOUD_RATE_LIMIT_USER_PROFILE_MAX").map(|v| v.parse::<u32>())
             && let Ok(val) = v

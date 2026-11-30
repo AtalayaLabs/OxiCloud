@@ -657,10 +657,10 @@ impl AppServiceFactory {
         );
 
         Ok(CoreServices {
-            dav_auth_backoff: Arc::new(
-                crate::interfaces::middleware::rate_limit::DavAuthBackoff::new(
-                    self.config.auth.rate_limit.dav_auth_failure_max_requests,
-                    self.config.auth.rate_limit.dav_auth_failure_window_secs,
+            auth_failure_backoff: Arc::new(
+                crate::interfaces::middleware::rate_limit::AuthFailureBackoff::new(
+                    self.config.auth.rate_limit.auth_failure_max_requests,
+                    self.config.auth.rate_limit.auth_failure_window_secs,
                     100_000,
                 ),
             ),
@@ -4235,7 +4235,7 @@ pub struct CoreServices {
     /// rather than beside the NextCloud services because the behaviour is
     /// a property of Basic-auth DAV, not of one protocol, and native DAV
     /// must stay protected when NextCloud is turned off.
-    pub dav_auth_backoff: Arc<crate::interfaces::middleware::rate_limit::DavAuthBackoff>,
+    pub auth_failure_backoff: Arc<crate::interfaces::middleware::rate_limit::AuthFailureBackoff>,
     pub path_service: Arc<PathService>,
     pub file_content_cache: Arc<FileContentCache>,
     pub thumbnail_service: Arc<ThumbnailService>,
