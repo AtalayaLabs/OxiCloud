@@ -99,6 +99,7 @@
 	import { triggerJob } from '$lib/api/endpoints/adminJobs';
 	import { serverConfig } from '$lib/stores/serverConfig.svelte';
 	import { serverStatus } from '$lib/stores/serverStatus.svelte';
+	import ContentSection from '$lib/components/ContentSection.svelte';
 	import AdminJobsPanel from '$lib/components/AdminJobsPanel.svelte';
 	import AdminDrivePoliciesPanel from '$lib/components/AdminDrivePoliciesPanel.svelte';
 	import Icon from '$lib/icons/Icon.svelte';
@@ -123,7 +124,6 @@
 	import { drives as drivesStore } from '$lib/stores/drives.svelte';
 	import { ui } from '$lib/stores/ui.svelte';
 	import { formatBytes } from '$lib/utils/format';
-	import '$lib/styles/ported/admin.css';
 
 	const PAGE_SIZE = 25;
 	const LOGS_PAGE_SIZE = 50;
@@ -2285,7 +2285,7 @@
 {#snippet envBadge(on: boolean)}
 	{#if on}
 		<span
-			class="admin-chip admin-chip--env"
+			class="section-chip section-chip--env"
 			title={t('admin.env_locked', 'Set by an environment variable')}>ENV</span
 		>
 	{/if}
@@ -2298,85 +2298,70 @@
   ONLY the tab content; navigation is via the sidebar + URL. See
   `lib/components/AppShell.svelte` (ADMIN_LINKS).
 -->
-<div class="admin-page">
-	<!--
-	  Header: same sticky toolbar as /files, /photos and /contacts — title on
-	  the left, the tab's primary controls on the right. Actions used to live
-	  in a separate right-aligned `.bar` row below the title, which read as a
-	  second, unrelated header and scrolled away from the table it governed.
-	-->
-	<div class="page-sticky-header">
-		<div class="actions-bar">
-			<h1 class="page-title admin-title">
-				{t('admin.title', 'Admin')} › {tabLabel}
-			</h1>
-			<div class="action-buttons admin-actions" class:admin-actions--filters={tab === 'sessions'}>
-				{#if tab === 'dashboard'}
-					{#if serverConfig.loaded && serverConfig.version}
-						<p class="admin-meta">
-							<Icon name="tag" />
-							<span>{t('admin.oxicloud_version', 'OxiCloud version')}</span>
-							<code>v{serverConfig.version}</code>
-						</p>
-					{/if}
-				{:else if tab === 'users'}
-					<button
-						class="btn btn-primary admin-primary"
-						data-testid="admin-users-create-btn"
-						title={t('admin.create_user', 'Create user')}
-						aria-label={t('admin.create_user', 'Create user')}
-						onclick={() => (createOpen = true)}
-					>
-						<Icon name="user-plus" />
-						<span class="admin-primary__label">{t('admin.create_user', 'Create user')}</span>
-					</button>
-				{:else if tab === 'drives'}
-					<button
-						class="btn btn-primary admin-primary"
-						data-testid="admin-drives-create-btn"
-						title={t('admin.create_drive', 'Create shared drive')}
-						aria-label={t('admin.create_drive', 'Create shared drive')}
-						onclick={openDriveCreate}
-					>
-						<Icon name="plus" />
-						<span class="admin-primary__label">
-							{t('admin.create_drive', 'Create shared drive')}
-						</span>
-					</button>
-				{:else if tab === 'sessions'}
-					<label class="admin-filter">
-						{t('admin.sessions.filter_user', 'User (UUID)')}
-						<input
-							class="admin-mono"
-							type="text"
-							placeholder="00000000-…"
-							data-testid="admin-sessions-user-filter-input"
-							bind:value={sessionsFilterUserId}
-						/>
-					</label>
-					<label class="admin-toggle">
-						<input
-							type="checkbox"
-							data-testid="admin-sessions-include-revoked-checkbox"
-							bind:checked={sessionsIncludeRevoked}
-						/>
-						{t('admin.sessions.include_revoked', 'Include revoked / expired')}
-					</label>
-					<button
-						class="btn btn-secondary"
-						data-testid="admin-sessions-refresh-btn"
-						onclick={() => void loadSessions()}
-						disabled={sessionsLoading}
-					>
-						<Icon name="sync-alt" />
-						{sessionsLoading
-							? t('common.loading', 'Loading…')
-							: t('admin.sessions.refresh', 'Refresh')}
-					</button>
-				{/if}
-			</div>
-		</div>
-	</div>
+<ContentSection title={`${t('admin.title', 'Admin')} › ${tabLabel}`} filters={tab === 'sessions'}>
+	{#snippet actions()}
+		{#if tab === 'dashboard'}
+			{#if serverConfig.loaded && serverConfig.version}
+				<p class="section-meta">
+					<Icon name="tag" />
+					<span>{t('admin.oxicloud_version', 'OxiCloud version')}</span>
+					<code>v{serverConfig.version}</code>
+				</p>
+			{/if}
+		{:else if tab === 'users'}
+			<button
+				class="btn btn-primary section-primary"
+				data-testid="admin-users-create-btn"
+				title={t('admin.create_user', 'Create user')}
+				aria-label={t('admin.create_user', 'Create user')}
+				onclick={() => (createOpen = true)}
+			>
+				<Icon name="user-plus" />
+				<span class="section-primary__label">{t('admin.create_user', 'Create user')}</span>
+			</button>
+		{:else if tab === 'drives'}
+			<button
+				class="btn btn-primary section-primary"
+				data-testid="admin-drives-create-btn"
+				title={t('admin.create_drive', 'Create shared drive')}
+				aria-label={t('admin.create_drive', 'Create shared drive')}
+				onclick={openDriveCreate}
+			>
+				<Icon name="plus" />
+				<span class="section-primary__label">
+					{t('admin.create_drive', 'Create shared drive')}
+				</span>
+			</button>
+		{:else if tab === 'sessions'}
+			<label class="section-filter">
+				{t('admin.sessions.filter_user', 'User (UUID)')}
+				<input
+					class="section-mono"
+					type="text"
+					placeholder="00000000-…"
+					data-testid="admin-sessions-user-filter-input"
+					bind:value={sessionsFilterUserId}
+				/>
+			</label>
+			<label class="section-toggle">
+				<input
+					type="checkbox"
+					data-testid="admin-sessions-include-revoked-checkbox"
+					bind:checked={sessionsIncludeRevoked}
+				/>
+				{t('admin.sessions.include_revoked', 'Include revoked / expired')}
+			</label>
+			<button
+				class="btn btn-secondary"
+				data-testid="admin-sessions-refresh-btn"
+				onclick={() => void loadSessions()}
+				disabled={sessionsLoading}
+			>
+				<Icon name="sync-alt" />
+				{sessionsLoading ? t('common.loading', 'Loading…') : t('admin.sessions.refresh', 'Refresh')}
+			</button>
+		{/if}
+	{/snippet}
 
 	<!--
 	  Global advisory banner — rendered OUTSIDE the per-tab blocks
@@ -2452,7 +2437,7 @@
 			<h2 class="heading-eyebrow">
 				{t('admin.section_activity', 'Live activity')}
 				<span
-					class="admin-chip admin-chip--active"
+					class="section-chip section-chip--active"
 					title={t('admin.live_tooltip', 'Reflects sessions active in the last 5 minutes')}
 				>
 					{t('admin.live', 'live')}
@@ -2558,7 +2543,7 @@
 			{/if}
 
 			<div class="storage-cards">
-				<div class="admin-card storage-cards__quota">
+				<div class="section-card storage-cards__quota">
 					<h2>{t('admin.quota_usage', 'Quota usage')}</h2>
 					<p class="muted storage-cards__hint">
 						{t(
@@ -2583,7 +2568,7 @@
 										<span class="quota-list__count">{total}</span>
 										{label}
 										{#if row.unlimited_count > 0}
-											<span class="admin-chip">
+											<span class="section-chip">
 												{t('admin.quota_unlimited', { n: row.unlimited_count }, '{{n}} unlimited')}
 											</span>
 										{/if}
@@ -2612,7 +2597,7 @@
 					</dl>
 				</div>
 
-				<div class="admin-card storage-cards__backend">
+				<div class="section-card storage-cards__backend">
 					<h2>{t('admin.backend_storage', 'Backend storage')}</h2>
 					{#if dashboard.total_bytes_stored !== undefined}
 						<dl class="storage-cards__stats">
@@ -2653,9 +2638,9 @@
 			</div>
 
 			{#if dashboard.registration_enabled !== undefined}
-				<div class="admin-card">
+				<div class="section-card">
 					<h2>{t('admin.registration', 'Registration')}</h2>
-					<label class="admin-check">
+					<label class="section-check">
 						<input
 							type="checkbox"
 							data-testid="admin-dashboard-registration-checkbox"
@@ -2684,16 +2669,16 @@
 			     location. -->
 		{/if}
 	{:else if tab === 'oidc'}
-		<div class="admin-card">
+		<div class="section-card">
 			{#if !oidc}
 				<p class="muted">{t('common.loading', 'Loading…')}</p>
 			{:else}
 				<form
-					class="admin-form"
+					class="section-form"
 					data-testid="admin-oidc-form"
 					onsubmit={(e) => (e.preventDefault(), doSaveOidc())}
 				>
-					<label class="admin-check">
+					<label class="section-check">
 						<input
 							type="checkbox"
 							data-testid="admin-oidc-enabled-checkbox"
@@ -2706,7 +2691,7 @@
 							)}</span
 						>
 					</label>
-					<div class="admin-form__issuer">
+					<div class="section-form__issuer">
 						<label
 							><span
 								>{t('admin.oidc_issuer', 'Issuer URL')}{@render envBadge(
@@ -2821,7 +2806,7 @@
 							disabled={isEnvLocked(oidc.env_overrides, 'admin_groups')}
 						/></label
 					>
-					<label class="admin-check">
+					<label class="section-check">
 						<input
 							type="checkbox"
 							data-testid="admin-oidc-auto-provision-checkbox"
@@ -2835,7 +2820,7 @@
 							)}{@render envBadge(isEnvLocked(oidc.env_overrides, 'auto_provision'))}</span
 						>
 					</label>
-					<label class="admin-check">
+					<label class="section-check">
 						<input
 							type="checkbox"
 							data-testid="admin-oidc-disable-pw-checkbox"
@@ -2872,13 +2857,13 @@
 					{/each}
 					{#if oidcMsg}<p
 							class={oidcMsg.ok
-								? 'admin-result admin-result--ok'
-								: 'admin-result admin-result--error'}
+								? 'section-result section-result--ok'
+								: 'section-result section-result--error'}
 						>
 							{oidcMsg.text}
 						</p>{/if}
 					<button
-						class="btn btn-primary admin-form__save"
+						class="btn btn-primary section-form__save"
 						type="submit"
 						data-testid="admin-oidc-save-btn"
 						disabled={oidcSaving}
@@ -2910,7 +2895,7 @@
 		     how it's stored" answers. -->
 		{#if storage}
 			<section
-				class="admin-card storage-content-stats"
+				class="section-card storage-content-stats"
 				data-testid="admin-storage-content-stats"
 				aria-labelledby="admin-storage-content-stats-title"
 			>
@@ -2970,7 +2955,7 @@
 		  docs/architecture/caching.md § tier topology.
 		-->
 		{#if dashboard}
-			<section class="admin-card admin-storage__section">
+			<section class="section-card admin-storage__section">
 				<h2>{t('admin.section_cache', 'Storage cache')}</h2>
 				<div class="cache-layout">
 					<!--
@@ -2987,7 +2972,7 @@
 					-->
 					<div class="cache-layout__memory">
 						{#if dashboard.content_cache}
-							<div class="admin-subcard cache-card">
+							<div class="section-subcard cache-card">
 								<div class="cache-card__header">
 									<Icon name="bullseye" />
 									<span>{t('admin.cache_memory_files', 'Memory (moka) · File cache')}</span>
@@ -3013,7 +2998,7 @@
 							</div>
 						{/if}
 						{#if dashboard.thumbnail_cache}
-							<div class="admin-subcard cache-card">
+							<div class="section-subcard cache-card">
 								<div class="cache-card__header">
 									<Icon name="bullseye" />
 									<span
@@ -3042,7 +3027,7 @@
 						{/if}
 					</div>
 					<div
-						class="admin-subcard cache-card cache-card--disk"
+						class="section-subcard cache-card cache-card--disk"
 						class:cache-card--warn={!dashboard.backend_cache && dashboard.storage_cache_recommended}
 					>
 						<div class="cache-card__header">
@@ -3130,7 +3115,7 @@
 		<!-- Section 2 — Storage backend: per-entry cards (backend
 		     type, location, actions). Encryption pair-chain moved
 		     out to its own section below. -->
-		<div class="admin-card">
+		<div class="section-card">
 			<h2>{t('admin.storage_title', 'Storage backend')}</h2>
 			<p class="muted">
 				{t(
@@ -3218,17 +3203,17 @@
 								<div class="entry-card__title">
 									<code class="entry-card__name">{entry.name}</code>
 									{#if entry.is_active}
-										<span class="admin-chip admin-chip--success">
+										<span class="section-chip section-chip--success">
 											<Icon name="check-circle" />
 											{t('admin.entry_active', 'active')}
 										</span>
 									{:else}
-										<span class="admin-chip">
+										<span class="section-chip">
 											{t('admin.entry_inactive', 'available')}
 										</span>
 									{/if}
 									{#if entry.encryption_enabled}
-										<span class="admin-chip" title="AES-256-GCM">
+										<span class="section-chip" title="AES-256-GCM">
 											<Icon name="lock" /> AES-256
 										</span>
 									{/if}
@@ -3389,7 +3374,7 @@
 							{#if test?.result != null || test?.error != null}
 								<footer class="entry-card__test-result">
 									{#if test.error}
-										<span class="admin-result admin-result--error"
+										<span class="section-result section-result--error"
 											><Icon name="times-circle" /> {test.error}</span
 										>
 									{:else if test.result}
@@ -3398,8 +3383,8 @@
 										{@const cleanup = test.result.cleanup_ok}
 										<span
 											class={ok
-												? 'admin-result admin-result--ok'
-												: 'admin-result admin-result--error'}
+												? 'section-result section-result--ok'
+												: 'section-result section-result--error'}
 										>
 											<Icon name={ok ? 'check-circle' : 'times-circle'} />
 											{ok
@@ -3489,15 +3474,15 @@
 			{#if storageMsg}
 				<p
 					class={storageMsg.ok
-						? 'admin-result admin-result--ok'
-						: 'admin-result admin-result--error'}
+						? 'section-result section-result--ok'
+						: 'section-result section-result--error'}
 				>
 					{storageMsg.text}
 				</p>
 			{/if}
 		</div>
 
-		<div class="admin-card">
+		<div class="section-card">
 			<h2>{t('admin.encryption', 'Encryption')}</h2>
 			<p class="muted">
 				{t(
@@ -3572,7 +3557,7 @@
 		     card changed. -->
 		{#if writeLockStatus}
 			<section
-				class="admin-card storage-write-lock"
+				class="section-card storage-write-lock"
 				data-testid="admin-storage-write-lock"
 				aria-labelledby="admin-storage-write-lock-title"
 			>
@@ -3688,7 +3673,7 @@
 		     links / line breaks supported — tables + HTML stripped
 		     at render time. -->
 		<section
-			class="admin-card ops-banner-editor"
+			class="section-card ops-banner-editor"
 			data-testid="admin-ops-banners"
 			aria-labelledby="admin-ops-banners-title"
 		>
@@ -3918,7 +3903,7 @@
 		     job, which reports progress, can be cancelled and resumed,
 		     and walks distinct CONTENT rather than every file. It is
 		     triggered from /admin/jobs like any other job. -->
-		<div class="admin-card">
+		<div class="section-card">
 			<h2>{t('admin.maintenance', 'Maintenance')}</h2>
 			<p class="muted">
 				{t(
@@ -3955,14 +3940,14 @@
 		<!-- First, because it governs both transports below: a configured
 		     webhook and a healthy relay still deliver nothing when the
 		     severity floor excludes what the job found. -->
-		<h2 class="admin-section-title">{t('admin.notify_alerts_section', 'Job alerts')}</h2>
+		<h2 class="section-section-title">{t('admin.notify_alerts_section', 'Job alerts')}</h2>
 		<p class="section-hint">
 			{t(
 				'admin.notify_alerts_hint',
 				'Which job findings are sent out of band, and where. Alerts are sent when a finding first appears and again when it clears — not on every run. Configured with OXICLOUD_JOBS_NOTIFY_* in the server environment.'
 			)}
 		</p>
-		<div class="admin-card" data-testid="admin-notify-policy">
+		<div class="section-card" data-testid="admin-notify-policy">
 			<h2>{t('admin.notify_policy', 'Alerting')}</h2>
 			{#if !notify}
 				<p class="muted">{t('common.loading', 'Loading…')}</p>
@@ -3991,8 +3976,8 @@
 				</dl>
 			{/if}
 		</div>
-		<h2 class="admin-section-title">{t('admin.notify_smtp_section', 'SMTP')}</h2>
-		<div class="admin-card">
+		<h2 class="section-section-title">{t('admin.notify_smtp_section', 'SMTP')}</h2>
+		<div class="section-card">
 			<h2>{t('admin.smtp_status', 'SMTP status')}</h2>
 			{#if !smtp}
 				<p class="muted">{t('common.loading', 'Loading…')}</p>
@@ -4013,7 +3998,7 @@
 				</dl>
 			{/if}
 		</div>
-		<div class="admin-card">
+		<div class="section-card">
 			<h2>{t('admin.smtp_test', 'Send test email')}</h2>
 			<div class="transport-test">
 				<input
@@ -4034,13 +4019,13 @@
 			</div>
 			{#if smtpResult}
 				{#if smtpResult.success}
-					<p class="admin-result admin-result--ok">
+					<p class="section-result section-result--ok">
 						<strong>{t('admin.smtp_sent', 'Test email sent.')}</strong><br />
 						{t('admin.smtp_server_code', 'Server replied')}:
 						<code>{smtpResult.code ?? ''} {smtpResult.message ?? ''}</code>
 					</p>
 				{:else}
-					<p class="admin-result admin-result--error">
+					<p class="section-result section-result--error">
 						<strong>{t('admin.smtp_fail', 'Send failed.')}</strong><br />
 						<code
 							>{smtpResult.error || smtpResult.message || t('common.error', 'unknown error')}</code
@@ -4052,14 +4037,14 @@
 		<!-- The other outbound transport. Same tab because an operator
 		     asking "can this instance reach me?" means both, and the result
 		     shape is deliberately identical so the two read the same way. -->
-		<h2 class="admin-section-title">{t('admin.notify_webhook_section', 'Webhook')}</h2>
+		<h2 class="section-section-title">{t('admin.notify_webhook_section', 'Webhook')}</h2>
 		<p class="section-hint">
 			{t(
 				'admin.webhook_usage_hint',
 				'Consistency jobs send their findings through this channel: a message when a problem is first reported, and another when it clears. Configured with OXICLOUD_WEBHOOK_* in the server environment.'
 			)}
 		</p>
-		<div class="admin-card">
+		<div class="section-card">
 			<h2>{t('admin.webhook_status', 'Webhook status')}</h2>
 			{#if !webhook}
 				<p class="muted">{t('common.loading', 'Loading…')}</p>
@@ -4079,7 +4064,7 @@
 				</dl>
 			{/if}
 		</div>
-		<div class="admin-card">
+		<div class="section-card">
 			<h2>{t('admin.webhook_test', 'Test webhook')}</h2>
 			<div class="transport-test transport-test--webhook">
 				<p class="muted">
@@ -4102,13 +4087,13 @@
 			</div>
 			{#if webhookResult}
 				{#if webhookResult.success}
-					<p class="admin-result admin-result--ok">
+					<p class="section-result section-result--ok">
 						<strong>{t('admin.webhook_sent', 'Webhook accepted the message.')}</strong><br />
 						{t('admin.webhook_server_code', 'Receiver replied')}:
 						<code>{webhookResult.code ?? ''} {webhookResult.message ?? ''}</code>
 					</p>
 				{:else}
-					<p class="admin-result admin-result--error">
+					<p class="section-result section-result--error">
 						<strong>{t('admin.webhook_fail', 'Delivery failed.')}</strong><br />
 						<code
 							>{webhookResult.code ?? ''}
@@ -4122,7 +4107,7 @@
 		{#if usersError}
 			<EmptyState icon="exclamation-circle" title={usersError} error />
 		{:else}
-			<div class="admin-table admin-table--cards admin-table--users">
+			<div class="section-table section-table--cards section-table--users">
 				<table>
 					<thead>
 						<tr>
@@ -4147,7 +4132,9 @@
 											fallbackSublabel={u.user.email}
 										/>
 										{#if isSelf(u)}
-											<span class="admin-chip admin-chip--self">{t('admin.you_badge', 'you')}</span>
+											<span class="section-chip section-chip--self"
+												>{t('admin.you_badge', 'you')}</span
+											>
 										{/if}
 									</div>
 								</td>
@@ -4160,7 +4147,7 @@
 								     itself never wraps mid-word either. -->
 									<div class="role-badges">
 										<span
-											class="admin-chip admin-chip--{isOwner(u.user.role)
+											class="section-chip section-chip--{isOwner(u.user.role)
 												? 'owner'
 												: isAtLeastAdmin(u.user.role)
 													? 'admin'
@@ -4179,7 +4166,7 @@
 										     "External" badge stacks after the role badge so a
 										     future rules change wouldn't hide either signal. -->
 											<span
-												class="admin-chip admin-chip--external"
+												class="section-chip section-chip--external"
 												title={t(
 													'admin.external_user_hint',
 													'Grant-only account (magic-link or OCM). Cannot be admin and has no storage envelope.'
@@ -4221,44 +4208,46 @@
 									    awaiting their welcome magic-link.
 								-->
 									{#if isOidcUser(u)}
-										<span class="admin-chip admin-chip--oidc" title={u.federation_issuer}>
+										<span class="section-chip section-chip--oidc" title={u.federation_issuer}>
 											<Icon name="shield-alt" />
-											<span class="admin-chip__label">oidc</span>
+											<span class="section-chip__label">oidc</span>
 										</span>
 									{/if}
 									{#if u.has_password}
 										<span
-											class="admin-chip admin-chip--password"
+											class="section-chip section-chip--password"
 											title={t(
 												'admin.has_password_title',
 												'User has a password on file (legacy or admin-set)'
 											)}
 										>
 											<Icon name="key" />
-											<span class="admin-chip__label">{t('admin.auth_password', 'password')}</span>
+											<span class="section-chip__label">{t('admin.auth_password', 'password')}</span
+											>
 										</span>
 									{/if}
 									{#if u.opaque_migrated}
 										<span
-											class="admin-chip admin-chip--opaque"
+											class="section-chip section-chip--opaque"
 											title={t(
 												'admin.opaque_migrated_title',
 												'User has completed at least one OPAQUE login'
 											)}
 										>
 											<Icon name="shield-alt" />
-											<span class="admin-chip__label">OPAQUE</span>
+											<span class="section-chip__label">OPAQUE</span>
 										</span>
 									{:else if u.opaque_registered}
 										<span
-											class="admin-chip admin-chip--opaque-registered"
+											class="section-chip section-chip--opaque-registered"
 											title={t(
 												'admin.opaque_registered_title',
 												'OPAQUE envelope on file — waiting for the user to complete an OPAQUE login'
 											)}
 										>
 											<Icon name="shield-alt" />
-											<span class="admin-chip__label">{t('admin.opaque_envelope', 'envelope')}</span
+											<span class="section-chip__label"
+												>{t('admin.opaque_envelope', 'envelope')}</span
 											>
 										</span>
 									{/if}
@@ -4273,19 +4262,19 @@
 										the absence of another one.
 									-->
 										<span
-											class="admin-chip admin-chip--mail"
+											class="section-chip section-chip--mail"
 											title={t(
 												'admin.mail_login_title',
 												'No password, no OPAQUE envelope, no SSO — user logs in via magic-link only'
 											)}
 										>
 											<Icon name="envelope" />
-											<span class="admin-chip__label">{t('admin.auth_mail', 'mail')}</span>
+											<span class="section-chip__label">{t('admin.auth_mail', 'mail')}</span>
 										</span>
 									{/if}
 								</td>
 								<td data-label={t('admin.status', 'Status')}>
-									<span class="admin-chip admin-chip--{u.active ? 'active' : 'inactive'}">
+									<span class="section-chip section-chip--{u.active ? 'active' : 'inactive'}">
 										{u.active ? t('admin.active', 'Active') : t('admin.inactive', 'Inactive')}
 									</span>
 								</td>
@@ -4351,7 +4340,7 @@
 					</tbody>
 				</table>
 			</div>
-			<div class="admin-pager">
+			<div class="section-pager">
 				<Button
 					small
 					icon="chevron-left"
@@ -4375,7 +4364,7 @@
 		{#if sessionsError}
 			<EmptyState icon="exclamation-circle" title={sessionsError} error />
 		{:else}
-			<div class="admin-table admin-table--cards admin-table--sessions">
+			<div class="section-table section-table--cards section-table--sessions">
 				<table data-testid="admin-sessions-table">
 					<thead>
 						<tr>
@@ -4406,7 +4395,7 @@
 									data-label={t('admin.sessions.col_origin', 'Origin')}
 									data-testid={`admin-sessions-origin-${s.id}`}
 								>
-									<span class="admin-chip admin-chip--origin admin-chip--origin-{s.origin}">
+									<span class="section-chip section-chip--origin section-chip--origin-{s.origin}">
 										{t(`admin.sessions.origin.${s.origin}`, s.origin)}
 									</span>
 								</td>
@@ -4420,7 +4409,7 @@
 										new Date(s.expires_at)
 									)}</td
 								>
-								<td class="admin-mono" data-label={t('admin.sessions.col_ip', 'IP')}>
+								<td class="section-mono" data-label={t('admin.sessions.col_ip', 'IP')}>
 									{s.created_ip ?? '—'}
 									<!-- Both addresses, and only when they differ: the
 									     MISMATCH is the signal. A session authorised from
@@ -4440,7 +4429,7 @@
 									{/if}
 								</td>
 								<td
-									class="admin-truncate"
+									class="section-truncate"
 									data-label={t('admin.sessions.col_user_agent', 'User agent')}
 									title={s.user_agent ?? ''}
 								>
@@ -4465,11 +4454,11 @@
 								</td>
 								<td class="col-center">
 									{#if s.is_revoked}
-										<span class="admin-chip admin-chip--inactive">
+										<span class="section-chip section-chip--inactive">
 											{t('admin.sessions.revoked', 'revoked')}
 										</span>
 									{:else if !s.is_active}
-										<span class="admin-chip admin-chip--inactive">
+										<span class="section-chip section-chip--inactive">
 											{t('admin.sessions.expired', 'expired')}
 										</span>
 									{:else}
@@ -4503,13 +4492,13 @@
 												? t('admin.sessions.online', 'online')
 												: t('admin.sessions.idle', 'idle')}
 										></span>
-										<span class="admin-chip admin-chip--active">
+										<span class="section-chip section-chip--active">
 											{t('admin.sessions.active', 'active')}
 										</span>
 									{/if}
 									{#if s.is_current}
 										<span
-											class="admin-chip admin-chip--self"
+											class="section-chip section-chip--self"
 											title={t(
 												'admin.sessions.current_tooltip',
 												"This is the session you're using right now — revoking it will log you out."
@@ -4550,7 +4539,7 @@
 		     creation surface in a card, table below, shared empty/error states.
 		     Previously used a bespoke `<section class="admin-section">` +
 		     `<h2>` wrapper that no other admin tab uses. -->
-		<section class="admin-card">
+		<section class="section-card">
 			<h2>{t('admin.mounts.add', 'Add mount')}</h2>
 			<p class="muted">
 				{t(
@@ -4584,7 +4573,7 @@
 						<option value={drive.id}>{driveDisplayLabel(drive)}</option>
 					{/each}
 				</select>
-				<label class="admin-toggle">
+				<label class="section-toggle">
 					<input type="checkbox" bind:checked={newMount.read_only} />
 					{t('admin.mounts.readonly', 'Read-only')}
 				</label>
@@ -4611,7 +4600,7 @@
 				hint={t('admin.mounts.help', 'Mount a host directory as a folder in your drive.')}
 			/>
 		{:else}
-			<div class="admin-table admin-table--cards">
+			<div class="section-table section-table--cards">
 				<table>
 					<thead>
 						<tr>
@@ -4675,7 +4664,7 @@
 		{:else if drivesList.length === 0}
 			<EmptyState icon="hdd" title={t('admin.no_drives', 'No drives yet.')} />
 		{:else}
-			<div class="admin-table admin-table--cards admin-table--drives">
+			<div class="section-table section-table--cards section-table--drives">
 				<table>
 					<thead>
 						<tr>
@@ -4737,7 +4726,9 @@
 								</td>
 								<td>
 									<div class="drive-kind-cell">
-										<span class="admin-chip admin-chip--{d.kind === 'shared' ? 'admin' : 'user'}">
+										<span
+											class="section-chip section-chip--{d.kind === 'shared' ? 'admin' : 'user'}"
+										>
 											{driveKindLabel(d)}
 										</span>
 										{#if driveDefaultSuffix(d)}
@@ -4870,12 +4861,12 @@
 	{:else if pluginsError}
 		<EmptyState icon="exclamation-circle" title={pluginsError} error />
 	{:else}
-		<section class="admin-card">
+		<section class="section-card">
 			<h2>{t('admin.plugins_install', 'Install plugin')}</h2>
 			<p class="muted">{t('admin.plugins_install_hint', 'Upload a plugin bundle (.zip).')}</p>
-			<label class="btn btn-primary admin-primary" class:disabled={installing}>
+			<label class="btn btn-primary section-primary" class:disabled={installing}>
 				<Icon name="cloud-upload-alt" />
-				<span class="admin-primary__label">
+				<span class="section-primary__label">
 					{installing
 						? t('admin.plugins_installing', 'Installing…')
 						: t('admin.plugins_upload', 'Upload .zip')}
@@ -4892,8 +4883,8 @@
 			{#if installMsg}
 				<p
 					class={installMsg.ok
-						? 'admin-result admin-result--ok'
-						: 'admin-result admin-result--error'}
+						? 'section-result section-result--ok'
+						: 'section-result section-result--error'}
 				>
 					{installMsg.text}
 				</p>
@@ -4906,7 +4897,7 @@
 				hint={t('admin.plugins_install_hint', 'Upload a plugin bundle (.zip).')}
 			/>
 		{:else}
-			<div class="admin-table admin-table--cards">
+			<div class="section-table section-table--cards">
 				<table>
 					<thead>
 						<tr>
@@ -4931,13 +4922,13 @@
 								<td data-label={t('admin.version', 'Version')}>{p.version ?? '—'}</td>
 								<td data-label={t('admin.plugins_col_events', 'Events')}>
 									{#if p.subscriptions && p.subscriptions.length > 0}
-										<span class="admin-chip">{p.subscriptions.length}</span>
+										<span class="section-chip">{p.subscriptions.length}</span>
 									{:else}
 										—
 									{/if}
 								</td>
 								<td data-label={t('admin.status', 'Status')}>
-									<span class="admin-chip admin-chip--{p.enabled ? 'active' : 'inactive'}">
+									<span class="section-chip section-chip--{p.enabled ? 'active' : 'inactive'}">
 										{p.enabled ? t('admin.enabled', 'Enabled') : t('admin.disabled', 'Disabled')}
 									</span>
 								</td>
@@ -4983,7 +4974,7 @@
 			id="create-user-form"
 			data-testid="admin-create-user-form"
 			onsubmit={submitCreate}
-			class="admin-form"
+			class="section-form"
 		>
 			<label
 				><span>{t('admin.username', 'Username')}</span>
@@ -5040,7 +5031,7 @@
 				</div>
 				<span class="muted">{t('admin.quota_unlimited_hint', '0 = unlimited')}</span></label
 			>
-			{#if createError}<p class="admin-result admin-result--error">{createError}</p>{/if}
+			{#if createError}<p class="section-result section-result--error">{createError}</p>{/if}
 		</form>
 		{#snippet footer()}
 			<button
@@ -5070,7 +5061,7 @@
 	>
 		<form
 			id="create-drive-form"
-			class="admin-form"
+			class="section-form"
 			data-testid="admin-create-drive-form"
 			onsubmit={submitDriveCreate}
 		>
@@ -5150,7 +5141,9 @@
 				</div>
 				<span class="muted">{t('admin.quota_unlimited_hint', '0 = unlimited')}</span>
 			</label>
-			{#if driveCreateError}<p class="admin-result admin-result--error">{driveCreateError}</p>{/if}
+			{#if driveCreateError}<p class="section-result section-result--error">
+					{driveCreateError}
+				</p>{/if}
 		</form>
 		{#snippet footer()}
 			<button
@@ -5187,7 +5180,7 @@
 		onclose={closeManageOwners}
 	>
 		{#if manageOwnersDrive}
-			<div class="admin-form">
+			<div class="section-form">
 				<div>
 					<label for="manage-owners-search">
 						<span>{t('admin.drive_add_owner', 'Add owner')}</span>
@@ -5267,7 +5260,7 @@
 				</div>
 
 				{#if manageOwnersError}
-					<p class="admin-result admin-result--error">{manageOwnersError}</p>
+					<p class="section-result section-result--error">{manageOwnersError}</p>
 				{/if}
 			</div>
 		{/if}
@@ -5332,7 +5325,7 @@
 		{#if resetModal}
 			<form
 				id="reset-pw-form"
-				class="admin-form"
+				class="section-form"
 				data-testid="admin-reset-password-form"
 				onsubmit={submitReset}
 			>
@@ -5349,7 +5342,7 @@
 						required
 					/></label
 				>
-				{#if resetError}<p class="admin-result admin-result--error">{resetError}</p>{/if}
+				{#if resetError}<p class="section-result section-result--error">{resetError}</p>{/if}
 			</form>
 		{/if}
 		{#snippet footer()}
@@ -5382,7 +5375,7 @@
 		{#if deleteUserModal}
 			<form
 				id="delete-user-form"
-				class="admin-form"
+				class="section-form"
 				data-testid="admin-delete-user-form"
 				onsubmit={(e) => {
 					e.preventDefault();
@@ -5486,7 +5479,7 @@
 				</dd>
 				<dt>{t('admin.status', 'Status')}</dt>
 				<dd>
-					<span class="admin-chip admin-chip--{logsPlugin.enabled ? 'active' : 'inactive'}">
+					<span class="section-chip section-chip--{logsPlugin.enabled ? 'active' : 'inactive'}">
 						{logsPlugin.enabled ? t('admin.enabled', 'Enabled') : t('admin.disabled', 'Disabled')}
 					</span>
 				</dd>
@@ -5591,7 +5584,7 @@
 				</table>
 			</div>
 		{/if}
-		<div class="admin-pager logs-pager">
+		<div class="section-pager logs-pager">
 			<Button
 				small
 				icon="chevron-left"
@@ -5637,7 +5630,7 @@
 			</button>
 		{/snippet}
 	</Modal>
-</div>
+</ContentSection>
 
 <style>
 	/* Accent the caller's own session row so revoking it can't happen by
@@ -5833,7 +5826,7 @@
 		gap: var(--space-3);
 	}
 
-	.storage-cards > .admin-card {
+	.storage-cards > .section-card {
 		min-width: 0;
 	}
 
@@ -6371,7 +6364,7 @@
 		font-size: var(--text-sm);
 	}
 
-	.admin-section-title + .section-hint {
+	.section-section-title + .section-hint {
 		margin-top: calc(-1 * var(--space-3));
 	}
 
@@ -6598,7 +6591,7 @@
 		max-width: 16rem;
 	}
 
-	.auth-cell .admin-chip {
+	.auth-cell .section-chip {
 		margin-right: var(--space-1);
 	}
 
@@ -6611,7 +6604,7 @@
 		gap: var(--space-1);
 	}
 
-	.role-badges .admin-chip {
+	.role-badges .section-chip {
 		white-space: nowrap;
 	}
 
@@ -6888,24 +6881,24 @@
 		cursor: not-allowed;
 	}
 
-	.admin-form {
+	.section-form {
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-3);
 	}
 
-	.admin-form__issuer {
+	.section-form__issuer {
 		display: flex;
 		align-items: flex-end;
 		gap: var(--space-2);
 	}
 
-	.admin-form__issuer label {
+	.section-form__issuer label {
 		flex: 1;
 		min-width: 0;
 	}
 
-	.admin-form label:not(.admin-check) {
+	.section-form label:not(.section-check) {
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-1);
@@ -6913,7 +6906,7 @@
 		color: var(--color-text-secondary);
 	}
 
-	.admin-form input:not([type='checkbox']) {
+	.section-form input:not([type='checkbox']) {
 		width: 100%;
 		min-width: 0;
 		padding: var(--space-2);
@@ -6924,7 +6917,7 @@
 		font-size: var(--text-base);
 	}
 
-	.admin-form .admin-check {
+	.section-form .section-check {
 		display: flex;
 		align-items: center;
 		gap: var(--space-2);
@@ -6932,7 +6925,7 @@
 		color: var(--color-text);
 	}
 
-	.admin-form__save {
+	.section-form__save {
 		width: 100%;
 	}
 </style>

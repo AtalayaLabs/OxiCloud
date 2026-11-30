@@ -870,7 +870,7 @@
 	let batchJob = $state<JobSummary | null>(null);
 </script>
 
-<section class="jobs-panel admin-card">
+<section class="jobs-panel section-card">
 	<header class="jobs-panel__header">
 		<div class="jobs-panel__header-text">
 			<p class="jobs-panel__hint">
@@ -952,7 +952,7 @@
 	</header>
 
 	{#if loadError}
-		<p class="admin-result admin-result--error">{loadError}</p>
+		<p class="section-result section-result--error">{loadError}</p>
 	{:else if !jobs}
 		<p class="muted">{t('common.loading', 'Loading…')}</p>
 	{:else if jobs.length === 0}
@@ -960,7 +960,7 @@
 			{t('admin.jobs.none_registered', 'No background tasks registered.')}
 		</p>
 	{:else}
-		<div class="admin-table admin-table--jobs">
+		<div class="section-table section-table--jobs">
 			<table>
 				<thead>
 					<tr>
@@ -1000,7 +1000,7 @@
 									<span class="jobs-panel__name jobs-panel__name--flat">{job.name}</span>
 								{/if}
 								{#if mutatesLabel(job)}
-									<span class="admin-chip admin-chip--readonly">
+									<span class="section-chip section-chip--readonly">
 										{mutatesLabel(job)}
 									</span>
 								{/if}
@@ -1018,9 +1018,9 @@
 								{#if job.startup}
 									{@const bootRepair = job.startup.params?.repair === true}
 									<span
-										class="admin-chip"
-										class:admin-chip--paused={bootRepair}
-										class:admin-chip--neutral={!bootRepair}
+										class="section-chip"
+										class:section-chip--paused={bootRepair}
+										class:section-chip--neutral={!bootRepair}
 										title={bootRepair
 											? t(
 													'admin.jobs.startup_repair_tooltip',
@@ -1046,7 +1046,7 @@
 									{#if actionableFindingCount(job) > 0}
 										{@const findings = actionableFindingCount(job)}
 										<span
-											class="admin-chip admin-chip--err"
+											class="section-chip section-chip--err"
 											title={t(
 												'admin.jobs.findings_present_tooltip',
 												'Expand this run to see per-finding detail.'
@@ -1058,7 +1058,7 @@
 									{#if anomalyFindingCount(job) > 0}
 										{@const notices = anomalyFindingCount(job)}
 										<span
-											class="admin-chip admin-chip--notice"
+											class="section-chip section-chip--notice"
 											title={t(
 												'admin.jobs.notices_present_tooltip',
 												'Informational findings — no action required. Expand for detail.'
@@ -1077,7 +1077,7 @@
 						     migration render as a green "ok". -->
 							<td>
 								{#if isRunning(job)}
-									<span class="admin-chip admin-chip--running">
+									<span class="section-chip section-chip--running">
 										{t('admin.jobs.state_running', 'running')}
 									</span>
 								{:else if job.last_run_status}
@@ -1315,7 +1315,7 @@
 											</button>
 										</div>
 										{#if runsErr}
-											<p class="admin-result admin-result--error">{runsErr}</p>
+											<p class="section-result section-result--error">{runsErr}</p>
 										{:else if !runs}
 											<p class="muted">{t('common.loading', 'Loading…')}</p>
 										{:else if runs.length === 0}
@@ -1439,7 +1439,7 @@
 															>
 																{#if findingCount && findingCount > 0}
 																	<span
-																		class="admin-chip admin-chip--err"
+																		class="section-chip section-chip--err"
 																		title={t(
 																			'admin.jobs.findings_present_tooltip',
 																			'Expand this run to see per-finding detail.'
@@ -1514,7 +1514,7 @@
 																				</button>
 																			</div>
 																			{#if findingsErr}
-																				<p class="admin-result admin-result--error">
+																				<p class="section-result section-result--error">
 																					{findingsErr}
 																				</p>
 																			{:else if !findings}
@@ -1559,7 +1559,7 @@
 																								<td><code>{f.kind}</code></td>
 																								<td>
 																									<span
-																										class="admin-chip admin-chip--{severityPillModifier(
+																										class="section-chip section-chip--{severityPillModifier(
 																											f.severity
 																										)}"
 																									>
@@ -1641,7 +1641,7 @@
 
 	/* The panel is the card; the table is its content, not a second
 	   surface on top of it. */
-	.jobs-panel .admin-table {
+	.jobs-panel .section-table {
 		background: transparent;
 		box-shadow: none;
 		border-radius: 0;
@@ -1797,29 +1797,29 @@
 	}
 
 	/* Domain-specific chip tones. The pill itself is the shared
-	   `.admin-chip`; these only pick the colour family. */
-	.jobs-panel .admin-chip--ok {
+	   `.section-chip`; these only pick the colour family. */
+	.jobs-panel .section-chip--ok {
 		background: var(--color-success-bg);
 		color: var(--color-success-text);
 	}
 
-	.jobs-panel .admin-chip--err {
+	.jobs-panel .section-chip--err {
 		background: var(--color-error-bg);
 		color: var(--color-error-text);
 	}
 
-	.jobs-panel .admin-chip--running,
-	.jobs-panel .admin-chip--notice {
+	.jobs-panel .section-chip--running,
+	.jobs-panel .section-chip--notice {
 		background: var(--color-info-bg);
 		color: var(--color-info-text);
 	}
 
-	.jobs-panel .admin-chip--paused {
+	.jobs-panel .section-chip--paused {
 		background: var(--color-warning-bg);
 		color: var(--color-warning-text);
 	}
 
-	.jobs-panel .admin-chip--neutral {
+	.jobs-panel .section-chip--neutral {
 		background: var(--color-bg-muted);
 		color: var(--color-text-muted);
 	}
@@ -1827,7 +1827,7 @@
 	/* "read-only" sits beside the job name and answers the question an
 	   operator asks before every trigger. Deliberately quiet — it marks
 	   the safe case, so it should not compete with outcome pills. */
-	.jobs-panel .admin-chip--readonly {
+	.jobs-panel .section-chip--readonly {
 		margin-left: var(--space-1);
 		background: var(--color-bg-subtle);
 		color: var(--color-text-muted);
@@ -2068,18 +2068,18 @@
 			min-height: 2.5rem;
 		}
 
-		.admin-table--jobs table,
-		.admin-table--jobs tbody,
-		.admin-table--jobs tr,
-		.admin-table--jobs td {
+		.section-table--jobs table,
+		.section-table--jobs tbody,
+		.section-table--jobs tr,
+		.section-table--jobs td {
 			display: block;
 		}
 
-		.admin-table--jobs thead {
+		.section-table--jobs thead {
 			display: none;
 		}
 
-		.admin-table--jobs tr.jobs-panel__row {
+		.section-table--jobs tr.jobs-panel__row {
 			display: grid;
 			grid-template-columns: minmax(0, 1fr) auto;
 			grid-template-areas:

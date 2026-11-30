@@ -1399,7 +1399,7 @@
 </Modal>
 
 <style>
-	/* Matches `.admin-page`: a flex column with a gap token, and nothing
+	/* Matches `.section-page`: a flex column with a gap token, and nothing
 	   else. `.content-area` in `AppShell` already owns the padding
 	   (`var(--space-5) var(--gutter)`) and the scrollport, so the
 	   `padding: 1.5rem 1rem` that stood here was a second helping of it.
