@@ -280,7 +280,15 @@
 			{
 				href: '/admin/sessions',
 				label: t('admin.sessions', 'Sessions'),
-				icon: 'key',
+				// `desktop`, not `key`. A session is a signed-in BROWSER; a key
+				// is a credential, and `key` is what the app-password surfaces
+				// use. Keeping both meanings on one glyph was survivable while
+				// sessions and credentials lived in different menus — the
+				// profile sidebar puts Sessions and App passwords side by side,
+				// where one icon for two things reads as a mistake. Changed
+				// here at the same time so the two sidebars cannot disagree,
+				// which is the whole reason they share this component.
+				icon: 'desktop',
 				section: 'admin-sessions'
 			},
 			{

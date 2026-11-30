@@ -64,6 +64,13 @@ PROFILE_LINKS = [
 ]
 ```
 
+Admin's Sessions icon was `key` and is now `desktop` — done already, so
+step 4 inherits it rather than changing it. A session is a signed-in
+BROWSER; `key` is a credential, and `key` is what the app-password
+surfaces use. One glyph for both meanings was survivable while they lived
+in separate menus, and stops being so the moment Sessions and App
+passwords sit next to each other.
+
 **`activeLink` needs the same exact-match carve-out `/admin` has.** It
 reads:
 
