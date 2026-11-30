@@ -93,7 +93,8 @@
     "toggle": "Alternar menú de navegación",
     "account": "Cuenta",
     "section_library": "Biblioteca",
-    "section_sharing": "Compartir"
+    "section_sharing": "Compartir",
+    "calendars": "Calendarios"
   },
   "photos": {
     "empty_state": "Aún no hay fotos",
@@ -1507,7 +1508,8 @@
       "online": "en línea",
       "idle": "inactivo",
       "presence_online_tooltip": "En línea — visto por última vez {{ago}}",
-      "presence_idle_tooltip": "Inactivo — visto por última vez {{ago}}"
+      "presence_idle_tooltip": "Inactivo — visto por última vez {{ago}}",
+      "ip_roamed_hint": "Usada por última vez desde una dirección distinta a la de creación. Normal en un cliente itinerante; conviene revisarlo en una sesión de larga duración."
     },
     "storage_backend_audit_triggered": "backend_consistency activado para `{{name}}` — sígalo en la pestaña Tareas en segundo plano.",
     "drive_policies": {
@@ -1662,7 +1664,8 @@
       "refresh": "Actualizar",
       "refreshed": "Archivos de temas recargados. Recarga la página para aplicar los cambios de CSS.",
       "recovery": "El operador ha forzado el tema integrado para recuperar la interfaz. La selección guardada se conserva."
-    }
+    },
+    "oidc_callbacks": "URL de retorno"
   },
   "profile": {
     "page_title": "Perfil",
@@ -1769,7 +1772,25 @@
     "sso_disconnect_confirm_message": "Después de esto, solo podrás iniciar sesión con tu contraseña o credencial OPAQUE.",
     "sso_disconnect_confirm_button": "Desconectar",
     "sso_unlinked_success": "Inicio de sesión único desconectado.",
-    "sso_unlink_no_alt_auth": "Primero establezca una contraseña; de lo contrario, quedará bloqueado."
+    "sso_unlink_no_alt_auth": "Primero establezca una contraseña; de lo contrario, quedará bloqueado.",
+    "add": "Añadir",
+    "app_pw_created_title": "Copie esta contraseña ahora",
+    "app_pw_label": "Etiqueta",
+    "app_pw_label_required": "Dé una etiqueta a la contraseña.",
+    "app_pw_new_title": "Nueva contraseña de aplicación",
+    "app_pw_saved_it": "Ya la he guardado",
+    "app_pw_scopes": "Acceso que concede esta contraseña",
+    "col_access": "Acceso",
+    "copy": "Copiar",
+    "delete_title": "Eliminar",
+    "disable": "Desactivar",
+    "disabled": "Desactivada",
+    "enable": "Activar",
+    "expired": "Caducada",
+    "origin_client": "cliente",
+    "scopes_edit": "Ámbitos",
+    "scopes_edit_title": "Acceso de esta contraseña de aplicación",
+    "scopes_none": "Ninguno"
   },
   "upload": {
     "uploading": "Subiendo...",
@@ -2020,7 +2041,8 @@
     "not_found": "Código no encontrado o caducado. Por favor verifique e intente nuevamente.",
     "scopes": "Acceso",
     "title": "Verificación del dispositivo",
-    "unauthorized": "Debe iniciar sesión para autorizar un dispositivo. Por favor inicia sesión primero."
+    "unauthorized": "Debe iniciar sesión para autorizar un dispositivo. Por favor inicia sesión primero.",
+    "scopes_none": "Ninguno: esta solicitud no concede ningún acceso."
   },
   "expiryBucket": {
     "expired": "Caducado",
@@ -2047,7 +2069,23 @@
     "grant_title": "Conceder acceso",
     "invalid_token": "Token de sesión no válido.",
     "success_body": "Ahora puede regresar a su aplicación: está conectada.",
-    "success_title": "Acceso concedido"
+    "success_title": "Acceso concedido",
+    "change_access": "Cambiar",
+    "choose_drive": "¿Qué unidad?",
+    "confirm_other_browser": "Esta solicitud se inició en otro dispositivo o navegador. La inicié yo.",
+    "continue_to_app": "Continuar a OxiCloud",
+    "flow_expired": "Esta solicitud ha caducado. Vuelva a empezar desde su cliente Nextcloud.",
+    "grant_btn": "Conceder acceso",
+    "grant_expired_inline": "Esta solicitud ha caducado. Vuelva a empezar desde su cliente.",
+    "grant_expires_in": "Caduca en",
+    "grant_failed": "No se ha podido completar la solicitud.",
+    "grant_subtitle_client": "Conectando",
+    "home": "Personal",
+    "other_browser": "Esta solicitud se inició en otro lugar. Continúe solo si fue usted.",
+    "scopes_restriction": "Restricción de ámbitos",
+    "scopes_restriction_help": "Este cliente solo podrá acceder a las áreas indicadas aquí.",
+    "sign_out_here": "Cerrar sesión en este navegador",
+    "unknown_client": "Un cliente"
   },
   "search": {
     "size_label": "Tamaño",
@@ -2246,5 +2284,31 @@
       "body": "Vuelve a intentarlo en un momento."
     },
     "go_home": "Ir al inicio"
+  },
+  "scopes": {
+    "access_none": "Sin acceso",
+    "access_ro": "Solo lectura",
+    "access_rw": "Lectura y escritura",
+    "account": "Su perfil",
+    "account_help": "Su nombre, dirección de correo y preferencias.",
+    "admin": "Administración",
+    "admin_help": "Administración del servidor. Nunca se concede a una contraseña de aplicación ni a un dispositivo.",
+    "calendar": "Calendarios",
+    "calendar_help": "Calendarios, eventos y tareas mediante CalDAV.",
+    "contacts": "Contactos",
+    "contacts_help": "Libretas de direcciones y contactos mediante CardDAV.",
+    "faces": "Personas en las fotos",
+    "faces_help": "Personas reconocidas y sus nombres en sus fotos.",
+    "files": "Archivos",
+    "files_help": "Archivos y carpetas, incluidas fotos y música: son vistas de los mismos archivos.",
+    "none_available": "No hay áreas disponibles para este tipo de credencial.",
+    "not_granted": "No concedido",
+    "security": "Credenciales",
+    "security_help": "Creación y revocación de credenciales. Nunca se concede a una contraseña de aplicación, para que no pueda crear otra.",
+    "sharing": "Compartición",
+    "sharing_help": "Comparticiones y quién tiene acceso. Con solo lectura basta para ver con quién se comparte un archivo."
+  },
+  "login": {
+    "flow_nextcloud_pairing": "Inicie sesión para terminar de conectar su cliente Nextcloud."
   }
 }

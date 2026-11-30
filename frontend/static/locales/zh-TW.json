@@ -93,7 +93,8 @@
     "toggle": "切換導航選單",
     "account": "帳戶",
     "section_library": "資料庫",
-    "section_sharing": "共用"
+    "section_sharing": "共用",
+    "calendars": "行事曆"
   },
   "photos": {
     "empty_state": "還沒有照片",
@@ -1487,7 +1488,8 @@
       "online": "上線",
       "idle": "閒置",
       "presence_online_tooltip": "上線 — 最後出現 {{ago}}",
-      "presence_idle_tooltip": "閒置 — 最後出現 {{ago}}"
+      "presence_idle_tooltip": "閒置 — 最後出現 {{ago}}",
+      "ip_roamed_hint": "最後一次使用的位址與建立時不同。對行動用戶端而言很正常；若是長期工作階段則值得查看。"
     },
     "storage_backend_audit_triggered": "backend_consistency 已為 `{{name}}` 觸發 — 在背景工作標籤頁查看。",
     "drive_policies": {
@@ -1642,7 +1644,8 @@
       "refresh": "重新整理",
       "refreshed": "主題檔案已重新載入。請重新整理頁面以套用 CSS 變更。",
       "recovery": "管理員已強制啟用內建主題以復原介面。已儲存的選擇會保留。"
-    }
+    },
+    "oidc_callbacks": "回呼 URL"
   },
   "profile": {
     "page_title": "個人資料",
@@ -1749,7 +1752,25 @@
     "sso_disconnect_confirm_message": "此後您將只能使用密碼或 OPAQUE 憑證登入。",
     "sso_disconnect_confirm_button": "斷開",
     "sso_unlinked_success": "單一登入已中斷。",
-    "sso_unlink_no_alt_auth": "首先設定密碼 - 否則您將被鎖定。"
+    "sso_unlink_no_alt_auth": "首先設定密碼 - 否則您將被鎖定。",
+    "add": "新增",
+    "app_pw_created_title": "請立即複製此密碼",
+    "app_pw_label": "標籤",
+    "app_pw_label_required": "請為密碼填寫標籤。",
+    "app_pw_new_title": "新增應用密碼",
+    "app_pw_saved_it": "我已儲存",
+    "app_pw_scopes": "此密碼授予的存取權",
+    "col_access": "存取權",
+    "copy": "複製",
+    "delete_title": "刪除",
+    "disable": "停用",
+    "disabled": "已停用",
+    "enable": "啟用",
+    "expired": "已過期",
+    "origin_client": "用戶端",
+    "scopes_edit": "範圍",
+    "scopes_edit_title": "此應用密碼的存取權",
+    "scopes_none": "無"
   },
   "notifications": {
     "file_renamed": "檔案已重新命名",
@@ -2020,7 +2041,8 @@
     "not_found": "代碼未找到或已過期。請檢查並重試。",
     "scopes": "使用權",
     "title": "設備驗證",
-    "unauthorized": "您必須登入才能授權設備。請先登入。"
+    "unauthorized": "您必須登入才能授權設備。請先登入。",
+    "scopes_none": "無 — 此請求不授予任何存取權。"
   },
   "expiryBucket": {
     "expired": "已過期",
@@ -2047,7 +2069,23 @@
     "grant_title": "授予存取權限",
     "invalid_token": "會話令牌無效。",
     "success_body": "現在您可以返回您的應用程式 - 它已連接。",
-    "success_title": "已授予存取權限"
+    "success_title": "已授予存取權限",
+    "change_access": "變更",
+    "choose_drive": "使用哪個雲端硬碟？",
+    "confirm_other_browser": "此請求是在另一部裝置或瀏覽器上發起的。是我發起的。",
+    "continue_to_app": "繼續前往 OxiCloud",
+    "flow_expired": "此請求已過期。請從您的 Nextcloud 用戶端重新開始。",
+    "grant_btn": "授予存取權",
+    "grant_expired_inline": "此請求已過期。請從您的用戶端重新開始。",
+    "grant_expires_in": "剩餘有效時間",
+    "grant_failed": "無法完成此請求。",
+    "grant_subtitle_client": "正在連線",
+    "home": "個人",
+    "other_browser": "此請求是在別處發起的。只有確認是您發起的才繼續。",
+    "scopes_restriction": "範圍限制",
+    "scopes_restriction_help": "此用戶端只能存取這裡列出的領域。",
+    "sign_out_here": "登出此瀏覽器",
+    "unknown_client": "某個用戶端"
   },
   "search": {
     "size_label": "大小",
@@ -2246,5 +2284,31 @@
       "body": "請稍後再試。"
     },
     "go_home": "返回首頁"
+  },
+  "scopes": {
+    "access_none": "無存取權",
+    "access_ro": "唯讀",
+    "access_rw": "讀寫",
+    "account": "您的個人資料",
+    "account_help": "您的姓名、電子郵件地址與偏好設定。",
+    "admin": "管理",
+    "admin_help": "伺服器管理。絕不授予應用密碼或裝置。",
+    "calendar": "行事曆",
+    "calendar_help": "透過 CalDAV 存取行事曆、活動與工作。",
+    "contacts": "聯絡人",
+    "contacts_help": "透過 CardDAV 存取通訊錄與聯絡人。",
+    "faces": "照片中的人物",
+    "faces_help": "照片中已辨識的人物及其姓名。",
+    "files": "檔案",
+    "files_help": "檔案與資料夾，包括照片與音樂 — 它們只是同一批檔案的不同檢視。",
+    "none_available": "此類憑證沒有可用的領域。",
+    "not_granted": "未授予",
+    "security": "憑證",
+    "security_help": "建立與撤銷憑證。絕不授予應用密碼，因此它無法再建立另一個。",
+    "sharing": "分享",
+    "sharing_help": "分享以及誰擁有存取權。唯讀即可查看檔案分享給了誰。"
+  },
+  "login": {
+    "flow_nextcloud_pairing": "請登入以完成 Nextcloud 用戶端的連線。"
   }
 }

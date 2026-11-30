@@ -93,7 +93,8 @@
     "toggle": "ナビゲーションメニューを切り替えます",
     "account": "アカウント",
     "section_library": "ライブラリ",
-    "section_sharing": "共有"
+    "section_sharing": "共有",
+    "calendars": "カレンダー"
   },
   "photos": {
     "empty_state": "写真はまだありません",
@@ -1507,7 +1508,8 @@
       "online": "オンライン",
       "idle": "アイドル",
       "presence_online_tooltip": "オンライン — 最終アクセス {{ago}}",
-      "presence_idle_tooltip": "アイドル — 最終アクセス {{ago}}"
+      "presence_idle_tooltip": "アイドル — 最終アクセス {{ago}}",
+      "ip_roamed_hint": "作成時とは異なるアドレスから最後に使用されました。移動するクライアントでは通常のことですが、長期間のセッションでは確認する価値があります。"
     },
     "storage_backend_audit_triggered": "backend_consistency が `{{name}}` に対して開始されました — バックグラウンドタスクタブで確認してください。",
     "drive_policies": {
@@ -1662,7 +1664,8 @@
       "refresh": "更新",
       "refreshed": "テーマファイルを再読み込みしました。CSS の変更を適用するにはページを再読み込みしてください。",
       "recovery": "復旧のため、運用者が内蔵テーマを強制的に有効にしています。保存された選択は保持されます。"
-    }
+    },
+    "oidc_callbacks": "コールバック URL"
   },
   "profile": {
     "page_title": "プロフィール",
@@ -1769,7 +1772,25 @@
     "sso_disconnect_confirm_message": "これ以降は、パスワードまたは不透明な資格情報を使用してのみサインインできます。",
     "sso_disconnect_confirm_button": "切断する",
     "sso_unlinked_success": "シングル サインオンが切断されました。",
-    "sso_unlink_no_alt_auth": "最初にパスワードを設定してください。そうしないとロックアウトされてしまいます。"
+    "sso_unlink_no_alt_auth": "最初にパスワードを設定してください。そうしないとロックアウトされてしまいます。",
+    "add": "追加",
+    "app_pw_created_title": "今すぐこのパスワードをコピーしてください",
+    "app_pw_label": "ラベル",
+    "app_pw_label_required": "パスワードにラベルを付けてください。",
+    "app_pw_new_title": "新しいアプリパスワード",
+    "app_pw_saved_it": "保存しました",
+    "app_pw_scopes": "このパスワードが許可するアクセス",
+    "col_access": "アクセス",
+    "copy": "コピー",
+    "delete_title": "削除",
+    "disable": "無効にする",
+    "disabled": "無効",
+    "enable": "有効にする",
+    "expired": "期限切れ",
+    "origin_client": "クライアント",
+    "scopes_edit": "スコープ",
+    "scopes_edit_title": "このアプリパスワードのアクセス範囲",
+    "scopes_none": "なし"
   },
   "upload": {
     "uploading": "アップロード中...",
@@ -2020,7 +2041,8 @@
     "not_found": "コードが見つからないか、有効期限が切れています。確認してもう一度お試しください。",
     "scopes": "アクセス",
     "title": "デバイスの検証",
-    "unauthorized": "デバイスを認証するにはログインする必要があります。まずログインしてください。"
+    "unauthorized": "デバイスを認証するにはログインする必要があります。まずログインしてください。",
+    "scopes_none": "なし — この要求はアクセスを許可しません。"
   },
   "expiryBucket": {
     "expired": "期限切れ",
@@ -2047,7 +2069,23 @@
     "grant_title": "アクセスを許可する",
     "invalid_token": "無効なセッショントークンです。",
     "success_body": "これでアプリケーションに戻ることができます。アプリケーションは接続されています。",
-    "success_title": "アクセスが許可されました"
+    "success_title": "アクセスが許可されました",
+    "change_access": "変更",
+    "choose_drive": "どのドライブですか？",
+    "confirm_other_browser": "この要求は別の端末またはブラウザーで開始されました。開始したのは自分です。",
+    "continue_to_app": "OxiCloud に進む",
+    "flow_expired": "この要求は期限切れです。Nextcloud クライアントからやり直してください。",
+    "grant_btn": "アクセスを許可",
+    "grant_expired_inline": "この要求は期限切れです。クライアントからやり直してください。",
+    "grant_expires_in": "有効期限まで",
+    "grant_failed": "要求を完了できませんでした。",
+    "grant_subtitle_client": "接続中",
+    "home": "個人用",
+    "other_browser": "この要求は別の場所で開始されました。自分で開始した場合のみ続行してください。",
+    "scopes_restriction": "スコープの制限",
+    "scopes_restriction_help": "このクライアントはここに挙げた領域にのみアクセスできます。",
+    "sign_out_here": "このブラウザーからサインアウト",
+    "unknown_client": "クライアント"
   },
   "search": {
     "size_label": "サイズ",
@@ -2246,5 +2284,31 @@
       "body": "しばらくしてからもう一度お試しください。"
     },
     "go_home": "ホームに戻る"
+  },
+  "scopes": {
+    "access_none": "アクセスなし",
+    "access_ro": "読み取りのみ",
+    "access_rw": "読み取りと書き込み",
+    "account": "あなたのプロフィール",
+    "account_help": "お名前、メールアドレス、各種設定。",
+    "admin": "管理",
+    "admin_help": "サーバー管理。アプリパスワードや端末には決して許可されません。",
+    "calendar": "カレンダー",
+    "calendar_help": "CalDAV 経由のカレンダー、イベント、タスク。",
+    "contacts": "連絡先",
+    "contacts_help": "CardDAV 経由のアドレス帳と連絡先。",
+    "faces": "写真の人物",
+    "faces_help": "写真の中で認識された人物とその名前。",
+    "files": "ファイル",
+    "files_help": "ファイルとフォルダー。写真と音楽も含みます — いずれも同じファイルを別の形で見たものです。",
+    "none_available": "この種類の資格情報に利用できる領域はありません。",
+    "not_granted": "許可されていません",
+    "security": "資格情報",
+    "security_help": "資格情報の作成と失効。アプリパスワードには決して許可されないため、別の資格情報を作ることはできません。",
+    "sharing": "共有",
+    "sharing_help": "共有と、アクセス権を持つ相手。ファイルの共有相手を見るには読み取りだけで足ります。"
+  },
+  "login": {
+    "flow_nextcloud_pairing": "Nextcloud クライアントの接続を完了するにはサインインしてください。"
   }
 }

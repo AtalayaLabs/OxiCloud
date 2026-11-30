@@ -93,7 +93,8 @@
     "toggle": "Basculer le menu de navigation",
     "account": "Compte",
     "section_library": "Bibliothèque",
-    "section_sharing": "Partage"
+    "section_sharing": "Partage",
+    "calendars": "Calendriers"
   },
   "photos": {
     "empty_state": "Pas encore de photos",
@@ -1526,7 +1527,8 @@
         "oidc": "SSO",
         "device": "Appareil",
         "unknown": "Inconnu"
-      }
+      },
+      "ip_roamed_hint": "Dernière utilisation depuis une adresse différente de celle de création. Normal pour un client itinérant ; à vérifier sur une session de longue durée."
     },
     "storage_backend_audit_triggered": "backend_consistency déclenché pour `{{name}}` — suivez-le dans l’onglet Tâches en arrière-plan.",
     "drive_policies": {
@@ -1662,7 +1664,8 @@
       "refresh": "Actualiser",
       "refreshed": "Fichiers des thèmes rechargés. Rechargez la page pour appliquer les modifications CSS.",
       "recovery": "L’opérateur a forcé le thème intégré pour récupérer l’interface. La sélection enregistrée est conservée."
-    }
+    },
+    "oidc_callbacks": "URL de rappel"
   },
   "profile": {
     "page_title": "Profil",
@@ -1769,7 +1772,25 @@
     "copy_failed": "Impossible de copier",
     "language": "Langue",
     "language_auto": "Automatique",
-    "saved": "Profil enregistré"
+    "saved": "Profil enregistré",
+    "add": "Ajouter",
+    "app_pw_created_title": "Copiez ce mot de passe maintenant",
+    "app_pw_label": "Libellé",
+    "app_pw_label_required": "Donnez un libellé au mot de passe.",
+    "app_pw_new_title": "Nouveau mot de passe d'application",
+    "app_pw_saved_it": "Je l'ai enregistré",
+    "app_pw_scopes": "Accès accordés par ce mot de passe",
+    "col_access": "Accès",
+    "copy": "Copier",
+    "delete_title": "Supprimer",
+    "disable": "Désactiver",
+    "disabled": "Désactivé",
+    "enable": "Activer",
+    "expired": "Expiré",
+    "origin_client": "client",
+    "scopes_edit": "Portées",
+    "scopes_edit_title": "Accès de ce mot de passe d'application",
+    "scopes_none": "Aucun"
   },
   "upload": {
     "uploading": "Téléchargement en cours...",
@@ -2020,7 +2041,8 @@
     "not_found": "Code introuvable ou expiré. Veuillez vérifier et réessayer.",
     "scopes": "Accéder",
     "title": "Vérification de l'appareil",
-    "unauthorized": "Vous devez être connecté pour autoriser un appareil. Veuillez d'abord vous connecter."
+    "unauthorized": "Vous devez être connecté pour autoriser un appareil. Veuillez d'abord vous connecter.",
+    "scopes_none": "Aucun — cette demande n'accorde aucun accès."
   },
   "expiryBucket": {
     "expired": "Expiré",
@@ -2047,7 +2069,23 @@
     "grant_title": "Accorder l'accès",
     "invalid_token": "Jeton de session invalide.",
     "success_body": "Vous pouvez maintenant revenir à votre application : elle est connectée.",
-    "success_title": "Accès accordé"
+    "success_title": "Accès accordé",
+    "change_access": "Modifier",
+    "choose_drive": "Quel disque ?",
+    "confirm_other_browser": "Cette demande a été lancée depuis un autre appareil ou navigateur. C'est bien moi.",
+    "continue_to_app": "Continuer vers OxiCloud",
+    "flow_expired": "Cette demande a expiré. Recommencez depuis votre client Nextcloud.",
+    "grant_btn": "Autoriser l'accès",
+    "grant_expired_inline": "Cette demande a expiré. Recommencez depuis votre client.",
+    "grant_expires_in": "Expire dans",
+    "grant_failed": "Impossible de terminer la demande.",
+    "grant_subtitle_client": "Connexion de",
+    "home": "Personnel",
+    "other_browser": "Cette demande a été lancée ailleurs. Ne continuez que si elle vient de vous.",
+    "scopes_restriction": "Restriction des portées",
+    "scopes_restriction_help": "Ce client ne pourra accéder qu'aux domaines listés ici.",
+    "sign_out_here": "Se déconnecter de ce navigateur",
+    "unknown_client": "Un client"
   },
   "search": {
     "size_label": "Taille",
@@ -2246,5 +2284,31 @@
       "body": "Veuillez réessayer dans un instant."
     },
     "go_home": "Retour à l'accueil"
+  },
+  "scopes": {
+    "access_none": "Aucun accès",
+    "access_ro": "Lecture seule",
+    "access_rw": "Lecture et écriture",
+    "account": "Votre profil",
+    "account_help": "Votre nom, votre adresse e-mail et vos préférences.",
+    "admin": "Administration",
+    "admin_help": "Administration du serveur. Jamais accordée à un mot de passe d'application ni à un appareil.",
+    "calendar": "Calendriers",
+    "calendar_help": "Calendriers, événements et tâches via CalDAV.",
+    "contacts": "Contacts",
+    "contacts_help": "Carnets d'adresses et contacts via CardDAV.",
+    "faces": "Personnes sur les photos",
+    "faces_help": "Personnes reconnues et leurs noms dans vos photos.",
+    "files": "Fichiers",
+    "files_help": "Fichiers et dossiers, y compris photos et musique — ce sont des vues sur les mêmes fichiers.",
+    "none_available": "Aucun domaine n'est disponible pour ce type d'identifiant.",
+    "not_granted": "Non accordé",
+    "security": "Identifiants",
+    "security_help": "Création et révocation d'identifiants. Jamais accordée à un mot de passe d'application, afin qu'il ne puisse pas en créer un autre.",
+    "sharing": "Partage",
+    "sharing_help": "Partages et personnes y ayant accès. La lecture seule suffit pour voir avec qui un fichier est partagé."
+  },
+  "login": {
+    "flow_nextcloud_pairing": "Connectez-vous pour terminer la connexion de votre client Nextcloud."
   }
 }

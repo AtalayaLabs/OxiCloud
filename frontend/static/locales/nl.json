@@ -93,7 +93,8 @@
     "toggle": "Schakel navigatiemenu in",
     "account": "Account",
     "section_library": "Bibliotheek",
-    "section_sharing": "Delen"
+    "section_sharing": "Delen",
+    "calendars": "Agenda's"
   },
   "photos": {
     "empty_state": "Nog geen foto's",
@@ -1507,7 +1508,8 @@
       "online": "online",
       "idle": "inactief",
       "presence_online_tooltip": "Online — laatst gezien {{ago}}",
-      "presence_idle_tooltip": "Inactief — laatst gezien {{ago}}"
+      "presence_idle_tooltip": "Inactief — laatst gezien {{ago}}",
+      "ip_roamed_hint": "Laatst gebruikt vanaf een ander adres dan waar hij is aangemaakt. Normaal bij een mobiele client; bij een langlopende sessie wel even nakijken."
     },
     "storage_backend_audit_triggered": "backend_consistency geactiveerd voor `{{name}}` — volg het op het tabblad Achtergrondtaken.",
     "drive_policies": {
@@ -1662,7 +1664,8 @@
       "refresh": "Vernieuwen",
       "refreshed": "Themabestanden opnieuw geladen. Herlaad de pagina om de CSS-wijzigingen toe te passen.",
       "recovery": "De beheerder heeft het ingebouwde thema afgedwongen voor herstel. De opgeslagen selectie blijft behouden."
-    }
+    },
+    "oidc_callbacks": "Callback-URL's"
   },
   "profile": {
     "page_title": "Profiel",
@@ -1769,7 +1772,25 @@
     "sso_disconnect_confirm_message": "Hierna kunt u zich alleen nog aanmelden met uw wachtwoord of OPAQUE-inloggegevens.",
     "sso_disconnect_confirm_button": "Verbreek de verbinding",
     "sso_unlinked_success": "Eenmalige aanmelding is verbroken.",
-    "sso_unlink_no_alt_auth": "Stel eerst een wachtwoord in, anders wordt u buitengesloten."
+    "sso_unlink_no_alt_auth": "Stel eerst een wachtwoord in, anders wordt u buitengesloten.",
+    "add": "Toevoegen",
+    "app_pw_created_title": "Kopieer dit wachtwoord nu",
+    "app_pw_label": "Label",
+    "app_pw_label_required": "Geef het wachtwoord een label.",
+    "app_pw_new_title": "Nieuw app-wachtwoord",
+    "app_pw_saved_it": "Ik heb het opgeslagen",
+    "app_pw_scopes": "Toegang die dit wachtwoord geeft",
+    "col_access": "Toegang",
+    "copy": "Kopiëren",
+    "delete_title": "Verwijderen",
+    "disable": "Uitschakelen",
+    "disabled": "Uitgeschakeld",
+    "enable": "Inschakelen",
+    "expired": "Verlopen",
+    "origin_client": "client",
+    "scopes_edit": "Bereiken",
+    "scopes_edit_title": "Toegang voor dit app-wachtwoord",
+    "scopes_none": "Geen"
   },
   "upload": {
     "uploading": "Bezig met uploaden...",
@@ -2020,7 +2041,8 @@
     "not_found": "Code niet gevonden of verlopen. Controleer het en probeer het opnieuw.",
     "scopes": "Toegang",
     "title": "Apparaatverificatie",
-    "unauthorized": "U moet ingelogd zijn om een ​​apparaat te autoriseren. Gelieve eerst in te loggen."
+    "unauthorized": "U moet ingelogd zijn om een ​​apparaat te autoriseren. Gelieve eerst in te loggen.",
+    "scopes_none": "Geen — dit verzoek geeft geen toegang."
   },
   "expiryBucket": {
     "expired": "Verlopen",
@@ -2047,7 +2069,23 @@
     "grant_title": "Toegang verlenen",
     "invalid_token": "Ongeldige sessietoken.",
     "success_body": "U kunt nu terugkeren naar uw applicatie: deze is verbonden.",
-    "success_title": "Toegang verleend"
+    "success_title": "Toegang verleend",
+    "change_access": "Wijzigen",
+    "choose_drive": "Welke schijf?",
+    "confirm_other_browser": "Dit verzoek is op een ander apparaat of in een andere browser gestart. Dat was ik.",
+    "continue_to_app": "Doorgaan naar OxiCloud",
+    "flow_expired": "Dit verzoek is verlopen. Begin opnieuw vanuit je Nextcloud-client.",
+    "grant_btn": "Toegang geven",
+    "grant_expired_inline": "Dit verzoek is verlopen. Begin opnieuw vanuit je client.",
+    "grant_expires_in": "Verloopt over",
+    "grant_failed": "Het verzoek kon niet worden voltooid.",
+    "grant_subtitle_client": "Verbinden met",
+    "home": "Persoonlijk",
+    "other_browser": "Dit verzoek is elders gestart. Ga alleen verder als het van jou kwam.",
+    "scopes_restriction": "Bereikbeperking",
+    "scopes_restriction_help": "Deze client kan alleen bij de hier genoemde gebieden.",
+    "sign_out_here": "Afmelden in deze browser",
+    "unknown_client": "Een client"
   },
   "search": {
     "size_label": "Grootte",
@@ -2246,5 +2284,31 @@
       "body": "Probeer het over een moment opnieuw."
     },
     "go_home": "Naar de startpagina"
+  },
+  "scopes": {
+    "access_none": "Geen toegang",
+    "access_ro": "Alleen lezen",
+    "access_rw": "Lezen en schrijven",
+    "account": "Je profiel",
+    "account_help": "Je naam, e-mailadres en voorkeuren.",
+    "admin": "Beheer",
+    "admin_help": "Serverbeheer. Wordt nooit aan een app-wachtwoord of apparaat gegeven.",
+    "calendar": "Agenda's",
+    "calendar_help": "Agenda's, gebeurtenissen en taken via CalDAV.",
+    "contacts": "Contacten",
+    "contacts_help": "Adresboeken en contacten via CardDAV.",
+    "faces": "Personen op foto's",
+    "faces_help": "Herkende personen en hun namen op je foto's.",
+    "files": "Bestanden",
+    "files_help": "Bestanden en mappen, inclusief foto's en muziek — dat zijn weergaven van dezelfde bestanden.",
+    "none_available": "Er zijn geen gebieden beschikbaar voor dit soort inloggegevens.",
+    "not_granted": "Niet gegeven",
+    "security": "Inloggegevens",
+    "security_help": "Inloggegevens aanmaken en intrekken. Wordt nooit aan een app-wachtwoord gegeven, zodat het er geen nieuwe kan maken.",
+    "sharing": "Delen",
+    "sharing_help": "Shares en wie toegang heeft. Alleen lezen is genoeg om te zien met wie een bestand is gedeeld."
+  },
+  "login": {
+    "flow_nextcloud_pairing": "Meld je aan om het verbinden van je Nextcloud-client af te ronden."
   }
 }

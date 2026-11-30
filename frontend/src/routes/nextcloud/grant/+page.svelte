@@ -357,13 +357,25 @@
 	   This page is a long form in its usual state, so vertical centring is
 	   the thing worth giving up to make the whole panel always reachable. */
 	.auth-container {
-		align-items: flex-start;
+		/* BLOCK, not flex. The shared container is
+		   `display: flex; align-items: center; justify-content: center`,
+		   and every attempt to keep that while making it scroll left the
+		   panel's top above the scroll origin — reachable by scrolling down
+		   to the Grant button, never back up to the first drive.
+		   
+		   A block container has no cross-axis centring to clip: the panel is
+		   an ordinary block at the top of a scrollable box, and
+		   `.auth-panel`'s own `margin: 0 auto` still centres it
+		   horizontally. */
+		display: block;
+		height: 100dvh;
 		padding: var(--space-6) var(--space-4);
 		overflow-y: auto;
 	}
 
 	.auth-container :global(.auth-panel) {
 		width: 640px;
+		max-width: 100%;
 		/* Horizontal only — a vertical auto margin is what put the header
 		   out of scroll reach. */
 		margin-inline: auto;
