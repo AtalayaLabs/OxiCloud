@@ -244,6 +244,110 @@ impl TrashUseCase for TrashService {
         Ok(())
     }
 
+    #[instrument(skip(self))]
+    async fn move_folder_to_trash(
+        &self,
+        item_id: &str,
+        user_id: Uuid,
+        expected_tree_etag: Option<i64>,
+    ) -> Result<()> {
+        // check deletion permition
+        let folder_id =
+            Uuid::parse_str(item_id).map_err(|_| DomainError::not_found("Folder", item_id))?;
+        self.authz
+            .require(
+                Subject::User(user_id),
+                Permission::Delete,
+                Resource::Folder(folder_id),
+            )
+            .await?;
+
+        // Snapshot the parent BEFORE the trash UPDATE — the row
+        // still exists at this point (soft-delete flips
+        // `is_trashed`, keeps the parent_id). We need parent_id
+        // to publish `FolderDeleted` on `Topic::Folder(parent)`
+        // after commit, so subscribers of the folder view refresh.
+        // If the bus isn't wired, skip the read to save a query.
+        let parent_snapshot = if self.bus.is_some() {
+            match self.folder_storage_port.get_folder(item_id).await {
+                Ok(folder) => folder.parent_id().and_then(|s| Uuid::parse_str(s).ok()),
+                Err(e) => {
+                    debug!("trash-folder parent lookup failed: {}", e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        debug!(
+            "trash-folder parent snapshot for {}: {:?}",
+            item_id, parent_snapshot
+        );
+
+        // Soft-delete model — same as the file branch above: the
+        // cascade UPDATE below is the whole operation; no folder
+        // fetch or trash-index write needed.
+        //
+        // §14: caller_id stamps `updated_by` on every cascade-trashed row.
+        self.folder_storage_port
+            .move_to_trash(item_id, user_id, expected_tree_etag)
+            .await
+            .map_err(|e| match e.kind {
+                // A lost compare-and-swap is the caller's answer (412).
+                ErrorKind::PreconditionFailed => e,
+                _ => DomainError::new(
+                    ErrorKind::InternalError,
+                    "Folder",
+                    format!("Error moving folder {} to trash: {}", item_id, e),
+                ),
+            })?;
+
+        debug!("Folder moved to trash: {}", item_id);
+
+        // Bus publish AFTER the trash commits. Root folders
+        // have `parent_id = None`; the trash endpoint refuses
+        // those via the mount / drive-root guards, but keep
+        // the `Some` gate anyway so a future permissive path
+        // doesn't panic here.
+        if let (Some(bus), Some(parent_uuid)) = (&self.bus, parent_snapshot) {
+            debug!(
+                "publishing FolderDeleted folder={} parent={} actor={} (2 topics)",
+                folder_id, parent_uuid, user_id
+            );
+            let event = MessageBusEvent::FolderDeleted {
+                folder_id,
+                parent_id: parent_uuid,
+                actor: user_id,
+            };
+            // Publish on BOTH the parent's topic AND the deleted
+            // folder's own topic:
+            //
+            //   * Parent topic — viewers of the parent see the
+            //     child disappear from their listing (existing
+            //     behavior, verified by tests).
+            //   * Deleted-folder topic — viewers INSIDE the
+            //     folder that just got trashed are stranded on a
+            //     folder that no longer exists. Delivering the
+            //     same `folder_deleted` event on this topic lets
+            //     the FE `onFolderDeleted` handler detect
+            //     `data.folder_id === currentId` and navigate
+            //     away with a toast (same UX as `onRevoked`
+            //     surfaces for grant-revocation eviction).
+            //     Otherwise the sub would silently stop
+            //     receiving events and the tab would sit on a
+            //     zombie view.
+            bus.publish(&Topic::Folder(parent_uuid), event.clone());
+            bus.publish(&Topic::Folder(folder_id), event);
+        } else {
+            debug!(
+                "trash-folder publish skipped: bus={} parent={:?}",
+                self.bus.is_some(),
+                parent_snapshot
+            );
+        }
+        Ok(())
+    }
+
     // TODO: change item_type into Resource enum
     #[instrument(skip(self))]
     async fn move_to_trash(&self, item_id: &str, item_type: &str, user_id: Uuid) -> Result<()> {
@@ -270,101 +374,7 @@ impl TrashUseCase for TrashService {
 
         match item_type {
             "file" => self.move_file_to_trash(item_id, user_id, None).await,
-            "folder" => {
-                // check deletion permition
-                let folder_id = Uuid::parse_str(item_id)
-                    .map_err(|_| DomainError::not_found("Folder", item_id))?;
-                self.authz
-                    .require(
-                        Subject::User(user_id),
-                        Permission::Delete,
-                        Resource::Folder(folder_id),
-                    )
-                    .await?;
-
-                // Snapshot the parent BEFORE the trash UPDATE — the row
-                // still exists at this point (soft-delete flips
-                // `is_trashed`, keeps the parent_id). We need parent_id
-                // to publish `FolderDeleted` on `Topic::Folder(parent)`
-                // after commit, so subscribers of the folder view refresh.
-                // If the bus isn't wired, skip the read to save a query.
-                let parent_snapshot = if self.bus.is_some() {
-                    match self.folder_storage_port.get_folder(item_id).await {
-                        Ok(folder) => folder.parent_id().and_then(|s| Uuid::parse_str(s).ok()),
-                        Err(e) => {
-                            debug!("trash-folder parent lookup failed: {}", e);
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                debug!(
-                    "trash-folder parent snapshot for {}: {:?}",
-                    item_id, parent_snapshot
-                );
-
-                // Soft-delete model — same as the file branch above: the
-                // cascade UPDATE below is the whole operation; no folder
-                // fetch or trash-index write needed.
-                //
-                // §14: caller_id stamps `updated_by` on every cascade-trashed row.
-                self.folder_storage_port
-                    .move_to_trash(item_id, user_id)
-                    .await
-                    .map_err(|e| {
-                        DomainError::new(
-                            ErrorKind::InternalError,
-                            "Folder",
-                            format!("Error moving folder {} to trash: {}", item_id, e),
-                        )
-                    })?;
-
-                debug!("Folder moved to trash: {}", item_id);
-
-                // Bus publish AFTER the trash commits. Root folders
-                // have `parent_id = None`; the trash endpoint refuses
-                // those via the mount / drive-root guards, but keep
-                // the `Some` gate anyway so a future permissive path
-                // doesn't panic here.
-                if let (Some(bus), Some(parent_uuid)) = (&self.bus, parent_snapshot) {
-                    debug!(
-                        "publishing FolderDeleted folder={} parent={} actor={} (2 topics)",
-                        folder_id, parent_uuid, user_id
-                    );
-                    let event = MessageBusEvent::FolderDeleted {
-                        folder_id,
-                        parent_id: parent_uuid,
-                        actor: user_id,
-                    };
-                    // Publish on BOTH the parent's topic AND the deleted
-                    // folder's own topic:
-                    //
-                    //   * Parent topic — viewers of the parent see the
-                    //     child disappear from their listing (existing
-                    //     behavior, verified by tests).
-                    //   * Deleted-folder topic — viewers INSIDE the
-                    //     folder that just got trashed are stranded on a
-                    //     folder that no longer exists. Delivering the
-                    //     same `folder_deleted` event on this topic lets
-                    //     the FE `onFolderDeleted` handler detect
-                    //     `data.folder_id === currentId` and navigate
-                    //     away with a toast (same UX as `onRevoked`
-                    //     surfaces for grant-revocation eviction).
-                    //     Otherwise the sub would silently stop
-                    //     receiving events and the tab would sit on a
-                    //     zombie view.
-                    bus.publish(&Topic::Folder(parent_uuid), event.clone());
-                    bus.publish(&Topic::Folder(folder_id), event);
-                } else {
-                    debug!(
-                        "trash-folder publish skipped: bus={} parent={:?}",
-                        self.bus.is_some(),
-                        parent_snapshot
-                    );
-                }
-                Ok(())
-            }
+            "folder" => self.move_folder_to_trash(item_id, user_id, None).await,
             _ => Err(DomainError::validation_error(format!(
                 "Invalid item type: {}",
                 item_type

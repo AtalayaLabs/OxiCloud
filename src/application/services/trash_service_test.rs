@@ -102,6 +102,15 @@ where
         self.move_to_trash(item_id, "file", user_id).await
     }
 
+    async fn move_folder_to_trash(
+        &self,
+        item_id: &str,
+        user_id: Uuid,
+        _expected_tree_etag: Option<i64>,
+    ) -> Result<()> {
+        self.move_to_trash(item_id, "folder", user_id).await
+    }
+
     async fn move_to_trash(&self, item_id: &str, item_type: &str, user_id: Uuid) -> Result<()> {
         let item_uuid = Uuid::parse_str(item_id)
             .map_err(|e| DomainError::validation_error(format!("Invalid item ID: {}", e)))?;
@@ -176,7 +185,7 @@ where
                         )
                     })?;
                 self.folder_storage_port
-                    .move_to_trash(item_id, user_id)
+                    .move_to_trash(item_id, user_id, None)
                     .await
                     .map_err(|e| {
                         DomainError::new(
@@ -774,7 +783,11 @@ impl FolderRepository for MockFolderRepository {
         unimplemented!()
     }
 
-    async fn delete_folder(&self, _id: &str) -> std::result::Result<(), DomainError> {
+    async fn delete_folder(
+        &self,
+        _id: &str,
+        _expected_tree_etag: Option<i64>,
+    ) -> std::result::Result<(), DomainError> {
         Ok(())
     }
 
@@ -794,6 +807,7 @@ impl FolderRepository for MockFolderRepository {
         &self,
         id: &str,
         _caller_id: Uuid,
+        _expected_tree_etag: Option<i64>,
     ) -> std::result::Result<(), DomainError> {
         let mut folders = self.folders.lock().unwrap();
         let mut trashed = self.trashed_folders.lock().unwrap();

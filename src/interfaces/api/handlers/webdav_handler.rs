@@ -2282,6 +2282,20 @@ impl DeletePrecondition {
             _ => None,
         }
     }
+
+    /// The compare-and-delete guard for a folder: the `tree_modified_at`
+    /// epoch seconds its resolved ETag was computed from
+    /// (`Folder::compute_etag`), `Some` only when the version is pinned.
+    /// The store re-checks it under a lock on the whole subtree, together
+    /// with any tree-ETag bump still queued for it.
+    pub(crate) fn expected_tree_etag(self, folder: &FolderDto) -> Option<i64> {
+        match self {
+            DeletePrecondition::Holds { pin_version: true } => {
+                Some(folder.tree_modified_at.timestamp())
+            }
+            _ => None,
+        }
+    }
 }
 
 /// RFC 7232 §3.1/§3.2 preconditions on DELETE (`If-Match` /
@@ -2301,10 +2315,12 @@ impl DeletePrecondition {
 /// - Passing here is a check, not a lock. For a FILE the handler passes
 ///   [`DeletePrecondition::expected_blob_hash`] into the delete, which
 ///   then refuses (412) if a write landed after this check — the same
-///   compare-and-swap PUT and PATCH use. A FOLDER is not guarded: its
-///   ETag is the tree clock that `TreeEtagFlushService` bumps
-///   asynchronously, so there is no committed value to compare against.
-///   Nor is a specific `If-None-Match` (delete unless it is version X):
+///   compare-and-swap PUT and PATCH use. For a FOLDER it passes
+///   [`DeletePrecondition::expected_tree_etag`]: the store locks the
+///   subtree and refuses when the tree clock moved or a bump for the
+///   subtree is still queued (`TreeEtagFlushService` applies them
+///   asynchronously, so the served ETag can lag a committed change).
+///   Not guarded is a specific `If-None-Match` (delete unless it is version X):
 ///   no client relies on it, and it would need a not-equal guard.
 ///
 /// Header parsing and comparison are `DavPreconditions`, shared with the
@@ -2976,7 +2992,7 @@ async fn handle_delete(
     // through the standard error mapping.
     match resolve_or_legacy(&state, &path, drive_id).await {
         Some(ResolvedResource::Folder(folder)) => {
-            if delete_preconditions(
+            let precondition = delete_preconditions(
                 &state,
                 req.headers(),
                 user.id,
@@ -2984,15 +3000,18 @@ async fn handle_delete(
                 true,
                 &folder.etag,
             )
-            .await?
-                == DeletePrecondition::Failed
-            {
+            .await?;
+            if precondition == DeletePrecondition::Failed {
                 return Err(AppError::precondition_failed(
                     "DELETE precondition (If-Match / If-None-Match) failed",
                 ));
             }
             folder_service
-                .delete_folder_with_perms(&folder.id, user.id)
+                .delete_folder_with_perms(
+                    &folder.id,
+                    user.id,
+                    precondition.expected_tree_etag(&folder),
+                )
                 .await
                 .map_err(AppError::from)?;
         }
@@ -3178,7 +3197,7 @@ async fn handle_move(
         match resolve_or_legacy(&state, &destination_path, dst_drive_id).await {
             Some(ResolvedResource::Folder(f)) => {
                 folder_service
-                    .delete_folder_with_perms(&f.id, user.id)
+                    .delete_folder_with_perms(&f.id, user.id, None)
                     .await
                     .map_err(AppError::from)?;
             }
@@ -3479,7 +3498,7 @@ async fn handle_copy(
         match resolve_or_legacy(&state, &destination_path, dst_drive_id).await {
             Some(ResolvedResource::Folder(f)) => {
                 folder_service
-                    .delete_folder_with_perms(&f.id, user.id)
+                    .delete_folder_with_perms(&f.id, user.id, None)
                     .await
                     .map_err(AppError::from)?;
             }

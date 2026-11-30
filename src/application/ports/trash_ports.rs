@@ -25,6 +25,21 @@ pub trait TrashUseCase: Send + Sync {
         expected_blob_hash: Option<&str>,
     ) -> Result<()>;
 
+    /// Move a folder and its subtree to trash, optionally only if the
+    /// subtree is unchanged.
+    ///
+    /// `expected_tree_etag`: when `Some`, the `tree_modified_at` epoch
+    /// seconds the caller's `If-Match` was validated against; the store
+    /// re-checks it under a subtree lock and refuses a changed subtree
+    /// with `PreconditionFailed` (see `FolderRepository::move_to_trash`).
+    /// `None` is `move_to_trash(item_id, "folder", user_id)`.
+    async fn move_folder_to_trash(
+        &self,
+        item_id: &str,
+        user_id: Uuid,
+        expected_tree_etag: Option<i64>,
+    ) -> Result<()>;
+
     /// Restore an item from trash to its original location
     async fn restore_item(&self, trash_id: &str, user_id: Uuid) -> Result<()>;
 

@@ -1428,28 +1428,34 @@ async fn handle_delete(
                     Resource::Folder(folder_uuid),
                 )
                 .await?;
-            if delete_preconditions(&state, headers, user.id, &folder.id, true, &folder.etag)
-                .await?
-                == DeletePrecondition::Failed
-            {
+            let precondition =
+                delete_preconditions(&state, headers, user.id, &folder.id, true, &folder.etag)
+                    .await?;
+            if precondition == DeletePrecondition::Failed {
                 return Ok(precondition_failed_response());
             }
+            let expected_tree_etag = precondition.expected_tree_etag(&folder);
             // AuthZ audit #8 (2026-07-12): route service errors through
             // `AppError::from` so authz denials surface as 404 (the
             // anti-enum shape) instead of a `map_err → internal_error`
             // 500 that gives a probing caller an "exists-but-denied"
-            // oracle. `move_to_trash` and `delete_folder_with_perms`
+            // oracle. `move_folder_to_trash` and `delete_folder_with_perms`
             // both return `DomainError` and both call `authz.require`.
-            if let Some(trash_svc) = state.trash_service.as_ref() {
+            let deleted = if let Some(trash_svc) = state.trash_service.as_ref() {
                 trash_svc
-                    .move_to_trash(&folder.id, "folder", user.id)
+                    .move_folder_to_trash(&folder.id, user.id, expected_tree_etag)
                     .await
-                    .map_err(AppError::from)?;
             } else {
                 folder_service
-                    .delete_folder_with_perms(&folder.id, user.id)
+                    .delete_folder_with_perms(&folder.id, user.id, expected_tree_etag)
                     .await
-                    .map_err(AppError::from)?;
+            };
+            match deleted {
+                Ok(()) => {}
+                Err(e) if e.kind == ErrorKind::PreconditionFailed => {
+                    return Ok(precondition_failed_response());
+                }
+                Err(e) => return Err(AppError::from(e)),
             }
         }
         ResolvedResource::File(file) => {
@@ -1618,7 +1624,7 @@ async fn handle_move(
                     )
                     .await?;
                 folder_service
-                    .delete_folder_with_perms(&existing_folder.id, user.id)
+                    .delete_folder_with_perms(&existing_folder.id, user.id, None)
                     .await
                     .map_err(AppError::from)?;
             }

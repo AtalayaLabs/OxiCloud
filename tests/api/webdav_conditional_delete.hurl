@@ -19,6 +19,9 @@
 #      not be 2xx. The first draft of this fix returned 412 here.
 #   5. Stale If-Match on a folder → 412, the folder survives;
 #      If-Match: * then deletes it.
+#  5b. A folder ETag read just before an upload into the folder → 412,
+#      and the new file survives (the tree clock is bumped
+#      asynchronously; the store refuses while the bump is queued).
 #   6. (/webdav only) A caller who may not delete gets the response an
 #      unconditional DELETE gets, never 412: 404 with no access, 403
 #      as a viewer.
@@ -166,6 +169,53 @@ If-Match: *
 HTTP 204
 
 
+# 5b. A folder ETag lags an upload into it: the tree-ETag flusher bumps
+#     it asynchronously, so right after the PUT the folder still serves
+#     the old tag. Deleting with that tag took the new file with it; the
+#     store now refuses while a bump for the subtree is queued, and
+#     after the flush the tag itself no longer matches. 412 either way.
+MKCOL {{base_url}}/webdav/cond-delete-lag
+Authorization: Bearer {{token}}
+
+HTTP 201
+
+
+PROPFIND {{base_url}}/webdav/cond-delete-lag
+Authorization: Bearer {{token}}
+Depth: 0
+
+HTTP 207
+[Captures]
+lag_etag: xpath "string((//*[local-name()='getetag'])[1])"
+
+
+PUT {{base_url}}/webdav/cond-delete-lag/new.txt
+Authorization: Bearer {{token}}
+Content-Type: text/plain
+`uploaded after the ETag was read`
+
+HTTP 201
+
+
+DELETE {{base_url}}/webdav/cond-delete-lag
+Authorization: Bearer {{token}}
+If-Match: {{lag_etag}}
+
+HTTP 412
+
+
+GET {{base_url}}/webdav/cond-delete-lag/new.txt
+Authorization: Bearer {{token}}
+
+HTTP 200
+
+
+DELETE {{base_url}}/webdav/cond-delete-lag
+Authorization: Bearer {{token}}
+
+HTTP 204
+
+
 # =============================================================
 # /remote.php/dav/files — the NextCloud desktop/mobile door
 # =============================================================
@@ -255,6 +305,56 @@ HTTP 412
 
 DELETE {{base_url}}/remote.php/dav/files/{{username}}/cond-delete-nc-folder
 If-Match: *
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 204
+
+
+# 5b. Same lag case through the NextCloud door, which trashes instead
+#     of deleting: the guard covers the trash path too.
+MKCOL {{base_url}}/remote.php/dav/files/{{username}}/cond-delete-nc-lag
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 201
+
+
+PROPFIND {{base_url}}/remote.php/dav/files/{{username}}/cond-delete-nc-lag
+Depth: 0
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 207
+[Captures]
+nc_lag_etag: xpath "string((//*[local-name()='getetag'])[1])"
+
+
+PUT {{base_url}}/remote.php/dav/files/{{username}}/cond-delete-nc-lag/new.txt
+Content-Type: text/plain
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+`uploaded after the ETag was read`
+
+HTTP 201
+
+
+DELETE {{base_url}}/remote.php/dav/files/{{username}}/cond-delete-nc-lag
+If-Match: {{nc_lag_etag}}
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 412
+
+
+GET {{base_url}}/remote.php/dav/files/{{username}}/cond-delete-nc-lag/new.txt
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 200
+
+
+DELETE {{base_url}}/remote.php/dav/files/{{username}}/cond-delete-nc-lag
 [BasicAuth]
 {{nc_username}}: {{nc_password}}
 
