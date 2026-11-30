@@ -1522,9 +1522,22 @@
 		align-items: center;
 	}
 
-	.login-identity__actions :global(.auth-button) {
+	/* Equal widths: same basis, same grow, same shrink on both, so the two
+	   buttons resolve to the same size whatever their labels say. Only
+	   Continue had a flex rule before, leaving the other at its intrinsic
+	   width — and "Use another account" is three times the text of
+	   "Continue", so the pair looked lopsided. Sizing from the content is
+	   also why a translation could change the layout: several locales
+	   render these far longer than English. */
+	.login-identity__actions :global(.auth-button),
+	.login-identity__switch {
 		flex: 1 1 10rem;
 		margin-top: 0;
+		/* Centred and allowed to wrap rather than forced onto one line: a
+		   longer translation should grow the button's height, not push it
+		   past the panel. */
+		justify-content: center;
+		text-align: center;
 	}
 
 	/* Quiet, not a second filled button: continuing is the expected path
@@ -1533,7 +1546,7 @@
 		display: inline-flex;
 		gap: var(--space-2);
 		align-items: center;
-		padding: var(--space-2-5) var(--space-4);
+		padding: var(--space-3-5) var(--space-4);
 		border: 1px solid var(--color-border);
 		border-radius: var(--radius-md);
 		background: transparent;
