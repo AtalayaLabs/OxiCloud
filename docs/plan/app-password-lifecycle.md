@@ -942,6 +942,21 @@ wrong password and a deactivated account answer the SAME status at
 `error_type` — which is what `auth_doors_deactivated_account.hurl` now
 asserts, a stronger pin than the status check it replaced.
 
+#### Open: the mint is not capped by the minting session
+
+`effective()` intersects a request with the credential KIND's ceiling and
+nothing else, so a session can mint a credential holding scopes the session
+itself does not have. Harmless today — a browser session's `scope` claim is
+normally absent, which `from_credential` reads as every scope — and an
+escalation the moment `authn-pipeline.md` § Stage 3 starts narrowing
+sessions, because the force-password-change narrowing leaves a session
+holding exactly the `security:rw` that minting requires.
+
+**The rule and the four mints that need it are in
+`docs/plan/authn-pipeline.md` § Stage 5 — delegation**, which owns a
+session's scope set. Not restated here: this plan owns a credential's
+lifecycle, and a fact in two plans drifts.
+
 #### Sequencing
 
 This overlapped a separate plan Ed wanted: reviewing the NC login page to

@@ -25,7 +25,7 @@ has shipped is worse than no status at all.
 | WebSocket revocation — both upgrade paths + open-socket re-check | **done** | `75c806b5a` `57a506a85` |
 | `CurrentCaller` carries the presented token (`sid` + `iat`) | **done** | `9a42e4299` |
 | OIDC backchannel logout applies immediately | **done** | `0228c1433` |
-| Scope narrowing, obligations (part B) | **not started** | needs `scope-gates.md` PR 2 (`Scope` + enforcement) — and nothing from PR 1 |
+| Scope narrowing, obligations, delegation cap (part B) | **not started** | needs `scope-gates.md` PR 2 (`Scope` + enforcement) — and nothing from PR 1 |
 
 Verified at the wire, not only in unit tests: the deactivated-account
 refusal on every door (`e3ead258c` `52b2179a9`, OPAQUE's in
@@ -363,6 +363,64 @@ mint_session_for_authenticated_user(caller: AdmittedCaller, …)
 code stops compiling, and a tenth path cannot repeat finding 5. Rank 1
 of `scope-gates.md` § Maximise deny-by-default — won't compile — rather
 than rank 5, a check a reviewer must notice.
+
+### Stage 5 — delegation: a credential cannot exceed its minter
+
+**A mint is capped by the scopes of the session performing it**, not only
+by the credential kind's ceiling:
+
+```rust
+// today
+CredentialKind::AppPassword.effective(requested)
+//   = (requested ?? default) ∩ kind.ceiling()
+
+// required
+CredentialKind::AppPassword.effective(requested, delegator)
+//   = (requested ?? default) ∩ kind.ceiling() ∩ delegator
+```
+
+`delegator` is the minting caller's `CurrentCaller::scopes`. These are
+bitmasks, so the intersection already yields per-area `min(access)` — a
+session holding `files:ro` can mint `files:ro` and never `files:rw`.
+
+**Not exploitable today, and guaranteed to be once Stage 3 lands.** A
+browser session's scopes come from the JWT `scope` claim or, when it is
+absent, EVERY scope (`ScopeSet::from_credential`) — and absent is the
+normal case, so the cap is currently a no-op. Stage 3 is what changes
+that, and the force-password-change narrowing is the sharp case:
+
+> that session holds exactly `{security}` — and `security:rw` is what
+> `POST /api/auth/app-passwords` and
+> `POST /api/auth/pending-flow/{token}/grant` require.
+
+So a session narrowed *because the user must do nothing but change their
+password* would be able to mint a NextCloud pairing with full file,
+calendar and contact access — a credential that outlives the narrowing and
+is not subject to it. The same holds for the `{account}` narrowing of an
+unverified email.
+
+Four mints need the cap, and the compiler should name them rather than a
+reviewer: `AppPasswordService::{create, create_nc, update_scopes}` and
+`DeviceAuthService`'s approval. **`update_scopes` is not an afterthought** —
+editing a credential's scopes is a mint of new authority on an existing
+row, so a narrowed session could widen a credential it already owns and
+reach the same place by a second door.
+
+Adding the parameter rather than reading the caller inside `effective` is
+deliberate: `effective` is in `application/ports`, which must not know how
+a request is authenticated, and a required argument is what makes a new
+mint fail to compile until it answers "capped by whom".
+
+Two consequences for the surfaces that OFFER scopes, both of which would
+otherwise promise what the mint then silently drops — the exact confusion
+`ScopePicker`'s doc warns about:
+
+- the pairing consent step must intersect both the published ceiling and
+  its preselection with the caller's scopes
+  (`GET /api/auth/pending-flow/{token}/options`);
+- `/api/config`'s `auth.credential_scopes` is a per-KIND ceiling and stays
+  so; it is not per-session, so a client must treat it as an upper bound
+  rather than as what this session can delegate.
 
 ## Mandatory actions (obligations)
 
