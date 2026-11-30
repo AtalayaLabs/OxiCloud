@@ -2139,7 +2139,6 @@
   },
   "nextcloud": {
     "change_access": "Change",
-    "choose_access": "What may it reach?",
     "choose_drive": "Which drive?",
     "close_window": "Close Window",
     "confirm_other_browser": "This request was started on another device or browser. I started it.",
@@ -2164,6 +2163,8 @@
     "home": "Home",
     "invalid_token": "Invalid session token.",
     "other_browser": "This request was started somewhere else. Only continue if you started it.",
+    "scopes_restriction": "Scopes restriction",
+    "scopes_restriction_help": "This client can only reach the areas listed here.",
     "sign_in_with": "Sign in with {{provider}}",
     "sign_out_here": "Sign out of this browser",
     "success_body": "You can now return to your application — it is connected.",

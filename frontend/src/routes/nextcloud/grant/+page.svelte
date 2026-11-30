@@ -228,7 +228,18 @@
 			{/if}
 
 			<fieldset class="auth-fieldset">
-				<legend>{t('nextcloud.choose_access', 'What may it reach?')}</legend>
+				<legend>{t('nextcloud.scopes_restriction', 'Scopes restriction')}</legend>
+				<!--
+					One line, inside the area, because "Scopes restriction" names
+					the control without saying what it does. A consent step that
+					needs the user to understand a limit has to state the limit.
+				-->
+				<p class="auth-hint auth-hint--tight">
+					{t(
+						'nextcloud.scopes_restriction_help',
+						'This client can only reach the areas listed here.'
+					)}
+				</p>
 				{#if editingScopes}
 					<!-- The same picker as the profile page and the device screen. -->
 					<ScopePicker grantable={ceiling} bind:value={scopes} />
@@ -252,7 +263,7 @@
 						data-testid="nextcloud-grant-scope-edit"
 						onclick={() => (editingScopes = true)}
 					>
-						<Icon name="pencil-alt" />
+						<Icon name="sliders-h" />
 						{t('nextcloud.change_access', 'Change')}
 					</button>
 				{/if}
@@ -418,6 +429,10 @@
 		background: var(--color-warning-bg);
 		color: var(--color-warning-text);
 		font-size: var(--text-sm);
+	}
+
+	.auth-hint--tight {
+		margin: 0 0 var(--space-3);
 	}
 
 	.auth-hint {
