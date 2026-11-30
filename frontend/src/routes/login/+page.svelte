@@ -8,7 +8,7 @@
 	import { describePendingFlow, flowDestination } from '$lib/api/endpoints/pendingFlow';
 	import { useCountdown } from '$lib/composables/useCountdown.svelte';
 	import { clearLocalSession } from '$lib/auth/logout';
-	import { stashPendingFlow, takeStashedFlow } from '$lib/utils/pendingFlowStash';
+	import { clearStashedFlow, peekStashedFlow, stashPendingFlow } from '$lib/utils/pendingFlowStash';
 	import Icon from '$lib/icons/Icon.svelte';
 	import { page } from '$app/state';
 	import type { Pathname } from '$app/types';
@@ -593,9 +593,15 @@
 		// The URL, or a token parked before an IdP end-session redirect —
 		// that round trip returns to the provider's configured URI, which
 		// cannot carry `?flow=`.
-		flowToken = page.url.searchParams.get('flow') ?? takeStashedFlow();
+		const urlFlow = page.url.searchParams.get('flow');
+		flowToken = urlFlow ?? peekStashedFlow();
 		if (flowToken && /^[0-9a-fA-F]+$/.test(flowToken)) {
 			const info = await describePendingFlow(flowToken);
+			// Clear the parked token only once it has RESOLVED. Clearing on
+			// read meant a slow or failed lookup on the way back from an
+			// identity provider burned it, and the user returned signed in
+			// with the pairing silently gone.
+			if (info && !urlFlow) clearStashedFlow();
 			if (info) {
 				// An unknown kind resolves to null and we fall through to the
 				// normal landing: a flow this build does not understand must
