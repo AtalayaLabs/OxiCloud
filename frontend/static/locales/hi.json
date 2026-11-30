@@ -2316,6 +2316,6 @@
     "flow_expired": "अनुरोध का समय समाप्त हो गया — अपने क्लाइंट से फिर शुरू करें।",
     "continue_as_this_account": "जारी रखें",
     "use_another_account": "दूसरा खाता उपयोग करें",
-    "signed_in_with": "आप साइन इन हैं"
+    "signed_in_as": "आप इस रूप में साइन इन हैं"
   }
 }

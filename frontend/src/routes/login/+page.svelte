@@ -924,7 +924,7 @@
 					{@render pairingBanner()}
 					<div class="login-identity" data-testid="login-identity-confirm">
 						<p class="login-identity__who">
-							{t('login.signed_in_with', 'You are signed in with')}
+							{t('login.signed_in_as', 'You are signed in as')}
 							<strong>{signedInAs.username || signedInAs.email}</strong>
 							{#if signedInAs.username && signedInAs.email}
 								<span class="login-identity__email">{signedInAs.email}</span>
@@ -1518,7 +1518,13 @@
 	.login-identity__actions {
 		display: flex;
 		flex-wrap: wrap;
-		gap: var(--space-3);
+		/* Wide, to stop a MIS-CLICK. These are opposed actions — continue
+		   as this account, or sign out of it — and now that both are the
+		   same width a tight gap also reads as one segmented control
+		   rather than two separate answers. Clicking the wrong one costs
+		   the user their session and, during a pairing, a trip back
+		   through their identity provider. */
+		gap: var(--space-8);
 		align-items: center;
 	}
 
@@ -1549,13 +1555,26 @@
 		padding: var(--space-3-5) var(--space-4);
 		border: 1px solid var(--color-border);
 		border-radius: var(--radius-md);
-		background: transparent;
+		/* The CARD surface, not transparent.
+		
+		   `.login-identity` is a muted inset (`--color-bg-muted`), so a
+		   transparent button was the same colour as the block behind it and
+		   effectively invisible — in light mode especially, where the panel
+		   is `#f0f3f7` and nothing but a hairline border distinguished it.
+		
+		   Changed on the BUTTON rather than the panel: the inset is what
+		   separates this block from the card around it, and flattening it
+		   would cost that. Sitting the button at surface level reads as
+		   raised out of the inset, which is what a button should look
+		   like. */
+		background: var(--color-bg-surface);
 		color: var(--color-text);
 		cursor: pointer;
 	}
 
 	.login-identity__switch:hover {
 		background: var(--color-bg-subtle);
+		border-color: var(--color-text-subtle);
 	}
 
 	.login-flow__clock {

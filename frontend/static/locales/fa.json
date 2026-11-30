@@ -2316,6 +2316,6 @@
     "flow_expired": "درخواست منقضی شد — از کارخواه خود دوباره آغاز کنید.",
     "continue_as_this_account": "ادامه",
     "use_another_account": "استفاده از حساب دیگر",
-    "signed_in_with": "شما وارد شده‌اید با"
+    "signed_in_as": "شما وارد شده‌اید با نام"
   }
 }

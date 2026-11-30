@@ -2316,6 +2316,6 @@
     "flow_expired": "요청이 만료되었습니다 — 클라이언트에서 다시 시작하세요.",
     "continue_as_this_account": "계속",
     "use_another_account": "다른 계정 사용",
-    "signed_in_with": "다음 계정으로 로그인되어 있습니다"
+    "signed_in_as": "다음 계정으로 로그인되어 있습니다"
   }
 }

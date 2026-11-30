@@ -2316,6 +2316,6 @@
     "flow_expired": "Het verzoek is verlopen — begin opnieuw vanuit je client.",
     "continue_as_this_account": "Doorgaan",
     "use_another_account": "Ander account gebruiken",
-    "signed_in_with": "Je bent aangemeld met"
+    "signed_in_as": "Je bent aangemeld als"
   }
 }

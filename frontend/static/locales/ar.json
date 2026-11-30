@@ -2316,6 +2316,6 @@
     "flow_expired": "انتهت صلاحية الطلب — ابدأ من جديد من عميلك.",
     "continue_as_this_account": "متابعة",
     "use_another_account": "استخدام حساب آخر",
-    "signed_in_with": "أنت مسجَّل الدخول باستخدام"
+    "signed_in_as": "أنت مسجَّل الدخول باسم"
   }
 }

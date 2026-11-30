@@ -2316,6 +2316,6 @@
     "flow_expired": "La richiesta è scaduta — riprova dal tuo client.",
     "continue_as_this_account": "Continua",
     "use_another_account": "Usa un altro account",
-    "signed_in_with": "Hai effettuato l'accesso con"
+    "signed_in_as": "Hai effettuato l'accesso come"
   }
 }

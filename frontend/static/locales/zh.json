@@ -2316,6 +2316,6 @@
     "flow_expired": "请求已过期 — 请从您的客户端重新开始。",
     "continue_as_this_account": "继续",
     "use_another_account": "使用其他账号",
-    "signed_in_with": "您当前的登录账号是"
+    "signed_in_as": "您当前的登录账号是"
   }
 }

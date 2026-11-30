@@ -2316,6 +2316,6 @@
     "flow_expired": "請求已過期 — 請從您的用戶端重新開始。",
     "continue_as_this_account": "繼續",
     "use_another_account": "使用其他帳號",
-    "signed_in_with": "您目前的登入帳號是"
+    "signed_in_as": "您目前的登入帳號是"
   }
 }
