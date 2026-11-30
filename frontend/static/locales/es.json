@@ -2085,7 +2085,9 @@
     "scopes_restriction": "Restricción de ámbitos",
     "scopes_restriction_help": "Este cliente solo podrá acceder a las áreas indicadas aquí.",
     "sign_out_here": "Cerrar sesión en este navegador",
-    "unknown_client": "Un cliente"
+    "unknown_client": "Un cliente",
+    "deny_btn": "Denegar",
+    "refused_body": "Solicitud denegada. No se ha conectado nada y esta solicitud ya no puede usarse."
   },
   "search": {
     "size_label": "Tamaño",

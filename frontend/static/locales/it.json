@@ -2085,7 +2085,9 @@
     "scopes_restriction": "Restrizione degli ambiti",
     "scopes_restriction_help": "Questo client potrà accedere solo alle aree elencate qui.",
     "sign_out_here": "Esci da questo browser",
-    "unknown_client": "Un client"
+    "unknown_client": "Un client",
+    "deny_btn": "Rifiuta",
+    "refused_body": "Richiesta rifiutata. Non è stato connesso nulla e questa richiesta non è più utilizzabile."
   },
   "search": {
     "size_label": "Dimensione",

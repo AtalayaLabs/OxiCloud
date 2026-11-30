@@ -414,6 +414,67 @@ HTTP 207
 
 
 # ─────────────────────────────────────────────────────────────
+# Step L — Deny REVOKES the flow.
+#
+#          The security half of the Deny button. Walking away from
+#          the consent step would leave the token live for the rest
+#          of its TTL, completable by anyone still holding it — a
+#          second tab, a shared link, the crafted link the browser
+#          binding exists for. Refusing has to close that window at
+#          once, so this grants NOTHING and then proves the token is
+#          dead.
+#
+#          A fresh flow, because every earlier one in this file has
+#          been consumed.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/index.php/login/v2
+
+HTTP 200
+[Captures]
+deny_poll_token: jsonpath "$.poll.token"
+deny_flow_token: jsonpath "$.login" regex "/login/v2/flow/([a-f0-9]+)"
+
+
+POST {{base_url}}/api/auth/pending-flow/{{deny_flow_token}}/deny
+X-CSRF-Token: {{csrf_token}}
+
+HTTP 204
+
+
+# The flow is GONE, not merely hidden: a grant must now fail. This is
+# the assertion that distinguishes revoking from navigating away — a
+# Deny that only redirected the browser would still pass the poll
+# check below, because a pending flow and a removed one both answer
+# 404 there.
+POST {{base_url}}/api/auth/pending-flow/{{deny_flow_token}}/grant
+Content-Type: application/json
+X-CSRF-Token: {{csrf_token}}
+{}
+
+HTTP 404
+
+
+# And the client never gets credentials. 404 is also what it saw
+# while the flow was pending — Login Flow v2 has no "denied" reply,
+# so the client times out, exactly as it does when a user closes the
+# tab.
+POST {{base_url}}/login/v2/poll
+[FormParams]
+token: {{deny_poll_token}}
+
+HTTP 404
+
+
+# Refusing twice is not an error. The endpoint answers the same
+# either way on purpose: telling a caller "there was nothing there"
+# would tell a prober which tokens are live.
+POST {{base_url}}/api/auth/pending-flow/{{deny_flow_token}}/deny
+X-CSRF-Token: {{csrf_token}}
+
+HTTP 204
+
+
+# ─────────────────────────────────────────────────────────────
 # Teardown — remove the fixture shared drive.
 #
 # CRITICAL: individual Hurl files inside `tests/api/run.sh`

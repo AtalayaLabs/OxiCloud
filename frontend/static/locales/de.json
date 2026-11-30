@@ -2085,7 +2085,9 @@
     "scopes_restriction": "Bereichsbeschränkung",
     "scopes_restriction_help": "Dieser Client kann nur auf die hier aufgeführten Bereiche zugreifen.",
     "sign_out_here": "Von diesem Browser abmelden",
-    "unknown_client": "Ein Client"
+    "unknown_client": "Ein Client",
+    "deny_btn": "Ablehnen",
+    "refused_body": "Anfrage abgelehnt. Es wurde nichts verbunden, und diese Anfrage ist nicht mehr verwendbar."
   },
   "search": {
     "size_label": "Größe",

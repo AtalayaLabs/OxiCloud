@@ -2085,7 +2085,9 @@
     "scopes_restriction": "範圍限制",
     "scopes_restriction_help": "此用戶端只能存取這裡列出的領域。",
     "sign_out_here": "登出此瀏覽器",
-    "unknown_client": "某個用戶端"
+    "unknown_client": "某個用戶端",
+    "deny_btn": "拒絕",
+    "refused_body": "已拒絕此請求。未連線任何內容，且此請求無法再使用。"
   },
   "search": {
     "size_label": "大小",

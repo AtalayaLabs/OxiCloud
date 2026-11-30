@@ -114,6 +114,13 @@ pub fn auth_protected_routes() -> GatedRouter<Arc<AppState>> {
             "/pending-flow/{token}/grant",
             post(grant_pending_flow).policy(SECURITY),
         )
+        // Refusing is the other half of consenting. Same policy as the
+        // grant: it mutates the same object, and a caller allowed to
+        // complete a pairing is allowed to refuse it.
+        .route(
+            "/pending-flow/{token}/deny",
+            post(deny_pending_flow).policy(SECURITY),
+        )
         .route("/me", get(get_current_user).policy(ACCOUNT))
         .route("/me/image", put(update_user_image).policy(ACCOUNT))
         .route("/me/profile", patch(update_profile).policy(ACCOUNT))
@@ -2463,6 +2470,51 @@ pub async fn pending_flow_options(
             .append(axum::http::header::SET_COOKIE, value);
     }
     Ok(response)
+}
+
+/// POST /api/auth/pending-flow/{token}/deny — refuse a pairing.
+///
+/// **Not cosmetic.** Walking away from the consent step leaves the token
+/// live for the rest of its TTL, completable by anyone still holding it.
+/// Refusing drops it immediately.
+///
+/// Answers 200 whether or not a flow was there. The caller refused; that
+/// the token had already expired is not their problem to resolve, and
+/// distinguishing the two would tell an unauthenticated prober which
+/// tokens are live — the one thing this endpoint must not do.
+#[utoipa::path(
+    post,
+    path = "/api/auth/pending-flow/{token}/deny",
+    params(("token" = String, Path, description = "Pending-flow token")),
+    responses(
+        (status = 200, description = "Refused; the token can no longer be completed"),
+        (status = 401, description = "Caller is not signed in", body = crate::interfaces::errors::ApiErrorBody),
+    ),
+    tag = "auth"
+)]
+pub async fn deny_pending_flow(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    axum::extract::Path(token): axum::extract::Path<String>,
+) -> Result<StatusCode, AppError> {
+    let nextcloud = state.nextcloud.as_ref().ok_or_else(|| {
+        AppError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "NextCloud compatibility is not enabled.",
+            "NextcloudDisabled",
+        )
+    })?;
+
+    let removed = nextcloud.login_flow.deny(&token);
+    tracing::info!(
+        target: "audit",
+        event = "nc_login_flow.denied",
+        reason = if removed { "refused_by_user" } else { "already_gone" },
+        caller_id = %user.id,
+        "👮🏻‍♂️ Pairing refused at the consent step"
+    );
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The binding cookie for one flow.

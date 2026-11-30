@@ -7337,6 +7337,54 @@
         }
       }
     },
+    "/api/auth/pending-flow/{token}/deny": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "POST /api/auth/pending-flow/{token}/deny — refuse a pairing.",
+        "description": "**Not cosmetic.** Walking away from the consent step leaves the token\nlive for the rest of its TTL, completable by anyone still holding it.\nRefusing drops it immediately.\n\nAnswers 200 whether or not a flow was there. The caller refused; that\nthe token had already expired is not their problem to resolve, and\ndistinguishing the two would tell an unauthenticated prober which\ntokens are live — the one thing this endpoint must not do.",
+        "operationId": "deny_pending_flow",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "description": "Pending-flow token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Refused; the token can no longer be completed"
+          },
+          "401": {
+            "description": "Caller is not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "security:rw"
+          ]
+        }
+      }
+    },
     "/api/auth/pending-flow/{token}/grant": {
       "post": {
         "tags": [

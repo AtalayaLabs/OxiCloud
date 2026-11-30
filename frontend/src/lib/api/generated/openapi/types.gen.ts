@@ -10818,6 +10818,34 @@ export type DescribePendingFlowResponses = {
 
 export type DescribePendingFlowResponse = DescribePendingFlowResponses[keyof DescribePendingFlowResponses];
 
+export type DenyPendingFlowData = {
+    body?: never;
+    path: {
+        /**
+         * Pending-flow token
+         */
+        token: string;
+    };
+    query?: never;
+    url: '/api/auth/pending-flow/{token}/deny';
+};
+
+export type DenyPendingFlowErrors = {
+    /**
+     * Caller is not signed in
+     */
+    401: ApiErrorBody;
+};
+
+export type DenyPendingFlowError = DenyPendingFlowErrors[keyof DenyPendingFlowErrors];
+
+export type DenyPendingFlowResponses = {
+    /**
+     * Refused; the token can no longer be completed
+     */
+    200: unknown;
+};
+
 export type GrantPendingFlowData = {
     body: PendingFlowGrantDto;
     path: {

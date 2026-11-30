@@ -27,10 +27,12 @@
 		type ParsedScope
 	} from '$lib/utils/scopeAreas';
 	import {
+		denyPendingFlow,
 		grantPendingFlow,
 		OtherBrowserError,
 		pendingFlowOptions
 	} from '$lib/api/endpoints/pendingFlow';
+	import FlowTerminalActions from '$lib/components/FlowTerminalActions.svelte';
 	import type { PendingFlowOptionsDto } from '$lib/api/generated/openapi/types.gen';
 
 	// Hex only — the token goes into a request path, and rejecting anything
@@ -42,6 +44,8 @@
 	let selectedDrive = $state<string | null>(null);
 	let scopes = $state<ParsedScope[]>([]);
 	let busy = $state(false);
+	/** Set once the user has refused; the form is replaced by the outcome. */
+	let refused = $state(false);
 	let error = $state<string | null>(null);
 	/** Set once the user has been told the request came from elsewhere. */
 	let confirmedOtherBrowser = $state(false);
@@ -120,6 +124,15 @@
 		}
 	});
 
+	async function deny() {
+		busy = true;
+		// Revoked server-side before anything is shown, so the token stops
+		// being completable the moment the user says no.
+		await denyPendingFlow(token);
+		refused = true;
+		busy = false;
+	}
+
 	async function grant() {
 		busy = true;
 		error = null;
@@ -173,7 +186,22 @@
 			<p class="auth-error" role="alert" data-testid="nextcloud-grant-error">{error}</p>
 		{/if}
 
-		{#if options}
+		{#if refused}
+			<!--
+				Terminal, and deliberately plain about what happened: the
+				client will simply time out, because Login Flow v2 has no
+				"denied" reply and its poll answers 404 for pending and for
+				gone alike. Saying "the client will stop waiting" is honest;
+				claiming it was told would not be.
+			-->
+			<p class="auth-subtitle" data-testid="nextcloud-grant-refused">
+				{t(
+					'nextcloud.refused_body',
+					'Request refused. Nothing was connected, and this request can no longer be used.'
+				)}
+			</p>
+			<FlowTerminalActions testidPrefix="nextcloud-refused" />
+		{:else if options}
 			<p class="auth-subtitle">
 				{t('nextcloud.grant_subtitle_client', 'Connecting')}
 				<strong data-testid="nextcloud-grant-client">{clientLabel}</strong>
@@ -284,15 +312,36 @@
 				{/if}
 			</fieldset>
 
-			<button
-				class="auth-button"
-				data-testid="nextcloud-grant-btn"
-				disabled={busy || expired || (!options.browser_matches && !confirmedOtherBrowser)}
-				onclick={grant}
-			>
-				<Icon name="check" />
-				{t('nextcloud.grant_btn', 'Grant access')}
-			</button>
+			<!--
+				An opposed pair, not a lone affirmative. A consent screen with
+				only "Grant" is not really asking: the refusal has to be as
+				reachable as the approval, and it has to DO something —
+				`deny` revokes the flow rather than navigating away, so the
+				token stops being completable the moment the user says no.
+
+				Red for refuse, accent for grant, icon and label on both.
+			-->
+			<div class="auth-decide">
+				<button
+					class="auth-button"
+					data-testid="nextcloud-grant-btn"
+					disabled={busy || expired || (!options.browser_matches && !confirmedOtherBrowser)}
+					onclick={grant}
+				>
+					<Icon name="check" />
+					{t('nextcloud.grant_btn', 'Grant access')}
+				</button>
+				<button
+					type="button"
+					class="auth-decide__deny"
+					data-testid="nextcloud-deny-btn"
+					disabled={busy}
+					onclick={deny}
+				>
+					<Icon name="ban" />
+					{t('nextcloud.deny_btn', 'Deny')}
+				</button>
+			</div>
 		{:else if !error}
 			<p>{t('common.loading', 'Loading…')}</p>
 		{/if}
@@ -344,6 +393,45 @@
 	/* `.auth-panel` centres its text — right for a login form, wrong for a
 	   list of settings. The app's own scope list is left-aligned, and a
 	   centred label above a left-aligned control reads as a mistake. */
+	.auth-decide {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-3);
+		align-items: center;
+	}
+
+	.auth-decide :global(.auth-button) {
+		flex: 1 1 14rem;
+		margin-top: 0;
+	}
+
+	/* Quiet danger: the refusal must be as reachable as the approval
+	   without competing with it as a second filled button.
+	   `--color-danger-alt` is the danger FOREGROUND — the filled danger
+	   tokens pair with `--color-danger-text`. */
+	.auth-decide__deny {
+		display: inline-flex;
+		gap: var(--space-2);
+		align-items: center;
+		justify-content: center;
+		padding: var(--space-3-5) var(--space-5);
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-2xl);
+		background: transparent;
+		color: var(--color-danger-alt);
+		font-size: var(--text-md);
+		cursor: pointer;
+	}
+
+	.auth-decide__deny:hover:not(:disabled) {
+		background: var(--color-danger-light-bg);
+	}
+
+	.auth-decide__deny:disabled {
+		opacity: 0.6;
+		cursor: default;
+	}
+
 	.auth-fieldset,
 	.auth-fieldset :global(.scope-picker__row) {
 		text-align: left;

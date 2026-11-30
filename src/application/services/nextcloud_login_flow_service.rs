@@ -258,6 +258,30 @@ impl NextcloudLoginFlowService {
         })
     }
 
+    /// Refuse a pending flow: drop it so it can never be completed.
+    ///
+    /// Returns whether a flow was actually removed, so the caller can tell
+    /// "refused" from "there was nothing there" — an already-expired or
+    /// already-completed token answers `false`.
+    ///
+    /// **This is why a Deny button is not merely cosmetic.** Walking away
+    /// from the consent step leaves the token live for the rest of its TTL,
+    /// completable by anyone who still holds it; the client, meanwhile,
+    /// polls until it times out either way. Refusing explicitly closes that
+    /// window immediately.
+    ///
+    /// The client is told nothing: Login Flow v2 has no "denied" reply, and
+    /// its poll answers 404 for pending and for gone alike. Inventing a
+    /// distinct refusal would be a protocol extension no NextCloud client
+    /// reads, so the honest outcome is that the client times out — the same
+    /// thing it does when a user closes the tab, which is what most
+    /// refusals look like in practice.
+    pub fn deny(&self, flow_token: &str) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        prune_expired(&mut state, self.ttl);
+        state.flows.remove(flow_token).is_some()
+    }
+
     pub fn flow_exists(&self, flow_token: &str) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut state, self.ttl);
@@ -447,6 +471,57 @@ mod tests {
         assert_eq!(
             info.poll_endpoint,
             "https://cloud.example.com/login/v2/poll"
+        );
+    }
+
+    /// **Deny REVOKES, it does not merely navigate away.**
+    ///
+    /// The point of the button: a refused pairing must stop being
+    /// completable at once. Leaving the token live for the rest of its TTL
+    /// would let anyone still holding it — another tab, a shared link, the
+    /// crafted link the browser binding exists for — finish the pairing the
+    /// user just refused.
+    ///
+    /// So this asserts the flow is gone AND that completing it afterwards
+    /// fails. Asserting only `describe() == None` would pass on a flow that
+    /// was merely hidden from the lookup.
+    #[test]
+    fn deny_makes_the_flow_uncompletable() {
+        let svc = service();
+        let info = svc.initiate("https://cloud.example.com", None).unwrap();
+        let token = info
+            .login_url
+            .rsplit('/')
+            .next()
+            .expect("token in the login url")
+            .to_string();
+
+        assert!(svc.flow_exists(&token), "precondition: the flow is live");
+        assert!(svc.deny(&token), "deny reports it removed something");
+
+        assert!(!svc.flow_exists(&token));
+        assert!(svc.describe(&token).is_none());
+        assert!(
+            !svc.complete(&token, "user", "https://cloud.example.com", "secret"),
+            "a refused pairing must not be completable"
+        );
+    }
+
+    /// Denying twice, or denying something already gone, is not an error —
+    /// but it must report `false` so a caller can tell the two apart. The
+    /// HTTP layer deliberately answers 200 either way, to avoid telling a
+    /// prober which tokens are live.
+    #[test]
+    fn deny_reports_false_when_there_was_nothing_to_refuse() {
+        let svc = service();
+        assert!(!svc.deny("never-existed"));
+
+        let info = svc.initiate("https://cloud.example.com", None).unwrap();
+        let token = info.login_url.rsplit('/').next().unwrap().to_string();
+        assert!(svc.deny(&token));
+        assert!(
+            !svc.deny(&token),
+            "second refusal has nothing left to remove"
         );
     }
 

@@ -2085,7 +2085,9 @@
     "scopes_restriction": "范围限制",
     "scopes_restriction_help": "此客户端只能访问这里列出的领域。",
     "sign_out_here": "退出此浏览器",
-    "unknown_client": "某个客户端"
+    "unknown_client": "某个客户端",
+    "deny_btn": "拒绝",
+    "refused_body": "已拒绝该请求。未连接任何内容，且此请求不能再使用。"
   },
   "search": {
     "size_label": "大小",

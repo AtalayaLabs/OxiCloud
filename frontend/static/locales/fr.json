@@ -2085,7 +2085,9 @@
     "scopes_restriction": "Restriction des portées",
     "scopes_restriction_help": "Ce client ne pourra accéder qu'aux domaines listés ici.",
     "sign_out_here": "Se déconnecter de ce navigateur",
-    "unknown_client": "Un client"
+    "unknown_client": "Un client",
+    "deny_btn": "Refuser",
+    "refused_body": "Demande refusée. Rien n'a été connecté et cette demande n'est plus utilisable."
   },
   "search": {
     "size_label": "Taille",

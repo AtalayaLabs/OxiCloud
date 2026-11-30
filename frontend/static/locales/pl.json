@@ -2085,7 +2085,9 @@
     "scopes_restriction": "Ograniczenie zakresów",
     "scopes_restriction_help": "Ten klient uzyska dostęp tylko do wymienionych tu obszarów.",
     "sign_out_here": "Wyloguj się z tej przeglądarki",
-    "unknown_client": "Klient"
+    "unknown_client": "Klient",
+    "deny_btn": "Odmów",
+    "refused_body": "Żądanie odrzucone. Nic nie zostało połączone, a tego żądania nie można już użyć."
   },
   "search": {
     "size_label": "Rozmiar",

@@ -16,7 +16,8 @@
 import {
 	describePendingFlow as sdkDescribePendingFlow,
 	pendingFlowOptions as sdkPendingFlowOptions,
-	grantPendingFlow as sdkGrantPendingFlow
+	grantPendingFlow as sdkGrantPendingFlow,
+	denyPendingFlow as sdkDenyPendingFlow
 } from '../generated/openapi/sdk.gen';
 import type {
 	PendingFlowDto,
@@ -102,5 +103,24 @@ export async function grantPendingFlow(
 		const err = e as { response?: { status?: number } };
 		if (err.response?.status === 409) throw new OtherBrowserError();
 		throw new Error(`pending flow grant failed: ${err.response?.status ?? 0}`, { cause: e });
+	}
+}
+
+/**
+ * Refuse a pairing.
+ *
+ * **Revokes the flow server-side**, rather than just navigating away.
+ * Walking away leaves the token live for the rest of its TTL, completable
+ * by anyone still holding it; refusing closes that window at once.
+ *
+ * Never throws. The user refused — surfacing a failure would leave them on
+ * a consent screen with nothing to do, and the flow expires on its own
+ * regardless.
+ */
+export async function denyPendingFlow(token: string): Promise<void> {
+	try {
+		await sdkDenyPendingFlow({ path: { token }, throwOnError: true });
+	} catch {
+		/* refused either way; the flow expires on its own */
 	}
 }

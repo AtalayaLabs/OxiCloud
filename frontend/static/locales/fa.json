@@ -2085,7 +2085,9 @@
     "scopes_restriction": "محدودیت دامنه‌ها",
     "scopes_restriction_help": "این کارخواه تنها به حوزه‌های فهرست‌شده در اینجا دسترسی خواهد داشت.",
     "sign_out_here": "خروج از این مرورگر",
-    "unknown_client": "یک کارخواه"
+    "unknown_client": "یک کارخواه",
+    "deny_btn": "رد",
+    "refused_body": "درخواست رد شد. چیزی متصل نشد و این درخواست دیگر قابل استفاده نیست."
   },
   "search": {
     "size_label": "اندازه",

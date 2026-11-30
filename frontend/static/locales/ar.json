@@ -2085,7 +2085,9 @@
     "scopes_restriction": "تقييد النطاقات",
     "scopes_restriction_help": "لن يتمكن هذا العميل من الوصول إلا إلى المجالات المذكورة هنا.",
     "sign_out_here": "تسجيل الخروج من هذا المتصفح",
-    "unknown_client": "عميل"
+    "unknown_client": "عميل",
+    "deny_btn": "رفض",
+    "refused_body": "تم رفض الطلب. لم يتم ربط أي شيء، ولا يمكن استخدام هذا الطلب بعد الآن."
   },
   "search": {
     "size_label": "الحجم",

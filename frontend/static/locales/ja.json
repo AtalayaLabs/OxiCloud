@@ -2085,7 +2085,9 @@
     "scopes_restriction": "スコープの制限",
     "scopes_restriction_help": "このクライアントはここに挙げた領域にのみアクセスできます。",
     "sign_out_here": "このブラウザーからサインアウト",
-    "unknown_client": "クライアント"
+    "unknown_client": "クライアント",
+    "deny_btn": "拒否",
+    "refused_body": "要求を拒否しました。何も接続されておらず、この要求はもう使用できません。"
   },
   "search": {
     "size_label": "サイズ",

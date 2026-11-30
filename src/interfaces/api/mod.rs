@@ -411,6 +411,7 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
         handlers::auth_handler::describe_pending_flow,
         handlers::auth_handler::pending_flow_options,
         handlers::auth_handler::grant_pending_flow,
+        handlers::auth_handler::deny_pending_flow,
         handlers::app_password_handler::delete_app_password,
         handlers::app_password_handler::update_app_password,
         handlers::app_password_handler::rotate_app_password,
