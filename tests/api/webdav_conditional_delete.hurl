@@ -6,7 +6,7 @@
 # writer has since stored v2) deleted v2 anyway — a lost update, i.e.
 # silent data loss. PUT and PATCH already honoured the headers; DELETE
 # never read them. Both handlers now call the shared
-# `webdav_handler::delete_preconditions_fail`, which parses the headers
+# `webdav_handler::delete_preconditions`, which parses the headers
 # with the CalDAV/CardDAV `DavPreconditions` (dav_preconditions.hurl).
 #
 # Coverage, on /webdav and on /remote.php/dav/files:
@@ -19,9 +19,12 @@
 #      not be 2xx. The first draft of this fix returned 412 here.
 #   5. Stale If-Match on a folder → 412, the folder survives;
 #      If-Match: * then deletes it.
+#   6. (/webdav only) A caller who may not delete gets the response an
+#      unconditional DELETE gets, never 412: 404 with no access, 403
+#      as a viewer.
 #
-# Self-contained: own paths, own app password, all removed by the
-# scenario itself.
+# Self-contained: own paths, own app password, own second user and
+# shared drive, all removed by the scenario itself.
 # =============================================================
 
 
@@ -35,6 +38,7 @@ Content-Type: application/json
 HTTP 200
 [Captures]
 token: jsonpath "$.access_token"
+admin_user_id: jsonpath "$.user.full.user.id"
 
 
 POST {{base_url}}/api/auth/app-passwords
@@ -257,9 +261,130 @@ If-Match: *
 HTTP 204
 
 
+# =============================================================
+# 6. A caller who may not delete never sees the precondition
+# =============================================================
+# `delete_preconditions` requires Permission::Delete BEFORE comparing
+# ETags. Compared first, a stale If-Match would answer 412 to a caller
+# whose unconditional DELETE is refused, and a non-member would learn
+# from 412 vs 404 that the file exists. Both surfaces share the helper;
+# the `@drive` scheme that reaches another owner's file is /webdav's.
+
+# A second principal. Created idempotently: a failed earlier run may
+# have left the account behind, so the id comes from login.
+POST {{base_url}}/api/admin/users
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{
+  "username": "cond_delete_peer",
+  "password": "CondDeletePeerPassword1!",
+  "email": "cond_delete_peer@example.com",
+  "role": "user"
+}
+
+HTTP *
+
+
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "cond_delete_peer", "password": "CondDeletePeerPassword1!" }
+
+HTTP 200
+[Captures]
+peer_token:   jsonpath "$.access_token"
+peer_user_id: jsonpath "$.user.full.user.id"
+
+
+POST {{base_url}}/api/drives
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{
+  "kind": "shared",
+  "name": "cond-delete-perm",
+  "owner": { "type": "user", "id": "{{admin_user_id}}" }
+}
+
+HTTP 201
+[Captures]
+perm_drive_id: jsonpath "$.id"
+
+
+PUT {{base_url}}/webdav/@drive/{{perm_drive_id}}/guarded.txt
+Authorization: Bearer {{token}}
+Content-Type: text/plain
+`owner-version`
+
+HTTP 201
+[Captures]
+perm_etag: header "ETag"
+
+
+# 6a. No access at all: 404 with a stale If-Match, exactly as without
+#     one. A 412 here would confirm the file exists.
+DELETE {{base_url}}/webdav/@drive/{{perm_drive_id}}/guarded.txt
+Authorization: Bearer {{peer_token}}
+If-Match: "stale-etag"
+
+HTTP 404
+
+
+# 6b. Viewer (Read, no Delete): 403, the graduated denial an
+#     unconditional DELETE gets, for a stale AND for the current tag.
+POST {{base_url}}/api/grants
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user",  "id": "{{peer_user_id}}" },
+  "resource": { "type": "drive", "id": "{{perm_drive_id}}" },
+  "role": "viewer"
+}
+
+HTTP 201
+
+
+DELETE {{base_url}}/webdav/@drive/{{perm_drive_id}}/guarded.txt
+Authorization: Bearer {{peer_token}}
+If-Match: "stale-etag"
+
+HTTP 403
+
+
+DELETE {{base_url}}/webdav/@drive/{{perm_drive_id}}/guarded.txt
+Authorization: Bearer {{peer_token}}
+If-Match: {{perm_etag}}
+
+HTTP 403
+
+
+GET {{base_url}}/webdav/@drive/{{perm_drive_id}}/guarded.txt
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Asserts]
+body == "owner-version"
+
+
 # ─────────────────────────────────────────────────────────────
 # Teardown
 # ─────────────────────────────────────────────────────────────
+DELETE {{base_url}}/webdav/@drive/{{perm_drive_id}}/guarded.txt
+Authorization: Bearer {{token}}
+
+HTTP 204
+
+
+DELETE {{base_url}}/api/drives/{{perm_drive_id}}
+Authorization: Bearer {{token}}
+
+HTTP 204
+
+
+DELETE {{base_url}}/api/admin/users/{{peer_user_id}}
+Authorization: Bearer {{token}}
+
+HTTP 200
+
+
 DELETE {{base_url}}/api/auth/app-passwords/{{ap_id}}
 Authorization: Bearer {{token}}
 

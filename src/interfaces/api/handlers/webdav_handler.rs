@@ -2295,8 +2295,9 @@ impl DeletePrecondition {
 ///   preconditions are ignored when the unconditional response would not
 ///   be 2xx.
 /// - `Permission::Delete` is required BEFORE the ETag comparison. A
-///   caller who may not delete gets `404` without the headers, so a `412`
-///   would tell them the resource exists (anti-enumeration).
+///   caller who may not delete gets the unconditional answer, `403` as a
+///   reader or `404` without access, so a `412` would tell a non-reader
+///   the resource exists (anti-enumeration).
 /// - Passing here is a check, not a lock. For a FILE the handler passes
 ///   [`DeletePrecondition::expected_blob_hash`] into the delete, which
 ///   then refuses (412) if a write landed after this check — the same
