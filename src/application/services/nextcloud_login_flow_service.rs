@@ -1,3 +1,17 @@
+//! Pending NextCloud Login Flow v2 state.
+//!
+//! **In process, not persisted.** A restart drops pending flows: the
+//! client's next poll 404s and the user starts again from the client,
+//! which is indistinguishable from the flow expiring normally. And a
+//! multi-instance deployment needs sticky sessions, because a flow created
+//! on one instance is invisible to another.
+//!
+//! That constraint is shared with the OPAQUE login exchange and the
+//! realtime ticket store, so it is a property of the deployment rather
+//! than of this module. Full reasoning, and the rule for whether new auth
+//! state belongs here or in the database:
+//! `docs/architecture/auth-state-storage.md`.
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,6 +32,56 @@ pub struct LoginFlowInfo {
 #[derive(Debug)]
 pub enum LoginFlowError {
     TooManyPendingFlows,
+}
+
+/// What a pending flow will do once its login completes.
+///
+/// **Generic on purpose.** A pending flow is not necessarily a NextCloud
+/// pairing — a later one might issue an API key or authorise something
+/// else — so the SPA resolves the kind and picks a destination from a
+/// CLOSED map in its own code. Nothing the caller sends can aim the
+/// browser, and adding a kind is one variant here plus one entry there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowKind {
+    /// NextCloud Login Flow v2: drive selection, scope consent, then an
+    /// app password handed to the polling client.
+    NextcloudPairing,
+}
+
+impl FlowKind {
+    /// Wire name. Stable — the SPA keys its destination map on it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NextcloudPairing => "nextcloud_pairing",
+        }
+    }
+}
+
+/// What a caller needs to resume a pending flow after logging in.
+#[derive(Debug, Clone)]
+pub struct PendingFlowInfo {
+    pub kind: FlowKind,
+    /// Seconds left before the flow expires.
+    ///
+    /// The deadline the user is shown, and the reason an expired flow
+    /// cannot be recovered in the browser: the CLIENT polls the old token,
+    /// so a fresh flow would carry a token it never learns.
+    pub expires_in_secs: u64,
+}
+
+/// Outcome of a browser claiming a pending flow.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BrowserClaim {
+    /// First browser to load this flow's login URL. Hold `nonce`.
+    Claimed { nonce: String },
+    /// The bound browser, returning with its nonce.
+    Matches,
+    /// Another browser — or the bound one having lost its cookie. The two
+    /// are indistinguishable, so both get a confirmation rather than a
+    /// refusal.
+    Mismatch,
+    /// Unknown or expired flow.
+    NoSuchFlow,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +123,27 @@ struct PendingFlow {
     /// `None` when the client sent no `User-Agent`, which is legitimate:
     /// the fallback is the full ceiling and a generic label.
     client_user_agent: Option<String>,
+    /// Opaque nonce for the browser that FIRST loaded this flow's login
+    /// URL — the one the client launched.
+    ///
+    /// **This is what stops a one-click pairing grant.** In Login Flow v2
+    /// whoever holds the token can be granted, which is why the login URL
+    /// is meant to be opened BY the client and never shared. Today that
+    /// property is already exploitable on the OIDC path: a victim who
+    /// opens `GET /login/v2/flow/{token}/oidc` with a live IdP session
+    /// reaches the grant step with no prompt, and one click hands an app
+    /// password to whoever is polling.
+    ///
+    /// Binding on first load lets a grant from a DIFFERENT browser be
+    /// recognised and confirmed explicitly, rather than completed
+    /// silently — the posture `redeem_magic_link` already takes with
+    /// `cross_browser_confirmed`.
+    ///
+    /// `None` until the login URL is loaded once. Set-once: a second
+    /// browser never overwrites the first, or the binding would mean
+    /// nothing.
+    browser_nonce: Option<String>,
+    kind: FlowKind,
     completed: Option<LoginResult>,
 }
 
@@ -122,6 +207,11 @@ impl NextcloudLoginFlowService {
                 pending_app_password_label: None,
                 client_user_agent: client_user_agent
                     .map(crate::domain::entities::app_password::AppPassword::truncate_user_agent),
+                browser_nonce: None,
+                // Only one kind exists today. `initiate` is the NextCloud
+                // entry point; a second kind gets its own constructor
+                // rather than a parameter nobody passes.
+                kind: FlowKind::NextcloudPairing,
                 completed: None,
             },
         );
@@ -149,6 +239,23 @@ impl NextcloudLoginFlowService {
             .flows
             .get(flow_token)
             .and_then(|f| f.client_user_agent.clone())
+    }
+
+    /// What this flow is, and how long it has left.
+    ///
+    /// `None` for an unknown or expired flow — which the caller must
+    /// present as "start again from your client", never as a retry here:
+    /// the client polls the old token and cannot be told about a new one.
+    pub fn describe(&self, flow_token: &str) -> Option<PendingFlowInfo> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        prune_expired(&mut state, self.ttl);
+
+        let flow = state.flows.get(flow_token)?;
+        let elapsed = flow.created_at.elapsed();
+        Some(PendingFlowInfo {
+            kind: flow.kind,
+            expires_in_secs: self.ttl.saturating_sub(elapsed).as_secs(),
+        })
     }
 
     pub fn flow_exists(&self, flow_token: &str) -> bool {
@@ -181,6 +288,41 @@ impl NextcloudLoginFlowService {
     /// when the flow is unknown, expired, or was never marked. Single-
     /// use semantics make this safe even if the flow token leaks: the
     /// second drive-pick attempt finds nothing to consume.
+    /// Claim this flow for a browser, or report that another already has it.
+    ///
+    /// Returns the nonce the caller should hold (its own on a first claim,
+    /// which it then stores in a cookie), and whether the presented nonce
+    /// matched. Set-once by design: the FIRST browser to load the login
+    /// URL is the one the client launched, and letting a later one
+    /// overwrite the binding would make it meaningless.
+    ///
+    /// `presented` is `None` on a first visit — no cookie yet — which is
+    /// the normal path and claims the flow.
+    pub fn claim_browser(&self, flow_token: &str, presented: Option<&str>) -> BrowserClaim {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        prune_expired(&mut state, self.ttl);
+
+        let Some(flow) = state.flows.get_mut(flow_token) else {
+            return BrowserClaim::NoSuchFlow;
+        };
+
+        match (&flow.browser_nonce, presented) {
+            // First load: this browser becomes the bound one.
+            (None, _) => {
+                let nonce = random_hex(32);
+                flow.browser_nonce = Some(nonce.clone());
+                BrowserClaim::Claimed { nonce }
+            }
+            // The bound browser, returning.
+            (Some(bound), Some(p)) if bound == p => BrowserClaim::Matches,
+            // A different browser, or the same one without its cookie.
+            // Indistinguishable here, and treated the same: the user is
+            // asked to confirm rather than refused, because losing a
+            // cookie is a legitimate way to arrive in this state.
+            (Some(_), _) => BrowserClaim::Mismatch,
+        }
+    }
+
     pub fn take_pending_user(&self, flow_token: &str) -> Option<Uuid> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut state, self.ttl);
