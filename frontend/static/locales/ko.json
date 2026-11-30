@@ -2309,6 +2309,7 @@
     "sharing_help": "공유와 접근 권한을 가진 사람. 파일을 누구와 공유했는지 보는 데는 읽기만으로 충분합니다."
   },
   "login": {
-    "flow_nextcloud_pairing": "Nextcloud 클라이언트 연결을 마치려면 로그인하세요."
+    "flow_nextcloud_pairing": "Nextcloud 클라이언트 연결을 마치려면 로그인하세요.",
+    "flow_expired": "요청이 만료되었습니다 — 클라이언트에서 다시 시작하세요."
   }
 }

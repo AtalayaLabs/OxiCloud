@@ -2309,6 +2309,7 @@
     "sharing_help": "共享以及谁拥有访问权限。只读即可查看文件共享给了谁。"
   },
   "login": {
-    "flow_nextcloud_pairing": "请登录以完成 Nextcloud 客户端的连接。"
+    "flow_nextcloud_pairing": "请登录以完成 Nextcloud 客户端的连接。",
+    "flow_expired": "请求已过期 — 请从您的客户端重新开始。"
   }
 }

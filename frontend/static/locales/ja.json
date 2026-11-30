@@ -2309,6 +2309,7 @@
     "sharing_help": "共有と、アクセス権を持つ相手。ファイルの共有相手を見るには読み取りだけで足ります。"
   },
   "login": {
-    "flow_nextcloud_pairing": "Nextcloud クライアントの接続を完了するにはサインインしてください。"
+    "flow_nextcloud_pairing": "Nextcloud クライアントの接続を完了するにはサインインしてください。",
+    "flow_expired": "要求は期限切れです — クライアントからやり直してください。"
   }
 }

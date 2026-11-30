@@ -2309,6 +2309,7 @@
     "sharing_help": "Condivisioni e chi ha accesso. La sola lettura basta per vedere con chi è condiviso un file."
   },
   "login": {
-    "flow_nextcloud_pairing": "Accedi per completare la connessione del tuo client Nextcloud."
+    "flow_nextcloud_pairing": "Accedi per completare la connessione del tuo client Nextcloud.",
+    "flow_expired": "La richiesta è scaduta — riprova dal tuo client."
   }
 }

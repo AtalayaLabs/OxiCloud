@@ -6,6 +6,7 @@
 	import { resolve } from '$app/paths';
 	import { resolveDynamic, safeRedirectTarget } from '$lib/utils/appPath';
 	import { describePendingFlow, flowDestination } from '$lib/api/endpoints/pendingFlow';
+	import { useCountdown } from '$lib/composables/useCountdown.svelte';
 	import { page } from '$app/state';
 	import type { Pathname } from '$app/types';
 	import { onMount } from 'svelte';
@@ -167,6 +168,20 @@
 	let flowTarget = $state<string | null>(null);
 	/** What is waiting, for the banner. `null` once resolved to nothing. */
 	let flowKind = $state<string | null>(null);
+
+	/**
+	 * The pairing's deadline, counted down HERE too.
+	 *
+	 * The flow can expire while the user is still signing in, and the email
+	 * path makes that likely: they leave for their mail client and come
+	 * back minutes later. Showing it only on the grant step tells them too
+	 * late — they would finish logging in and meet an expiry they could
+	 * have seen coming.
+	 *
+	 * Same composable as the grant step, so the two pages cannot disagree
+	 * about when zero is.
+	 */
+	const flowClock = useCountdown();
 
 	/**
 	 * The SSO link, carrying a pending flow when one is being resumed.
@@ -531,6 +546,7 @@
 				// not strand the user on a page that cannot exist.
 				flowTarget = flowDestination(info.kind, flowToken);
 				flowKind = flowTarget ? info.kind : null;
+				if (flowKind) flowClock.start(info.expires_in_secs);
 			}
 		}
 
@@ -793,6 +809,19 @@
 								'login.flow_nextcloud_pairing',
 								'Sign in to finish connecting your Nextcloud client.'
 							)}
+							{#if flowClock.expired}
+								<strong data-testid="login-flow-expired">
+									{t(
+										'login.flow_expired',
+										'The request has expired — start again from your client.'
+									)}
+								</strong>
+							{:else if flowClock.remaining !== null}
+								<span class="login-flow__clock" data-testid="login-flow-clock">
+									{t('nextcloud.grant_expires_in', 'Expires in')}
+									{flowClock.label}
+								</span>
+							{/if}
 						</span>
 					</div>
 				{/if}
@@ -1332,4 +1361,11 @@
 	   be `.auth-splash` here, duplicating the boot splash in `app.html`
 	   under a comment asking the next editor to keep the two in step by
 	   hand. */
+	/* Tabular figures so the ticking seconds do not shift the banner's
+	   width — a countdown that jitters reads as broken. */
+	.login-flow__clock {
+		font-variant-numeric: tabular-nums;
+		font-weight: var(--weight-bold);
+		white-space: nowrap;
+	}
 </style>

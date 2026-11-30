@@ -2309,6 +2309,7 @@
     "sharing_help": "Shares en wie toegang heeft. Alleen lezen is genoeg om te zien met wie een bestand is gedeeld."
   },
   "login": {
-    "flow_nextcloud_pairing": "Meld je aan om het verbinden van je Nextcloud-client af te ronden."
+    "flow_nextcloud_pairing": "Meld je aan om het verbinden van je Nextcloud-client af te ronden.",
+    "flow_expired": "Het verzoek is verlopen — begin opnieuw vanuit je client."
   }
 }

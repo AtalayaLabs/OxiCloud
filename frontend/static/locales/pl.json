@@ -2309,6 +2309,7 @@
     "sharing_help": "Udostępnienia i to, kto ma dostęp. Sam odczyt wystarcza, by zobaczyć, komu plik jest udostępniony."
   },
   "login": {
-    "flow_nextcloud_pairing": "Zaloguj się, aby zakończyć łączenie klienta Nextcloud."
+    "flow_nextcloud_pairing": "Zaloguj się, aby zakończyć łączenie klienta Nextcloud.",
+    "flow_expired": "Żądanie wygasło — rozpocznij ponownie w swoim kliencie."
   }
 }

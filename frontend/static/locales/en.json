@@ -2361,6 +2361,7 @@
     "none_available": "No areas are available for this credential type."
   },
   "login": {
+    "flow_expired": "The request has expired — start again from your client.",
     "flow_nextcloud_pairing": "Sign in to finish connecting your Nextcloud client."
   }
 }
