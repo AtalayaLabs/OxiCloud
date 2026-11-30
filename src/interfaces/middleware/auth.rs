@@ -360,6 +360,36 @@ pub async fn auth_middleware(
         Some(super::trusted_proxy::client_ip_display(&request, false).to_string())
             .filter(|s| !s.is_empty() && s != "-");
 
+    // ── Back off a DAV client failing auth in a loop ─────────────────
+    //
+    // Native `/webdav`, `/caldav` and `/carddav` flood exactly as the
+    // NextCloud door does: a client that has lost its credential keeps
+    // asking, and a 401 with a challenge it cannot answer changes nothing.
+    // 429 with `Retry-After` is the only thing that makes it stop, and the
+    // backoff is shared so one limit covers every DAV surface rather than
+    // each protocol growing its own.
+    //
+    // DAV only. A browser on a JSON route still gets its redirect to
+    // `/login` — that is a person clicking, not a loop.
+    //
+    // An address that is AUTHENTICATING is exempt (see `DavAuthBackoff`),
+    // which is what keeps the probe-then-authenticate clients this module
+    // already documents — Thunderbird, DAVx⁵, Apple Calendar, file
+    // managers — out of the limiter entirely.
+    let dav_request = is_dav_path(request.uri().path());
+    let backoff_ip = observed_ip.clone().unwrap_or_else(|| "unknown".to_string());
+    if dav_request && let Some(retry_after) = state.core.dav_auth_backoff.check(&backoff_ip).await {
+        tracing::info!(
+            target: "audit",
+            event = "dav.auth_throttled",
+            reason = "repeated_failures_no_recent_success",
+            protocol = "native",
+            client_ip = %backoff_ip,
+            "👮🏻‍♂️ DAV auth failing in a loop; answering 429 so the client backs off"
+        );
+        return Ok(super::rate_limit::too_many_requests(retry_after));
+    }
+
     // Borrow the Authorization header straight from the request instead of
     // taking axum's `HeaderMap` extractor, which clones the whole map (~2
     // allocs) on every authenticated request purely to read it
@@ -480,6 +510,10 @@ pub async fn auth_middleware(
                                 (claims.sid, state.last_seen_tracker.as_ref())
                             {
                                 tracker.stamp(sid, observed_ip.clone());
+                            }
+                            // Getting in exempts this address from the DAV backoff above.
+                            if dav_request {
+                                state.core.dav_auth_backoff.note_success(&backoff_ip).await;
                             }
                             return Ok(next.run(request).await);
                         }
@@ -677,6 +711,10 @@ pub async fn auth_middleware(
                             // Basic auth is app-password only — never a share.
                             record_principal_on_span(&current_user);
                             request.extensions_mut().insert(current_user);
+                            // Getting in exempts this address from the DAV backoff above.
+                            if dav_request {
+                                state.core.dav_auth_backoff.note_success(&backoff_ip).await;
+                            }
                             return Ok(next.run(request).await);
                         }
                         Err(e) => {
@@ -769,6 +807,10 @@ pub async fn auth_middleware(
                                 {
                                     tracker.stamp(sid, observed_ip.clone());
                                 }
+                                // Getting in exempts this address from the DAV backoff above.
+                                if dav_request {
+                                    state.core.dav_auth_backoff.note_success(&backoff_ip).await;
+                                }
                                 return Ok(next.run(request).await);
                             }
                             LiveRole::Revoked => {
@@ -856,6 +898,10 @@ pub async fn auth_middleware(
         });
         record_principal_on_span(&current_user);
         request.extensions_mut().insert(current_user);
+        // Getting in exempts this address from the DAV backoff above.
+        if dav_request {
+            state.core.dav_auth_backoff.note_success(&backoff_ip).await;
+        }
         return Ok(next.run(request).await);
     }
 

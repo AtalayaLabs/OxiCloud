@@ -180,3 +180,122 @@ pub async fn rate_limit_share_verify(
 }
 
 use axum::extract::State;
+
+/// Backs off a DAV client that is failing authentication in a loop.
+///
+/// **Not NextCloud-specific.** A client that has lost its credential
+/// retries forever, and the shape is the same whichever door it knocks on:
+/// `/webdav`, `/caldav`, `/carddav` and `/remote.php/dav` all answer 401
+/// with a Basic challenge, and a client with nothing to send just asks
+/// again — around ten times a second in the case that prompted this. For
+/// a NextCloud pairing there is not even a protocol signal to tell it
+/// otherwise: Login Flow v2's poll answers 404 for pending and for
+/// refused alike. 429 with `Retry-After` is the only thing that makes any
+/// of them stop.
+///
+/// **An address that is getting in is never backed off.** That exemption
+/// is the point, not a refinement: Thunderbird, DAVx⁵, Finder and friends
+/// do not send credentials preemptively — they probe, take the challenge,
+/// and retry authenticated — so one FAILURE per request is what correct
+/// behaviour looks like. Counting failures alone would throttle a healthy
+/// sync, and a throttled sync costs a user their files while a noisy log
+/// costs an operator attention. Behind NAT this under-throttles, one
+/// working client exempting a broken one beside it, which is the right
+/// direction to be wrong in.
+pub struct DavAuthBackoff {
+    failures: RateLimiter,
+    recent_success: moka::future::Cache<String, ()>,
+}
+
+impl DavAuthBackoff {
+    /// `window_secs` governs both halves, and must: an exemption that
+    /// outlived the count it exempts would silently disable the limiter.
+    pub fn new(max_failures: u32, window_secs: u64, max_entries: u64) -> Self {
+        Self {
+            failures: RateLimiter::new(max_failures, window_secs, max_entries),
+            recent_success: moka::future::Cache::builder()
+                .time_to_live(std::time::Duration::from_secs(window_secs))
+                .max_capacity(max_entries)
+                .build(),
+        }
+    }
+
+    /// `Some(retry_after_secs)` when this address should be told to stop.
+    ///
+    /// Checks the exemption BEFORE counting, so a client that is
+    /// authenticating never accumulates toward a limit it cannot reach.
+    pub async fn check(&self, ip: &str) -> Option<u64> {
+        if self.recent_success.get(ip).await.is_some() {
+            return None;
+        }
+        if self.failures.check_and_increment(ip).is_err() {
+            return Some(self.failures.retry_after());
+        }
+        None
+    }
+
+    /// Record that this address authenticated, which exempts it.
+    pub async fn note_success(&self, ip: &str) {
+        self.recent_success.insert(ip.to_string(), ()).await;
+    }
+}
+
+#[cfg(test)]
+mod dav_backoff_tests {
+    use super::*;
+
+    /// **Legitimate traffic is never throttled**, which is why the
+    /// exemption exists rather than a bare failure count.
+    ///
+    /// The case that matters: an address well over the failure limit that
+    /// is nonetheless authenticating. That is the probe-then-authenticate
+    /// pattern every spec-compliant DAV client uses — Thunderbird, DAVx⁵,
+    /// Apple Calendar, file managers — where one FAILURE per request is
+    /// correct behaviour. Counting failures alone would throttle a healthy
+    /// sync, and a throttled sync costs a user their files.
+    #[tokio::test]
+    async fn an_authenticating_address_is_never_backed_off() {
+        // One failure allowed per window, so the second would trip it.
+        let b = DavAuthBackoff::new(1, 60, 100);
+        assert!(
+            b.check("10.0.0.1").await.is_none(),
+            "first failure is allowed"
+        );
+
+        // It got in — from here on it is exempt however many probes it
+        // makes.
+        b.note_success("10.0.0.1").await;
+        for _ in 0..20 {
+            assert!(
+                b.check("10.0.0.1").await.is_none(),
+                "an address that authenticates must never be throttled"
+            );
+        }
+    }
+
+    /// The loop this exists for: never gets in, keeps asking.
+    #[tokio::test]
+    async fn an_address_that_never_succeeds_is_told_to_stop() {
+        let b = DavAuthBackoff::new(2, 60, 100);
+        assert!(b.check("10.0.0.2").await.is_none());
+        assert!(b.check("10.0.0.2").await.is_none());
+        let retry = b.check("10.0.0.2").await;
+        assert!(retry.is_some(), "third failure trips the limit");
+        assert!(
+            retry.unwrap() > 0,
+            "Retry-After must tell the client how long"
+        );
+    }
+
+    /// Per address, so one broken client cannot silence another.
+    #[tokio::test]
+    async fn the_backoff_is_per_address() {
+        let b = DavAuthBackoff::new(1, 60, 100);
+        assert!(b.check("10.0.0.3").await.is_none());
+        assert!(b.check("10.0.0.3").await.is_some(), "this one is over");
+        assert!(
+            b.check("10.0.0.4").await.is_none(),
+            "a different address starts from zero"
+        );
+    }
+}

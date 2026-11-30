@@ -75,6 +75,30 @@ pub async fn basic_auth_middleware(
 ) -> Result<Response, NextcloudAuthError> {
     tracing::debug!("[NC] {} {}", request.method(), request.uri());
 
+    // ── Back off a client that is failing in a loop ──────────────────
+    //
+    // A NextCloud client whose pairing was refused or expired retries at
+    // roughly ten requests a second, forever: Login Flow v2 gives it no way
+    // to learn it was refused, so nothing it receives tells it to stop
+    // except a 429 with `Retry-After`.
+    //
+    // Only an address with NO recent success is ever counted — the
+    // exemption lives in `DavAuthBackoff` and is checked before the count,
+    // so a client that is authenticating never accumulates toward a limit
+    // it cannot reach.
+    let client_ip = crate::interfaces::middleware::rate_limit::extract_client_ip(&request);
+    if let Some(retry_after) = state.core.dav_auth_backoff.check(&client_ip).await {
+        tracing::info!(
+            target: "audit",
+            event = "dav.auth_throttled",
+            reason = "repeated_failures_no_recent_success",
+            protocol = "nextcloud",
+            client_ip = %client_ip,
+            "👮🏻‍♂️ DAV auth failing in a loop; answering 429 so the client backs off"
+        );
+        return Ok(crate::interfaces::middleware::rate_limit::too_many_requests(retry_after));
+    }
+
     // Borrow the Authorization header directly rather than cloning the whole
     // HeaderMap per NC sync request; the borrow ends at `parse_basic_auth`
     // below, before any request mutation (benches/ROUND14.md §A4).
@@ -395,6 +419,10 @@ pub async fn basic_auth_middleware(
                     chroot,
                 },
             ));
+            // Getting in is what grants the exemption above. The
+            // probe-then-authenticate clients depend on it, and so does any
+            // client whose first request in a window is unauthenticated.
+            state.core.dav_auth_backoff.note_success(&client_ip).await;
             Ok(next.run(request).await)
         }
         Err(_) => {

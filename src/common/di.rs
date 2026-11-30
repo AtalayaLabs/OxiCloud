@@ -657,6 +657,13 @@ impl AppServiceFactory {
         );
 
         Ok(CoreServices {
+            dav_auth_backoff: Arc::new(
+                crate::interfaces::middleware::rate_limit::DavAuthBackoff::new(
+                    self.config.auth.rate_limit.dav_auth_failure_max_requests,
+                    self.config.auth.rate_limit.dav_auth_failure_window_secs,
+                    100_000,
+                ),
+            ),
             path_service,
             file_content_cache,
             thumbnail_service,
@@ -4223,6 +4230,12 @@ impl AppServiceFactory {
 /// Container for core services
 #[derive(Clone)]
 pub struct CoreServices {
+    /// Backs off any DAV client failing auth in a loop — `/webdav`,
+    /// `/caldav`, `/carddav` and `/remote.php/dav` alike. On `core`
+    /// rather than beside the NextCloud services because the behaviour is
+    /// a property of Basic-auth DAV, not of one protocol, and native DAV
+    /// must stay protected when NextCloud is turned off.
+    pub dav_auth_backoff: Arc<crate::interfaces::middleware::rate_limit::DavAuthBackoff>,
     pub path_service: Arc<PathService>,
     pub file_content_cache: Arc<FileContentCache>,
     pub thumbnail_service: Arc<ThumbnailService>,
