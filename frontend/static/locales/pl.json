@@ -2313,8 +2313,8 @@
   "login": {
     "flow_nextcloud_pairing": "Zaloguj się, aby zakończyć łączenie klienta Nextcloud.",
     "flow_expired": "Żądanie wygasło — rozpocznij ponownie w swoim kliencie.",
-    "signed_in_as": "Jesteś zalogowany jako",
     "continue_as_this_account": "Kontynuuj",
-    "use_another_account": "Użyj innego konta"
+    "use_another_account": "Użyj innego konta",
+    "signed_in_with": "Jesteś zalogowany jako"
   }
 }

@@ -7,7 +7,8 @@
 	import { resolveDynamic, safeRedirectTarget } from '$lib/utils/appPath';
 	import { describePendingFlow, flowDestination } from '$lib/api/endpoints/pendingFlow';
 	import { useCountdown } from '$lib/composables/useCountdown.svelte';
-	import { performLogout } from '$lib/auth/logout';
+	import { clearLocalSession } from '$lib/auth/logout';
+	import { stashPendingFlow, takeStashedFlow } from '$lib/utils/pendingFlowStash';
 	import Icon from '$lib/icons/Icon.svelte';
 	import { page } from '$app/state';
 	import type { Pathname } from '$app/types';
@@ -193,6 +194,11 @@
 	 * identity the user never chose on this page.
 	 */
 	let confirmIdentity = $state(false);
+	/**
+	 * The continuation's token: from `?flow=`, or recovered from the stash
+	 * cookie after an IdP logout took the browser off-site.
+	 */
+	let flowToken = $state<string | null>(null);
 
 	/** Who the browser is signed in as, for the confirmation. */
 	const signedInAs = $derived(session.user);
@@ -204,12 +210,22 @@
 	}
 
 	async function switchAccount() {
-		// Sign out and come BACK here with the continuation intact. Without
-		// `returnTo` the shared teardown lands on `/login?source=logged_out`
-		// and the pairing the user was completing is gone — they would sign
-		// in as the right account only to find nothing waiting.
-		const token = page.url.searchParams.get('flow');
-		await performLogout(token ? `/login?flow=${encodeURIComponent(token)}` : undefined);
+		const token = flowToken;
+		// Tear down WITHOUT navigating. Staying on the page is what keeps
+		// the continuation: the form appears beneath the same `?flow=`, and
+		// the countdown keeps running.
+		const { postLogoutUrl } = await clearLocalSession();
+		if (postLogoutUrl && token) {
+			// A federated session ends at the provider, which returns to its
+			// own configured URI — not one we can put `?flow=` on. Park the
+			// token so the return leg can pick it up.
+			stashPendingFlow(token);
+		}
+		if (postLogoutUrl) {
+			window.location.replace(postLogoutUrl);
+			return;
+		}
+		confirmIdentity = false;
 	}
 
 	/**
@@ -223,7 +239,7 @@
 	 * association; this is where it lives now that there is one login.
 	 */
 	function oidcHref(endpoint: string): string {
-		const token = page.url.searchParams.get('flow');
+		const token = flowToken;
 		if (!token || !/^[0-9a-fA-F]+$/.test(token)) return endpoint;
 		const sep = endpoint.includes('?') ? '&' : '?';
 		return `${endpoint}${sep}flow=${encodeURIComponent(token)}`;
@@ -566,7 +582,10 @@
 		//     probe below can redirect straight to `redirectTarget`, so the
 		//     flow has to be known by then or an already-signed-in user
 		//     lands on /files with the pairing abandoned.
-		const flowToken = page.url.searchParams.get('flow');
+		// The URL, or a token parked before an IdP end-session redirect —
+		// that round trip returns to the provider's configured URI, which
+		// cannot carry `?flow=`.
+		flowToken = page.url.searchParams.get('flow') ?? takeStashedFlow();
 		if (flowToken && /^[0-9a-fA-F]+$/.test(flowToken)) {
 			const info = await describePendingFlow(flowToken);
 			if (info) {
@@ -840,6 +859,11 @@
 					by the browser — but the user's understanding of it does not.
 				-->
 				{#if confirmIdentity && signedInAs}
+					<!-- ONE window: the form is not rendered behind this. Showing
+					     both asks the user to choose between continuing as
+					     themselves and filling in a form, which is two
+					     questions where there is one. The form appears only
+					     after "Use another account". -->
 					<!--
 						**Which account is about to grant.** Already being signed
 						in used to mean going straight to consent, which is
@@ -856,10 +880,10 @@
 					-->
 					<div class="login-identity" data-testid="login-identity-confirm">
 						<p class="login-identity__who">
-							{t('login.signed_in_as', 'You are signed in as')}
+							{t('login.signed_in_with', 'You are signed in with')}
 							<strong>{signedInAs.username || signedInAs.email}</strong>
 							{#if signedInAs.username && signedInAs.email}
-								<span class="login-identity__email">&lt;{signedInAs.email}&gt;</span>
+								<span class="login-identity__email">{signedInAs.email}</span>
 							{/if}
 						</p>
 						<div class="login-identity__actions">
@@ -883,169 +907,171 @@
 							</button>
 						</div>
 					</div>
-				{/if}
-
-				{#if flowKind === 'nextcloud_pairing'}
-					<div
-						class="auth-success"
-						style="display: flex"
-						role="status"
-						data-testid="login-flow-notice"
-					>
-						<span>
-							{t(
-								'login.flow_nextcloud_pairing',
-								'Sign in to finish connecting your Nextcloud client.'
-							)}
-							{#if flowClock.expired}
-								<strong data-testid="login-flow-expired">
-									{t(
-										'login.flow_expired',
-										'The request has expired — start again from your client.'
-									)}
-								</strong>
-							{:else if flowClock.remaining !== null}
-								<span class="login-flow__clock" data-testid="login-flow-clock">
-									{t('nextcloud.grant_expires_in', 'Expires in')}
-									{flowClock.label}
-								</span>
-							{/if}
-						</span>
-					</div>
-				{/if}
-
-				{#if postRegisterNotice && mode === 'login'}
-					<div
-						class="auth-success auth-error--dismissible"
-						style="display: flex"
-						role="status"
-						data-testid="login-post-register-notice"
-					>
-						<span>{postRegisterNotice}</span>
-						<button
-							type="button"
-							class="auth-notice-dismiss"
-							aria-label={t('common.dismiss', 'Dismiss')}
-							data-testid="login-post-register-dismiss-btn"
-							onclick={() => (postRegisterNotice = null)}>×</button
+				{:else}
+					{#if flowKind === 'nextcloud_pairing'}
+						<div
+							class="auth-success"
+							style="display: flex"
+							role="status"
+							data-testid="login-flow-notice"
 						>
-					</div>
-				{/if}
+							<span>
+								{t(
+									'login.flow_nextcloud_pairing',
+									'Sign in to finish connecting your Nextcloud client.'
+								)}
+								{#if flowClock.expired}
+									<strong data-testid="login-flow-expired">
+										{t(
+											'login.flow_expired',
+											'The request has expired — start again from your client.'
+										)}
+									</strong>
+								{:else if flowClock.remaining !== null}
+									<span class="login-flow__clock" data-testid="login-flow-clock">
+										{t('nextcloud.grant_expires_in', 'Expires in')}
+										{flowClock.label}
+									</span>
+								{/if}
+							</span>
+						</div>
+					{/if}
 
-				{#if mode === 'login'}
-					<!-- Unified login form. One identifier + one (optional)
+					{#if postRegisterNotice && mode === 'login'}
+						<div
+							class="auth-success auth-error--dismissible"
+							style="display: flex"
+							role="status"
+							data-testid="login-post-register-notice"
+						>
+							<span>{postRegisterNotice}</span>
+							<button
+								type="button"
+								class="auth-notice-dismiss"
+								aria-label={t('common.dismiss', 'Dismiss')}
+								data-testid="login-post-register-dismiss-btn"
+								onclick={() => (postRegisterNotice = null)}>×</button
+							>
+						</div>
+					{/if}
+
+					{#if mode === 'login'}
+						<!-- Unified login form. One identifier + one (optional)
 				     password field drive both flows:
 				       * password filled       → POST /api/auth/login
 				       * password empty        → POST /api/auth/magic-link/send
 				       * password-only server  → password field is required, no hint
 				       * magic-link-only server → password field hides entirely -->
-					{#if passwordLoginEnabled || magicLinkLoginEnabled}
-						{#if error}
-							<div
-								class={emailNotVerified ? 'auth-success' : 'auth-error'}
-								style="display: block"
-								role="alert"
-							>
-								{error}
-							</div>
-						{/if}
-						{#if magicStatus}
-							<!-- Same box as the sign-up errors: one error style on
-							     this page, not a second grey bar. -->
-							<div
-								class={magicStatus.ok ? 'auth-success' : 'auth-error'}
-								style="display: block"
-								role={magicStatus.ok ? 'status' : 'alert'}
-							>
-								{magicStatus.text}
-							</div>
-						{/if}
-						<form class="auth-form" data-testid="login-form" onsubmit={onLogin} novalidate>
-							<div class="auth-input-group">
-								<label class="auth-label" for="login-username">
-									{t('auth.login_identifier', 'Username or email')}
-								</label>
-								<div class="auth-input-wrap auth-input-wrap--user">
-									<input
-										id="login-username"
-										class="auth-input"
-										data-testid="login-username-input"
-										type="text"
-										bind:value={username}
-										bind:this={loginIdentifierInput}
-										autocomplete="username"
-										placeholder={t(
-											'auth.login_identifier_placeholder',
-											'Enter your username or email'
-										)}
-										required
-										disabled={busy}
-									/>
-								</div>
-							</div>
-
-							{#if passwordLoginEnabled}
-								<div class="auth-input-group">
-									<label class="auth-label" for="login-password">
-										{#if magicLinkLoginEnabled}
-											{t('auth.password_or_link_hint', 'Password (leave blank for a sign-in link)')}
-										{:else}
-											{t('auth.password', 'Password')}
-										{/if}
-									</label>
-									<div class="auth-input-wrap auth-input-wrap--lock has-toggle">
-										<input
-											id="login-password"
-											class="auth-input"
-											data-testid="login-password-input"
-											type={showPassword ? 'text' : 'password'}
-											bind:value={password}
-											onkeydown={onPwKey}
-											onkeyup={onPwKey}
-											autocomplete="current-password"
-											required={!magicLinkLoginEnabled}
-											disabled={busy}
-										/>
-										<button
-											type="button"
-											class="auth-pw-toggle"
-											aria-pressed={showPassword}
-											data-testid="login-password-toggle-btn"
-											aria-label={t('auth.toggle_password', 'Show password')}
-											onclick={() => (showPassword = !showPassword)}
-										></button>
-									</div>
-									{#if capsOn}
-										<div class="auth-caps-warning">{t('auth.caps_lock', 'Caps Lock is on')}</div>
-									{/if}
+						{#if passwordLoginEnabled || magicLinkLoginEnabled}
+							{#if error}
+								<div
+									class={emailNotVerified ? 'auth-success' : 'auth-error'}
+									style="display: block"
+									role="alert"
+								>
+									{error}
 								</div>
 							{/if}
+							{#if magicStatus}
+								<!-- Same box as the sign-up errors: one error style on
+							     this page, not a second grey bar. -->
+								<div
+									class={magicStatus.ok ? 'auth-success' : 'auth-error'}
+									style="display: block"
+									role={magicStatus.ok ? 'status' : 'alert'}
+								>
+									{magicStatus.text}
+								</div>
+							{/if}
+							<form class="auth-form" data-testid="login-form" onsubmit={onLogin} novalidate>
+								<div class="auth-input-group">
+									<label class="auth-label" for="login-username">
+										{t('auth.login_identifier', 'Username or email')}
+									</label>
+									<div class="auth-input-wrap auth-input-wrap--user">
+										<input
+											id="login-username"
+											class="auth-input"
+											data-testid="login-username-input"
+											type="text"
+											bind:value={username}
+											bind:this={loginIdentifierInput}
+											autocomplete="username"
+											placeholder={t(
+												'auth.login_identifier_placeholder',
+												'Enter your username or email'
+											)}
+											required
+											disabled={busy}
+										/>
+									</div>
+								</div>
 
-							<button
-								class="auth-button"
-								type="submit"
-								data-testid="login-submit-btn"
-								disabled={busy}
-								aria-busy={busy}
-							>
-								{#if busy}
-									{submitAsMagicLink
-										? t('auth.sending', 'Sending…')
-										: t('auth.signing_in', 'Signing in…')}
-								{:else if submitAsMagicLink}
-									{t('auth.magicLinkSubmit', 'Send sign-in link')}
-								{:else}
-									{t('auth.sign_in', 'Sign in')}
+								{#if passwordLoginEnabled}
+									<div class="auth-input-group">
+										<label class="auth-label" for="login-password">
+											{#if magicLinkLoginEnabled}
+												{t(
+													'auth.password_or_link_hint',
+													'Password (leave blank for a sign-in link)'
+												)}
+											{:else}
+												{t('auth.password', 'Password')}
+											{/if}
+										</label>
+										<div class="auth-input-wrap auth-input-wrap--lock has-toggle">
+											<input
+												id="login-password"
+												class="auth-input"
+												data-testid="login-password-input"
+												type={showPassword ? 'text' : 'password'}
+												bind:value={password}
+												onkeydown={onPwKey}
+												onkeyup={onPwKey}
+												autocomplete="current-password"
+												required={!magicLinkLoginEnabled}
+												disabled={busy}
+											/>
+											<button
+												type="button"
+												class="auth-pw-toggle"
+												aria-pressed={showPassword}
+												data-testid="login-password-toggle-btn"
+												aria-label={t('auth.toggle_password', 'Show password')}
+												onclick={() => (showPassword = !showPassword)}
+											></button>
+										</div>
+										{#if capsOn}
+											<div class="auth-caps-warning">{t('auth.caps_lock', 'Caps Lock is on')}</div>
+										{/if}
+									</div>
 								{/if}
-							</button>
-						</form>
-					{/if}
 
-					{#if serverConfig.auth.oidc.enabled && serverConfig.auth.oidc.providers.length > 0}
-						{#if passwordLoginEnabled}
-							<div class="auth-divider"><span>{t('auth.or', 'or')}</span></div>
+								<button
+									class="auth-button"
+									type="submit"
+									data-testid="login-submit-btn"
+									disabled={busy}
+									aria-busy={busy}
+								>
+									{#if busy}
+										{submitAsMagicLink
+											? t('auth.sending', 'Sending…')
+											: t('auth.signing_in', 'Signing in…')}
+									{:else if submitAsMagicLink}
+										{t('auth.magicLinkSubmit', 'Send sign-in link')}
+									{:else}
+										{t('auth.sign_in', 'Sign in')}
+									{/if}
+								</button>
+							</form>
 						{/if}
-						<!--
+
+						{#if serverConfig.auth.oidc.enabled && serverConfig.auth.oidc.providers.length > 0}
+							{#if passwordLoginEnabled}
+								<div class="auth-divider"><span>{t('auth.or', 'or')}</span></div>
+							{/if}
+							<!--
 							One button per configured provider. Single-provider
 							deployments (today's reality) see one entry; a
 							future multi-provider deployment renders one button
@@ -1055,337 +1081,338 @@
 							The `login-oidc-btn` id (no suffix) is kept on the
 							first entry for pre-array test compatibility.
 						-->
-						{#each serverConfig.auth.oidc.providers as provider, i (provider.issuer)}
-							<a
-								class="auth-button auth-button-oidc"
-								data-testid={i === 0 ? 'login-oidc-btn' : `login-oidc-btn-${provider.issuer}`}
-								href={oidcHref(provider.authorize_endpoint)}
-								rel="external"
-							>
-								{t(
-									'auth.sso_login_provider',
-									{ provider: provider.provider_name || 'SSO' },
-									'Sign in with {{provider}}'
-								)}
-							</a>
-						{/each}
-					{/if}
+							{#each serverConfig.auth.oidc.providers as provider, i (provider.issuer)}
+								<a
+									class="auth-button auth-button-oidc"
+									data-testid={i === 0 ? 'login-oidc-btn' : `login-oidc-btn-${provider.issuer}`}
+									href={oidcHref(provider.authorize_endpoint)}
+									rel="external"
+								>
+									{t(
+										'auth.sso_login_provider',
+										{ provider: provider.provider_name || 'SSO' },
+										'Sign in with {{provider}}'
+									)}
+								</a>
+							{/each}
+						{/if}
 
-					{#if passwordLoginEnabled && serverConfig.auth.registration.enabled}
-						<div class="auth-toggle">
-							{t('auth.no_account', 'No account?')}
-							<button
-								class="auth-toggle-link"
-								data-testid="login-to-register-btn"
-								onclick={() => (mode = 'register')}
-							>
-								{t('auth.register', 'Create one')}
-							</button>
-						</div>
-					{/if}
+						{#if passwordLoginEnabled && serverConfig.auth.registration.enabled}
+							<div class="auth-toggle">
+								{t('auth.no_account', 'No account?')}
+								<button
+									class="auth-toggle-link"
+									data-testid="login-to-register-btn"
+									onclick={() => (mode = 'register')}
+								>
+									{t('auth.register', 'Create one')}
+								</button>
+							</div>
+						{/if}
 
-					{#if setupAvailable}
-						<div class="auth-toggle">
-							{t('auth.admin_setup', 'First time?')}
-							<button
-								class="auth-toggle-link"
-								data-testid="login-to-setup-btn"
-								onclick={() => (mode = 'setup')}
-							>
-								{t('auth.setup', 'Set up administrator')}
-							</button>
-						</div>
-					{/if}
-				{:else if mode === 'register'}
-					{#if regError}<div class="auth-error" style="display: block" role="alert">
-							{regError}
-						</div>{/if}
-					<form
-						class="auth-form"
-						data-testid="login-register-form"
-						onsubmit={onRegister}
-						novalidate
-					>
-						<!-- Email is the only required identifier since PR 18 — the
+						{#if setupAvailable}
+							<div class="auth-toggle">
+								{t('auth.admin_setup', 'First time?')}
+								<button
+									class="auth-toggle-link"
+									data-testid="login-to-setup-btn"
+									onclick={() => (mode = 'setup')}
+								>
+									{t('auth.setup', 'Set up administrator')}
+								</button>
+							</div>
+						{/if}
+					{:else if mode === 'register'}
+						{#if regError}<div class="auth-error" style="display: block" role="alert">
+								{regError}
+							</div>{/if}
+						<form
+							class="auth-form"
+							data-testid="login-register-form"
+							onsubmit={onRegister}
+							novalidate
+						>
+							<!-- Email is the only required identifier since PR 18 — the
 					     backend accepts email-only signup and mints a welcome
 					     magic-link. Username is optional at this stage; the user
 					     can claim a handle later via profile settings. -->
-						<div class="auth-input-group">
-							<label class="auth-label" for="reg-email">{t('auth.email', 'Email')}</label>
-							<input
-								id="reg-email"
-								class="auth-input"
-								data-testid="login-register-email-input"
-								type="email"
-								bind:value={regEmail}
-								bind:this={registerEmailInput}
-								autocomplete="email"
-								required
-								disabled={busy}
-							/>
-						</div>
-						<div class="auth-input-group">
-							<label class="auth-label" for="reg-username">
-								{t('auth.username_optional', 'Username (optional)')}
-							</label>
-							<input
-								id="reg-username"
-								class="auth-input"
-								data-testid="login-register-username-input"
-								bind:value={regUsername}
-								autocomplete="username"
-								disabled={busy}
-							/>
-						</div>
-						<!-- Password fields hide entirely when policy forbids password
-					     login — the whole form becomes email-only in that mode. -->
-						{#if passwordLoginEnabled}
 							<div class="auth-input-group">
-								<label class="auth-label" for="reg-password">
-									{t(
-										'auth.password_optional',
-										'Password (optional — leave blank for a sign-in link)'
-									)}
-								</label>
-								<div class="auth-input-wrap auth-input-wrap--lock has-toggle">
-									<input
-										id="reg-password"
-										class="auth-input"
-										data-testid="login-register-password-input"
-										type={regShowPassword ? 'text' : 'password'}
-										bind:value={regPassword}
-										onkeydown={onRegPwKey}
-										onkeyup={onRegPwKey}
-										autocomplete="new-password"
-										disabled={busy}
-									/>
-									<button
-										type="button"
-										class="auth-pw-toggle"
-										aria-pressed={regShowPassword}
-										data-testid="login-register-password-toggle-btn"
-										aria-label={t('auth.toggle_password', 'Show password')}
-										onclick={() => (regShowPassword = !regShowPassword)}
-									></button>
-								</div>
-								{#if regCapsOn}
-									<div class="auth-caps-warning">{t('auth.caps_lock', 'Caps Lock is on')}</div>
-								{/if}
-							</div>
-							{#if !regEmailOnly}
-								<div class="auth-input-group">
-									<label class="auth-label" for="reg-confirm"
-										>{t('auth.confirm_password', 'Confirm password')}</label
-									>
-									<div class="auth-input-wrap auth-input-wrap--lock has-toggle">
-										<input
-											id="reg-confirm"
-											class="auth-input"
-											data-testid="login-register-confirm-input"
-											type={regShowConfirm ? 'text' : 'password'}
-											bind:value={regConfirm}
-											onkeydown={onRegPwKey}
-											onkeyup={onRegPwKey}
-											autocomplete="new-password"
-											required
-											disabled={busy}
-										/>
-										<button
-											type="button"
-											class="auth-pw-toggle"
-											aria-pressed={regShowConfirm}
-											data-testid="login-register-confirm-toggle-btn"
-											aria-label={t('auth.toggle_password', 'Show password')}
-											onclick={() => (regShowConfirm = !regShowConfirm)}
-										></button>
-									</div>
-									{#if matchState}
-										<div
-											class="auth-match show {matchState === 'ok'
-												? 'auth-match--ok'
-												: 'auth-match--bad'}"
-										>
-											{matchState === 'ok'
-												? t('auth.passwords_match', 'Passwords match')
-												: t('auth.passwords_mismatch', "Passwords don't match")}
-										</div>
-									{/if}
-								</div>
-							{/if}
-						{/if}
-						<button
-							class="auth-button"
-							type="submit"
-							data-testid="login-register-submit-btn"
-							disabled={busy}
-							aria-busy={busy}
-						>
-							{!passwordLoginEnabled || regEmailOnly
-								? t('auth.register_email_only', 'Send me a sign-in link')
-								: t('auth.register', 'Create account')}
-						</button>
-					</form>
-					<div class="auth-toggle">
-						{t('auth.have_account', 'Already have an account?')}
-						<button
-							class="auth-toggle-link"
-							data-testid="login-register-to-login-btn"
-							onclick={() => (mode = 'login')}
-						>
-							{t('auth.sign_in', 'Sign in')}
-						</button>
-					</div>
-				{:else}
-					<div class="setup-steps">
-						<div class="setup-step">
-							<div class="step-number active">1</div>
-							<div class="step-title active">{t('auth.setup_step1', 'Admin')}</div>
-						</div>
-						<div class="setup-step">
-							<div class="step-number">2</div>
-							<div class="step-title">{t('auth.setup_step2', 'System')}</div>
-						</div>
-						<div class="setup-step">
-							<div class="step-number">3</div>
-							<div class="step-title">{t('auth.setup_step3', 'Completed')}</div>
-						</div>
-					</div>
-
-					{#if setupError}<div class="auth-error" style="display: block" role="alert">
-							{setupError}
-						</div>{/if}
-					{#if setupSuccess}<div class="auth-success" style="display: block">
-							{setupSuccess}
-						</div>{/if}
-
-					<form class="auth-form" data-testid="login-setup-form" onsubmit={onSetup} novalidate>
-						<div class="auth-input-group">
-							<label class="auth-label" for="setup-username">
-								{t('auth.admin_username', 'Administrator username')}
-							</label>
-							<div class="auth-input-wrap auth-input-wrap--user">
+								<label class="auth-label" for="reg-email">{t('auth.email', 'Email')}</label>
 								<input
-									id="setup-username"
+									id="reg-email"
 									class="auth-input"
-									data-testid="login-setup-username-input"
-									type="text"
-									value="admin"
-									readonly
-								/>
-							</div>
-						</div>
-
-						<div class="auth-input-group">
-							<label class="auth-label" for="setup-email">
-								{t('auth.admin_email', 'Administrator email')}
-							</label>
-							<div class="auth-input-wrap auth-input-wrap--mail">
-								<input
-									id="setup-email"
-									class="auth-input"
-									data-testid="login-setup-email-input"
+									data-testid="login-register-email-input"
 									type="email"
-									bind:value={setupEmail}
-									bind:this={setupEmailInput}
+									bind:value={regEmail}
+									bind:this={registerEmailInput}
 									autocomplete="email"
 									required
 									disabled={busy}
 								/>
 							</div>
-						</div>
-
-						<div class="auth-input-group">
-							<label class="auth-label" for="setup-password">
-								{t('auth.admin_password', 'Administrator password')}
-							</label>
-							<div class="auth-input-wrap auth-input-wrap--lock has-toggle">
+							<div class="auth-input-group">
+								<label class="auth-label" for="reg-username">
+									{t('auth.username_optional', 'Username (optional)')}
+								</label>
 								<input
-									id="setup-password"
+									id="reg-username"
 									class="auth-input"
-									data-testid="login-setup-password-input"
-									type={setupShowPassword ? 'text' : 'password'}
-									bind:value={setupPassword}
-									onkeydown={onSetupPwKey}
-									onkeyup={onSetupPwKey}
-									autocomplete="new-password"
-									minlength="8"
-									required
+									data-testid="login-register-username-input"
+									bind:value={regUsername}
+									autocomplete="username"
 									disabled={busy}
 								/>
-								<button
-									type="button"
-									class="auth-pw-toggle"
-									aria-pressed={setupShowPassword}
-									data-testid="login-setup-password-toggle-btn"
-									aria-label={t('auth.toggle_password', 'Show password')}
-									onclick={() => (setupShowPassword = !setupShowPassword)}
-								></button>
 							</div>
-							{#if setupCapsOn}
-								<div class="auth-caps-warning">{t('auth.caps_lock', 'Caps Lock is on')}</div>
-							{/if}
-						</div>
-
-						<div class="auth-input-group">
-							<label class="auth-label" for="setup-confirm">
-								{t('auth.confirm_password', 'Confirm password')}
-							</label>
-							<div class="auth-input-wrap auth-input-wrap--lock has-toggle">
-								<input
-									id="setup-confirm"
-									class="auth-input"
-									data-testid="login-setup-confirm-input"
-									type={setupShowConfirm ? 'text' : 'password'}
-									bind:value={setupConfirm}
-									onkeydown={onSetupPwKey}
-									onkeyup={onSetupPwKey}
-									autocomplete="new-password"
-									required
-									disabled={busy}
-								/>
-								<button
-									type="button"
-									class="auth-pw-toggle"
-									aria-pressed={setupShowConfirm}
-									data-testid="login-setup-confirm-toggle-btn"
-									aria-label={t('auth.toggle_password', 'Show password')}
-									onclick={() => (setupShowConfirm = !setupShowConfirm)}
-								></button>
-							</div>
-							{#if setupMatchState}
-								<div
-									class="auth-match show {setupMatchState === 'ok'
-										? 'auth-match--ok'
-										: 'auth-match--bad'}"
-								>
-									{setupMatchState === 'ok'
-										? t('auth.passwords_match', 'Passwords match')
-										: t('auth.passwords_mismatch', "Passwords don't match")}
+							<!-- Password fields hide entirely when policy forbids password
+					     login — the whole form becomes email-only in that mode. -->
+							{#if passwordLoginEnabled}
+								<div class="auth-input-group">
+									<label class="auth-label" for="reg-password">
+										{t(
+											'auth.password_optional',
+											'Password (optional — leave blank for a sign-in link)'
+										)}
+									</label>
+									<div class="auth-input-wrap auth-input-wrap--lock has-toggle">
+										<input
+											id="reg-password"
+											class="auth-input"
+											data-testid="login-register-password-input"
+											type={regShowPassword ? 'text' : 'password'}
+											bind:value={regPassword}
+											onkeydown={onRegPwKey}
+											onkeyup={onRegPwKey}
+											autocomplete="new-password"
+											disabled={busy}
+										/>
+										<button
+											type="button"
+											class="auth-pw-toggle"
+											aria-pressed={regShowPassword}
+											data-testid="login-register-password-toggle-btn"
+											aria-label={t('auth.toggle_password', 'Show password')}
+											onclick={() => (regShowPassword = !regShowPassword)}
+										></button>
+									</div>
+									{#if regCapsOn}
+										<div class="auth-caps-warning">{t('auth.caps_lock', 'Caps Lock is on')}</div>
+									{/if}
 								</div>
+								{#if !regEmailOnly}
+									<div class="auth-input-group">
+										<label class="auth-label" for="reg-confirm"
+											>{t('auth.confirm_password', 'Confirm password')}</label
+										>
+										<div class="auth-input-wrap auth-input-wrap--lock has-toggle">
+											<input
+												id="reg-confirm"
+												class="auth-input"
+												data-testid="login-register-confirm-input"
+												type={regShowConfirm ? 'text' : 'password'}
+												bind:value={regConfirm}
+												onkeydown={onRegPwKey}
+												onkeyup={onRegPwKey}
+												autocomplete="new-password"
+												required
+												disabled={busy}
+											/>
+											<button
+												type="button"
+												class="auth-pw-toggle"
+												aria-pressed={regShowConfirm}
+												data-testid="login-register-confirm-toggle-btn"
+												aria-label={t('auth.toggle_password', 'Show password')}
+												onclick={() => (regShowConfirm = !regShowConfirm)}
+											></button>
+										</div>
+										{#if matchState}
+											<div
+												class="auth-match show {matchState === 'ok'
+													? 'auth-match--ok'
+													: 'auth-match--bad'}"
+											>
+												{matchState === 'ok'
+													? t('auth.passwords_match', 'Passwords match')
+													: t('auth.passwords_mismatch', "Passwords don't match")}
+											</div>
+										{/if}
+									</div>
+								{/if}
 							{/if}
+							<button
+								class="auth-button"
+								type="submit"
+								data-testid="login-register-submit-btn"
+								disabled={busy}
+								aria-busy={busy}
+							>
+								{!passwordLoginEnabled || regEmailOnly
+									? t('auth.register_email_only', 'Send me a sign-in link')
+									: t('auth.register', 'Create account')}
+							</button>
+						</form>
+						<div class="auth-toggle">
+							{t('auth.have_account', 'Already have an account?')}
+							<button
+								class="auth-toggle-link"
+								data-testid="login-register-to-login-btn"
+								onclick={() => (mode = 'login')}
+							>
+								{t('auth.sign_in', 'Sign in')}
+							</button>
+						</div>
+					{:else}
+						<div class="setup-steps">
+							<div class="setup-step">
+								<div class="step-number active">1</div>
+								<div class="step-title active">{t('auth.setup_step1', 'Admin')}</div>
+							</div>
+							<div class="setup-step">
+								<div class="step-number">2</div>
+								<div class="step-title">{t('auth.setup_step2', 'System')}</div>
+							</div>
+							<div class="setup-step">
+								<div class="step-number">3</div>
+								<div class="step-title">{t('auth.setup_step3', 'Completed')}</div>
+							</div>
 						</div>
 
-						<button
-							class="auth-button"
-							type="submit"
-							data-testid="login-setup-submit-btn"
-							disabled={busy}
-							aria-busy={busy}
-						>
-							{t('auth.create_admin', 'Create administrator')}
-						</button>
-					</form>
+						{#if setupError}<div class="auth-error" style="display: block" role="alert">
+								{setupError}
+							</div>{/if}
+						{#if setupSuccess}<div class="auth-success" style="display: block">
+								{setupSuccess}
+							</div>{/if}
 
-					<div class="auth-toggle">
-						{t('auth.back_to_login', 'Already configured?')}
-						<button
-							class="auth-toggle-link"
-							data-testid="login-setup-to-login-btn"
-							onclick={() => (mode = 'login')}
-						>
-							{t('auth.sign_in', 'Sign in')}
-						</button>
-					</div>
+						<form class="auth-form" data-testid="login-setup-form" onsubmit={onSetup} novalidate>
+							<div class="auth-input-group">
+								<label class="auth-label" for="setup-username">
+									{t('auth.admin_username', 'Administrator username')}
+								</label>
+								<div class="auth-input-wrap auth-input-wrap--user">
+									<input
+										id="setup-username"
+										class="auth-input"
+										data-testid="login-setup-username-input"
+										type="text"
+										value="admin"
+										readonly
+									/>
+								</div>
+							</div>
+
+							<div class="auth-input-group">
+								<label class="auth-label" for="setup-email">
+									{t('auth.admin_email', 'Administrator email')}
+								</label>
+								<div class="auth-input-wrap auth-input-wrap--mail">
+									<input
+										id="setup-email"
+										class="auth-input"
+										data-testid="login-setup-email-input"
+										type="email"
+										bind:value={setupEmail}
+										bind:this={setupEmailInput}
+										autocomplete="email"
+										required
+										disabled={busy}
+									/>
+								</div>
+							</div>
+
+							<div class="auth-input-group">
+								<label class="auth-label" for="setup-password">
+									{t('auth.admin_password', 'Administrator password')}
+								</label>
+								<div class="auth-input-wrap auth-input-wrap--lock has-toggle">
+									<input
+										id="setup-password"
+										class="auth-input"
+										data-testid="login-setup-password-input"
+										type={setupShowPassword ? 'text' : 'password'}
+										bind:value={setupPassword}
+										onkeydown={onSetupPwKey}
+										onkeyup={onSetupPwKey}
+										autocomplete="new-password"
+										minlength="8"
+										required
+										disabled={busy}
+									/>
+									<button
+										type="button"
+										class="auth-pw-toggle"
+										aria-pressed={setupShowPassword}
+										data-testid="login-setup-password-toggle-btn"
+										aria-label={t('auth.toggle_password', 'Show password')}
+										onclick={() => (setupShowPassword = !setupShowPassword)}
+									></button>
+								</div>
+								{#if setupCapsOn}
+									<div class="auth-caps-warning">{t('auth.caps_lock', 'Caps Lock is on')}</div>
+								{/if}
+							</div>
+
+							<div class="auth-input-group">
+								<label class="auth-label" for="setup-confirm">
+									{t('auth.confirm_password', 'Confirm password')}
+								</label>
+								<div class="auth-input-wrap auth-input-wrap--lock has-toggle">
+									<input
+										id="setup-confirm"
+										class="auth-input"
+										data-testid="login-setup-confirm-input"
+										type={setupShowConfirm ? 'text' : 'password'}
+										bind:value={setupConfirm}
+										onkeydown={onSetupPwKey}
+										onkeyup={onSetupPwKey}
+										autocomplete="new-password"
+										required
+										disabled={busy}
+									/>
+									<button
+										type="button"
+										class="auth-pw-toggle"
+										aria-pressed={setupShowConfirm}
+										data-testid="login-setup-confirm-toggle-btn"
+										aria-label={t('auth.toggle_password', 'Show password')}
+										onclick={() => (setupShowConfirm = !setupShowConfirm)}
+									></button>
+								</div>
+								{#if setupMatchState}
+									<div
+										class="auth-match show {setupMatchState === 'ok'
+											? 'auth-match--ok'
+											: 'auth-match--bad'}"
+									>
+										{setupMatchState === 'ok'
+											? t('auth.passwords_match', 'Passwords match')
+											: t('auth.passwords_mismatch', "Passwords don't match")}
+									</div>
+								{/if}
+							</div>
+
+							<button
+								class="auth-button"
+								type="submit"
+								data-testid="login-setup-submit-btn"
+								disabled={busy}
+								aria-busy={busy}
+							>
+								{t('auth.create_admin', 'Create administrator')}
+							</button>
+						</form>
+
+						<div class="auth-toggle">
+							{t('auth.back_to_login', 'Already configured?')}
+							<button
+								class="auth-toggle-link"
+								data-testid="login-setup-to-login-btn"
+								onclick={() => (mode = 'login')}
+							>
+								{t('auth.sign_in', 'Sign in')}
+							</button>
+						</div>
+					{/if}
 				{/if}
 			{/if}
 

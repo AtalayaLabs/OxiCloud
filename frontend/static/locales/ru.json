@@ -2313,8 +2313,8 @@
   "login": {
     "flow_nextcloud_pairing": "Войдите, чтобы завершить подключение клиента Nextcloud.",
     "flow_expired": "Срок запроса истёк — начните заново из вашего клиента.",
-    "signed_in_as": "Вы вошли как",
     "continue_as_this_account": "Продолжить",
-    "use_another_account": "Использовать другую учётную запись"
+    "use_another_account": "Использовать другую учётную запись",
+    "signed_in_with": "Вы вошли с учётной записью"
   }
 }

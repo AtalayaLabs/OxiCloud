@@ -2313,8 +2313,8 @@
   "login": {
     "flow_nextcloud_pairing": "अपने Nextcloud क्लाइंट का कनेक्शन पूरा करने के लिए साइन इन करें।",
     "flow_expired": "अनुरोध का समय समाप्त हो गया — अपने क्लाइंट से फिर शुरू करें।",
-    "signed_in_as": "आप साइन इन हैं",
     "continue_as_this_account": "जारी रखें",
-    "use_another_account": "दूसरा खाता उपयोग करें"
+    "use_another_account": "दूसरा खाता उपयोग करें",
+    "signed_in_with": "आप साइन इन हैं"
   }
 }

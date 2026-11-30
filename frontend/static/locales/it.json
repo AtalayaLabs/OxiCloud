@@ -2313,8 +2313,8 @@
   "login": {
     "flow_nextcloud_pairing": "Accedi per completare la connessione del tuo client Nextcloud.",
     "flow_expired": "La richiesta è scaduta — riprova dal tuo client.",
-    "signed_in_as": "Hai effettuato l'accesso come",
     "continue_as_this_account": "Continua",
-    "use_another_account": "Usa un altro account"
+    "use_another_account": "Usa un altro account",
+    "signed_in_with": "Hai effettuato l'accesso con"
   }
 }

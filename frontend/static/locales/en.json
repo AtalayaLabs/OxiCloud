@@ -2366,7 +2366,7 @@
     "continue_as_this_account": "Continue",
     "flow_expired": "The request has expired — start again from your client.",
     "flow_nextcloud_pairing": "Sign in to finish connecting your Nextcloud client.",
-    "signed_in_as": "You are signed in as",
+    "signed_in_with": "You are signed in with",
     "use_another_account": "Use another account"
   }
 }
