@@ -88,7 +88,51 @@
 		options?.client_name ?? options?.client_user_agent ?? t('nextcloud.unknown_client', 'A client')
 	);
 
-	const minutesLeft = $derived(options ? Math.max(1, Math.round(options.expires_in_secs / 60)) : 0);
+	/**
+	 * Live countdown, not a figure fixed at load.
+	 *
+	 * "Expires in 10 minutes" is true for one instant and misleading for
+	 * the next ten — after a few minutes on the page a reader has no way to
+	 * tell how much is left, which is the moment the warning was supposed
+	 * to help. A ticking clock answers it without being asked.
+	 *
+	 * `deadlineMs` is wall-clock, derived once from the server's
+	 * `expires_in_secs`. It intentionally does NOT re-fetch: the flow's
+	 * real deadline lives server-side and this only has to be honest about
+	 * roughly how long is left, so a clock the page owns beats a poll.
+	 */
+	let deadlineMs = $state<number | null>(null);
+	let nowMs = $state(Date.now());
+
+	// Reads `deadlineMs`, writes `nowMs` — never reads what it writes, so
+	// the effect cannot retrigger itself. Cleared on destroy, and on any
+	// re-render that replaces the deadline.
+	$effect(() => {
+		if (deadlineMs === null) return;
+		const id = setInterval(() => {
+			nowMs = Date.now();
+		}, 1000);
+		return () => clearInterval(id);
+	});
+
+	const remainingSecs = $derived(
+		deadlineMs === null ? null : Math.max(0, Math.ceil((deadlineMs - nowMs) / 1000))
+	);
+
+	/**
+	 * The flow is gone. The server refuses the grant at this point anyway;
+	 * saying so up front is what stops a user filling the form and losing
+	 * the work to a 404 they cannot act on.
+	 */
+	const expired = $derived(remainingSecs !== null && remainingSecs === 0);
+
+	/** `m:ss`, so the seconds are visibly moving even near the start. */
+	const countdown = $derived.by(() => {
+		if (remainingSecs === null) return '';
+		const m = Math.floor(remainingSecs / 60);
+		const sec = remainingSecs % 60;
+		return `${m}:${String(sec).padStart(2, '0')}`;
+	});
 
 	onMount(async () => {
 		if (!validToken) {
@@ -100,6 +144,7 @@
 			options = o;
 			// Home first from the server, so index 0 is the sensible default.
 			selectedDrive = o.drives[0]?.id ?? null;
+			deadlineMs = Date.now() + o.expires_in_secs * 1000;
 			// Preselected from the client's agent, capped by the ceiling. An
 			// unrecognised client gets everything an app password may hold,
 			// never a narrower guess.
@@ -180,10 +225,20 @@
 				An expired one cannot be recovered here, so the deadline is the
 				only warning that helps.
 			-->
-			<p class="auth-hint" data-testid="nextcloud-grant-deadline">
-				{t('nextcloud.grant_expires', 'This request expires in')}
-				{minutesLeft}
-				{t('nextcloud.grant_minutes', 'minutes')}
+			<p
+				class="auth-hint"
+				class:auth-hint--expired={expired}
+				data-testid="nextcloud-grant-deadline"
+			>
+				{#if expired}
+					{t(
+						'nextcloud.grant_expired_inline',
+						'This request has expired. Start again from your client.'
+					)}
+				{:else}
+					{t('nextcloud.grant_expires_in', 'Expires in')}
+					<span class="auth-hint__clock">{countdown}</span>
+				{/if}
 			</p>
 
 			{#if !options.browser_matches}
@@ -272,7 +327,7 @@
 			<button
 				class="auth-button"
 				data-testid="nextcloud-grant-btn"
-				disabled={busy || (!options.browser_matches && !confirmedOtherBrowser)}
+				disabled={busy || expired || (!options.browser_matches && !confirmedOtherBrowser)}
 				onclick={grant}
 			>
 				<Icon name="check" />
@@ -443,6 +498,17 @@
 		background: var(--color-warning-bg);
 		color: var(--color-warning-text);
 		font-size: var(--text-sm);
+	}
+
+	.auth-hint--expired {
+		color: var(--color-danger-alt);
+	}
+
+	/* Tabular figures so the seconds do not shift the line's width as they
+	   tick — a countdown that jitters reads as broken. */
+	.auth-hint__clock {
+		font-variant-numeric: tabular-nums;
+		font-weight: var(--weight-bold);
 	}
 
 	.auth-hint--tight {
