@@ -40,6 +40,8 @@
 #   K. The HOME drive gets no chroot marker (bare login name).
 #   L. Deny REVOKES: a refused flow cannot be granted.
 #   M. RETRY after a refusal works, end to end.
+#   N. The flow SURVIVES a logout and is completed by a DIFFERENT
+#      account — the property behind "Use another account".
 # =============================================================
 
 
@@ -560,6 +562,148 @@ HTTP 207
 
 
 # ─────────────────────────────────────────────────────────────
+# Step N — The flow SURVIVES a logout and a different account
+#          completing it.
+#
+#          **The load-bearing property behind "Use another
+#          account".** Already being signed in pauses the login on
+#          "You are signed in as …", and the escape hatch signs out
+#          and returns to `/login?flow=<token>`. If the flow did not
+#          outlive the logout, the user would sign in as the RIGHT
+#          account and find nothing waiting — the pairing silently
+#          abandoned at the moment they were being careful.
+#
+#          Two things are asserted that nothing else covers:
+#
+#          - the flow is not bound to the SESSION that first viewed
+#            it. `/options` claims a browser nonce on first sight, so
+#            it would be easy to tie the flow to whoever got there
+#            first; this grants as a DIFFERENT user than the one who
+#            opened it.
+#          - the browser binding still MATCHES afterwards. It binds
+#            a browser, not an account, and its cookie is scoped to
+#            `/api/auth/pending-flow` — untouched by logout. Were it
+#            cleared, switching accounts would land every user on
+#            the cross-browser confirmation, which is the warning
+#            that stops meaning anything once it always fires.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/admin/users
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "username": "nc-switch-user",
+  "password": "NcSwitchPass1!",
+  "email":    "nc-switch-user@example.com",
+  "role":     "user"
+}
+
+HTTP 201
+[Captures]
+# Captured for the teardown. `username` is UNIQUE, so leaving this
+# user behind makes the NEXT run of this file fail at 409 on the
+# create above — and `run.sh` resets the database per invocation, not
+# per file.
+switch_user_id: jsonpath "$.user.id"
+
+
+POST {{base_url}}/index.php/login/v2
+
+HTTP 200
+[Captures]
+switch_poll_token: jsonpath "$.poll.token"
+switch_flow_token: jsonpath "$.login" regex "/login/v2/flow/([a-f0-9]+)"
+
+
+# Admin opens the consent step first — this is what claims the
+# browser nonce, and what a session-bound implementation would latch
+# onto.
+GET {{base_url}}/api/auth/pending-flow/{{switch_flow_token}}/options
+
+HTTP 200
+[Asserts]
+jsonpath "$.browser_matches" == true
+
+
+# "Use another account": sign out without granting.
+POST {{base_url}}/api/auth/logout
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+
+
+# CANARY. If the session survived, every assertion below would test
+# the admin's pairing again and pass for the wrong reason.
+GET {{base_url}}/api/auth/pending-flow/{{switch_flow_token}}/options
+
+HTTP 403
+
+
+# Back as somebody else, the way the login page returns with
+# `?flow=` intact.
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "nc-switch-user", "password": "NcSwitchPass1!" }
+
+HTTP 200
+[Captures]
+switch_csrf: cookie "oxicloud_csrf"
+
+
+GET {{base_url}}/api/auth/pending-flow/{{switch_flow_token}}/options
+
+HTTP 200
+[Asserts]
+# The flow outlived the logout.
+jsonpath "$.expires_in_secs" > 0
+# Same BROWSER, different account — the binding is about the browser,
+# so it must still match. A cleared nonce here would mean every
+# account switch meets the cross-browser warning.
+jsonpath "$.browser_matches" == true
+
+
+POST {{base_url}}/api/auth/pending-flow/{{switch_flow_token}}/grant
+Content-Type: application/json
+X-CSRF-Token: {{switch_csrf}}
+{}
+
+HTTP 200
+[Asserts]
+# Minted for the SECOND user, not the one who opened the consent
+# step. This is the assertion that a session-bound flow would fail.
+jsonpath "$.login_name" == "nc-switch-user"
+
+
+POST {{base_url}}/login/v2/poll
+[FormParams]
+token: {{switch_poll_token}}
+
+HTTP 200
+[Captures]
+switch_app_password: jsonpath "$.appPassword"
+[Asserts]
+jsonpath "$.loginName" == "nc-switch-user"
+
+
+# And it works — the client is paired to the account the user chose.
+PROPFIND {{base_url}}/remote.php/dav/files/nc-switch-user/
+Depth: 0
+[BasicAuth]
+nc-switch-user: {{switch_app_password}}
+
+HTTP 207
+
+
+# Back to admin, so the teardown below can delete the fixture drive.
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "{{username}}", "password": "{{password}}" }
+
+HTTP 200
+[Captures]
+admin_token: jsonpath "$.access_token"
+
+
+# ─────────────────────────────────────────────────────────────
 # Teardown — remove the fixture shared drive.
 #
 # CRITICAL: individual Hurl files inside `tests/api/run.sh`
@@ -576,3 +720,14 @@ DELETE {{base_url}}/api/drives/{{fixture_drive_id}}
 Authorization: Bearer {{admin_token}}
 
 HTTP 204
+
+
+# The account-switch fixture, for the same reason: its username is
+# UNIQUE, so a leftover turns the next run's create into a 409.
+DELETE {{base_url}}/api/admin/users/{{switch_user_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP *
+[Asserts]
+status >= 200
+status <  300
