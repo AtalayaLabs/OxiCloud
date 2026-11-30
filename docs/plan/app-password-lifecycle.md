@@ -802,6 +802,29 @@ Two cheap hardenings alongside it:
 - **the flow token should not ride only in the path** for the step that
   mints a credential, since paths reach referrers and access logs.
 
+#### Note: pending flows are in-process, and that is pre-existing
+
+`NextcloudLoginFlowService` holds `Arc<Mutex<HashMap>>` — not moka, not the
+database. Two consequences, both already true of this deployment:
+
+- **a restart loses pending flows.** The client's next poll 404s, the user
+  retries from the client, a new flow is created. Benign and self-healing,
+  and indistinguishable from an expiry — so the expiry copy decided above
+  covers it with the same sentence. The 10-minute TTL keeps the window
+  small.
+- **multi-instance breaks pairing.** A flow created on instance A is
+  invisible to instance B, so a round-robin load balancer would fail
+  pairings at random. **This is not new:** the OPAQUE login exchange (moka)
+  and the WS ticket store (`DashMap`) are in-process too, so the deployment
+  already requires a single instance or sticky sessions. Recorded so nobody
+  meets it while scaling out rather than while reading this.
+
+Magic-link tokens are the one auth handshake that IS persisted
+(`auth.magic_link_tokens`), and for a reason that does not apply here: they
+are long-lived and arrive cold from an email, the opposite of a handshake.
+Persisting flows would mean a table, a migration and a cleanup job for a
+ten-minute user-retryable exchange — cost without a benefit.
+
 #### Note: token comparison is not constant-time
 
 Flow and poll tokens are looked up through `HashMap`, so the comparison is
