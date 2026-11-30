@@ -176,15 +176,31 @@ hand-writing an interface in the component — a hand-written copy of
 handler also returns an ad-hoc `json!({sessions, limit, offset})` envelope
 where a DTO belongs.
 
-The component takes the rows and a mode:
+The component takes the rows plus explicit props, NOT a
+`mode: 'admin' | 'user'` flag. A mode flag hides what actually differs and
+invites a second meaning later; props say it at the call site.
 
-- **shared**: origin, created, expires, IP, user agent, bound, status, the
-  online dot (`is_online`, a request within 5 minutes), the current-session
+- **always**: origin, created, expires, IP, user agent, status, the online
+  dot (`is_online`, a request within 5 minutes), the current-session
   highlight (`is_current`), and revoke;
-- **admin only**: the user column (`col_user`), the user filter
-  (`sessionsFilterUserId`) and the include-revoked checkbox
-  (`sessionsIncludeRevoked`). The last is arguably useful on profile too —
-  decide, do not inherit by accident.
+- **`showUser`** — the user column (`col_user`). Meaningless where every
+  row is the caller's;
+- **`showBound`** — the DPoP binding column (`is_bound`,
+  `dpop_jkt_prefix`). Off for users, per Ed: it is proof-of-possession
+  plumbing, and a column a user cannot act on or interpret is worse than
+  no column;
+- **`showUserFilter`** — the cross-user dropdown
+  (`sessionsFilterUserId`), which has nothing to narrow on one user;
+- **`showIncludeRevoked`** — the forensics checkbox
+  (`sessionsIncludeRevoked`). **Open question for Ed**: a user asking
+  "was I compromised?" wants revoked rows too, so my inclination is on —
+  but decide it, do not inherit it by accident.
+
+**Every prop defaults to the narrow view, and admin opts in.** A new
+caller then gets the smaller, non-technical table unless it asks for more,
+so forgetting a prop under-shows rather than leaking a cross-user column
+or DPoP internals into a user-facing page. Same reasoning as defaulting an
+enum to its safe end.
 
 **`is_current` matters more on profile than in admin.** The admin view
 escalates the confirmation for the caller's own row ("this will log YOU
@@ -228,8 +244,12 @@ review anyone can perform on a combined diff.
 - **`activeLink`** — Account not lit while on a sub-section. Cheap, and the
   easiest thing to get wrong.
 - **The shared components** once each, against both callers:
-  `SessionsTable` with the admin columns including the user column and
-  without it, plus the escalated confirmation on the current session; and
+  `SessionsTable` with every prop off (the profile shape — no user column,
+  no Bound) and with them on (the admin shape), plus the escalated
+  confirmation on the current session. Asserting the ABSENCE of the user
+  and Bound columns is the half that matters: a later default flipped to
+  `true` would otherwise show DPoP internals on a user's page and no test
+  would notice; and
   `ContentSection` rendering its title and actions, which is what stops a
   later "improve the section chrome" change reaching one caller only.
 
