@@ -295,7 +295,7 @@
 						</small>
 					{/if}
 
-					<div class="avatar-edit-actions">
+					<div class="avatar-edit-actions section-card__actions">
 						<button
 							class="btn btn-primary"
 							data-testid="profile-avatar-save-btn"
@@ -464,9 +464,11 @@
 							)}</span
 						>
 					</label>
-					<button type="submit" data-testid="profile-save-btn" disabled={savingProfile}
-						>{t('profile.save_profile', 'Save changes')}</button
-					>
+					<div class="section-card__actions">
+						<button type="submit" data-testid="profile-save-btn" disabled={savingProfile}
+							>{t('profile.save_profile', 'Save changes')}</button
+						>
+					</div>
 				</form>
 			{/if}
 		</div>
@@ -630,13 +632,6 @@
 		height: 96px;
 		border-radius: 50%;
 		object-fit: cover;
-	}
-
-	.avatar-edit-actions {
-		display: flex;
-		gap: 0.5rem;
-		flex-wrap: wrap;
-		align-items: center;
 	}
 
 	.info-grid {

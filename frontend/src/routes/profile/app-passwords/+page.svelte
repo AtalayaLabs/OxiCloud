@@ -238,7 +238,7 @@
 					)}
 				</p>
 
-				<div class="app-pw-create">
+				<div class="section-card__actions">
 					<button
 						class="btn btn-primary"
 						data-testid="profile-app-pw-generate-btn"
@@ -560,15 +560,6 @@
 		color: var(--color-text-muted);
 		font-size: var(--text-sm);
 		margin: 0;
-	}
-
-	.app-pw-create {
-		display: flex;
-		gap: 0.5rem;
-		flex-wrap: wrap;
-		/* Right-aligned: the primary action sits where one is looked for,
-		   and the card's text stays left-anchored. */
-		justify-content: flex-end;
 	}
 
 	/* Secondary lines under the timestamp: device, then address. */

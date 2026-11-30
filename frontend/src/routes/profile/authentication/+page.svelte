@@ -392,9 +392,11 @@
 						autocomplete="new-password"
 					/>
 				</label>
-				<button type="submit" data-testid="profile-update-password-btn" disabled={savingPassword}>
-					{t('profile.update_password', 'Update Password')}
-				</button>
+				<div class="section-card__actions">
+					<button type="submit" data-testid="profile-update-password-btn" disabled={savingPassword}>
+						{t('profile.update_password', 'Update Password')}
+					</button>
+				</div>
 			</form>
 		{/if}
 
@@ -418,13 +420,15 @@
 						'Link your account to {{provider}} so you can sign in with SSO instead of your password.'
 					)}
 				</p>
-				<button type="submit" data-testid="profile-sso-connect-btn" disabled={ssoBusy}>
-					{t(
-						'profile.sso_connect_button',
-						{ provider: oidcProviderName },
-						'Connect with {{provider}}'
-					)}
-				</button>
+				<div class="section-card__actions">
+					<button type="submit" data-testid="profile-sso-connect-btn" disabled={ssoBusy}>
+						{t(
+							'profile.sso_connect_button',
+							{ provider: oidcProviderName },
+							'Connect with {{provider}}'
+						)}
+					</button>
+				</div>
 			</form>
 		{:else if canDisconnectSso}
 			<form
@@ -440,9 +444,11 @@
 						'Your account is connected to {{provider}}. Disconnecting will require you to sign in with your password from now on.'
 					)}
 				</p>
-				<button type="submit" data-testid="profile-sso-disconnect-btn" disabled={ssoBusy}>
-					{t('profile.sso_disconnect_button', 'Disconnect Single Sign-On')}
-				</button>
+				<div class="section-card__actions">
+					<button type="submit" data-testid="profile-sso-disconnect-btn" disabled={ssoBusy}>
+						{t('profile.sso_disconnect_button', 'Disconnect Single Sign-On')}
+					</button>
+				</div>
 			</form>
 		{/if}
 	{:else}

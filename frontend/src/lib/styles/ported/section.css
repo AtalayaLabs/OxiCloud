@@ -633,3 +633,20 @@
 	background: transparent;
 	border: 1px solid var(--color-border);
 }
+
+/*
+ * A card's commit row. The eye runs down the fields and finds the action at
+ * the trailing edge, where one is looked for, while the card's prose stays
+ * left-anchored. The app-password list had this rule locally and the other
+ * profile forms did not, which is the inconsistency it now fixes.
+ *
+ * `flex-end`, not `right`: it follows the writing direction, so the Arabic
+ * and Farsi locales get the action on the left without a second rule.
+ */
+.section-page .section-card__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--space-2);
+}
