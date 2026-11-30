@@ -192,14 +192,21 @@ does not survive into the implementation.
   generality and would ship untested.
 
   But the original objection does not disappear by showing it — it moves
-  into the WORDING. `is_bound` is proof-of-possession, and "Bound" plus a
-  `dpop_jkt_prefix` thumbprint is admin vocabulary. What it means to a
-  user is that the session is tied to this device's key, so a stolen token
-  cannot be replayed elsewhere — which is genuinely useful, and the reason
-  to show it. So: render the boolean in user terms with an explanatory
-  title, and leave the thumbprint prefix to the admin view, where
-  correlating two sessions to one key is an actual task. A column a user
-  cannot interpret stays worse than no column, whoever asked for it;
+  into the WORDING. "Bound" plus a `dpop_jkt_prefix` thumbprint is admin
+  vocabulary for proof-of-possession.
+
+  **Ed's framing is the label: a browser's signature.** That is not an
+  analogy bolted on for the UI — it is what DPoP does. The browser holds a
+  key nobody else has and signs every request with it, so a stolen token
+  replayed from somewhere else carries no valid signature and is refused.
+  "Signed by this browser" is therefore both comprehensible and true,
+  where "Bound" is neither to a user.
+
+  The thumbprint prefix stays in the admin view: correlating two sessions
+  to one key is a real admin task and meaningless on a page listing one
+  person's own sessions. A column a user cannot interpret is still worse
+  than no column, whoever asked for it — so the column ships with wording
+  and a title that explain what it buys them;
 - **`showUserFilter`** — the cross-user dropdown
   (`sessionsFilterUserId`), which has nothing to narrow on one user;
 - **`showIncludeRevoked`** — on for both callers, decided. The control
