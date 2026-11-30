@@ -2087,7 +2087,8 @@
     "sign_out_here": "Von diesem Browser abmelden",
     "unknown_client": "Ein Client",
     "deny_btn": "Ablehnen",
-    "refused_body": "Anfrage abgelehnt. Es wurde nichts verbunden, und diese Anfrage ist nicht mehr verwendbar."
+    "refused_body": "Anfrage abgelehnt. Es wurde nichts verbunden, und diese Anfrage ist nicht mehr verwendbar.",
+    "needs_username": "Dieses Konto hat keinen Benutzernamen, daher kann sich kein Client damit anmelden. Fügen Sie in Ihrem Profil einen Benutzernamen hinzu und versuchen Sie es erneut."
   },
   "search": {
     "size_label": "Größe",

@@ -2087,7 +2087,8 @@
     "sign_out_here": "退出此浏览器",
     "unknown_client": "某个客户端",
     "deny_btn": "拒绝",
-    "refused_body": "已拒绝该请求。未连接任何内容，且此请求不能再使用。"
+    "refused_body": "已拒绝该请求。未连接任何内容，且此请求不能再使用。",
+    "needs_username": "此账号没有用户名，客户端无法用它登录。请先在个人资料中添加用户名，然后重试。"
   },
   "search": {
     "size_label": "大小",

@@ -2685,6 +2685,28 @@ pub async fn grant_pending_flow(
         None => None,
     };
 
+    // Refuse early with a NAMED error_type, so the UI can say what to do
+    // about it. `mint_for_flow` enforces the same rule via `can_pair` —
+    // that guard covers every door — but a `DomainError` arrives here as a
+    // generic `InvalidInput`, and the SPA renders a localised message by
+    // switching on `error_type` (see `interfaces/errors.rs`). Without a
+    // name of its own, "this account cannot connect a client until it has
+    // a username" collapses into "could not complete the request".
+    if !crate::interfaces::nextcloud::login_v2_handler::can_pair(&user.username) {
+        tracing::info!(
+            target: "audit",
+            event = "nc_login_flow.grant_rejected",
+            reason = "account_has_no_username",
+            caller_id = %user.id,
+            "👮🏻‍♂️ Pairing refused: the account has no username, so Basic auth could never resolve it"
+        );
+        return Err(AppError::new(
+            axum::http::StatusCode::BAD_REQUEST,
+            "This account has no username, so it cannot connect a NextCloud client.",
+            "AccountHasNoUsername",
+        ));
+    }
+
     // The label comes from the client's agent, captured on the
     // backchannel; `"Nextcloud"` is the provenance fallback for a client
     // we do not recognise.

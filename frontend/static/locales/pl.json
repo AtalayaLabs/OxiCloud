@@ -2087,7 +2087,8 @@
     "sign_out_here": "Wyloguj się z tej przeglądarki",
     "unknown_client": "Klient",
     "deny_btn": "Odmów",
-    "refused_body": "Żądanie odrzucone. Nic nie zostało połączone, a tego żądania nie można już użyć."
+    "refused_body": "Żądanie odrzucone. Nic nie zostało połączone, a tego żądania nie można już użyć.",
+    "needs_username": "To konto nie ma nazwy użytkownika, więc klient nie może się na nie zalogować. Dodaj nazwę użytkownika w swoim profilu i spróbuj ponownie."
   },
   "search": {
     "size_label": "Rozmiar",

@@ -29,6 +29,7 @@
 	import {
 		denyPendingFlow,
 		grantPendingFlow,
+		NoUsernameError,
 		OtherBrowserError,
 		pendingFlowOptions
 	} from '$lib/api/endpoints/pendingFlow';
@@ -158,7 +159,15 @@
 			});
 			await goto(resolve('/nextcloud/success'), { replaceState: true });
 		} catch (e) {
-			if (e instanceof OtherBrowserError) {
+			if (e instanceof NoUsernameError) {
+				// Actionable, because there IS an action: the account needs a
+				// username before any client can authenticate with it. The
+				// generic failure would leave the user re-clicking Grant.
+				error = t(
+					'nextcloud.needs_username',
+					'This account has no username, so a client cannot sign in with it. Add a username in your profile, then try again.'
+				);
+			} else if (e instanceof OtherBrowserError) {
 				// Ask, do not refuse: a cleared cookie produces the same
 				// signal as a genuinely different browser, and the user is
 				// the only one who knows which it was.

@@ -194,6 +194,23 @@ pub async fn handle_login_page(
 /// `scopes` is what the user CONFIRMED on the consent step. `None` means
 /// the caller offered no choice, and the mint applies the credential kind's
 /// default — never a narrower guess.
+/// Can this account hold a credential that will actually authenticate?
+///
+/// `users.username` is optional — an email-only registration leaves it
+/// NULL, and the JWT claim is built with `unwrap_or("")`. Basic auth
+/// resolves an identifier with `get_user_by_username` and nothing else, so
+/// a credential minted for such an account authenticates nowhere: the
+/// pairing completes, the client collects a password, and every request
+/// answers 401.
+///
+/// One predicate rather than two emptiness tests: the mint enforces it so
+/// every door is covered, and the HTTP layer consults it first so it can
+/// answer with an `error_type` a client can act on instead of a generic
+/// failure.
+pub fn can_pair(username: &str) -> bool {
+    !username.trim().is_empty()
+}
+
 pub struct MintRequest<'a> {
     pub token: &'a str,
     pub username: &'a str,
@@ -239,7 +256,7 @@ pub async fn mint_for_flow(
     // fix is for Basic auth to accept an email the way `LoginDto` already
     // documents (dispatch on `@`, namespaces provably disjoint); until
     // then an honest refusal beats a silent dead end.
-    if username.trim().is_empty() {
+    if !can_pair(username) {
         tracing::info!(
             target: "audit",
             event = "nc_login_flow.mint_refused",

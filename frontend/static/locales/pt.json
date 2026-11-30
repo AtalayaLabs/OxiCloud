@@ -2087,7 +2087,8 @@
     "sign_out_here": "Sair deste navegador",
     "unknown_client": "Um cliente",
     "deny_btn": "Negar",
-    "refused_body": "Solicitação negada. Nada foi conectado e esta solicitação não pode mais ser usada."
+    "refused_body": "Solicitação negada. Nada foi conectado e esta solicitação não pode mais ser usada.",
+    "needs_username": "Esta conta não tem nome de usuário, portanto um cliente não pode entrar com ela. Adicione um nome de usuário no seu perfil e tente novamente."
   },
   "search": {
     "size_label": "Tamanho",

@@ -2087,7 +2087,8 @@
     "sign_out_here": "Se déconnecter de ce navigateur",
     "unknown_client": "Un client",
     "deny_btn": "Refuser",
-    "refused_body": "Demande refusée. Rien n'a été connecté et cette demande n'est plus utilisable."
+    "refused_body": "Demande refusée. Rien n'a été connecté et cette demande n'est plus utilisable.",
+    "needs_username": "Ce compte n'a pas de nom d'utilisateur ; un client ne peut donc pas s'y connecter. Ajoutez un nom d'utilisateur dans votre profil, puis réessayez."
   },
   "search": {
     "size_label": "Taille",

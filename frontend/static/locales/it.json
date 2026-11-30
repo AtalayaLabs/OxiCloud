@@ -2087,7 +2087,8 @@
     "sign_out_here": "Esci da questo browser",
     "unknown_client": "Un client",
     "deny_btn": "Rifiuta",
-    "refused_body": "Richiesta rifiutata. Non è stato connesso nulla e questa richiesta non è più utilizzabile."
+    "refused_body": "Richiesta rifiutata. Non è stato connesso nulla e questa richiesta non è più utilizzabile.",
+    "needs_username": "Questo account non ha un nome utente, quindi un client non può accedere con esso. Aggiungi un nome utente nel tuo profilo e riprova."
   },
   "search": {
     "size_label": "Dimensione",

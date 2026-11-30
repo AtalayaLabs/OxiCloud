@@ -69,6 +69,25 @@ export async function pendingFlowOptions(token: string): Promise<PendingFlowOpti
 	}
 }
 
+/**
+ * Thrown when the account cannot hold a usable credential.
+ *
+ * `users.username` is optional: an email-only registration leaves it
+ * unset, and Basic auth resolves an identifier by username and nothing
+ * else — so a credential minted for such an account would authenticate
+ * nowhere. The server refuses rather than handing one over.
+ *
+ * Its own type because the message has to be ACTIONABLE. Collapsed into
+ * the generic failure it reads "could not complete the request", which
+ * tells the user nothing about the one thing that would fix it.
+ */
+export class NoUsernameError extends Error {
+	constructor() {
+		super('account has no username');
+		this.name = 'NoUsernameError';
+	}
+}
+
 /** Thrown when the grant needs an explicit cross-browser confirmation. */
 export class OtherBrowserError extends Error {
 	constructor() {
@@ -100,7 +119,15 @@ export async function grantPendingFlow(
 			throwOnError: true
 		});
 	} catch (e) {
-		const err = e as { response?: { status?: number } };
+		// Switch on `error_type`, never on the message: the server's text is
+		// English and not for display — the SPA renders its own localised
+		// string (see `interfaces/errors.rs`). The SDK throws the parsed
+		// body, so it is read straight off `data`.
+		const err = e as {
+			response?: { status?: number };
+			data?: { error_type?: string };
+		};
+		if (err.data?.error_type === 'AccountHasNoUsername') throw new NoUsernameError();
 		if (err.response?.status === 409) throw new OtherBrowserError();
 		throw new Error(`pending flow grant failed: ${err.response?.status ?? 0}`, { cause: e });
 	}

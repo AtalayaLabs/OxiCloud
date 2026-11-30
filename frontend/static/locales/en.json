@@ -2163,6 +2163,7 @@
     "grant_title": "Grant access",
     "home": "Home",
     "invalid_token": "Invalid session token.",
+    "needs_username": "This account has no username, so a client cannot sign in with it. Add a username in your profile, then try again.",
     "other_browser": "This request was started somewhere else. Only continue if you started it.",
     "refused_body": "Request refused. Nothing was connected, and this request can no longer be used.",
     "scopes_restriction": "Scopes restriction",

@@ -2087,7 +2087,8 @@
     "sign_out_here": "Afmelden in deze browser",
     "unknown_client": "Een client",
     "deny_btn": "Weigeren",
-    "refused_body": "Verzoek geweigerd. Er is niets verbonden en dit verzoek kan niet meer worden gebruikt."
+    "refused_body": "Verzoek geweigerd. Er is niets verbonden en dit verzoek kan niet meer worden gebruikt.",
+    "needs_username": "Dit account heeft geen gebruikersnaam, dus een client kan er niet mee aanmelden. Voeg een gebruikersnaam toe in je profiel en probeer het opnieuw."
   },
   "search": {
     "size_label": "Grootte",

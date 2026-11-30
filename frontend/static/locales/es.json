@@ -2087,7 +2087,8 @@
     "sign_out_here": "Cerrar sesión en este navegador",
     "unknown_client": "Un cliente",
     "deny_btn": "Denegar",
-    "refused_body": "Solicitud denegada. No se ha conectado nada y esta solicitud ya no puede usarse."
+    "refused_body": "Solicitud denegada. No se ha conectado nada y esta solicitud ya no puede usarse.",
+    "needs_username": "Esta cuenta no tiene nombre de usuario, por lo que un cliente no puede iniciar sesión con ella. Añada un nombre de usuario en su perfil y vuelva a intentarlo."
   },
   "search": {
     "size_label": "Tamaño",
