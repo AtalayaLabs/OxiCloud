@@ -222,6 +222,38 @@ pub async fn mint_for_flow(
         label,
         scopes,
     } = req;
+
+    // **An account with no username cannot use the credential this would
+    // mint, so refuse instead of handing one over.**
+    //
+    // `username` is `Option<String>` on the entity and the JWT claim is
+    // built with `unwrap_or("")`, so an email-only registration arrives
+    // here as an empty string. Basic auth resolves the identifier with
+    // `get_user_by_username` and nothing else, so the minted credential
+    // authenticates nowhere: the pairing completes, the client collects a
+    // password, and every request answers 401.
+    //
+    // That is the same shape as the `all` scope bug — a credential that
+    // looks healthy in the list and works nowhere — which is why this
+    // refuses at the mint rather than trusting a caller to check. The real
+    // fix is for Basic auth to accept an email the way `LoginDto` already
+    // documents (dispatch on `@`, namespaces provably disjoint); until
+    // then an honest refusal beats a silent dead end.
+    if username.trim().is_empty() {
+        tracing::info!(
+            target: "audit",
+            event = "nc_login_flow.mint_refused",
+            reason = "account_has_no_username",
+            user_id = %user_id,
+            "👮🏻‍♂️ Pairing refused: the account has no username, so Basic auth could never resolve it"
+        );
+        return Err(crate::common::errors::DomainError::new(
+            crate::common::errors::ErrorKind::InvalidInput,
+            "Nextcloud",
+            "This account has no username, so it cannot connect a NextCloud client. \
+             Set a username first.",
+        ));
+    }
     let nextcloud = state.nextcloud.as_ref().ok_or_else(|| {
         crate::common::errors::DomainError::internal_error(
             "Nextcloud",

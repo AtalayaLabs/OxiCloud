@@ -942,6 +942,32 @@ wrong password and a deactivated account answer the SAME status at
 `error_type` — which is what `auth_doors_deactivated_account.hurl` now
 asserts, a stronger pin than the status check it replaced.
 
+#### Open: Basic auth resolves usernames only
+
+An account registered by email alone has `users.username = NULL`. It can
+sign in to the SPA — `LoginDto` dispatches on `@` and looks such a user up
+by email — but **Basic auth cannot resolve it at all**:
+`verify_basic_auth` calls `get_user_by_username` and nothing else, and the
+JWT claim is built with `unwrap_or("")`, so the identifier arrives empty.
+
+So that account cannot use WebDAV, CalDAV, CardDAV or the NextCloud API,
+whatever credential it holds. Pairing one used to complete and hand over a
+password that answered 401 on every request — the `all`-scope shape again,
+a credential that looks healthy in the list and works nowhere. The mint now
+refuses with `nc_login_flow.mint_refused` /
+`reason = "account_has_no_username"`, which is honest but still a dead end
+for the user.
+
+**The fix is to let Basic auth accept an email**, exactly as `LoginDto`
+already documents: dispatch on `@`, the two namespaces being provably
+disjoint because `@` is forbidden in usernames. It is deliberately not done
+here — `verify_basic_auth` is on the hot path AGENTS.md names, its cache
+key is `blake3("identifier:password")`, and widening what an identifier may
+be deserves its own change rather than riding along with a pairing flow.
+
+Found by `tests/oidc/nc_pairing_via_magic_link.hurl`, whose email-only
+fixture is the first thing in the suite to pair such an account.
+
 #### Open: the mint is not capped by the minting session
 
 `effective()` intersects a request with the credential KIND's ceiling and

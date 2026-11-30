@@ -30,7 +30,11 @@
 #   D. Request a login link WITH the pairing attached.
 #   E. Redeem it → 3xx to `/login?flow=<token>`. THE PIN.
 #   F. The redemption did not complete the pairing (poll still 404).
-#   G. Grant, then poll → the client's credential.
+#   G. The grant step is reachable, on a real session.
+#   H. The mint REFUSES: this fixture has no username, and Basic
+#      auth resolves usernames only, so a credential minted here
+#      would authenticate nowhere. Refusing beats handing over one
+#      that 401s on every request.
 # =============================================================
 
 
@@ -154,10 +158,11 @@ HTTP 404
 
 
 # ─────────────────────────────────────────────────────────────
-# Step G — Grant, then collect. The session from the redemption
-#          is what authorises this, which is the other half of
-#          the claim: the email path produces a REAL session, not
-#          a one-off minting right.
+# Step G — The grant step is reachable, and the session is real.
+#
+#          The session from the redemption is what authorises this,
+#          which is the other half of the claim: the email path
+#          produces a REAL session, not a one-off minting right.
 # ─────────────────────────────────────────────────────────────
 GET {{base_url}}/api/auth/pending-flow/{{ml_flow_token}}/options
 
@@ -170,36 +175,46 @@ jsonpath "$.expires_in_secs" > 0
 jsonpath "$.suggested_scopes" not contains "all"
 
 
+# ─────────────────────────────────────────────────────────────
+# Step H — The mint REFUSES an account with no username.
+#
+#          This fixture registered with an email and nothing else,
+#          so `users.username` is NULL — the JWT claim is built with
+#          `unwrap_or("")` and arrives empty. Basic auth resolves an
+#          identifier with `get_user_by_username` and nothing else,
+#          so a credential minted for this account would
+#          authenticate nowhere: the pairing completes, the client
+#          collects a password, every request answers 401.
+#
+#          **That is the `all`-scope shape again** — a credential
+#          that looks healthy and works nowhere — so the mint
+#          refuses rather than handing one over. This leg is what
+#          found it: the scenario used to end with a PROPFIND, which
+#          returned 401 and looked like a pairing bug rather than a
+#          missing identifier.
+#
+#          The flow's own claim — that a pairing survives the email
+#          round trip — is already proven by Step E's redirect. A
+#          minted credential actually WORKING is covered by
+#          `tests/api/nc_login_flow_v2_drive_picker.hurl`, whose
+#          fixture has a username.
+#
+#          The real fix is for Basic auth to accept an email the way
+#          `LoginDto` already documents (dispatch on `@`, namespaces
+#          provably disjoint). Until then, refusing is honest.
+# ─────────────────────────────────────────────────────────────
 POST {{base_url}}/api/auth/pending-flow/{{ml_flow_token}}/grant
 Content-Type: application/json
 X-CSRF-Token: {{csrf_token}}
 {}
 
-HTTP 200
+HTTP 400
 
 
+# The client gets nothing, which is the point: a refused mint must
+# not leave credentials behind for the poll to hand over.
 POST {{base_url}}/login/v2/poll
 [FormParams]
 token: {{ml_poll_token}}
 
-HTTP 200
-[Captures]
-ml_app_password: jsonpath "$.appPassword"
-ml_login_name: jsonpath "$.loginName"
-[Asserts]
-jsonpath "$.appPassword" isString
-
-
-# ─────────────────────────────────────────────────────────────
-# Step H — USE it. The client's actual first request after
-#          pairing, and the leg that would have caught the `all`
-#          scope bug: a credential that authenticates and is then
-#          refused everything looks fine until something reads
-#          with it.
-# ─────────────────────────────────────────────────────────────
-PROPFIND {{base_url}}/remote.php/dav/files/{{ml_login_name}}/
-Depth: 0
-[BasicAuth]
-{{ml_login_name}}: {{ml_app_password}}
-
-HTTP 207
+HTTP 404
