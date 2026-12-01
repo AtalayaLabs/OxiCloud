@@ -145,6 +145,16 @@ pub async fn basic_auth_middleware(
         Some((u, m)) => (u, Some(m)),
         None => (raw_username.as_str(), None),
     };
+    if drive_marker.is_some() && !state.nc_drive_markers() {
+        tracing::info!(
+            target: "audit",
+            event = "auth.nc_basic_rejected",
+            reason = "drive_marker_with_links",
+            username = %username,
+            "👮🏻‍♂️ NC Basic auth rejected: user~<drive> logins are off while links are on"
+        );
+        return Err(NextcloudAuthError::Unauthorized);
+    }
 
     // Check account lockout before attempting password verification (saves CPU).
     // The lockout is per (account, IP), see #323 for rationale.
@@ -346,10 +356,13 @@ pub async fn basic_auth_middleware(
                     .map(Arc::new),
             };
             if chroot.is_none() {
-                tracing::warn!(
-                    "[NC] 404 chroot not resolvable: user={} marker={:?}",
-                    current_user.username,
-                    drive_marker
+                tracing::info!(
+                    target: "audit",
+                    event = "auth.nc_basic_rejected",
+                    reason = if drive_marker.is_some() { "drive_not_readable" } else { "no_default_drive" },
+                    user_id = %current_user.id,
+                    marker = ?drive_marker,
+                    "👮🏻‍♂️ NC Basic auth rejected: chroot not resolvable"
                 );
                 return Err(NextcloudAuthError::Unauthorized);
             }
@@ -371,6 +384,13 @@ pub async fn basic_auth_middleware(
             Ok(next.run(request).await)
         }
         Err(_) => {
+            tracing::info!(
+                target: "audit",
+                event = "auth.nc_basic_rejected",
+                reason = "bad_credentials",
+                username = %username,
+                "👮🏻‍♂️ NC Basic auth rejected: bad credentials"
+            );
             // Record failed attempt for lockout tracking
             if let Some(auth_svc) = state.auth_service.as_ref() {
                 auth_svc.login_lockout.record_failure(username, &client_ip);

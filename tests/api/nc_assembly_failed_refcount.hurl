@@ -4,7 +4,7 @@
 # =============================================================
 # A failed assembly MOVE released the dedup reference twice, deleting the
 # manifest another file with the same bytes still used. Trigger: missing
-# parent folder (400). The fixture is unique to this file — don't reuse it.
+# parent folder (409). The fixture is unique to this file — don't reuse it.
 # =============================================================
 
 POST {{base_url}}/api/auth/login
@@ -82,7 +82,7 @@ Destination: {{base_url}}/remote.php/dav/files/{{nc_username}}/nc-916-does-not-e
 [BasicAuth]
 {{nc_username}}: {{nc_password}}
 
-HTTP 400
+HTTP 409
 
 
 # Step 4 — The pin: the failed assembly left the survivor's

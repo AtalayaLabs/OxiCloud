@@ -637,6 +637,7 @@ HURL_FILES=( \
   "$API_DIR/share_download_attribution.hurl" \
   "$API_DIR/permissions.hurl" \
   "$API_DIR/grants.hurl" \
+  "$API_DIR/webdav_shared_prefix.hurl" \
   "$API_DIR/grant_cleanup.hurl" \
   "$API_DIR/role_grants.hurl" \
   "$API_DIR/subject_groups.hurl" \

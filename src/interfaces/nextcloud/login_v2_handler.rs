@@ -226,6 +226,24 @@ pub async fn handle_login_submit(
     .await
 }
 
+/// Index of the user's default personal drive root among `drives`.
+async fn home_position(
+    state: &AppState,
+    user_id: uuid::Uuid,
+    drives: &[crate::application::dtos::folder_dto::FolderDto],
+) -> Option<usize> {
+    use crate::domain::repositories::drive_repository::DriveRepository;
+    let root = state
+        .drive_repo
+        .find_default_for_user(user_id)
+        .await
+        .ok()?
+        .drive
+        .root_folder_id
+        .to_string();
+    drives.iter().position(|f| f.id == root)
+}
+
 /// Shared "multi-drive fork" step used by both the password path
 /// (`handle_login_submit`) and the OIDC path
 /// (`handle_oidc_login_completion`).
@@ -246,20 +264,13 @@ async fn resolve_drive_or_complete(
     label: &'static str,
     mut drives: Vec<crate::application::dtos::folder_dto::FolderDto>,
 ) -> Response {
-    if drives.len() >= 2 {
+    if drives.len() >= 2 && state.nc_drive_markers() {
         // Reorder so home is at index 0. The picker template ties
         // both the default-checked radio and the "Home" badge to
         // `loop.first`, so placing home first is the single point
         // that makes the picker UI line up with the home convention.
         // Other drives keep their original alphabetical order.
-        if let Some(idx) =
-            crate::domain::repositories::drive_repository::position_of_user_home_root_folder(
-                state.drive_repo.as_ref(),
-                current_user.id,
-                &drives,
-                |f| uuid::Uuid::parse_str(&f.id).ok(),
-            )
-            .await
+        if let Some(idx) = home_position(state, current_user.id, &drives).await
             && idx != 0
         {
             let home = drives.remove(idx);
@@ -542,6 +553,16 @@ pub async fn handle_drive_pick(
         None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
 
+    if !state.nc_drive_markers() {
+        tracing::info!(
+            target: "audit",
+            event = "nc_login_flow.drive_pick_rejected",
+            reason = "links_mode",
+            "👮🏻‍♂️ NC drive pick rejected: links replace the drive picker"
+        );
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
     let drive_id = match parse_form_value(&body, "drive") {
         Some(v) if !v.is_empty() => v,
         _ => return StatusCode::BAD_REQUEST.into_response(),
@@ -590,21 +611,13 @@ pub async fn handle_drive_pick(
         tracing::error!(%user_id, "Login Flow v2: pending user has no username — invariant violated");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let current_caller = CurrentCaller {
-        // EVERY scope: Login Flow v2 is browser-driven and ends by
-        // minting an app password, which gets its OWN narrowed set. This
-        // caller is the human approving that mint, not the credential
-        // being minted.
+    let user = CurrentCaller {
         scopes: crate::application::ports::scope_ports::ScopeSet::full(),
-        // From the DTO this door already loaded. `UserRoleDto` carries only
-        // the three roles a row may hold, so the conversion is total — no
-        // unparseable case and no `Anonymous` default to fall back to.
         kind: if user_dto.is_external {
             crate::domain::entities::user::CallerKind::External
         } else {
             crate::domain::entities::user::CallerKind::Internal(user_dto.role.into())
         },
-        // Login Flow v2 ends in an app password, not a JWT: no claims.
         token: crate::domain::entities::presented_token::PresentedToken::default(),
         id: user_id,
         username: std::sync::Arc::from(username.as_str()),
@@ -658,14 +671,9 @@ pub async fn handle_drive_pick(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    let home_id = crate::domain::repositories::drive_repository::position_of_user_home_root_folder(
-        state.drive_repo.as_ref(),
-        current_caller.id,
-        &drives,
-        |f| uuid::Uuid::parse_str(&f.id).ok(),
-    )
-    .await
-    .map(|i| drives[i].id.as_str());
+    let home_id = home_position(&state, user.id, &drives)
+        .await
+        .map(|i| drives[i].id.as_str());
     let is_home = home_id == Some(drive_id.as_str());
     let drive_marker = if is_home {
         None
@@ -688,7 +696,7 @@ pub async fn handle_drive_pick(
         &state,
         &nextcloud.login_flow,
         &token,
-        &current_caller,
+        &user,
         drive_marker,
         &label,
     )
