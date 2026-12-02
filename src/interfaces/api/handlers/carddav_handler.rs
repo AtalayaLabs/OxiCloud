@@ -106,6 +106,19 @@ async fn handle_carddav_methods_inner(
     path: String,
 ) -> Result<Response<Body>, AppError> {
     let method = req.method().clone();
+    // A collection the client named (`{username}/work/...`) is found by its
+    // `dav_uri`; map it to its id once here so every handler below sees the
+    // UUID it looks up by. The create itself reads the raw segment.
+    let path = match (extract_user(&req), get_addressbook_service(&state)) {
+        (Ok(user), Ok(svc)) if method.as_str() != "MKCOL" => {
+            let user_id = user.id;
+            super::dav_paths::resolve_named_collection(path, |dav_uri| async move {
+                svc.resolve_dav_uri(&dav_uri, user_id).await
+            })
+            .await?
+        }
+        _ => path,
+    };
 
     match method.as_str() {
         "OPTIONS" => handle_options().await,
@@ -511,6 +524,7 @@ async fn handle_propfind(
             &address_books,
             &propfind_request,
             &base_href,
+            &user.id.to_string(),
         )
         .map_err(|e| AppError::internal_error(format!("Failed to generate XML: {}", e)))?;
 
@@ -736,24 +750,22 @@ async fn handle_mkcol(
 ) -> Result<Response<Body>, AppError> {
     let user = extract_user(&req)?;
     let addressbook_service = get_addressbook_service(&state)?;
+    let segment = super::dav_paths::collection_create_segment(path, &user.username)?;
+    let dav_uri = super::dav_paths::dav_uri_of(segment);
 
     let body_bytes = body::to_bytes(req.into_body(), MAX_CARDDAV_BODY)
         .await
         .map_err(|e| AppError::bad_request(format!("Failed to read request body: {}", e)))?;
 
     let (name, description, color) = if body_bytes.is_empty() {
-        let name = path
-            .split('/')
-            .next_back()
-            .unwrap_or("New Address Book")
-            .to_string();
-        (name, None, None)
+        (segment.to_string(), None, None)
     } else {
         CardDavAdapter::parse_mkaddressbook(body_bytes.reader())
             .map_err(|e| AppError::bad_request(format!("Failed to parse MKCOL: {}", e)))?
     };
 
     let create_dto = CreateAddressBookDto {
+        dav_uri: Some(dav_uri),
         name,
         owner_id: user.id.to_string(),
         description,
@@ -766,7 +778,7 @@ async fn handle_mkcol(
     addressbook_service
         .create_address_book(create_dto)
         .await
-        .map_err(AppError::from)?;
+        .map_err(super::dav_paths::collection_create_error)?;
 
     Ok(Response::builder()
         .status(StatusCode::CREATED)

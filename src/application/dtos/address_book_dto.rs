@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 pub struct AddressBookDto {
     pub id: String,
     pub name: String,
+    /// DAV URI segment (`AddressBook::dav_uri`): the owner's listing href.
+    /// Not part of the REST wire shape.
+    #[serde(skip)]
+    pub dav_uri: String,
     pub owner_id: String,
     pub description: Option<String>,
     pub color: Option<String>,
@@ -15,8 +19,10 @@ pub struct AddressBookDto {
 
 impl Default for AddressBookDto {
     fn default() -> Self {
+        let id = uuid::Uuid::new_v4().to_string();
         Self {
-            id: uuid::Uuid::new_v4().to_string(),
+            dav_uri: id.clone(),
+            id,
             name: "Default Address Book".to_string(),
             owner_id: "default".to_string(),
             description: None,
@@ -24,6 +30,13 @@ impl Default for AddressBookDto {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+}
+
+impl AddressBookDto {
+    /// See [`super::dav_href::href_segment`].
+    pub fn dav_href_segment(&self, caller_id: &str) -> &str {
+        super::dav_href::href_segment(&self.id, &self.owner_id, &self.dav_uri, caller_id)
     }
 }
 
@@ -35,6 +48,7 @@ impl From<AddressBook> for AddressBookDto {
         Self {
             id: p.id.to_string(),
             name: p.name,
+            dav_uri: p.dav_uri,
             owner_id: p.owner_id,
             description: p.description,
             color: p.color,
@@ -46,6 +60,11 @@ impl From<AddressBook> for AddressBookDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateAddressBookDto {
+    /// DAV URI segment a DAV create places the collection at (see
+    /// `at_dav_uri` on the entity). `None` (REST, provisioning) addresses
+    /// it by its id. Never read from a request body.
+    #[serde(skip)]
+    pub dav_uri: Option<String>,
     pub name: String,
     pub owner_id: String,
     pub description: Option<String>,

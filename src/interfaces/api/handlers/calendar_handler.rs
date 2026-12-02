@@ -668,6 +668,7 @@ pub async fn create_calendar(
     Json(body): Json<CreateCalendarRequest>,
 ) -> Result<Response, AppError> {
     let dto = CreateCalendarDto {
+        dav_uri: None,
         name: body.name.trim().to_string(),
         description: body.description,
         color: body.color,
