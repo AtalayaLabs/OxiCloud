@@ -6,6 +6,7 @@
 //! should be resisted until a concrete consumer needs them.
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::common::errors::DomainError;
@@ -30,6 +31,21 @@ pub trait MagicLinkTokenRepository: Send + Sync + 'static {
     /// lock provided by Postgres' MVCC is what makes single-use
     /// enforcement race-free.
     async fn mark_used(&self, id: Uuid) -> Result<bool, DomainError>;
+
+    /// `issued_at` of the user's newest still-redeemable login-via-email
+    /// token (pending, no resource, `expires_at > now`), or `None`.
+    ///
+    /// Lets the verification send skip a second mail while the first
+    /// link is fresh: register mails one, and the login attempt that
+    /// typically follows seconds later would otherwise mail another.
+    /// `now` is the APP clock — `issued_at`/`expires_at` are written by
+    /// the app (see `create`), so comparing against the DB clock would
+    /// mix two clocks.
+    async fn latest_pending_login_issued_at(
+        &self,
+        user_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, DomainError>;
 
     /// Delete every token that has expired (status pending, expires_at
     /// in the past). Returns the number of rows removed; called from a
