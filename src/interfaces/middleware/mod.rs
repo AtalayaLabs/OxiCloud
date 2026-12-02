@@ -2,6 +2,7 @@ pub mod admin;
 pub mod auth;
 pub mod csrf;
 pub mod dpop;
+pub mod lingering_body;
 pub mod locale;
 pub mod policy;
 pub mod rate_limit;
