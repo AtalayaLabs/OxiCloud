@@ -50,6 +50,14 @@ impl MagicLinkTokenPgRepository {
             resource_kind,
             resource_id,
             request_challenge,
+            // `.ok()` like its neighbours — but note what it costs: it maps
+            // "this column is not in the SELECT" to the same `None` as
+            // "this column is NULL". That is exactly how the column was
+            // added to the INSERT and left out of the query above, and the
+            // only symptom was a pairing landing on /files instead of its
+            // consent step. `nc_pairing_via_magic_link.hurl` is what
+            // caught it; nothing in this layer could.
+            row.try_get("pending_flow").ok(),
         ))
     }
 }
@@ -63,12 +71,12 @@ impl MagicLinkTokenRepository for MagicLinkTokenPgRepository {
                 id, token, user_id, status,
                 issued_at, expires_at, used_at,
                 resource_type, resource_id,
-                request_challenge
+                request_challenge, pending_flow
             ) VALUES (
                 $1, $2, $3, $4::auth.magic_link_status,
                 $5, $6, $7,
                 $8, $9,
-                $10
+                $10, $11
             )
             "#,
         )
@@ -82,6 +90,7 @@ impl MagicLinkTokenRepository for MagicLinkTokenPgRepository {
         .bind(token.resource_kind().map(|k| k.as_str()))
         .bind(token.resource_id())
         .bind(token.request_challenge())
+        .bind(token.pending_flow())
         .execute(self.pool.as_ref())
         .await
         .map_err(|e| DomainError::internal_error("MagicLinkToken", format!("insert: {}", e)))?;
@@ -94,7 +103,7 @@ impl MagicLinkTokenRepository for MagicLinkTokenPgRepository {
             SELECT id, token, user_id, status::text AS status,
                    issued_at, expires_at, used_at,
                    resource_type, resource_id,
-                   request_challenge
+                   request_challenge, pending_flow
               FROM auth.magic_link_tokens
              WHERE token = $1
             "#,

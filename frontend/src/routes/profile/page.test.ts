@@ -71,7 +71,7 @@ vi.mock('$lib/api/endpoints/profile', () => ({
 	createAppPassword: vi.fn(),
 	isAutoAppPassword: () => false,
 	listAppPasswords: vi.fn(),
-	revokeAppPassword: vi.fn(),
+	deleteAppPassword: vi.fn(),
 	updateAvatar: vi.fn(),
 	updateProfile: vi.fn()
 }));
@@ -108,12 +108,26 @@ it('renders and saves the profile form', async () => {
 it('generates an app password', async () => {
 	m(profile.createAppPassword).mockResolvedValue({ id: 'ap1', secret: 'xyz', label: 'tok' });
 	render(ProfilePage);
-	await screen.findByTestId('profile-app-pw-label-input');
-	await fireEvent.input(screen.getByTestId('profile-app-pw-label-input'), {
+
+	// Creation is a dialog now: [Add] opens it, the label and the scope
+	// picker live inside, and a second button commits. Driving it through
+	// the dialog is also what pins that the commit button is REACHABLE
+	// when `/api/config` has not loaded — the ceiling is empty here, and an
+	// earlier version disabled the button on an empty selection, which made
+	// the dialog unusable in exactly this state.
+	await fireEvent.click(await screen.findByTestId('profile-app-pw-generate-btn'));
+	await fireEvent.input(await screen.findByTestId('profile-app-pw-label-input'), {
 		target: { value: 'tok' }
 	});
-	await fireEvent.click(screen.getByTestId('profile-app-pw-generate-btn'));
-	await waitFor(() => expect(profile.createAppPassword).toHaveBeenCalledWith('tok'));
+	await fireEvent.click(screen.getByTestId('profile-app-pw-dialog-save'));
+	await waitFor(() =>
+		// Second argument is `undefined` because the ceiling is empty in this
+		// harness, so the picker selects nothing. That is the "no ceiling
+		// known" case, NOT "the user chose nothing": the wrapper omits
+		// `scopes` and the server applies its own default rather than this
+		// client inventing one.
+		expect(profile.createAppPassword).toHaveBeenCalledWith('tok', undefined)
+	);
 });
 
 it('rejects a mismatched password change without calling the API', async () => {
@@ -149,15 +163,67 @@ it('changes the password when the confirmation matches', async () => {
 	await waitFor(() => expect(profile.changePassword).toHaveBeenCalled());
 });
 
-it('revokes an existing app password on the second click', async () => {
+it('hands the new secret over in the dialog, not just the card', async () => {
+	m(profile.createAppPassword).mockResolvedValue('s3cr3t-value');
+	render(ProfilePage);
+
+	await fireEvent.click(await screen.findByTestId('profile-app-pw-generate-btn'));
+	await fireEvent.input(await screen.findByTestId('profile-app-pw-label-input'), {
+		target: { value: 'tok' }
+	});
+	await fireEvent.click(screen.getByTestId('profile-app-pw-dialog-save'));
+
+	// The dialog STAYS OPEN and shows the secret. It is displayed exactly
+	// once, so closing and relying on the card below being noticed is the
+	// failure this pins — a user who scrolled, or whose list is long, would
+	// never see it.
+	const secret = await screen.findByTestId('profile-app-pw-dialog-secret');
+	expect(secret.textContent).toContain('s3cr3t-value');
+
+	// And the acknowledgement is explicit rather than a generic close, so
+	// dismissing it is a decision.
+	expect(screen.getByTestId('profile-app-pw-dialog-done')).toBeTruthy();
+
+	// The secret is NOT also dumped onto the page. It lives exactly as long
+	// as the dialog that hands it over, so there is nothing left behind
+	// after dismissal and one place it can be read from.
+	expect(screen.queryByTestId('profile-app-pw-copy-btn')).toBeNull();
+});
+
+it('reports a dialog error inside the dialog, not as a toast', async () => {
+	render(ProfilePage);
+	await fireEvent.click(await screen.findByTestId('profile-app-pw-generate-btn'));
+
+	// Commit with no label. The complaint has to appear IN the dialog: a
+	// toast fires behind the modal backdrop, so the user would be left
+	// looking at a dialog that simply did nothing.
+	await fireEvent.click(screen.getByTestId('profile-app-pw-dialog-save'));
+
+	const err = await screen.findByTestId('profile-app-pw-dialog-error');
+	expect(err.textContent).toBeTruthy();
+	// And nothing was sent.
+	expect(profile.createAppPassword).not.toHaveBeenCalled();
+});
+
+it('deletes an existing app password on the second click', async () => {
+	// `status` is explicit here because the page now tests
+	// `p.status === 'active'`. The previous check was
+	// `p.active !== false`, which rendered the button for a fixture that
+	// declared no state at all — so this fixture passed by omission. A
+	// total enum cannot be satisfied by absence, which is the point of it.
 	m(profile.listAppPasswords).mockResolvedValue([
-		{ id: 'ap1', label: 'CLI token', created_at: '2024-01-01T00:00:00Z' }
+		{
+			id: 'ap1',
+			label: 'CLI token',
+			created_at: '2024-01-01T00:00:00Z',
+			status: 'active'
+		}
 	]);
-	m(profile.revokeAppPassword).mockResolvedValue(undefined);
+	m(profile.deleteAppPassword).mockResolvedValue(undefined);
 	render(ProfilePage);
 	const revoke = await screen.findByTestId('profile-app-pw-revoke-ap1');
 	await fireEvent.click(revoke);
-	expect(profile.revokeAppPassword).not.toHaveBeenCalled();
+	expect(profile.deleteAppPassword).not.toHaveBeenCalled();
 	await fireEvent.click(revoke);
-	await waitFor(() => expect(profile.revokeAppPassword).toHaveBeenCalledWith('ap1'));
+	await waitFor(() => expect(profile.deleteAppPassword).toHaveBeenCalledWith('ap1'));
 });

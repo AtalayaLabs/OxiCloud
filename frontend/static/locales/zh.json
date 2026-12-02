@@ -93,7 +93,8 @@
     "toggle": "切换导航菜单",
     "account": "账户",
     "section_library": "资料库",
-    "section_sharing": "共享"
+    "section_sharing": "共享",
+    "calendars": "日历"
   },
   "photos": {
     "empty_state": "还没有照片",
@@ -1487,7 +1488,8 @@
       "online": "在线",
       "idle": "空闲",
       "presence_online_tooltip": "在线 — 最后出现 {{ago}}",
-      "presence_idle_tooltip": "空闲 — 最后出现 {{ago}}"
+      "presence_idle_tooltip": "空闲 — 最后出现 {{ago}}",
+      "ip_roamed_hint": "最后一次使用的地址与创建时不同。对移动客户端来说很正常；若是长期会话则值得查看。"
     },
     "storage_backend_audit_triggered": "backend_consistency 已为 `{{name}}` 触发 — 在后台任务标签页查看。",
     "drive_policies": {
@@ -1642,7 +1644,8 @@
       "refresh": "刷新",
       "refreshed": "主题文件已重新加载。请刷新页面以应用 CSS 更改。",
       "recovery": "管理员已强制启用内置主题以恢复界面。已保存的选择会保留。"
-    }
+    },
+    "oidc_callbacks": "回调 URL"
   },
   "profile": {
     "page_title": "个人资料",
@@ -1749,7 +1752,25 @@
     "sso_disconnect_confirm_message": "此后您将只能使用密码或 OPAQUE 凭据登录。",
     "sso_disconnect_confirm_button": "断开",
     "sso_unlinked_success": "单点登录已断开。",
-    "sso_unlink_no_alt_auth": "首先设置密码 - 否则您将被锁定。"
+    "sso_unlink_no_alt_auth": "首先设置密码 - 否则您将被锁定。",
+    "add": "添加",
+    "app_pw_created_title": "请立即复制此密码",
+    "app_pw_label": "标签",
+    "app_pw_label_required": "请为密码填写标签。",
+    "app_pw_new_title": "新建应用密码",
+    "app_pw_saved_it": "我已保存",
+    "app_pw_scopes": "此密码授予的访问权限",
+    "col_access": "访问权限",
+    "copy": "复制",
+    "delete_title": "删除",
+    "disable": "停用",
+    "disabled": "已停用",
+    "enable": "启用",
+    "expired": "已过期",
+    "origin_client": "客户端",
+    "scopes_edit": "范围",
+    "scopes_edit_title": "此应用密码的访问权限",
+    "scopes_none": "无"
   },
   "notifications": {
     "file_renamed": "文件已重命名",
@@ -2020,7 +2041,8 @@
     "not_found": "代码未找到或已过期。请检查并重试。",
     "scopes": "使用权",
     "title": "设备验证",
-    "unauthorized": "您必须登录才能授权设备。请先登录。"
+    "unauthorized": "您必须登录才能授权设备。请先登录。",
+    "scopes_none": "无 — 此请求不授予任何访问权限。"
   },
   "expiryBucket": {
     "expired": "已过期",
@@ -2047,7 +2069,26 @@
     "grant_title": "授予访问权限",
     "invalid_token": "会话令牌无效。",
     "success_body": "您现在可以返回您的应用程序 - 它已连接。",
-    "success_title": "已授予访问权限"
+    "success_title": "已授予访问权限",
+    "change_access": "更改",
+    "choose_drive": "使用哪个云盘？",
+    "confirm_other_browser": "此请求是在另一台设备或浏览器上发起的。是我发起的。",
+    "continue_to_app": "继续前往 OxiCloud",
+    "flow_expired": "此请求已过期。请从您的 Nextcloud 客户端重新开始。",
+    "grant_btn": "授予访问权限",
+    "grant_expired_inline": "此请求已过期。请从您的客户端重新开始。",
+    "grant_expires_in": "剩余有效时间",
+    "grant_failed": "无法完成该请求。",
+    "grant_subtitle_client": "正在连接",
+    "home": "个人",
+    "other_browser": "此请求是在别处发起的。只有确认是您发起的才继续。",
+    "scopes_restriction": "范围限制",
+    "scopes_restriction_help": "此客户端只能访问这里列出的领域。",
+    "sign_out_here": "退出此浏览器",
+    "unknown_client": "某个客户端",
+    "deny_btn": "拒绝",
+    "refused_body": "已拒绝该请求。未连接任何内容，且此请求不能再使用。",
+    "needs_username": "此账号没有用户名，客户端无法用它登录。请先在个人资料中添加用户名，然后重试。"
   },
   "search": {
     "size_label": "大小",
@@ -2246,5 +2287,35 @@
       "body": "请稍后再试。"
     },
     "go_home": "返回首页"
+  },
+  "scopes": {
+    "access_none": "无访问权限",
+    "access_ro": "只读",
+    "access_rw": "读写",
+    "account": "您的个人资料",
+    "account_help": "您的姓名、电子邮件地址和偏好设置。",
+    "admin": "管理",
+    "admin_help": "服务器管理。绝不授予应用密码或设备。",
+    "calendar": "日历",
+    "calendar_help": "通过 CalDAV 访问日历、事件和任务。",
+    "contacts": "联系人",
+    "contacts_help": "通过 CardDAV 访问通讯录和联系人。",
+    "faces": "照片中的人物",
+    "faces_help": "照片中已识别的人物及其姓名。",
+    "files": "文件",
+    "files_help": "文件和文件夹，包括照片与音乐 — 它们只是同一批文件的不同视图。",
+    "none_available": "此类凭据没有可用的领域。",
+    "not_granted": "未授予",
+    "security": "凭据",
+    "security_help": "创建和吊销凭据。绝不授予应用密码，因此它无法再创建另一个。",
+    "sharing": "共享",
+    "sharing_help": "共享以及谁拥有访问权限。只读即可查看文件共享给了谁。"
+  },
+  "login": {
+    "flow_nextcloud_pairing": "请登录以完成 Nextcloud 客户端的连接。",
+    "flow_expired": "请求已过期 — 请从您的客户端重新开始。",
+    "continue_as_this_account": "继续",
+    "use_another_account": "使用其他账号",
+    "signed_in_as": "您当前的登录账号是"
   }
 }

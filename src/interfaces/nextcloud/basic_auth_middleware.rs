@@ -75,6 +75,43 @@ pub async fn basic_auth_middleware(
 ) -> Result<Response, NextcloudAuthError> {
     tracing::debug!("[NC] {} {}", request.method(), request.uri());
 
+    // ── Back off a client that is failing in a loop ──────────────────
+    //
+    // A NextCloud client whose pairing was refused or expired retries at
+    // roughly ten requests a second, forever: Login Flow v2 gives it no way
+    // to learn it was refused, so nothing it receives tells it to stop
+    // except a 429 with `Retry-After`.
+    //
+    // Only an address with NO recent success is ever counted — the
+    // exemption lives in `AuthFailureBackoff` and is checked before the count,
+    // so a client that is authenticating never accumulates toward a limit
+    // it cannot reach.
+    let client_ip = crate::interfaces::middleware::rate_limit::extract_client_ip(&request);
+    // Keyed by agent too: on one host every client is 127.0.0.1, so keying
+    // by address alone lets a healthy client's success exempt a broken one
+    // beside it for as long as it keeps syncing.
+    let client_ua = request
+        .headers()
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    if let Some(retry_after) = state
+        .core
+        .auth_failure_backoff
+        .check(&client_ip, client_ua.as_deref())
+        .await
+    {
+        tracing::info!(
+            target: "audit",
+            event = "auth.failure_throttled",
+            reason = "repeated_failures_no_recent_success",
+            protocol = "nextcloud",
+            client_ip = %client_ip,
+            "👮🏻‍♂️ DAV auth failing in a loop; answering 429 so the client backs off"
+        );
+        return Ok(crate::interfaces::middleware::rate_limit::too_many_requests(retry_after));
+    }
+
     // Borrow the Authorization header directly rather than cloning the whole
     // HeaderMap per NC sync request; the borrow ends at `parse_basic_auth`
     // below, before any request mutation (benches/ROUND14.md §A4).
@@ -83,10 +120,25 @@ pub async fn basic_auth_middleware(
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| {
-            tracing::warn!(
-                "[NC] 401 no auth header: {} {}",
-                request.method(),
-                request.uri()
+            // DEBUG, not warn. A credential-less request is the FIRST half
+            // of the Basic handshake — the client probes, we answer 401
+            // with `WWW-Authenticate`, it retries with credentials. That is
+            // the protocol working, not a fault.
+            //
+            // At warn it also doubled the noise: the access log already
+            // records `status=401` for the same request, so an operator got
+            // two lines per probe. A NextCloud client that has lost its
+            // credential — a refused or expired pairing — retries its sync
+            // loop indefinitely, and there is nothing we can send to stop
+            // it: Login Flow v2 has no "denied" reply, and its poll answers
+            // 404 for pending and for gone alike. So this path is not just
+            // expected, it is expected to REPEAT, and it must not bury the
+            // log while it does.
+            tracing::debug!(
+                target: "oxicloud::nextcloud::auth",
+                method = %request.method(),
+                uri = %request.uri(),
+                "no Authorization header; answering 401 with a Basic challenge"
             );
             NextcloudAuthError::Unauthorized
         })?;
@@ -166,18 +218,30 @@ pub async fn basic_auth_middleware(
         .as_ref()
         .ok_or(NextcloudAuthError::ServiceUnavailable)?;
 
+    // `client_ip` above already went through the trusted-proxy resolution,
+    // so it is the client's address rather than a reverse proxy's. Both
+    // values reach the DB only on an auth-cache MISS.
+    let user_agent = request
+        .headers()
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+
     match nextcloud
         .app_passwords
-        .verify_basic_auth(username, &password)
+        .verify_basic_auth(username, &password, Some(client_ip.as_str()), user_agent)
         .await
     {
         // No role in this tuple, deliberately: the Basic-auth cache has a
         // 300 s TTL, so a role from it can name one the user no longer
         // holds. The live one is read below, from the 30 s flags cache.
         //
-        // Scopes ARE in it, and the asymmetry is mutability: nothing
-        // edits an app password's `scopes` column, so a cached copy
-        // cannot name access the credential no longer has.
+        // Scopes ARE in it, and they are now EDITABLE — so the cache is
+        // kept honest by invalidation rather than by immutability. Every
+        // write that changes what a credential may do (scope edit, disable,
+        // rotate, delete) calls `invalidate_auth_cache_for_user`, so a
+        // narrowing takes effect on the next request instead of within the
+        // TTL. A write that skipped that call would leave this tuple naming
+        // access the credential no longer has.
         Ok((user_id, uname, email, scopes)) => {
             // Reset lockout counter on success
             if let Some(auth_svc) = state.auth_service.as_ref() {
@@ -368,6 +432,14 @@ pub async fn basic_auth_middleware(
                     chroot,
                 },
             ));
+            // Getting in is what grants the exemption above. The
+            // probe-then-authenticate clients depend on it, and so does any
+            // client whose first request in a window is unauthenticated.
+            state
+                .core
+                .auth_failure_backoff
+                .note_success(&client_ip, client_ua.as_deref())
+                .await;
             Ok(next.run(request).await)
         }
         Err(_) => {

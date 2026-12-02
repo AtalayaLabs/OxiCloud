@@ -32,6 +32,7 @@ use std::sync::Arc;
 use axum::{Json, extract::State};
 use serde::Serialize;
 
+use crate::application::dtos::scope_dto::CredentialScopesDto;
 use crate::common::di::AppState;
 
 /// Server-configuration DTO. Additive over time — clients ignore
@@ -135,6 +136,17 @@ pub struct AuthDto {
 
     /// OIDC / SSO federation. See [`OidcAuthDto`].
     pub oidc: OidcAuthDto,
+
+    /// What a non-interactive credential may be granted here.
+    ///
+    /// Published so a scope picker cannot offer what the mint will drop:
+    /// the mint and every edit intersect the request with the credential
+    /// kind's ceiling, so an area offered above it would be silently
+    /// removed and the user told they granted something they did not.
+    ///
+    /// Derived from the live ceilings rather than restated, so this list
+    /// and the enforced one cannot disagree. See [`CredentialScopesDto`].
+    pub credential_scopes: CredentialScopesDto,
 }
 
 /// Public-registration block within [`AuthDto`]. Reflects the
@@ -463,6 +475,10 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> Json<ServerConfig
                 auto_redirect: auto_redirect_to_oidc,
                 providers: oidc_providers,
             },
+            // Read from the live ceilings, not restated here: a second
+            // copy of this list would be the drift the type exists to
+            // prevent.
+            credential_scopes: CredentialScopesDto::from_ceilings(),
         },
     })
 }

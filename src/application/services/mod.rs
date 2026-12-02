@@ -29,6 +29,7 @@ pub mod magic_link_invite_service;
 pub mod mount_dto;
 pub mod mount_registry;
 pub mod music_service;
+pub mod nextcloud_client_profile;
 pub mod nextcloud_file_id_service;
 pub mod nextcloud_login_flow_service;
 pub mod notification_application_service;

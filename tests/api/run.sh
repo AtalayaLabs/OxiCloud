@@ -499,6 +499,13 @@ HURL_FILES=( \
   "$API_DIR/auth_magic_link_login.hurl" \
   "$API_DIR/auth_upgrade_to_internal.hurl" \
   "$API_DIR/app_passwords.hurl" \
+  # OWNERSHIP of the five mutating endpoints: the owner may enable,
+  # disable, re-scope, re-date, rotate and delete; a stranger gets 404
+  # on every one. Runs AFTER app_passwords.hurl so a shape failure
+  # there is attributed to that file. Creates and removes its own two
+  # fixture users, so it leaves no account a later scenario could log
+  # in with.
+  "$API_DIR/app_password_ownership.hurl" \
   # The SCOPE axis: a narrow credential refused on an area it lacks
   # and allowed on the one it holds. Runs AFTER app_passwords.hurl so
   # a shape failure there is attributed to that file; this one creates

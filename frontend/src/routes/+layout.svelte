@@ -258,7 +258,22 @@
 			window.location.replace(firstOidc.authorize_endpoint);
 			return;
 		}
-		void goto(resolve(`/login?redirect=${encodeURIComponent(path)}`), { replaceState: true });
+		// The attempted URL's QUERY and FRAGMENT travel too. Only the
+		// pathname did before, so a deep link like
+		// `/drive/abc?view=grid#row-7` came back as bare `/drive/abc` after
+		// login — the user landed in the right place with their view,
+		// filters and anchor silently dropped.
+		//
+		// `encodeURIComponent` over the whole thing is what makes a nested
+		// query survive: an unencoded `?` inside this value would be read
+		// by the OUTER query parser as a separate parameter, so
+		// `redirect=/x?flow=T` arrives as `redirect=/x` plus a stray
+		// `flow=T` and the continuation is lost. That is exactly the shape
+		// the NextCloud pairing handoff uses.
+		const attempted = `${path}${page.url.search}${page.url.hash}`;
+		void goto(resolve(`/login?redirect=${encodeURIComponent(attempted)}`), {
+			replaceState: true
+		});
 	});
 
 	// Mandatory change-password guard. When the backend has set

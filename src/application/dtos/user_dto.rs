@@ -987,3 +987,88 @@ mod wire_shape_tests {
         assert_eq!(json["last_login_at"], serde_json::Value::Null);
     }
 }
+
+/// What a pending flow is, for a caller mid-login.
+///
+/// `kind` is a stable wire name the SPA keys a CLOSED destination map on —
+/// deliberately not a URL, so nothing in this response can aim a browser.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PendingFlowDto {
+    /// e.g. `"nextcloud_pairing"`.
+    pub kind: String,
+    /// Seconds before the flow expires. Shown to the user, because the
+    /// email path can easily outlive it and an expired flow cannot be
+    /// recovered in the browser.
+    pub expires_in_secs: u64,
+}
+
+/// One drive a pairing may be scoped to.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PendingFlowDriveDto {
+    pub id: String,
+    pub name: String,
+    /// The user's own home drive. Pre-selected, and listed first.
+    pub is_home: bool,
+}
+
+/// What the grant step needs to render.
+///
+/// Authenticated: the drives are the caller's, so this cannot be the public
+/// `pending-flow` lookup.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PendingFlowOptionsDto {
+    /// Drives the caller may scope the credential to, home first.
+    pub drives: Vec<PendingFlowDriveDto>,
+    /// Scopes to PRESELECT, derived from the client's user agent captured
+    /// on the backchannel at initiate. A client we do not recognise gets
+    /// the full app-password ceiling, never a narrower guess.
+    pub suggested_scopes: String,
+    /// The recognised client name, when the agent was recognisable — shown
+    /// so the user can tell whether this is the client they just started.
+    pub client_name: Option<String>,
+    /// Raw user agent the client sent, for the case the name is `None`.
+    pub client_user_agent: Option<String>,
+    /// `false` when this browser is NOT the one that opened the login URL.
+    ///
+    /// **The grant then requires an explicit confirmation.** In Login Flow
+    /// v2 whoever holds the token can be granted, so a link sent to an
+    /// already-signed-in victim would otherwise be a one-click credential
+    /// handover. A lost cookie produces the same answer, which is why this
+    /// gates a confirmation rather than a refusal.
+    pub browser_matches: bool,
+    /// Seconds before the flow expires.
+    pub expires_in_secs: u64,
+}
+
+/// Complete a pending pairing.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PendingFlowGrantDto {
+    /// Drive to scope the credential to. Omit for the only drive.
+    pub drive_id: Option<String>,
+    /// Scopes the user confirmed. Narrowed by the app-password ceiling, so
+    /// this cannot grant more than a pairing may hold.
+    pub scopes: Option<String>,
+    /// Set when `browser_matches` was false and the user confirmed anyway.
+    ///
+    /// Required in that case: the server refuses otherwise, so a crafted
+    /// link cannot complete a pairing without the user having been told
+    /// the request came from somewhere else.
+    #[serde(default)]
+    pub confirmed_other_browser: bool,
+}
+
+/// Outcome of completing a pairing.
+///
+/// Carries no secret: the client receives the app password through its own
+/// poll, server to server. Putting it here too would duplicate a
+/// show-once value into a response the browser keeps in memory, for a
+/// client that never reads it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PendingFlowGrantedDto {
+    /// Basic-auth username the client will use — composite (`user~drive`)
+    /// when a drive was chosen.
+    pub login_name: String,
+    /// Scopes actually granted, after the ceiling applied. Echoed because
+    /// a narrowed request must not leave the UI claiming the wider set.
+    pub scopes: String,
+}

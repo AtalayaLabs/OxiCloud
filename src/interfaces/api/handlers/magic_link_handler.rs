@@ -313,7 +313,14 @@ async fn resend_magic_link(
 
     // Service swallows operational outcomes and audits the truth; we
     // surface only DB / unexpected errors as 500.
-    if let Err(e) = invite_svc.send_login_link(&hint.email, &challenge).await {
+    if let Err(e) = invite_svc
+        // A re-send from the landing page: whatever flow the original
+        // request carried is on the OLD token, and this mints a new one.
+        // Carrying it over would need the expired token's row, which is
+        // exactly the lookup the re-send exists to avoid.
+        .send_login_link(&hint.email, &challenge, None)
+        .await
+    {
         tracing::error!(
             target: "audit",
             event = "auth.magic_link_send",
@@ -646,6 +653,19 @@ fn build_success_response(state: &Arc<AppState>, redemption: MagicLinkRedemption
 /// shell (with old meta-CSP + inline scripts) instead of the SPA and
 /// triggers a CSP violation on modern deployments.
 fn redirect_target(redemption: &MagicLinkRedemption) -> String {
+    // A pending flow wins: the user asked for this link in the middle of
+    // finishing something, and that is where they expect to land.
+    //
+    // It goes to `/login?flow=`, not straight to the flow's own page. The
+    // login page already resolves a flow's KIND to a destination through a
+    // closed table, and it redirects immediately when a session exists —
+    // which it now does. So this reuses that one mapping instead of
+    // teaching the server a second copy of it, and a flow kind added later
+    // needs no change here.
+    if let Some(flow) = redemption.pending_flow.as_deref() {
+        return format!("/login?flow={}", urlencoding::encode(flow));
+    }
+
     match (redemption.resource_kind, redemption.resource_id) {
         (Some(MagicLinkResourceKind::Folder), Some(folder_id)) => {
             format!("/files/{}", folder_id)

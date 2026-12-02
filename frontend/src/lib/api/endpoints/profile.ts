@@ -5,7 +5,8 @@ import {
 	changePassword as sdkChangePassword,
 	createAppPassword as sdkCreateAppPassword,
 	listAppPasswords as sdkListAppPasswords,
-	revokeAppPassword as sdkRevokeAppPassword,
+	deleteAppPassword as sdkDeleteAppPassword,
+	updateAppPassword as sdkUpdateAppPassword,
 	updateProfile as sdkUpdateProfile,
 	updateUserImage as sdkUpdateUserImage
 } from '../generated/openapi/sdk.gen';
@@ -163,7 +164,7 @@ export async function listAppPasswords(): Promise<AppPasswordSummaryDto[]> {
 }
 
 /** Returns the one-time generated password (shown once). */
-export async function createAppPassword(label: string): Promise<string> {
+export async function createAppPassword(label: string, scopes?: string): Promise<string> {
 	// Phase 4 — SDK call. Server returns `AppPasswordCreatedResponseDto`
 	// which is a rich envelope (`password`, `username`, `scopes`,
 	// `instructions`, `id`, `label`, `expires_at`). The pre-migration
@@ -183,7 +184,12 @@ export async function createAppPassword(label: string): Promise<string> {
 	// shape as `ErrorResponseDto`), so we read it directly off `e.data`
 	// without a second JSON parse.
 	try {
-		const data = await sdkCreateAppPassword({ body: { label }, throwOnError: true });
+		// `scopes` omitted entirely when not given, so the server applies its
+		// own default set rather than this client deciding what that is.
+		const data = await sdkCreateAppPassword({
+			body: scopes ? { label, scopes } : { label },
+			throwOnError: true
+		});
 		return data.password;
 	} catch (e) {
 		const err = e as {
@@ -197,15 +203,49 @@ export async function createAppPassword(label: string): Promise<string> {
 	}
 }
 
-export async function revokeAppPassword(id: string): Promise<void> {
-	// Phase 4 — SDK call. Server returns `AppPasswordRevokeResponseDto`
-	// (`{status: "revoked", id}`); the wrapper ignores it because the
-	// Svelte page just re-fetches the list after a successful revoke.
+/**
+ * Change what a credential may do: enable/disable, scopes, or deadline.
+ *
+ * Only the fields passed are applied — the server leaves the rest alone,
+ * so a caller toggling `enabled` need not restate scopes.
+ *
+ * Returns the credential as it now stands rather than as requested: the
+ * server narrows a scope request by the app-password ceiling, so echoing
+ * the request back would tell a user they granted something they did not.
+ */
+export async function updateAppPassword(
+	id: string,
+	patch: { enabled?: boolean; scopes?: string; expires_at?: string | null }
+): Promise<AppPasswordSummaryDto> {
 	try {
-		await sdkRevokeAppPassword({ path: { id }, throwOnError: true });
+		// `throwOnError: true` makes the SDK return the parsed body
+		// directly rather than a `{ data }` envelope.
+		return await sdkUpdateAppPassword({
+			path: { id },
+			body: patch,
+			throwOnError: true
+		});
 	} catch (e) {
 		const err = e as { response?: { status?: number } };
-		throw new Error(`revoke app password failed: ${err.response?.status ?? 0}`, {
+		throw new Error(`update app password failed: ${err.response?.status ?? 0}`, {
+			cause: e
+		});
+	}
+}
+
+export async function deleteAppPassword(id: string): Promise<void> {
+	// Renamed from `revokeAppPassword` with the semantics: DELETE is now a
+	// hard delete, because `active` became the user-facing enable/disable
+	// toggle. The practical difference for callers is that it is no longer
+	// idempotent — a second call answers 404.
+	//
+	// Server returns `AppPasswordRevokeResponseDto` (`{status: "deleted",
+	// id}`); the wrapper ignores it because the page re-fetches the list.
+	try {
+		await sdkDeleteAppPassword({ path: { id }, throwOnError: true });
+	} catch (e) {
+		const err = e as { response?: { status?: number } };
+		throw new Error(`delete app password failed: ${err.response?.status ?? 0}`, {
 			cause: e
 		});
 	}

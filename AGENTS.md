@@ -535,6 +535,33 @@ npm run test:unit   # Vitest
 
 CI runs the same `npm run check` (plus Vitest) — commits that fail will not merge.
 
+# Findings go in the repo
+
+**If a finding is about the project, write it where the project keeps it: a
+code comment, an architecture page under `docs/architecture/`, or a plan
+under `docs/plan/`.** An agent's own memory or scratch notes are private to
+one tool and one session — recording a project fact only there loses it for
+every other contributor and every later agent, including a later run of the
+same one.
+
+The test is who needs it. "Pending login flows are in process, so
+multi-instance needs sticky sessions" is a property of the system: it
+belongs in `docs/architecture/auth-state-storage.md`, which is where it now
+is. "Ed prefers terse docs" is about working with a person, not about the
+system, and does not belong in the repo.
+
+Pick the home by lifespan and audience:
+
+- a constraint a reader of one module must know → **doc comment on that
+  module**, as `nextcloud_login_flow_service.rs` does;
+- a property spanning several modules → **`docs/architecture/`**, linked
+  from `index.md` and cross-referenced from the code that depends on it;
+- a decision and its rejected alternatives → **`docs/plan/`**;
+- a rule for agents working here → **this file**.
+
+Cross-link rather than duplicate. A fact in two places drifts, and the copy
+a reader finds first is as likely to be the stale one.
+
 # What agents must NOT do
 - Edit `Cargo.lock` or `frontend/package-lock.json` by hand
 - Introduce a different JS framework (React, Vue, etc.) — the frontend is SvelteKit/Svelte 5

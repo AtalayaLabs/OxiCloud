@@ -657,6 +657,13 @@ impl AppServiceFactory {
         );
 
         Ok(CoreServices {
+            auth_failure_backoff: Arc::new(
+                crate::interfaces::middleware::rate_limit::AuthFailureBackoff::new(
+                    self.config.auth.rate_limit.auth_failure_max_requests,
+                    self.config.auth.rate_limit.auth_failure_window_secs,
+                    100_000,
+                ),
+            ),
             path_service,
             file_content_cache,
             thumbnail_service,
@@ -2270,6 +2277,11 @@ impl AppServiceFactory {
         let grant_cleanup_service: Option<
             Arc<crate::infrastructure::services::grant_cleanup_service::GrantCleanupService>,
         >;
+        let app_password_cleanup_service: Option<
+            Arc<
+                crate::infrastructure::services::app_password_cleanup_service::AppPasswordCleanupService,
+            >,
+        >;
         // Auth services are now always constructed (feat/remove-useless-auth-flag).
         // Kept as Option because downstream code still unwraps / matches,
         // but the inner `None` initialiser is unreachable now that the
@@ -2355,6 +2367,36 @@ impl AppServiceFactory {
                     "Grant-cleanup daemon disabled by OXICLOUD_GRANT_CLEANUP_ENABLED=false"
                 );
                 None
+            };
+
+            // App-password janitor. No feature gate, deliberately:
+            // credential hygiene is not optional, and the job only
+            // DELETES rows — with app passwords unused the table is empty
+            // and a sweep is a no-op. An operator who wants it effectively
+            // inert widens the windows, which keeps that decision visible
+            // in configuration rather than hidden behind a boolean.
+            //
+            // Maintenance pool, like the other sweepers: a bulk DELETE
+            // must not compete with user-facing queries for connections.
+            app_password_cleanup_service = {
+                let svc = Arc::new(
+                    crate::infrastructure::services::app_password_cleanup_service::AppPasswordCleanupService::new(
+                        Arc::new(
+                            crate::infrastructure::repositories::pg::AppPasswordPgRepository::new(
+                                maintenance_pool.clone(),
+                            ),
+                        ),
+                        core.config.features.app_password_lifecycle.idle_policy(),
+                        core.config.features.app_password_lifecycle.cleanup_grace_days,
+                        core.config
+                            .features
+                            .app_password_lifecycle
+                            .cleanup_interval_hours,
+                    ),
+                )
+                .register(&core.job_registry)
+                .await;
+                Some(svc)
             };
 
             // User-lifecycle dispatcher. Hook order is registration order;
@@ -2657,6 +2699,10 @@ impl AppServiceFactory {
                 // Every Basic-auth request IS a login, so this door owes
                 // the same account checks as the session-minting ones.
                 self.config.auth.require_verified_email,
+                // Idle expiry is enforced in the Basic-auth queries, so
+                // this setting decides which credentials still work — not
+                // just which rows the janitor eventually removes.
+                self.config.features.app_password_lifecycle.idle_policy(),
             ));
             tracing::info!("App Password service initialized (shared)");
             Some(svc)
@@ -2741,6 +2787,23 @@ impl AppServiceFactory {
         if let (Some(tracker), Some(auth)) = (last_seen_tracker.as_ref(), auth_services.as_ref()) {
             auth.auth_application_service
                 .attach_last_seen_tracker(tracker.clone());
+        }
+
+        // Same late-attachment reason as the tracker above: app passwords
+        // are built after auth, so this cannot go through the builder.
+        //
+        // What it enables: a password change now DISABLES every app
+        // password the user holds. They were surviving it entirely, so
+        // someone changing their password because it leaked kept every
+        // credential working — including any an attacker minted with the
+        // stolen password.
+        //
+        // Disable rather than delete, so labels, scopes, expiry and device
+        // history survive and the user re-enables what they recognise
+        // instead of re-creating and re-scoping each client.
+        if let (Some(app_pw), Some(auth)) = (shared_app_pw_svc.as_ref(), auth_services.as_ref()) {
+            auth.auth_application_service
+                .set_app_passwords(app_pw.clone());
         }
 
         // Session-liveness Prometheus poller — three COUNT(*) reads
@@ -2831,6 +2894,7 @@ impl AppServiceFactory {
             people_service,
             storage_usage_service,
             grant_cleanup_service,
+            app_password_cleanup_service,
             last_seen_tracker,
             calendar_service: None,
             calendar_use_case: None,
@@ -4166,6 +4230,12 @@ impl AppServiceFactory {
 /// Container for core services
 #[derive(Clone)]
 pub struct CoreServices {
+    /// Backs off any DAV client failing auth in a loop — `/webdav`,
+    /// `/caldav`, `/carddav` and `/remote.php/dav` alike. On `core`
+    /// rather than beside the NextCloud services because the behaviour is
+    /// a property of Basic-auth DAV, not of one protocol, and native DAV
+    /// must stay protected when NextCloud is turned off.
+    pub auth_failure_backoff: Arc<crate::interfaces::middleware::rate_limit::AuthFailureBackoff>,
     pub path_service: Arc<PathService>,
     pub file_content_cache: Arc<FileContentCache>,
     pub thumbnail_service: Arc<ThumbnailService>,
@@ -4423,6 +4493,21 @@ pub struct AppState {
     /// the `?force=true` grace-override path.
     pub grant_cleanup_service: Option<
         Arc<crate::infrastructure::services::grant_cleanup_service::GrantCleanupService>,
+    >,
+    /// App-password janitor, registered on its configured cadence
+    /// (daily by default). Exposed on `AppState` for the same reason
+    /// as `grant_cleanup_service`: the admin trigger endpoint invokes
+    /// `sweep(Some(0))` for the `?force=true` grace-override path, which
+    /// is also how an integration test reaches a credential without
+    /// waiting the grace out.
+    ///
+    /// Always `Some`: unlike the grant purge there is no enable switch,
+    /// because the job only deletes rows and an empty table makes it a
+    /// no-op. Widening the windows is how an operator makes it inert.
+    pub app_password_cleanup_service: Option<
+        Arc<
+            crate::infrastructure::services::app_password_cleanup_service::AppPasswordCleanupService,
+        >,
     >,
     /// Per-session liveness tracker — the auth middleware calls
     /// `stamp(session_id)` after every successful token validation,

@@ -1789,7 +1789,7 @@
     "unlimited": "Unlimited",
     "app_passwords": "App Passwords",
     "app_pw_desc": "Generate passwords for WebDAV, CalDAV, and CardDAV clients. Each password is shown only once.",
-    "app_pw_label_placeholder": "Label (e.g. Thunderbird, macOS)",
+    "app_pw_label_placeholder": "e.g. Thunderbird, my phone",
     "generate": "Generate",
     "generating": "Generating…",
     "new_password_for": "New password for",
@@ -1873,7 +1873,25 @@
     "sso_disconnect_confirm_message": "You'll only be able to sign in with your password or OPAQUE credential after this.",
     "sso_disconnect_confirm_button": "Disconnect",
     "sso_unlinked_success": "Single sign-on disconnected.",
-    "sso_unlink_no_alt_auth": "Set a password first — otherwise you would be locked out."
+    "sso_unlink_no_alt_auth": "Set a password first — otherwise you would be locked out.",
+    "col_access": "Access",
+    "disable": "Disable",
+    "enable": "Enable",
+    "disabled": "Disabled",
+    "expired": "Expired",
+    "delete_title": "Delete",
+    "scopes_none": "Nothing",
+    "origin_client": "client",
+    "scopes_edit_title": "Access for this app password",
+    "scopes_edit": "Scopes",
+    "app_pw_scopes": "Access this password grants",
+    "add": "Add",
+    "app_pw_new_title": "New app password",
+    "app_pw_label": "Label",
+    "app_pw_label_required": "Give the password a label.",
+    "app_pw_created_title": "Copy this password now",
+    "app_pw_saved_it": "I've saved it",
+    "copy": "Copy"
   },
   "upload": {
     "uploading": "Uploading...",
@@ -2106,7 +2124,8 @@
     "scopes": "Access",
     "title": "Device verification",
     "unauthorized": "You must be logged in to authorize a device. Please log in first.",
-    "unknown": "Unknown"
+    "unknown": "Unknown",
+    "scopes_none": "Nothing — this request grants no access."
   },
   "errors_loadFailed": "Failed to load items",
   "expiryBucket": {
@@ -2119,7 +2138,12 @@
     "week": "In less than 7 days"
   },
   "nextcloud": {
+    "change_access": "Change",
+    "choose_drive": "Which drive?",
     "close_window": "Close Window",
+    "confirm_other_browser": "This request was started on another device or browser. I started it.",
+    "continue_to_app": "Continue to OxiCloud",
+    "deny_btn": "Deny",
     "error_expired_body": "Your session has expired. Please try again.",
     "error_expired_title": "Session Expired",
     "error_generic_body": "An unexpected error occurred. Please try again.",
@@ -2128,13 +2152,27 @@
     "error_notfound_body": "The requested page was not found.",
     "error_notfound_title": "Not Found",
     "error_title": "Error",
+    "flow_expired": "This request has expired. Start again from your Nextcloud client.",
     "grant": "Grant access",
+    "grant_btn": "Grant access",
+    "grant_expired_inline": "This request has expired. Start again from your client.",
+    "grant_expires_in": "Expires in",
+    "grant_failed": "Could not complete the request.",
     "grant_subtitle": "A Nextcloud client is requesting access to your account.",
+    "grant_subtitle_client": "Connecting",
     "grant_title": "Grant access",
+    "home": "Home",
     "invalid_token": "Invalid session token.",
+    "needs_username": "This account has no username, so a client cannot sign in with it. Add a username in your profile, then try again.",
+    "other_browser": "This request was started somewhere else. Only continue if you started it.",
+    "refused_body": "Request refused. Nothing was connected, and this request can no longer be used.",
+    "scopes_restriction": "Scopes restriction",
+    "scopes_restriction_help": "This client can only reach the areas listed here.",
     "sign_in_with": "Sign in with {{provider}}",
+    "sign_out_here": "Sign out of this browser",
     "success_body": "You can now return to your application — it is connected.",
-    "success_title": "Access granted"
+    "success_title": "Access granted",
+    "unknown_client": "A client"
   },
   "search": {
     "clear_filters": "Clear filters",
@@ -2301,5 +2339,35 @@
       "body": "Please try again in a moment."
     },
     "go_home": "Go home"
+  },
+  "scopes": {
+    "files": "Files",
+    "files_help": "Files and folders, including photos and music — they are views over the same files.",
+    "calendar": "Calendars",
+    "calendar_help": "Calendars, events and tasks over CalDAV.",
+    "contacts": "Contacts",
+    "contacts_help": "Address books and contacts over CardDAV.",
+    "faces": "People in photos",
+    "faces_help": "Recognised people and their names in your photos.",
+    "sharing": "Sharing",
+    "sharing_help": "Shares and who has access. Read-only access is enough to see who a file is shared with.",
+    "account": "Your profile",
+    "account_help": "Your name, email address and preferences.",
+    "admin": "Administration",
+    "admin_help": "Server administration. Never granted to an app password or a device.",
+    "security": "Credentials",
+    "security_help": "Creating and revoking credentials. Never granted to an app password, so one cannot create another.",
+    "access_ro": "Read only",
+    "access_rw": "Read and write",
+    "access_none": "No access",
+    "not_granted": "Not granted",
+    "none_available": "No areas are available for this credential type."
+  },
+  "login": {
+    "continue_as_this_account": "Continue",
+    "flow_expired": "The request has expired — start again from your client.",
+    "flow_nextcloud_pairing": "Sign in to finish connecting your Nextcloud client.",
+    "signed_in_as": "You are signed in as",
+    "use_another_account": "Use another account"
   }
 }

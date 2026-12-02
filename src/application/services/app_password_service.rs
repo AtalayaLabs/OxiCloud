@@ -4,16 +4,17 @@
 //! application-specific passwords for DAV clients.
 
 use crate::application::dtos::app_password_dto::*;
+use crate::application::ports::auth_ports::IdlePolicy;
 use crate::application::ports::auth_ports::{
     AppPasswordStoragePort, PasswordHasherPort, UserStoragePort,
 };
 use crate::application::ports::scope_ports::{CredentialKind, ScopeSet};
 use crate::common::errors::{DomainError, ErrorKind};
-use crate::domain::entities::app_password::AppPassword;
+use crate::domain::entities::app_password::{AppPassword, AppPasswordOrigin};
 use crate::infrastructure::repositories::pg::AppPasswordPgRepository;
 use crate::infrastructure::repositories::pg::UserPgRepository;
 use crate::infrastructure::services::password_hasher::Argon2PasswordHasher;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use moka::future::Cache;
 use rand_core::RngCore;
 use std::sync::Arc;
@@ -59,7 +60,7 @@ const NC_PREFIX_LEN: usize = 8;
 ///   access-token lifetime, so the grace window is consistent across
 ///   auth surfaces. Lengthen with care; shorten if a tighter bound on
 ///   post-deactivation access is required.
-const BASIC_AUTH_CACHE_TTL_SECS: u64 = 300;
+pub const BASIC_AUTH_CACHE_TTL_SECS: u64 = 300;
 
 /// Maximum number of cached Basic Auth verifications.
 /// Each entry is ~160 bytes (32-byte key + 4 small strings), so 10 000
@@ -77,18 +78,28 @@ const BASIC_AUTH_CACHE_MAX_ENTRIES: u64 = 10_000;
 /// it can name one the user no longer holds, and the live value is
 /// re-resolved per request from the 30 s flags cache. Carrying it was 24
 /// bytes of staleness that only invited a third caller to trust it.
-/// **Scopes ARE cached, unlike the role above, and the difference is
-/// mutability.** A role changes under a live credential — an admin
-/// demotes a user and the 300 s TTL would keep serving the old one. An
-/// app password's scopes are fixed at mint: the three endpoints are
-/// create, list and revoke, with nothing that edits an existing row's
-/// `scopes` column. So a cached copy cannot name access the credential
-/// no longer has.
+/// **Scopes ARE cached, and they are no longer immutable.** The previous
+/// justification was that nothing could edit an app password's `scopes`
+/// column, so a cached copy could not name access the credential had lost.
+/// `PATCH /api/auth/app-passwords/{id}` makes that false.
 ///
-/// If a scope-editing endpoint is ever added, that stops being true and
-/// this field must come out of the cache — the narrowing would not take
-/// effect for up to 300 s, which is exactly the staleness the role note
-/// above rejects.
+/// What keeps this field honest now is INVALIDATION, not immutability:
+/// every write that changes what a credential may do — a scope edit, a
+/// disable, a rotate, a delete — calls
+/// [`AppPasswordService::invalidate_auth_cache_for_user`] before
+/// returning, so a narrowing takes effect on the next request rather than
+/// within the TTL. That is the same staleness bound the role note above
+/// refuses to accept, reached by a different route.
+///
+/// So the rule for a new mutation is explicit: **if it changes the scope
+/// string, the enabled flag or the secret, it must invalidate.** One that
+/// does not will serve the old answer for up to
+/// `BASIC_AUTH_CACHE_TTL_SECS`, and nothing in the type system will say so.
+///
+/// Idle expiry is deliberately NOT subject to that rule, because it cannot
+/// be: a credential crossing its idle window has no write to hang
+/// invalidation on. It is bounded by the TTL instead — at most one cache
+/// lifetime of grace on a window measured in months.
 #[derive(Clone)]
 struct CachedBasicAuthResult {
     user_id: Uuid,
@@ -129,6 +140,14 @@ pub struct AppPasswordService {
     /// revoke (one extra Argon2 for every live Basic client, on a rare
     /// human action) or a side index from app-password id to cache key.
     auth_cache: Cache<[u8; 32], CachedBasicAuthResult>,
+    /// When a credential has gone quiet long enough to be refused.
+    ///
+    /// Applied in the repository's two Basic-auth queries, so a dormant
+    /// credential is REFUSED rather than merely collected later by the
+    /// janitor. If it were only a collection rule, using a dormant
+    /// credential would move `last_used_at` and resurrect it, and the
+    /// janitor would never catch it.
+    idle_policy: IdlePolicy,
 }
 
 impl AppPasswordService {
@@ -138,6 +157,7 @@ impl AppPasswordService {
         user_repo: Arc<UserPgRepository>,
         base_url: String,
         require_verified_email: bool,
+        idle_policy: IdlePolicy,
     ) -> Self {
         let auth_cache = Cache::builder()
             // REQUIRED for `invalidate_entries_if`. Without it moka
@@ -163,6 +183,7 @@ impl AppPasswordService {
             base_url,
             auth_cache,
             require_verified_email,
+            idle_policy,
         }
     }
 
@@ -240,16 +261,15 @@ impl AppPasswordService {
             prefix.clone(),
             granted.to_wire(),
             expires_at,
+            AppPasswordOrigin::User,
         );
 
         let saved = self.repo.create(app_password).await?;
 
         let expires_str = saved.expires_at.map(|dt| dt.to_rfc3339());
 
-        let curl_example = format!(
-            "curl -u '{}:{}' -X PROPFIND {}/webdav/",
-            username, plain_token, self.base_url
-        );
+        // Kept because `password` below moves the token into the response.
+        let plain_token_for_curl = plain_token.clone();
 
         Ok(AppPasswordCreatedResponseDto {
             id: saved.id.to_string(),
@@ -264,31 +284,173 @@ impl AppPasswordService {
             // narrowing is defensible; unreported narrowing is not.
             scopes: granted.to_wire(),
             expires_at: expires_str,
-            instructions: AppPasswordInstructions {
-                davx5: format!(
-                    "In DAVx⁵, add account with base URL: {}/webdav/\n\
-                     Username: {}\n\
-                     Password: (the token shown above)",
-                    self.base_url, username
+            instructions: Self::instructions(&username, &plain_token_for_curl, &self.base_url),
+        })
+    }
+
+    /// Client setup text shown with a newly issued secret.
+    ///
+    /// Shared by `create` and `rotate`: both hand the user a secret they
+    /// must now paste into a client, and the instructions for doing so do
+    /// not depend on which produced it.
+    fn instructions(username: &str, password: &str, base_url: &str) -> AppPasswordInstructions {
+        AppPasswordInstructions {
+            davx5: format!(
+                "In DAVx⁵, add account with base URL: {base_url}/webdav/\n\
+                 Username: {username}\n\
+                 Password: (the token shown above)"
+            ),
+            thunderbird: format!(
+                "In Thunderbird CalDAV/CardDAV:\n\
+                 URL: {base_url}/caldav/ or {base_url}/carddav/\n\
+                 Username: {username}\n\
+                 Password: (the token shown above)"
+            ),
+            rclone: format!(
+                "rclone config:\n\
+                 type = webdav\n\
+                 url = {base_url}/webdav/\n\
+                 vendor = other\n\
+                 user = {username}\n\
+                 pass = (the token shown above, use 'rclone obscure' to encode)"
+            ),
+            curl_example: format!("curl -u '{username}:{password}' -X PROPFIND {base_url}/webdav/"),
+        }
+    }
+
+    /// Which of the three states a credential is in, for display.
+    ///
+    /// **Must agree with what the repository's Basic-auth queries do**, or
+    /// the list tells a user a credential works when it does not. The two
+    /// are kept in step by using the same [`IdlePolicy`]; they are not the
+    /// same expression, because enforcement belongs in SQL where it can
+    /// filter, and this one has to name a reason.
+    ///
+    /// `Disabled` wins over `Expired` when both apply: the user chose that
+    /// one, and it is the state they can act on by re-enabling.
+    ///
+    /// The idle comparison mixes clocks in the strict sense —
+    /// `last_used_at` is written by the database while this reads the app's
+    /// clock — but against a window measured in months, skew between two
+    /// clocks on the same deployment cannot move the answer. A
+    /// shorter-window comparison would have to take its cutoff from the DB
+    /// instead.
+    fn status_of(&self, ap: &AppPassword) -> AppPasswordStatus {
+        if !ap.active {
+            return AppPasswordStatus::Disabled;
+        }
+        if ap.is_expired() {
+            return AppPasswordStatus::Expired;
+        }
+
+        let (since, window_days) = match ap.last_used_at {
+            Some(last_used) => (last_used, self.idle_policy.idle_days),
+            // Never used: the clock runs from creation, on the shorter
+            // window. This is also the row the janitor removes outright.
+            None => (ap.created_at, self.idle_policy.unused_days),
+        };
+        let quiet_for = Utc::now().signed_duration_since(since);
+        if quiet_for > Duration::days(i64::from(window_days)) {
+            return AppPasswordStatus::Expired;
+        }
+
+        AppPasswordStatus::Active
+    }
+
+    /// Project a credential onto its list representation.
+    ///
+    /// One function rather than an inline mapping, because `list` and the
+    /// `PATCH` response both return this shape — and a field added to one
+    /// but not the other is exactly the drift that makes a client's
+    /// optimistic update disagree with the next refresh.
+    fn to_summary(&self, ap: AppPassword) -> AppPasswordSummaryDto {
+        // Both read `ap` by reference, so they run before the struct
+        // literal moves its fields out.
+        let status = self.status_of(&ap);
+        let origin = ap.origin.into();
+
+        AppPasswordSummaryDto {
+            id: ap.id.to_string(),
+            label: ap.label,
+            prefix: format!("{}...", ap.prefix),
+            scopes: ap.scopes,
+            created_at: ap.created_at.to_rfc3339(),
+            last_used_at: ap.last_used_at.map(|dt| dt.to_rfc3339()),
+            last_used_ip: ap.last_used_ip,
+            last_used_ua: ap.last_used_ua,
+            expires_at: ap.expires_at.map(|dt| dt.to_rfc3339()),
+            status,
+            origin,
+        }
+    }
+
+    /// Apply a `PATCH`: whichever of enabled / scopes / deadline is present.
+    ///
+    /// Each field goes through its own method, so each gets its own audit
+    /// line and its own cache invalidation. The re-read at the end returns
+    /// the credential as it now stands rather than as the caller guessed it
+    /// would — a scope request that the ceiling narrowed must come back
+    /// narrowed, or the client believes it holds access it does not.
+    pub async fn update(
+        &self,
+        user_id: Uuid,
+        id: Uuid,
+        request: UpdateAppPasswordRequestDto,
+    ) -> Result<AppPasswordSummaryDto, DomainError> {
+        // Ownership first, so an empty body against someone else's
+        // credential is still a 404 rather than a silent success.
+        self.owned_by(user_id, id).await?;
+
+        if let Some(enabled) = request.enabled {
+            self.set_enabled(user_id, id, enabled).await?;
+        }
+        if let Some(scopes) = request.scopes.as_deref() {
+            self.update_scopes(user_id, id, scopes).await?;
+        }
+        if let Some(expires_at) = request.expires_at {
+            // Present-and-null clears the deadline; absent left it alone
+            // and never reaches here.
+            let parsed = match expires_at {
+                Some(raw) => Some(
+                    DateTime::parse_from_rfc3339(&raw)
+                        .map_err(|e| {
+                            DomainError::new(
+                                ErrorKind::InvalidInput,
+                                "AppPassword",
+                                format!("expires_at must be RFC 3339: {e}"),
+                            )
+                        })?
+                        .with_timezone(&Utc),
                 ),
-                thunderbird: format!(
-                    "In Thunderbird CalDAV/CardDAV:\n\
-                     URL: {}/caldav/ or {}/carddav/\n\
-                     Username: {}\n\
-                     Password: (the token shown above)",
-                    self.base_url, self.base_url, username
-                ),
-                rclone: format!(
-                    "rclone config:\n\
-                     type = webdav\n\
-                     url = {}/webdav/\n\
-                     vendor = other\n\
-                     user = {}\n\
-                     pass = (the token shown above, use 'rclone obscure' to encode)",
-                    self.base_url, username
-                ),
-                curl_example,
-            },
+                None => None,
+            };
+            self.set_expires_at(user_id, id, parsed).await?;
+        }
+
+        let updated = self.repo.get_by_id(id).await?;
+        Ok(self.to_summary(updated))
+    }
+
+    /// Rotate a credential's secret and build the one-time response.
+    pub async fn rotate(
+        &self,
+        user_id: Uuid,
+        id: Uuid,
+    ) -> Result<AppPasswordCreatedResponseDto, DomainError> {
+        let password = self.rotate_secret(user_id, id).await?;
+        let ap = self.repo.get_by_id(id).await?;
+
+        let user = self.user_repo.get_user_by_id(user_id).await?;
+        let username = user.username().unwrap_or("").to_string();
+
+        Ok(AppPasswordCreatedResponseDto {
+            id: ap.id.to_string(),
+            label: ap.label,
+            password: password.clone(),
+            instructions: Self::instructions(&username, &password, &self.base_url),
+            username,
+            scopes: ap.scopes,
+            expires_at: ap.expires_at.map(|dt| dt.to_rfc3339()),
         })
     }
 
@@ -299,19 +461,7 @@ impl AppPasswordService {
 
         let app_passwords = passwords
             .into_iter()
-            .map(|ap| {
-                let is_active = ap.active && !ap.is_expired();
-                AppPasswordSummaryDto {
-                    id: ap.id.to_string(),
-                    label: ap.label,
-                    prefix: format!("{}...", ap.prefix),
-                    scopes: ap.scopes,
-                    created_at: ap.created_at.to_rfc3339(),
-                    last_used_at: ap.last_used_at.map(|dt| dt.to_rfc3339()),
-                    expires_at: ap.expires_at.map(|dt| dt.to_rfc3339()),
-                    active: is_active,
-                }
-            })
+            .map(|ap| self.to_summary(ap))
             .collect();
 
         Ok(AppPasswordListResponseDto {
@@ -427,36 +577,263 @@ impl AppPasswordService {
         );
     }
 
-    /// up to `BASIC_AUTH_CACHE_TTL_SECS`).
-    pub async fn revoke(
+    /// Confirm a credential exists AND belongs to the caller.
+    ///
+    /// **Answers `NotFound` for someone else's credential, never
+    /// `AccessDenied`.** A 403 for "exists but is not yours" versus a 404
+    /// for "does not exist" tells a caller which UUIDs are real, which is
+    /// the enumeration leak `AGENTS.md` forbids — the real reason goes to
+    /// the audit log instead. UUID entropy makes walking the space
+    /// impractical, but the pattern is the rule and the fix is free.
+    ///
+    /// One function because delete, update and rotate all need it, and
+    /// three copies of a security check drift.
+    async fn owned_by(&self, user_id: Uuid, id: Uuid) -> Result<AppPassword, DomainError> {
+        let ap = self
+            .repo
+            .get_by_id(id)
+            .await
+            .map_err(|_| DomainError::not_found("AppPassword", id.to_string()))?;
+
+        if ap.user_id != user_id {
+            tracing::info!(
+                target: "audit",
+                event = "app_password.access_rejected",
+                reason = "not_owner",
+                caller_id = %user_id,
+                target_id = %id,
+                owner_id = %ap.user_id,
+                "👮🏻‍♂️ Caller tried to act on another user's app password; answered 404",
+            );
+            return Err(DomainError::not_found("AppPassword", id.to_string()));
+        }
+
+        Ok(ap)
+    }
+
+    /// Permanently delete a credential. Verifies ownership.
+    ///
+    /// A **hard** delete: the row is gone, not flagged. `active = FALSE` is
+    /// now the user-facing *pause* ([`Self::set_enabled`]), so continuing
+    /// to use it for removal would have left those two intentions sharing
+    /// one column — and the janitor unable to tell a credential someone
+    /// meant to keep from one nobody wanted.
+    ///
+    /// Consequence worth stating: this is no longer idempotent. Deleting
+    /// twice answers 404 the second time, where the soft revoke answered
+    /// 200 forever.
+    pub async fn delete(
         &self,
         user_id: Uuid,
         id: Uuid,
     ) -> Result<AppPasswordRevokeResponseDto, DomainError> {
-        // Ownership enforced at SQL level (WHERE user_id = $2).
-        // The get_by_id pre-check gives a clear error message when
-        // the password doesn't belong to the caller.
-        let ap = self.repo.get_by_id(id).await?;
-        if ap.user_id != user_id {
-            return Err(DomainError::unauthorized(
-                "You can only revoke your own app passwords",
-            ));
+        // The read also names the credential in the audit line below,
+        // which is the only record left once the row is gone.
+        let ap = self.owned_by(user_id, id).await?;
+
+        if !self.repo.delete_by_user_and_id(id, user_id).await? {
+            return Err(DomainError::not_found("AppPassword", id.to_string()));
         }
-        self.repo.revoke(id, user_id).await?;
-        // The row now says `active = FALSE`, but a cache hit never reads
-        // the row.
+
+        // The row is gone, but a cache hit never reads the row.
         self.invalidate_auth_cache_for_user(user_id);
 
-        tracing::debug!(
-            "Revoked app password {} — auth cache entries for user {} invalidated",
-            id,
-            user_id
+        tracing::info!(
+            target: "audit",
+            event = "app_password.deleted",
+            caller_id = %user_id,
+            target_id = %id,
+            prefix = %ap.prefix,
+            origin = %ap.origin.as_str(),
+            "👮🏻‍♂️ App password permanently deleted",
         );
 
         Ok(AppPasswordRevokeResponseDto {
-            status: "revoked".to_string(),
+            status: "deleted".to_string(),
             id: id.to_string(),
         })
+    }
+
+    /// Turn a credential on or off, keeping its secret.
+    ///
+    /// A deliberate pause, distinct from deletion: re-enabling restores the
+    /// **same** secret, so the client keeps working without re-pairing. That
+    /// also means this is not a leak response — a credential that leaked
+    /// needs [`Self::rotate_secret`] or [`Self::delete`], because anyone
+    /// holding the old secret regains access the moment it is re-enabled.
+    pub async fn set_enabled(
+        &self,
+        user_id: Uuid,
+        id: Uuid,
+        enabled: bool,
+    ) -> Result<(), DomainError> {
+        if !self.repo.set_active(id, user_id, enabled).await? {
+            return Err(DomainError::not_found("AppPassword", id.to_string()));
+        }
+
+        // Both directions, not just disabling. Enabling has nothing stale
+        // to drop today, but a cache that is only invalidated on one edge
+        // is the kind of asymmetry that becomes wrong when something else
+        // starts caching a negative result.
+        self.invalidate_auth_cache_for_user(user_id);
+
+        tracing::info!(
+            target: "audit",
+            event = "app_password.status_changed",
+            caller_id = %user_id,
+            target_id = %id,
+            enabled = enabled,
+            "👮🏻‍♂️ App password enabled state changed",
+        );
+
+        Ok(())
+    }
+
+    /// Replace a credential's scopes, keeping its secret.
+    ///
+    /// Narrowed by the app-password ceiling exactly as at mint, so a user
+    /// cannot widen their own credential into `admin` or `security`, and a
+    /// request asking for more is reported narrowed rather than refused —
+    /// the same contract `create` offers (RFC 6749 §5.1).
+    ///
+    /// Returns the scopes actually granted, which the caller must echo: a
+    /// client told nothing would believe it holds what it asked for.
+    pub async fn update_scopes(
+        &self,
+        user_id: Uuid,
+        id: Uuid,
+        requested: &str,
+    ) -> Result<ScopeSet, DomainError> {
+        let before = self.owned_by(user_id, id).await?;
+
+        let granted = CredentialKind::AppPassword
+            .effective(Some(requested))
+            .map_err(|e| {
+                DomainError::new(
+                    ErrorKind::InvalidInput,
+                    "AppPassword",
+                    format!("invalid scope: {e}"),
+                )
+            })?;
+
+        if !self
+            .repo
+            .update_scopes(id, user_id, &granted.to_wire())
+            .await?
+        {
+            return Err(DomainError::not_found("AppPassword", id.to_string()));
+        }
+
+        // **Load-bearing.** The Basic-auth cache carries the scope set, and
+        // its previous justification was that nothing could edit this
+        // column. This method is what made that false, so without this call
+        // a narrowing would not take effect for up to
+        // `BASIC_AUTH_CACHE_TTL_SECS` — the exact staleness the cache's own
+        // doc refuses to accept for `role`.
+        self.invalidate_auth_cache_for_user(user_id);
+
+        tracing::info!(
+            target: "audit",
+            event = "app_password.scopes_changed",
+            caller_id = %user_id,
+            target_id = %id,
+            from = %before.scopes,
+            to = %granted.to_wire(),
+            narrowed = granted.to_wire() != requested,
+            "👮🏻‍♂️ App password scopes changed",
+        );
+
+        Ok(granted)
+    }
+
+    /// Issue a new secret for an existing credential.
+    ///
+    /// The credential keeps its identity — id, label, scopes, `created_at`,
+    /// `origin` and its place in the user's list — and only the secret
+    /// changes. That is the point of having this rather than
+    /// delete-plus-create: someone rotating a leaked phone credential does
+    /// not want their list to gain a row, lose the history, and need its
+    /// scopes set up again.
+    ///
+    /// Returns the plain-text secret, which is shown **once**.
+    pub async fn rotate_secret(&self, user_id: Uuid, id: Uuid) -> Result<String, DomainError> {
+        let before = self.owned_by(user_id, id).await?;
+
+        // Match the format the credential already had, so a NextCloud
+        // client that expects `XXXXX-XXXXX-…` keeps getting it. Rotating a
+        // paired credential into the other format would hand the user a
+        // secret their client cannot accept.
+        let is_nc_format = !before.prefix.starts_with(TOKEN_PREFIX);
+        let (plain, stored, prefix) = if is_nc_format {
+            // NextCloud format: the stored value is the NORMALISED one
+            // (dashes stripped, upper-cased), because that is what
+            // verification hashes — the client may send it either way.
+            let plain = generate_nc_app_password();
+            let normalized = nc_normalize_password(&plain);
+            let prefix = nc_token_prefix(&normalized)?;
+            (plain, normalized, prefix)
+        } else {
+            // `oxicloud-` format: stored as issued, and the prefix is the
+            // same slice `create` takes.
+            let plain = Self::generate_token();
+            let prefix = plain[..TOKEN_PREFIX.len() + 8].to_string();
+            (plain.clone(), plain, prefix)
+        };
+
+        let hash = self.hasher.hash_password(&stored).await?;
+
+        if !self.repo.rotate_secret(id, user_id, &hash, &prefix).await? {
+            return Err(DomainError::not_found("AppPassword", id.to_string()));
+        }
+
+        // The old secret must stop working NOW, not within the TTL — a
+        // rotate is the response to a leak, and a window in which the
+        // compromised secret still authenticates is the one thing it
+        // cannot have.
+        self.invalidate_auth_cache_for_user(user_id);
+
+        tracing::info!(
+            target: "audit",
+            event = "app_password.secret_rotated",
+            caller_id = %user_id,
+            target_id = %id,
+            old_prefix = %before.prefix,
+            new_prefix = %prefix,
+            "👮🏻‍♂️ App password secret rotated",
+        );
+
+        Ok(plain)
+    }
+
+    /// Set or clear the explicit deadline on a credential.
+    ///
+    /// Rarely used: a credential normally dies by going quiet. This is for
+    /// the case that genuinely wants a date — a script's credential, or a
+    /// contractor's.
+    pub async fn set_expires_at(
+        &self,
+        user_id: Uuid,
+        id: Uuid,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<(), DomainError> {
+        if !self.repo.set_expires_at(id, user_id, expires_at).await? {
+            return Err(DomainError::not_found("AppPassword", id.to_string()));
+        }
+
+        // A deadline brought forward must bite immediately; one pushed back
+        // must not leave a refusal cached.
+        self.invalidate_auth_cache_for_user(user_id);
+
+        tracing::info!(
+            target: "audit",
+            event = "app_password.expiry_changed",
+            caller_id = %user_id,
+            target_id = %id,
+            expires_at = ?expires_at,
+            "👮🏻‍♂️ App password deadline changed",
+        );
+
+        Ok(())
     }
 
     /// Verify username + app password for HTTP Basic Auth.
@@ -474,6 +851,8 @@ impl AppPasswordService {
         &self,
         username: &str,
         password: &str,
+        ip: Option<&str>,
+        ua: Option<&str>,
     ) -> Result<(Uuid, Arc<str>, Arc<str>, ScopeSet), DomainError> {
         // ── 1. Compute cache key = blake3("username:password") ────────
         // Stream the parts into an incremental hasher instead of
@@ -483,6 +862,13 @@ impl AppPasswordService {
         // sync clients hammer Basic auth on every request. Byte-identical key:
         // blake3 is a stream hash, so `hash(a || ":" || b)` == feeding the same
         // bytes in order (benches/ROUND19.md §M1).
+        //
+        // `ip` and `ua` are deliberately NOT part of the key. Keying on
+        // them would fragment the cache per source address — destroying
+        // the single-flight coalescing above, restoring the Argon2id
+        // thundering herd, and handing anyone who can vary a header cheap
+        // cache evictions. They are passed to the uncached future instead,
+        // so they are recorded by whichever request happens to miss.
         let cache_key: [u8; 32] = {
             let mut h = blake3::Hasher::new();
             h.update(username.as_bytes());
@@ -505,7 +891,7 @@ impl AppPasswordService {
             .auth_cache
             .try_get_with(
                 cache_key,
-                self.verify_basic_auth_uncached(username, password),
+                self.verify_basic_auth_uncached(username, password, ip, ua),
             )
             .await
             .map_err(
@@ -529,6 +915,8 @@ impl AppPasswordService {
         &self,
         username: &str,
         password: &str,
+        ip: Option<&str>,
+        ua: Option<&str>,
     ) -> Result<CachedBasicAuthResult, DomainError> {
         let user = self
             .user_repo
@@ -542,31 +930,16 @@ impl AppPasswordService {
             ));
         }
 
-        // Determine the password form and prefix for DB lookup.
-        // oxicloud- format: use raw password, prefix = first 17 chars
-        // NC format: normalize (strip dashes/whitespace, uppercase), prefix = first 8 chars
-        let (verify_password, prefix) = if password.starts_with(TOKEN_PREFIX) {
-            let pfx = password
-                .get(..TOKEN_PREFIX.len() + 8)
-                .unwrap_or(password)
-                .to_string();
-            (password.to_string(), pfx)
-        } else {
-            let norm = nc_normalize_password(password);
-            match nc_token_prefix(&norm) {
-                Ok(pfx) => (norm, pfx),
-                Err(_) => {
-                    return Err(DomainError::unauthorized(
-                        "Invalid username or app password",
-                    ));
-                }
-            }
+        let Some((verify_password, prefix)) = resolve_secret_form(password) else {
+            return Err(DomainError::unauthorized(
+                "Invalid username or app password",
+            ));
         };
 
         // Use prefix-based lookup for efficiency (fewer Argon2id attempts)
         let candidates = self
             .repo
-            .get_active_by_user_prefix(user.id(), &prefix)
+            .get_active_by_user_prefix(user.id(), &prefix, self.idle_policy)
             .await?;
 
         if candidates.is_empty() {
@@ -611,7 +984,7 @@ impl AppPasswordService {
                     ));
                 }
 
-                let _ = self.repo.touch_last_used(ap.id).await;
+                let _ = self.repo.touch_last_used(ap.id, ip, ua).await;
 
                 // Caching happens in `verify_basic_auth`: `try_get_with`
                 // stores this value under the blake3 key on return.
@@ -647,22 +1020,26 @@ impl AppPasswordService {
     /// This is the Login Flow v2 mint, so every NextCloud client paired
     /// through a browser came through here: one dead credential per
     /// pairing, and re-pairing to fix the sync failure minted another.
+    /// `scopes` is what the user CONFIRMED on a consent step, or `None`
+    /// when the caller offered no choice — in which case the credential
+    /// kind's default applies. Narrowed by the ceiling either way, so a
+    /// pairing can never hold `admin` or `security`.
     pub async fn create_nc(
         &self,
         user_id: Uuid,
         label: &str,
+        scopes: Option<&str>,
     ) -> Result<(Uuid, String), DomainError> {
         let password = generate_nc_app_password();
         let normalized = nc_normalize_password(&password);
         let prefix = nc_token_prefix(&normalized)?;
         let hash = self.hasher.hash_password(&normalized).await?;
 
-        // `effective(None)` rather than a literal: it is the only path that
-        // applies the kind's ceiling, so this mint cannot drift from
-        // `create`'s. It is also what makes `default_scopes()` reachable —
-        // the REST DTOs supply a serde default string, so `effective` is
-        // never called with `None` on that path.
-        let granted = CredentialKind::AppPassword.effective(None).map_err(|e| {
+        // The caller's choice, narrowed by the ceiling — the same path
+        // `create` takes, so the two mints cannot drift. `None` means no
+        // consent step was offered and the kind's default applies; it is
+        // never a narrower guess.
+        let granted = CredentialKind::AppPassword.effective(scopes).map_err(|e| {
             DomainError::new(
                 ErrorKind::InvalidInput,
                 "AppPassword",
@@ -677,6 +1054,7 @@ impl AppPasswordService {
             prefix,
             granted.to_wire(),
             None,
+            AppPasswordOrigin::Nextcloud,
         );
 
         let saved = self.repo.create(ap).await?;
@@ -685,66 +1063,111 @@ impl AppPasswordService {
 
     /// Revoke an app password by matching the raw password value.
     /// Scoped to the authenticated user (fixes I3 — no global prefix search).
-    pub async fn revoke_by_password(
+    pub async fn delete_by_password(
         &self,
         user_id: Uuid,
         password: &str,
-    ) -> Result<(), DomainError> {
-        let normalized = nc_normalize_password(password);
-        let prefix = match nc_token_prefix(&normalized) {
-            Ok(pfx) => pfx,
-            Err(_) => return Ok(()),
+    ) -> Result<bool, DomainError> {
+        // Both formats. This path handled ONLY the NextCloud one, so an
+        // `oxicloud-`-prefixed secret normalised to prefix `OXICLOUD`,
+        // matched no row, and the caller reported success having deleted
+        // nothing — a user-created credential could not be logged out at
+        // all. (#900 side finding.)
+        let Some((verify_password, prefix)) = resolve_secret_form(password) else {
+            return Ok(false);
         };
 
-        let candidates = self
-            .repo
-            .get_active_by_user_prefix(user_id, &prefix)
-            .await?;
+        // `_any`, not the authentication lookup: a user logging a client
+        // out must be able to remove a credential that has gone quiet,
+        // been disabled or passed its deadline. Filtering those out would
+        // mean the stalest credentials — the ones most worth removing —
+        // were the only ones that could not be.
+        let candidates = self.repo.get_by_user_prefix_any(user_id, &prefix).await?;
 
         for ap in candidates {
             if let Ok(true) = self
                 .hasher
-                .verify_password(&normalized, &ap.password_hash)
+                .verify_password(&verify_password, &ap.password_hash)
                 .await
             {
-                self.repo.revoke(ap.id, user_id).await?;
+                // A DELETE, not a revoke: a client discarding its own
+                // credential on logout has nothing to reuse it for, since
+                // `create_nc` mints afresh on every login flow. Keeping the
+                // row would also accumulate forever — a
+                // disabled-and-previously-used credential matches neither
+                // janitor rule.
+                if !self.repo.delete_by_user_and_id(ap.id, user_id).await? {
+                    // Lost a race with another logout or a delete; the
+                    // credential is gone either way, which is what the
+                    // caller asked for.
+                    return Ok(true);
+                }
                 self.invalidate_auth_cache_for_user(user_id);
 
-                // Invalidate cache for this user
-                break;
+                tracing::info!(
+                    target: "audit",
+                    event = "app_password.deleted",
+                    reason = "client_logout",
+                    caller_id = %user_id,
+                    target_id = %ap.id,
+                    prefix = %ap.prefix,
+                    origin = %ap.origin.as_str(),
+                    "👮🏻‍♂️ App password deleted by its own client on logout",
+                );
+                return Ok(true);
             }
         }
 
-        Ok(())
-    }
-
-    /// List app passwords for a user (simple summary for NC UI).
-    pub async fn list_nc(&self, user_id: Uuid) -> Result<Vec<AppPassword>, DomainError> {
-        self.repo.list_by_user(user_id).await
-    }
-
-    /// Delete an app password by ID, scoped to the owning user.
-    pub async fn delete_by_user(&self, id: Uuid, user_id: Uuid) -> Result<(), DomainError> {
-        let deleted = self.repo.delete_by_user_and_id(id, user_id).await?;
-        if deleted {
-            // A DELETED row cannot be re-read at all, so a surviving
-            // cache entry is strictly worse here than for a revoke.
-            self.invalidate_auth_cache_for_user(user_id);
-        }
-        if !deleted {
-            return Err(DomainError::new(
-                ErrorKind::NotFound,
-                "AppPassword",
-                "App password not found",
-            ));
-        }
-        Ok(())
+        // **Returns false rather than Ok(()).** This path used to answer
+        // success unconditionally, so a logout that matched nothing told
+        // the client its token was dead while it kept working — the
+        // dangerous direction for a logout, and a violation of the rule
+        // that skipped work must never report success. The caller decides
+        // what to do with `false`; it must not claim success.
+        tracing::info!(
+            target: "audit",
+            event = "app_password.delete_missed",
+            reason = "no_matching_credential",
+            caller_id = %user_id,
+            prefix = %prefix,
+            "👮🏻‍♂️ Client logout matched no app password; nothing was deleted",
+        );
+        Ok(false)
     }
 }
 
 // ============================================================================
 // Nextcloud app password helpers (module-private)
 // ============================================================================
+
+/// Resolve a presented secret into `(value_to_verify, prefix_to_look_up)`.
+///
+/// Two credential formats exist and they are keyed differently:
+///
+/// - `oxicloud-…` is verified as issued, with a 17-char prefix;
+/// - NextCloud `XXXXX-XXXXX-…` is NORMALISED first — dashes stripped,
+///   upper-cased, because a client may send it either way — and keyed on
+///   the first 8 characters of that.
+///
+/// Shared rather than inlined per caller, and that is not tidiness: the OCS
+/// logout path had only the NextCloud branch, so it normalised an
+/// `oxicloud-` secret to prefix `OXICLOUD`, matched no row, and reported
+/// success having revoked nothing. A user-created credential could not be
+/// logged out at all.
+fn resolve_secret_form(password: &str) -> Option<(String, String)> {
+    if password.starts_with(TOKEN_PREFIX) {
+        let prefix = password
+            .get(..TOKEN_PREFIX.len() + 8)
+            .unwrap_or(password)
+            .to_string();
+        return Some((password.to_string(), prefix));
+    }
+
+    let normalized = nc_normalize_password(password);
+    nc_token_prefix(&normalized)
+        .ok()
+        .map(|prefix| (normalized, prefix))
+}
 
 /// Generate a Nextcloud-format app password: `XXXXX-XXXXX-XXXXX-XXXXX-XXXXX`
 /// using rejection sampling to avoid modulo bias.

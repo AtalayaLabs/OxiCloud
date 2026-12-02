@@ -1,3 +1,4 @@
+import { i18n } from '$lib/i18n/index.svelte';
 /** Time-formatting helpers shared across views. */
 
 /** Options for {@link relativeTimeAgo}. */
@@ -24,12 +25,20 @@ const RELATIVE_UNITS: Array<[Intl.RelativeTimeFormatUnit, number]> = [
  * once per row per render across large lists — so we build it once (browser
  * default locale, matching the previous `undefined` argument) and reuse it.
  */
-let relativeFormatter: Intl.RelativeTimeFormat | undefined;
+const relativeFormatters = new Map<string, Intl.RelativeTimeFormat>();
 function getRelativeFormatter(): Intl.RelativeTimeFormat {
-	if (!relativeFormatter) {
-		relativeFormatter = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+	// Keyed by the APP's language, not cached as a singleton on the
+	// browser's. `undefined` here meant the browser default, so a French
+	// browser rendered "il y a 39 secondes" in an English interface — and
+	// a single cached instance would have kept doing so after a language
+	// switch even once the locale was passed.
+	const locale = i18n.locale;
+	let fmt = relativeFormatters.get(locale);
+	if (!fmt) {
+		fmt = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' });
+		relativeFormatters.set(locale, fmt);
 	}
-	return relativeFormatter;
+	return fmt;
 }
 
 /**

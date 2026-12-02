@@ -1,3 +1,4 @@
+pub mod app_password_cleanup_service;
 pub mod audio_metadata_service;
 pub mod azure_blob_backend;
 pub mod backend_cache_cleanup_service;

@@ -360,6 +360,49 @@ pub async fn auth_middleware(
         Some(super::trusted_proxy::client_ip_display(&request, false).to_string())
             .filter(|s| !s.is_empty() && s != "-");
 
+    // ── Back off a DAV client failing auth in a loop ─────────────────
+    //
+    // Native `/webdav`, `/caldav` and `/carddav` flood exactly as the
+    // NextCloud door does: a client that has lost its credential keeps
+    // asking, and a 401 with a challenge it cannot answer changes nothing.
+    // 429 with `Retry-After` is the only thing that makes it stop, and the
+    // backoff is shared so one limit covers every DAV surface rather than
+    // each protocol growing its own.
+    //
+    // DAV only. A browser on a JSON route still gets its redirect to
+    // `/login` — that is a person clicking, not a loop.
+    //
+    // An address that is AUTHENTICATING is exempt (see `AuthFailureBackoff`),
+    // which is what keeps the probe-then-authenticate clients this module
+    // already documents — Thunderbird, DAVx⁵, Apple Calendar, file
+    // managers — out of the limiter entirely.
+    let dav_request = is_dav_path(request.uri().path());
+    let backoff_ip = observed_ip.clone().unwrap_or_else(|| "unknown".to_string());
+    // See `backoff_key`: the agent is what separates two clients sharing an
+    // address, which on a single host is all of them.
+    let backoff_ua = request
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    if dav_request
+        && let Some(retry_after) = state
+            .core
+            .auth_failure_backoff
+            .check(&backoff_ip, backoff_ua.as_deref())
+            .await
+    {
+        tracing::info!(
+            target: "audit",
+            event = "auth.failure_throttled",
+            reason = "repeated_failures_no_recent_success",
+            protocol = "native",
+            client_ip = %backoff_ip,
+            "👮🏻‍♂️ DAV auth failing in a loop; answering 429 so the client backs off"
+        );
+        return Ok(super::rate_limit::too_many_requests(retry_after));
+    }
+
     // Borrow the Authorization header straight from the request instead of
     // taking axum's `HeaderMap` extractor, which clones the whole map (~2
     // allocs) on every authenticated request purely to read it
@@ -481,6 +524,14 @@ pub async fn auth_middleware(
                             {
                                 tracker.stamp(sid, observed_ip.clone());
                             }
+                            // Getting in exempts this address from the DAV backoff above.
+                            if dav_request {
+                                state
+                                    .core
+                                    .auth_failure_backoff
+                                    .note_success(&backoff_ip, backoff_ua.as_deref())
+                                    .await;
+                            }
                             return Ok(next.run(request).await);
                         }
                         Err(e) => {
@@ -514,7 +565,23 @@ pub async fn auth_middleware(
                 })?;
 
                 if let Some(app_pw_service) = state.app_password_service.as_ref() {
-                    match app_pw_service.verify_basic_auth(username, password).await {
+                    // Reuse the `observed_ip` computed once at the top of
+                    // this middleware rather than resolving the address a
+                    // second time — it already went through
+                    // `trusted_proxy`, so it honours the trusted-proxy
+                    // config instead of reporting the proxy's own address.
+                    //
+                    // These reach the DB only on a cache MISS, so the write
+                    // is throttled by the auth cache and the recorded pair
+                    // is a sample rather than a log.
+                    let user_agent = request
+                        .headers()
+                        .get(axum::http::header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok());
+                    match app_pw_service
+                        .verify_basic_auth(username, password, observed_ip.as_deref(), user_agent)
+                        .await
+                    {
                         Ok((user_id, uname, email, scopes)) => {
                             tracing::debug!(
                                 "App password authentication successful for user: {}",
@@ -661,6 +728,14 @@ pub async fn auth_middleware(
                             // Basic auth is app-password only — never a share.
                             record_principal_on_span(&current_user);
                             request.extensions_mut().insert(current_user);
+                            // Getting in exempts this address from the DAV backoff above.
+                            if dav_request {
+                                state
+                                    .core
+                                    .auth_failure_backoff
+                                    .note_success(&backoff_ip, backoff_ua.as_deref())
+                                    .await;
+                            }
                             return Ok(next.run(request).await);
                         }
                         Err(e) => {
@@ -753,6 +828,14 @@ pub async fn auth_middleware(
                                 {
                                     tracker.stamp(sid, observed_ip.clone());
                                 }
+                                // Getting in exempts this address from the DAV backoff above.
+                                if dav_request {
+                                    state
+                                        .core
+                                        .auth_failure_backoff
+                                        .note_success(&backoff_ip, backoff_ua.as_deref())
+                                        .await;
+                                }
                                 return Ok(next.run(request).await);
                             }
                             LiveRole::Revoked => {
@@ -840,6 +923,14 @@ pub async fn auth_middleware(
         });
         record_principal_on_span(&current_user);
         request.extensions_mut().insert(current_user);
+        // Getting in exempts this address from the DAV backoff above.
+        if dav_request {
+            state
+                .core
+                .auth_failure_backoff
+                .note_success(&backoff_ip, backoff_ua.as_deref())
+                .await;
+        }
         return Ok(next.run(request).await);
     }
 

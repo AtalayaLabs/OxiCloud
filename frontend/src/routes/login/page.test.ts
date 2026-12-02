@@ -20,6 +20,18 @@ const { goto, pageState, session } = vi.hoisted(() => {
 vi.mock('$app/navigation', () => ({ goto }));
 vi.mock('$app/state', () => ({ page: pageState }));
 vi.mock('$lib/stores/session.svelte', () => ({ session }));
+vi.mock('$lib/api/endpoints/pendingFlow', () => ({
+	describePendingFlow: vi.fn().mockResolvedValue({
+		kind: 'nextcloud_pairing',
+		expires_in_secs: 600
+	}),
+	flowDestination: (kind: string, token: string) =>
+		kind === 'nextcloud_pairing' ? `/nextcloud/grant?flow=${token}` : null
+}));
+vi.mock('$lib/auth/logout', () => ({
+	clearLocalSession: vi.fn().mockResolvedValue({}),
+	performLogout: vi.fn()
+}));
 vi.mock('$lib/api/endpoints/auth', () => ({
 	bindDpopIfPossible: vi.fn().mockResolvedValue(false),
 	exchangeOidcCode: vi.fn(),
@@ -31,6 +43,8 @@ vi.mock('$lib/api/endpoints/auth', () => ({
 }));
 
 import * as auth from '$lib/api/endpoints/auth';
+import * as logoutMod from '$lib/auth/logout';
+import { peekStashedFlow, stashPendingFlow } from '$lib/utils/pendingFlowStash';
 import { serverConfig } from '$lib/stores/serverConfig.svelte';
 import LoginPage from './+page.svelte';
 
@@ -183,8 +197,40 @@ it('sends a magic link when the password field is left empty', async () => {
 	});
 	// Password intentionally NOT filled.
 	await fireEvent.click(screen.getByTestId('login-submit-btn'));
-	await waitFor(() => expect(auth.sendMagicLink).toHaveBeenCalledWith('a@b.test'));
+	// `undefined` for the flow: no pairing in progress on this render. The
+	// argument is asserted rather than ignored so the next test's claim —
+	// that a flow IS forwarded — means something; a loose matcher here
+	// would pass whether or not the parameter was wired at all.
+	await waitFor(() => expect(auth.sendMagicLink).toHaveBeenCalledWith('a@b.test', undefined));
 	expect(auth.login).not.toHaveBeenCalled();
+});
+
+/**
+ * A pairing started in a NextCloud client, continued by email.
+ *
+ * This is the one login path where the continuation can be lost without
+ * any error: the user leaves for their mail client and returns through a
+ * URL this page never sees, so if the token is not handed to the send
+ * call it is gone for good — the user lands signed in on their files and
+ * the client goes on polling a pairing nobody will complete.
+ *
+ * Pinned here, at the cheapest layer that can see it. The server half
+ * (the token stored on the row, and the redemption landing on
+ * `/login?flow=`) is pinned by
+ * `tests/oidc/nc_pairing_via_magic_link.hurl`.
+ */
+it('forwards a pending flow to the magic-link send', async () => {
+	// `beforeEach` resets this to a bare /login, so setting it here is
+	// scoped to this test.
+	pageState.url = new URL('http://localhost/login?flow=deadbeef');
+	m(auth.sendMagicLink).mockResolvedValue('sent');
+	render(LoginPage);
+	await screen.findByTestId('login-form');
+	await fireEvent.input(screen.getByTestId('login-username-input'), {
+		target: { value: 'a@b.test' }
+	});
+	await fireEvent.click(screen.getByTestId('login-submit-btn'));
+	await waitFor(() => expect(auth.sendMagicLink).toHaveBeenCalledWith('a@b.test', 'deadbeef'));
 });
 
 it('registers a new account', async () => {
@@ -435,4 +481,86 @@ it('does not auto-redirect during first-run setup', async () => {
 	render(LoginPage);
 	await screen.findByTestId('login-setup-form');
 	expect(replaceSpy).not.toHaveBeenCalled();
+});
+
+/**
+ * **The journey Ed verified by hand, pinned.**
+ *
+ * A pairing continues through `/login?flow=`, and twice it was lost on the
+ * way: once because reading the parked token consumed it, once because the
+ * carrier was a cookie that did not survive a front-channel OIDC logout.
+ * `pendingFlowStash.test.ts` covers the carrier; these two cover the
+ * WIRING, which is where both faults actually lived — the switch must park
+ * the token, and the page must recover it.
+ */
+it('parks the pairing before handing the browser to an identity provider', async () => {
+	sessionStorage.clear();
+	pageState.url = new URL('http://localhost/login?flow=deadbeef');
+	document.cookie = 'oxicloud_csrf=test-token; Path=/';
+	m(auth.fetchMe).mockResolvedValue({ id: '1', username: 'admin', email: 'a@b.test' });
+	// A federated session: the teardown hands back an end-session URL, and
+	// following it is what loses anything held in the page.
+	vi.mocked(logoutMod.clearLocalSession).mockResolvedValue({
+		postLogoutUrl: 'https://idp.test/logout'
+	});
+	const replace = vi.fn();
+	const realLocation = window.location;
+	Object.defineProperty(window, 'location', {
+		configurable: true,
+		value: { ...realLocation, replace }
+	});
+
+	render(LoginPage);
+	// Already signed in with a continuation waiting: confirm, do not
+	// continue silently.
+	await screen.findByTestId('login-identity-confirm');
+	await fireEvent.click(screen.getByTestId('login-identity-switch'));
+
+	await waitFor(() => expect(replace).toHaveBeenCalledWith('https://idp.test/logout'));
+	// The token must be parked BEFORE the navigation, or the provider's
+	// return leg has nothing to recover.
+	expect(peekStashedFlow()).toBe('deadbeef');
+
+	Object.defineProperty(window, 'location', { configurable: true, value: realLocation });
+	document.cookie = 'oxicloud_csrf=; Path=/; Max-Age=0';
+	sessionStorage.clear();
+});
+
+it('recovers a parked pairing when the URL carries none', async () => {
+	sessionStorage.clear();
+	// What the provider's post-logout redirect leaves us with: its own
+	// configured URI, which cannot carry `?flow=`.
+	stashPendingFlow('deadbeef');
+	pageState.url = new URL('http://localhost/login');
+	m(auth.fetchMe).mockResolvedValue(null);
+
+	render(LoginPage);
+
+	// The banner and the countdown are the user-visible proof the
+	// continuation survived — Ed's "the countdown remains".
+	await screen.findByTestId('login-flow-notice');
+	expect(screen.getByTestId('login-flow-clock')).toBeTruthy();
+	sessionStorage.clear();
+});
+
+/**
+ * The identity screen is where the user DECIDES, so it is where the
+ * deadline matters most — and it also has to say a pairing is waiting at
+ * all, which for a while only the form did. The banner is one snippet
+ * shared by both screens; this asserts the identity screen renders it,
+ * because a snippet that stops being called from one place looks fine
+ * from the other.
+ */
+it('shows the pairing banner and countdown on the identity screen', async () => {
+	pageState.url = new URL('http://localhost/login?flow=deadbeef');
+	document.cookie = 'oxicloud_csrf=test-token; Path=/';
+	m(auth.fetchMe).mockResolvedValue({ id: '1', username: 'admin', email: 'a@b.test' });
+
+	render(LoginPage);
+	await screen.findByTestId('login-identity-confirm');
+	// Both halves: that something is waiting, and how long is left.
+	expect(screen.getByTestId('login-flow-notice')).toBeTruthy();
+	expect(screen.getByTestId('login-flow-clock')).toBeTruthy();
+
+	document.cookie = 'oxicloud_csrf=; Path=/; Max-Age=0';
 });

@@ -304,6 +304,16 @@ export type AppPasswordListResponseDto = {
 };
 
 /**
+ * How a credential came to exist, on the wire.
+ *
+ * The frontend previously inferred this by matching the label against
+ * `['Nextcloud', 'Nextcloud (OIDC)']`, which misfiled a user who chose
+ * that name and made the label impossible to improve. It is a stored
+ * column now; this is its serialisation.
+ */
+export type AppPasswordOriginDto = 'user' | 'nextcloud' | 'unknown';
+
+/**
  * Response for revoke endpoint.
  */
 export type AppPasswordRevokeResponseDto = {
@@ -312,20 +322,58 @@ export type AppPasswordRevokeResponseDto = {
 };
 
 /**
+ * What state a credential is in, as one total value.
+ *
+ * Replaces the previous `active: bool`, which was DERIVED as
+ * `ap.active && !ap.is_expired()` and so reported an expired-but-enabled
+ * credential as "revoked" — a state the user never chose. Three named
+ * states cannot express that, and cannot express the meaningless
+ * combinations a second boolean would have allowed.
+ */
+export type AppPasswordStatus = 'active' | 'disabled' | 'expired';
+
+/**
  * Summary of an app password (list view — never includes the plain-text password).
  */
 export type AppPasswordSummaryDto = {
-    active: boolean;
     created_at: string;
+    /**
+     * An explicit deadline the user asked for. Normally null: a credential
+     * dies by going quiet, not by a date.
+     */
     expires_at?: string | null;
     id: string;
     label: string;
     last_used_at?: string | null;
     /**
+     * Source address at the last uncached verification.
+     *
+     * A sample rather than a log — written only when the Basic-auth cache
+     * misses, so at most once per TTL per credential. Of limited use for
+     * identifying a device, since everything behind one NAT reports the
+     * same address.
+     */
+    last_used_ip?: string | null;
+    /**
+     * User agent at the last uncached verification.
+     *
+     * **Client-controlled, so untrusted text.** This is the field that
+     * actually distinguishes devices, because NextCloud clients send
+     * recognisable agents.
+     */
+    last_used_ua?: string | null;
+    origin: AppPasswordOriginDto;
+    /**
      * First 8 chars of the token for identification.
+     *
+     * Load-bearing in the UI, not decoration: every credential minted by
+     * a NextCloud pairing used to carry the identical label, so this plus
+     * the device fields are what let a user tell which of several rows is
+     * which before disabling or deleting one.
      */
     prefix: string;
     scopes: string;
+    status: AppPasswordStatus;
 };
 
 export type AppearanceDto = {
@@ -377,6 +425,18 @@ export type AudioMetadataDto = {
  * was retired in favour of this one.
  */
 export type AuthDto = {
+    /**
+     * What a non-interactive credential may be granted here.
+     *
+     * Published so a scope picker cannot offer what the mint will drop:
+     * the mint and every edit intersect the request with the credential
+     * kind's ceiling, so an area offered above it would be silently
+     * removed and the user told they granted something they did not.
+     *
+     * Derived from the live ceilings rather than restated, so this list
+     * and the enforced one cannot disagree. See [`CredentialScopesDto`].
+     */
+    credential_scopes: CredentialScopesDto;
     /**
      * Magic-link login + welcome flows. See [`MagicLinkAuthDto`].
      */
@@ -1044,6 +1104,24 @@ export type CreateUploadResponseDto = {
     expires_at: number;
     total_chunks: number;
     upload_id: string;
+};
+
+/**
+ * What an app password may be granted on this deployment.
+ *
+ * Published so the picker cannot offer what the mint will drop. Without
+ * it the ceiling would live in a hardcoded frontend constant — which is
+ * the `AUTO_LABELS` mistake in a different file, and it would go stale the
+ * moment a credential kind's ceiling changed.
+ *
+ * Derived from [`CredentialKind::ceiling`] rather than restated, so the
+ * published list and the enforced one cannot disagree.
+ */
+export type CredentialScopesDto = {
+    /**
+     * Areas an app password may hold, weakest first.
+     */
+    app_password: Array<GrantableScopeDto>;
 };
 
 /**
@@ -3116,6 +3194,31 @@ export type GrantDto = {
     subject: SubjectDto;
 };
 
+/**
+ * An area a credential kind may be granted, and the most it may hold.
+ */
+export type GrantableScopeDto = {
+    area: ScopeAreaDto;
+    /**
+     * The highest access the ceiling permits for this area.
+     *
+     * A UI offering more than this is not merely optimistic: the mint and
+     * every edit intersect with the ceiling, so the extra would be
+     * silently dropped and the user would be told they granted something
+     * they did not.
+     */
+    max_access: ScopeAccessDto;
+    /**
+     * The fully-qualified token, e.g. `oxicloud:files:rw`.
+     *
+     * Included so a client can build a scope string without reimplementing
+     * the `oxicloud:` prefix rule — the namespace exists so OxiCloud areas
+     * cannot collide with OIDC's reserved names, and a client that guesses
+     * at it gets a value the parser rejects.
+     */
+    token: string;
+};
+
 export type GroupDto = {
     /**
      * True when the caller may rename, delete, or change the membership
@@ -4372,6 +4475,123 @@ export type PausedRunBrief = {
     total?: number | null;
 };
 
+/**
+ * One drive a pairing may be scoped to.
+ */
+export type PendingFlowDriveDto = {
+    id: string;
+    /**
+     * The user's own home drive. Pre-selected, and listed first.
+     */
+    is_home: boolean;
+    name: string;
+};
+
+/**
+ * What a pending flow is, for a caller mid-login.
+ *
+ * `kind` is a stable wire name the SPA keys a CLOSED destination map on —
+ * deliberately not a URL, so nothing in this response can aim a browser.
+ */
+export type PendingFlowDto = {
+    /**
+     * Seconds before the flow expires. Shown to the user, because the
+     * email path can easily outlive it and an expired flow cannot be
+     * recovered in the browser.
+     */
+    expires_in_secs: number;
+    /**
+     * e.g. `"nextcloud_pairing"`.
+     */
+    kind: string;
+};
+
+/**
+ * Complete a pending pairing.
+ */
+export type PendingFlowGrantDto = {
+    /**
+     * Set when `browser_matches` was false and the user confirmed anyway.
+     *
+     * Required in that case: the server refuses otherwise, so a crafted
+     * link cannot complete a pairing without the user having been told
+     * the request came from somewhere else.
+     */
+    confirmed_other_browser?: boolean;
+    /**
+     * Drive to scope the credential to. Omit for the only drive.
+     */
+    drive_id?: string | null;
+    /**
+     * Scopes the user confirmed. Narrowed by the app-password ceiling, so
+     * this cannot grant more than a pairing may hold.
+     */
+    scopes?: string | null;
+};
+
+/**
+ * Outcome of completing a pairing.
+ *
+ * Carries no secret: the client receives the app password through its own
+ * poll, server to server. Putting it here too would duplicate a
+ * show-once value into a response the browser keeps in memory, for a
+ * client that never reads it.
+ */
+export type PendingFlowGrantedDto = {
+    /**
+     * Basic-auth username the client will use — composite (`user~drive`)
+     * when a drive was chosen.
+     */
+    login_name: string;
+    /**
+     * Scopes actually granted, after the ceiling applied. Echoed because
+     * a narrowed request must not leave the UI claiming the wider set.
+     */
+    scopes: string;
+};
+
+/**
+ * What the grant step needs to render.
+ *
+ * Authenticated: the drives are the caller's, so this cannot be the public
+ * `pending-flow` lookup.
+ */
+export type PendingFlowOptionsDto = {
+    /**
+     * `false` when this browser is NOT the one that opened the login URL.
+     *
+     * **The grant then requires an explicit confirmation.** In Login Flow
+     * v2 whoever holds the token can be granted, so a link sent to an
+     * already-signed-in victim would otherwise be a one-click credential
+     * handover. A lost cookie produces the same answer, which is why this
+     * gates a confirmation rather than a refusal.
+     */
+    browser_matches: boolean;
+    /**
+     * The recognised client name, when the agent was recognisable — shown
+     * so the user can tell whether this is the client they just started.
+     */
+    client_name?: string | null;
+    /**
+     * Raw user agent the client sent, for the case the name is `None`.
+     */
+    client_user_agent?: string | null;
+    /**
+     * Drives the caller may scope the credential to, home first.
+     */
+    drives: Array<PendingFlowDriveDto>;
+    /**
+     * Seconds before the flow expires.
+     */
+    expires_in_secs: number;
+    /**
+     * Scopes to PRESELECT, derived from the client's user agent captured
+     * on the backchannel at initiate. A client we do not recognise gets
+     * the full app-password ceiling, never a narrower guess.
+     */
+    suggested_scopes: string;
+};
+
 export type PermissionDto = 'read' | 'create' | 'share' | 'comment' | 'delete' | 'update' | 'manage';
 
 /**
@@ -5067,6 +5287,22 @@ export type ScheduledVia = {
 };
 
 /**
+ * How much of an area a credential may use.
+ */
+export type ScopeAccessDto = 'ro' | 'rw';
+
+/**
+ * One of the eight areas a credential's scope can name.
+ *
+ * Mirrors [`Scope`] variant for variant. The duplication is the layer
+ * boundary — `domain`/`ports` stay framework-free, as `UserRole` does —
+ * and [`Self::from`] plus the exhaustive match is what keeps them in step:
+ * adding a `Scope` variant fails to compile here until it is given a wire
+ * name.
+ */
+export type ScopeAreaDto = 'files' | 'calendar' | 'contacts' | 'faces' | 'admin' | 'sharing' | 'account' | 'security';
+
+/**
  *
  * * Data Transfer Object for file search criteria.
  * *
@@ -5632,6 +5868,16 @@ export type SelfUserDto = {
  */
 export type SendMagicLinkDto = {
     email: string;
+    /**
+     * A pending flow to resume after the link is redeemed.
+     *
+     * Present when the sign-in started from `/login?flow=<token>` — a
+     * NextCloud pairing today. Without it the email path loses the
+     * continuation entirely: the user clicks the link, gets a session,
+     * lands on their files, and the client goes on polling a pairing
+     * nobody will ever complete.
+     */
+    flow?: string | null;
 };
 
 /**
@@ -6370,6 +6616,35 @@ export type UpdateAddressBookRequest = {
     color?: string | null;
     description?: string | null;
     name?: string | null;
+};
+
+/**
+ * PATCH /api/auth/app-passwords/{id} — change what a credential may do.
+ *
+ * Every field is optional and only the present ones are applied, so a
+ * client can toggle `enabled` without restating the scopes it does not
+ * want to change. An empty body is a no-op rather than an error.
+ */
+export type UpdateAppPasswordRequestDto = {
+    /**
+     * Turn the credential on or off. Disabling is a deliberate pause and
+     * the janitor never collects a row for being disabled.
+     */
+    enabled?: boolean | null;
+    /**
+     * Set (`Some`) or clear (`Some(None)`) the explicit deadline.
+     *
+     * Double option on purpose: omitting the field leaves the deadline
+     * alone, while sending `null` removes it. One level could not tell
+     * those apart, and "leave it" is the common case.
+     */
+    expires_at?: string | null;
+    /**
+     * Replace the scope string. Narrowed by the app-password ceiling
+     * exactly as at mint, so this cannot widen a credential into `admin`
+     * or `security`, and a request asking for more is reported narrowed.
+     */
+    scopes?: string | null;
 };
 
 export type UpdateCalendarRequest = {
@@ -9641,7 +9916,7 @@ export type CreateAppPasswordResponses = {
 
 export type CreateAppPasswordResponse = CreateAppPasswordResponses[keyof CreateAppPasswordResponses];
 
-export type RevokeAppPasswordData = {
+export type DeleteAppPasswordData = {
     body?: never;
     path: {
         /**
@@ -9653,7 +9928,83 @@ export type RevokeAppPasswordData = {
     url: '/api/auth/app-passwords/{id}';
 };
 
-export type RevokeAppPasswordErrors = {
+export type DeleteAppPasswordErrors = {
+    /**
+     * `id` is not a valid UUID
+     */
+    400: ApiErrorBody;
+    /**
+     * Caller is not signed in
+     */
+    401: ApiErrorBody;
+    /**
+     * No app password with this id for the caller — including one already deleted
+     */
+    404: ApiErrorBody;
+};
+
+export type DeleteAppPasswordError = DeleteAppPasswordErrors[keyof DeleteAppPasswordErrors];
+
+export type DeleteAppPasswordResponses = {
+    /**
+     * App password deleted — subsequent Basic-Auth with it returns 401
+     */
+    200: AppPasswordRevokeResponseDto;
+};
+
+export type DeleteAppPasswordResponse = DeleteAppPasswordResponses[keyof DeleteAppPasswordResponses];
+
+export type UpdateAppPasswordData = {
+    body: UpdateAppPasswordRequestDto;
+    path: {
+        /**
+         * App-password UUID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/auth/app-passwords/{id}';
+};
+
+export type UpdateAppPasswordErrors = {
+    /**
+     * `id` is not a valid UUID, or a scope is unknown/reserved/malformed
+     */
+    400: ApiErrorBody;
+    /**
+     * Caller is not signed in
+     */
+    401: ApiErrorBody;
+    /**
+     * No app password with this id for the caller
+     */
+    404: ApiErrorBody;
+};
+
+export type UpdateAppPasswordError = UpdateAppPasswordErrors[keyof UpdateAppPasswordErrors];
+
+export type UpdateAppPasswordResponses = {
+    /**
+     * Updated — `scopes` is what was actually granted after the ceiling applied
+     */
+    200: AppPasswordSummaryDto;
+};
+
+export type UpdateAppPasswordResponse = UpdateAppPasswordResponses[keyof UpdateAppPasswordResponses];
+
+export type RotateAppPasswordData = {
+    body?: never;
+    path: {
+        /**
+         * App-password UUID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/auth/app-passwords/{id}/rotate';
+};
+
+export type RotateAppPasswordErrors = {
     /**
      * `id` is not a valid UUID
      */
@@ -9668,16 +10019,16 @@ export type RevokeAppPasswordErrors = {
     404: ApiErrorBody;
 };
 
-export type RevokeAppPasswordError = RevokeAppPasswordErrors[keyof RevokeAppPasswordErrors];
+export type RotateAppPasswordError = RotateAppPasswordErrors[keyof RotateAppPasswordErrors];
 
-export type RevokeAppPasswordResponses = {
+export type RotateAppPasswordResponses = {
     /**
-     * App password revoked — subsequent Basic-Auth with it returns 401
+     * Rotated — `password` is plain-text and shown exactly ONCE
      */
-    200: AppPasswordRevokeResponseDto;
+    200: AppPasswordCreatedResponseDto;
 };
 
-export type RevokeAppPasswordResponse = RevokeAppPasswordResponses[keyof RevokeAppPasswordResponses];
+export type RotateAppPasswordResponse = RotateAppPasswordResponses[keyof RotateAppPasswordResponses];
 
 export type ChangePasswordData = {
     body: ChangePasswordDto;
@@ -10088,7 +10439,12 @@ export type UpdateProfileResponse = UpdateProfileResponses[keyof UpdateProfileRe
 export type OidcAuthorizeData = {
     body?: never;
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * A pending flow to resume after the IdP round trip
+         */
+        flow?: string;
+    };
     url: '/api/auth/oidc/authorize';
 };
 
@@ -10427,6 +10783,140 @@ export type RegisterStartResponses = {
 };
 
 export type RegisterStartResponse = RegisterStartResponses[keyof RegisterStartResponses];
+
+export type DescribePendingFlowData = {
+    body?: never;
+    path: {
+        /**
+         * Pending-flow token from the client
+         */
+        token: string;
+    };
+    query?: never;
+    url: '/api/auth/pending-flow/{token}';
+};
+
+export type DescribePendingFlowErrors = {
+    /**
+     * No such flow, or it expired — start again from the client
+     */
+    404: ApiErrorBody;
+    /**
+     * NextCloud compatibility is disabled
+     */
+    503: ApiErrorBody;
+};
+
+export type DescribePendingFlowError = DescribePendingFlowErrors[keyof DescribePendingFlowErrors];
+
+export type DescribePendingFlowResponses = {
+    /**
+     * The flow's kind and remaining lifetime
+     */
+    200: PendingFlowDto;
+};
+
+export type DescribePendingFlowResponse = DescribePendingFlowResponses[keyof DescribePendingFlowResponses];
+
+export type DenyPendingFlowData = {
+    body?: never;
+    path: {
+        /**
+         * Pending-flow token
+         */
+        token: string;
+    };
+    query?: never;
+    url: '/api/auth/pending-flow/{token}/deny';
+};
+
+export type DenyPendingFlowErrors = {
+    /**
+     * Caller is not signed in
+     */
+    401: ApiErrorBody;
+};
+
+export type DenyPendingFlowError = DenyPendingFlowErrors[keyof DenyPendingFlowErrors];
+
+export type DenyPendingFlowResponses = {
+    /**
+     * Refused; the token can no longer be completed
+     */
+    200: unknown;
+};
+
+export type GrantPendingFlowData = {
+    body: PendingFlowGrantDto;
+    path: {
+        /**
+         * Pending-flow token
+         */
+        token: string;
+    };
+    query?: never;
+    url: '/api/auth/pending-flow/{token}/grant';
+};
+
+export type GrantPendingFlowErrors = {
+    /**
+     * Caller is not signed in
+     */
+    401: ApiErrorBody;
+    /**
+     * No such flow, or it expired
+     */
+    404: ApiErrorBody;
+    /**
+     * Another browser opened this request and it was not confirmed
+     */
+    409: ApiErrorBody;
+};
+
+export type GrantPendingFlowError = GrantPendingFlowErrors[keyof GrantPendingFlowErrors];
+
+export type GrantPendingFlowResponses = {
+    /**
+     * Paired — the client's poll now succeeds
+     */
+    200: PendingFlowGrantedDto;
+};
+
+export type GrantPendingFlowResponse = GrantPendingFlowResponses[keyof GrantPendingFlowResponses];
+
+export type PendingFlowOptionsData = {
+    body?: never;
+    path: {
+        /**
+         * Pending-flow token
+         */
+        token: string;
+    };
+    query?: never;
+    url: '/api/auth/pending-flow/{token}/options';
+};
+
+export type PendingFlowOptionsErrors = {
+    /**
+     * Caller is not signed in
+     */
+    401: ApiErrorBody;
+    /**
+     * No such flow, or it expired
+     */
+    404: ApiErrorBody;
+};
+
+export type PendingFlowOptionsError = PendingFlowOptionsErrors[keyof PendingFlowOptionsErrors];
+
+export type PendingFlowOptionsResponses = {
+    /**
+     * Drives, suggested scopes, and whether this browser opened the flow
+     */
+    200: PendingFlowOptionsDto;
+};
+
+export type PendingFlowOptionsResponse = PendingFlowOptionsResponses[keyof PendingFlowOptionsResponses];
 
 export type RefreshTokenData = {
     /**

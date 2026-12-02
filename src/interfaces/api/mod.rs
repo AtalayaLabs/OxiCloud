@@ -408,7 +408,13 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
         // plaintext secret is returned ONCE at creation and never again.
         handlers::app_password_handler::create_app_password,
         handlers::app_password_handler::list_app_passwords,
-        handlers::app_password_handler::revoke_app_password,
+        handlers::auth_handler::describe_pending_flow,
+        handlers::auth_handler::pending_flow_options,
+        handlers::auth_handler::grant_pending_flow,
+        handlers::auth_handler::deny_pending_flow,
+        handlers::app_password_handler::delete_app_password,
+        handlers::app_password_handler::update_app_password,
+        handlers::app_password_handler::rotate_app_password,
     ),
     components(
         // ── DO NOT delete a registration just because a linter calls it
@@ -538,6 +544,25 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
             crate::application::dtos::app_password_dto::AppPasswordInstructions,
             crate::application::dtos::app_password_dto::AppPasswordSummaryDto,
             crate::application::dtos::app_password_dto::AppPasswordListResponseDto,
+            crate::application::dtos::app_password_dto::UpdateAppPasswordRequestDto,
+            // Registered explicitly: an enum that is not listed here
+            // serialises as a bare `string` in the spec, so the TS SDK
+            // gets no union type and the drift is invisible.
+            crate::application::dtos::user_dto::PendingFlowDto,
+            crate::application::dtos::user_dto::PendingFlowDriveDto,
+            crate::application::dtos::user_dto::PendingFlowOptionsDto,
+            crate::application::dtos::user_dto::PendingFlowGrantDto,
+            crate::application::dtos::user_dto::PendingFlowGrantedDto,
+            crate::application::dtos::app_password_dto::AppPasswordStatus,
+            crate::application::dtos::app_password_dto::AppPasswordOriginDto,
+            // The scope vocabulary, so the TS SDK gets a union over the
+            // eight areas instead of `string`. Registered explicitly for
+            // the same reason as the two above: an unregistered enum
+            // serialises as a bare string and the drift is invisible.
+            crate::application::dtos::scope_dto::ScopeAreaDto,
+            crate::application::dtos::scope_dto::ScopeAccessDto,
+            crate::application::dtos::scope_dto::GrantableScopeDto,
+            crate::application::dtos::scope_dto::CredentialScopesDto,
             crate::application::dtos::app_password_dto::AppPasswordRevokeResponseDto,
             // Public server-config discovery — `GET /api/config`.
             ServerConfigDto,

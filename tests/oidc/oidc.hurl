@@ -658,14 +658,21 @@ HTTP 404
 
 
 # ─────────────────────────────────────────────────────────────
-# Step 12E — Kick off the NC OIDC branch. Server prepares an OIDC
-#            authorize with the NC flow token attached to state
-#            (auth_application_service::prepare_oidc_authorize_for_nextcloud)
-#            and 307s to the IdP. `location: false` so we can
-#            capture the exact IdP URL for the manual chain follow
-#            below.
+# Step 12E — Start SSO with the pairing attached.
+#
+#            `?flow=` on the ORDINARY authorize endpoint. The NC
+#            specific `/login/v2/flow/{token}/oidc` route is gone
+#            along with the rest of the NextCloud login form, so
+#            this is where the association is made now — and
+#            `prepare_oidc_authorize` stores the token against
+#            the OIDC state rather than putting it in a redirect.
+#
+#            That placement is the security property: the browser
+#            never carries the pairing to the IdP and back, so
+#            nothing on the return leg can swap one pairing for
+#            another.
 # ─────────────────────────────────────────────────────────────
-GET {{base_url}}/login/v2/flow/{{nc_flow_token}}/oidc
+GET {{base_url}}/api/auth/oidc/authorize?flow={{nc_flow_token}}
 [Options]
 location: false
 
@@ -673,29 +680,40 @@ HTTP 307
 [Captures]
 nc_idp_url: header "Location"
 [Asserts]
-# The IdP URL must carry `state` (which encodes nc_flow_token
-# server-side) and the PKCE challenge — same shape as the SPA
-# path in Step 3, just prepared through a different code path.
 header "Location" matches "^{{oidc_authorize_endpoint}}\\?"
 header "Location" contains "state="
-header "Location" contains "code_challenge_method=S256"
+# PKCE, same as the SPA path — one code path now serves both.
+header "Location" contains "code_challenge="
+# The pairing token must NOT appear in the URL the browser is
+# sent to. It lives in the server-side state entry; a regression
+# that appended it here would expose a live pairing handle to the
+# IdP, its logs, and anything else on that redirect chain.
+header "Location" not contains "{{nc_flow_token}}"
 
 
 # ─────────────────────────────────────────────────────────────
-# Step 12F — Follow the full IdP → callback chain. The fake IdP
-#            auto-approves (the earlier flow left a session cookie
-#            for `oidc-test-user` — this exercises the realistic
-#            "user already signed into their IdP" flow), the IdP
-#            302s back to /api/auth/oidc/callback?code=…&state=…,
-#            and the callback routes into the NextcloudLogin arm.
+# Step 12F — Follow the IdP → callback chain.
 #
-#            POST-FIX EXPECTED: the callback returns the drive
-#            picker template (HTTP 200, HTML body) because
-#            `handle_oidc_login_completion` saw ≥ 2 drives.
-#            PRE-FIX would have been a 307 to
-#            `nc://login/server:…&user:oidc_user&password:…` —
-#            the very redirect the fix drops.
+#            The fake IdP auto-approves (an earlier flow left a
+#            session cookie, which is the realistic "already
+#            signed into my IdP" case) and 302s back to the
+#            callback.
+#
+#            **The callback now returns a LOGIN, not a
+#            credential.** It used to route into a NextcloudLogin
+#            arm that returned BEFORE the session was issued and
+#            minted the app password itself — so an SSO pairing
+#            never got a browser session, and a live IdP session
+#            reached a credential with no consent, no POST and
+#            nothing binding it to the browser that asked. Now it
+#            lands on `/login?oidc_code=…&flow=…` like any other
+#            SSO login, and the pairing continues from there.
 # ─────────────────────────────────────────────────────────────
+# The chain is FOLLOWED, and the assertions read the final effective
+# URL rather than one `Location` header. The fake IdP auto-approves
+# in more than one hop, so the first response's `Location` points at
+# our callback and carries no code yet — asserting on it fails with
+# "query didn't return any result", which is exactly what it did.
 GET {{nc_idp_url}}
 [Options]
 location: true
@@ -703,70 +721,82 @@ location-trusted: true
 
 HTTP 200
 [Captures]
-# The picker HTML has one radio input per drive. Two drives here,
-# so two `value=` attributes on `<input name="drive">`. Home is
-# first (loop.first in the template); the shared drive is second.
-# Local-name XPath so the DAV/HTML namespace doesn't matter.
-shared_folder_id: xpath "string((//input[@name='drive']/@value)[2])"
+# The exchange code, from the URL the chain came to rest on. The SPA
+# is what exchanges it, and this scenario stands in for the SPA.
+nc_oidc_code: url regex "oidc_code=([a-f0-9]+)"
 [Asserts]
-# Picker markers — proves this is the picker template and not
-# some other 200 response. Uses `contains` on distinctive strings
-# from the template.
-body contains "Choose a drive"
-body contains "name=\"drive\""
-# The picker's form MUST post to /login/v2/flow/{nc_flow_token}/drive.
-# A regression that generated a wrong action would ship users
-# into an unrelated flow and this pins the wire target.
-body contains "action=\"/login/v2/flow/{{nc_flow_token}}/drive\""
-# Load-bearing regression guard for the exact bug this fix
-# closes: pre-fix, the OIDC callback body would have been empty
-# and the Location header would have carried the nc:// URL. Now
-# there's no nc:// anywhere in the response.
-body not contains "nc://login"
+# An ordinary web login landing on the SPA.
+url contains "/login?"
+url contains "oidc_code="
+# **The load-bearing pin of this whole rewrite.** The pairing has
+# to survive the IdP round trip, and nothing else would notice if
+# it stopped: the user would simply land on /files, signed in,
+# with the client still polling. Silent, and indistinguishable
+# from a slow client.
+url contains "flow={{nc_flow_token}}"
+# No frontchannel handoff anywhere on the chain. NC clients collect
+# credentials through the poll backchannel; `nc://` could never be
+# followed by a browser and produced a stuck tab plus a spurious
+# "could not validate the request" dialog on clients that had
+# already polled.
+url not contains "nc://login"
 
 
 # ─────────────────────────────────────────────────────────────
-# Step 12G — Poll AGAIN. Still 404 — the picker has not been
-#            submitted, so `complete_flow` hasn't run and the
-#            flow has no `completed` result.
+# Step 12G — The callback did NOT complete the pairing.
 #
-#            Pre-fix regression this catches: the OIDC callback
-#            used to call `login_flow.complete(...)` inline before
-#            the picker step. If a future change ever reintroduces
-#            that shortcut, this 404 assertion flips to 200 and
-#            the CI red flag lights up.
+#            Still 404. This is the pin that the OIDC path now
+#            goes through consent like every other method: a
+#            regression that minted in the callback would hand
+#            the client a credential before the user saw its
+#            scopes — which is exactly what the deleted arm did.
 # ─────────────────────────────────────────────────────────────
 POST {{base_url}}/login/v2/poll
-Content-Type: application/x-www-form-urlencoded
-`token={{nc_poll_token}}`
+[FormParams]
+token: {{nc_poll_token}}
 
 HTTP 404
 
 
 # ─────────────────────────────────────────────────────────────
-# Step 12H — Submit the picker choice. Payload is form-encoded
-#            (the picker's <form> is a POST HTML form). The
-#            `drive` field is the folder UUID captured from the
-#            picker's radio buttons.
+# Step 12H — Exchange the code for a session, then grant.
 #
-#            handle_drive_pick reads `pending_user_id` from the
-#            flow (stashed by `resolve_drive_or_complete` when we
-#            rendered the picker), validates the folder is
-#            visible, resolves home vs non-home, and calls
-#            complete_flow(..., Some(folder_id)).
+#            The SPA's own two steps, which SSO now shares with
+#            password, OPAQUE and email-link logins.
 # ─────────────────────────────────────────────────────────────
-POST {{base_url}}/login/v2/flow/{{nc_flow_token}}/drive
-Content-Type: application/x-www-form-urlencoded
-`drive={{shared_folder_id}}`
+POST {{base_url}}/api/auth/oidc/exchange
+Content-Type: application/json
+{ "code": "{{nc_oidc_code}}" }
 
-# The completion path redirects the browser to the friendly
-# success page. NOT a nc:// URL — the poll below is what
-# delivers credentials.
-HTTP *
+HTTP 200
+[Captures]
+# CSRF for the cookie-authenticated grant below. Safe methods are
+# exempt, so the options GET needs none.
+nc_csrf_token: cookie "oxicloud_csrf"
+
+
+GET {{base_url}}/api/auth/pending-flow/{{nc_flow_token}}/options
+
+HTTP 200
+[Captures]
+shared_folder_id: jsonpath "$.drives[1].id"
 [Asserts]
-status >= 300
-status <  400
-header "Location" == "/nextcloud/success"
+jsonpath "$.drives" count >= 2
+jsonpath "$.drives[0].is_home" == true
+# `all` was the P0 — unparseable, failing closed to the empty
+# set, so a paired client authenticated and was refused on every
+# request. It must not reappear on the SSO path either.
+jsonpath "$.suggested_scopes" not contains "all"
+
+
+POST {{base_url}}/api/auth/pending-flow/{{nc_flow_token}}/grant
+Content-Type: application/json
+X-CSRF-Token: {{nc_csrf_token}}
+{ "drive_id": "{{shared_folder_id}}" }
+
+HTTP 200
+[Asserts]
+jsonpath "$.login_name" matches "^oidc_user~[0-9a-f-]{36}$"
 
 
 # ─────────────────────────────────────────────────────────────

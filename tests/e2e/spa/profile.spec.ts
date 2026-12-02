@@ -64,21 +64,33 @@ test('password change rejects a wrong current password', async ({ page }) => {
   await expect(page.getByTestId('profile-password-form')).toBeVisible();
 });
 
-test('generate and revoke an app password', async ({ page }) => {
+test('add and delete an app password', async ({ page }) => {
   await page.goto('/profile');
-  await expect(page.getByTestId('profile-app-pw-label-input')).toBeVisible({ timeout: 15_000 });
-  await page.getByTestId('profile-app-pw-label-input').fill('e2e-token');
+
+  // The inline label field became a dialog. The list now carries a single
+  // [Add] button, and the label lives in the dialog it opens — which is
+  // also where the scope picker is, so one path covers both.
+  await expect(page.getByTestId('profile-app-pw-generate-btn')).toBeVisible({ timeout: 15_000 });
   await page.getByTestId('profile-app-pw-generate-btn').click();
 
-  // The generated secret + copy button appear once created.
-  await expect(page.getByTestId('profile-app-pw-copy-btn')).toBeVisible({ timeout: 15_000 });
-  await page.getByTestId('profile-app-pw-copy-btn').click().catch(() => {});
+  await expect(page.getByTestId('profile-app-pw-label-input')).toBeVisible();
+  await page.getByTestId('profile-app-pw-label-input').fill('e2e-token');
+  await page.getByTestId('profile-app-pw-dialog-save').click();
 
-  // Revoke the app password we just created (armed: click twice).
-  const revoke = page.locator('[data-testid^="profile-app-pw-revoke-"]').first();
-  if (await revoke.isVisible().catch(() => false)) {
-    await revoke.click();
-    await revoke.click();
+  // The secret is shown once, INSIDE the dialog. It used to be printed on
+  // the page behind it too, which left it on screen after the dialog
+  // closed; asserting the dialog's own copy is what keeps it from drifting
+  // back.
+  await expect(page.getByTestId('profile-app-pw-dialog-secret')).toBeVisible({ timeout: 15_000 });
+  await page.getByTestId('profile-app-pw-dialog-copy').click().catch(() => {});
+  await page.getByTestId('profile-app-pw-dialog-done').click();
+
+  // Delete it — a true delete now, not a revoke. `ConfirmButton` arms on
+  // the first click and runs on the second.
+  const del = page.locator('[data-testid^="profile-app-pw-revoke-"]').first();
+  if (await del.isVisible().catch(() => false)) {
+    await del.click();
+    await del.click();
   }
   await expect(page.getByTestId('profile-app-pw-generate-btn')).toBeVisible();
 });

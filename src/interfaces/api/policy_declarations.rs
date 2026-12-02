@@ -231,16 +231,45 @@ pub fn declarations() -> PolicyRegistry {
             "/ocs/v2.php/apps/files_sharing/api/v1/sharees",
             Condition::scope(Scope::Sharing, Access::ReadOnly),
         ),
-        // **The one that matters most.** NC's own app-password endpoint:
-        // deleting it revokes a CREDENTIAL. `security`, which no
-        // non-interactive ceiling grants — so an app password cannot
-        // reach the NC credential surface any more than it can reach
-        // `/api/auth/app-passwords`. Without this it was `Undefined`, and
-        // an app password could revoke another one.
+        // NC's client-logout endpoint. **Scopeless, and that is not a
+        // relaxation — `security:rw` here made the operation unreachable
+        // by the only caller it exists for.**
+        //
+        // It used to declare `security:rw`, reasoning that deleting a
+        // credential is a credential operation. But a NextCloud client
+        // authenticates WITH an app password, and the app-password ceiling
+        // withholds `security` precisely so a credential cannot mint
+        // another — so a client could never log itself out. Caught by the
+        // first test ever written against this endpoint.
+        //
+        // The reasoning conflated two endpoints that are not alike:
+        //
+        // - `DELETE /api/auth/app-passwords/{id}` takes an ARBITRARY id,
+        //   so it can reach any of the user's credentials. `security:rw`
+        //   is right there, and stays.
+        // - this one takes NO id. It deletes whichever credential is in
+        //   the Basic header, and `delete_by_password` verifies the Argon2
+        //   hash before deleting, so the set of rows it can affect is
+        //   exactly {the credential presented}.
+        //
+        // Authorization is therefore by POSSESSION: holding the secret is
+        // the proof, and a caller who holds it could already delete the
+        // credential by other means — or simply stop using it. A scope
+        // adds no protection and removes the ability to log out.
+        //
+        // No weaker scope works either: the ceiling grants `files` and
+        // `calendar`/`contacts`, none of which a credential operation
+        // should require, and a credential narrowed to calendar-only would
+        // break on a `files` requirement.
+        (
+            "DELETE",
+            "/ocs/v1.php/core/apppassword",
+            Condition::scopeless(),
+        ),
         (
             "DELETE",
             "/ocs/v2.php/core/apppassword",
-            Condition::scope(Scope::Security, Access::ReadWrite),
+            Condition::scopeless(),
         ),
         // The caller's own notifications.
         (
@@ -347,6 +376,7 @@ mod tests {
             Op::Rest("GET", "/ocs/v1.php/cloud/users/{userid}"),
             Op::Rest("GET", "/ocs/v2.php/cloud/users/{userid}"),
             Op::Rest("GET", "/ocs/v2.php/apps/files_sharing/api/v1/sharees"),
+            Op::Rest("DELETE", "/ocs/v1.php/core/apppassword"),
             Op::Rest("DELETE", "/ocs/v2.php/core/apppassword"),
             Op::Rest("GET", "/ocs/v2.php/apps/notifications/api/v2/notifications"),
             Op::Rest("POST", "/ocs/v2.php/apps/notifications/api/v2/push"),

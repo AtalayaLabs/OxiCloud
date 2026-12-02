@@ -5573,8 +5573,9 @@
         "tags": [
           "app-passwords"
         ],
-        "summary": "DELETE /api/auth/app-passwords/:id — Revoke an app password.",
-        "operationId": "revoke_app_password",
+        "summary": "DELETE /api/auth/app-passwords/:id — permanently delete an app password.",
+        "description": "**This used to be a soft revoke** that set `active = FALSE`. It is now a\nhard delete, because `active` became the user-facing enable/disable\ntoggle (`PATCH … {\"enabled\": false}`) and one column cannot mean both\n\"the user paused this\" and \"this is gone\".\n\nThe visible consequence: it is no longer idempotent. A second DELETE\nanswers 404 where the soft revoke answered 200 indefinitely.",
+        "operationId": "delete_app_password",
         "parameters": [
           {
             "name": "id",
@@ -5588,11 +5589,169 @@
         ],
         "responses": {
           "200": {
-            "description": "App password revoked — subsequent Basic-Auth with it returns 401",
+            "description": "App password deleted — subsequent Basic-Auth with it returns 401",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AppPasswordRevokeResponseDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`id` is not a valid UUID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Caller is not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No app password with this id for the caller — including one already deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "security:rw"
+          ]
+        }
+      },
+      "patch": {
+        "tags": [
+          "app-passwords"
+        ],
+        "summary": "PATCH /api/auth/app-passwords/:id — change what a credential may do.",
+        "description": "Enable or disable it, replace its scopes, or set/clear its deadline.\nOnly the fields present in the body are applied, so a client toggling\n`enabled` need not restate scopes it is not changing.\n\nScopes are narrowed by the app-password ceiling exactly as at mint, so\nthis cannot widen a credential into `admin` or `security`; the response\nreports what was actually granted.",
+        "operationId": "update_app_password",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "App-password UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateAppPasswordRequestDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated — `scopes` is what was actually granted after the ceiling applied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppPasswordSummaryDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`id` is not a valid UUID, or a scope is unknown/reserved/malformed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Caller is not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No app password with this id for the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "security:rw"
+          ]
+        }
+      }
+    },
+    "/api/auth/app-passwords/{id}/rotate": {
+      "post": {
+        "tags": [
+          "app-passwords"
+        ],
+        "summary": "POST /api/auth/app-passwords/:id/rotate — issue a new secret.",
+        "description": "The credential keeps its id, label, scopes, creation time and place in\nthe list; only the secret changes. The old one stops working\nimmediately, not within the auth-cache TTL — a rotate is the response to\na leak and cannot leave a window in which the compromised secret still\nauthenticates.\n\nThe plain-text secret is returned **once**. The client must be re-paired\nwith it; that is the difference from `PATCH … {\"enabled\": …}`, which\nkeeps the existing secret working.",
+        "operationId": "rotate_app_password",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "App-password UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rotated — `password` is plain-text and shown exactly ONCE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppPasswordCreatedResponseDto"
                 }
               }
             }
@@ -6446,6 +6605,17 @@
         "summary": "Initiate OIDC authorization — redirects to the configured identity provider.",
         "description": "Generates PKCE, CSRF state, and nonce then issues a 302 redirect to the\nprovider's authorization endpoint.\n\nReachable with NO credential at all.",
         "operationId": "oidc_authorize",
+        "parameters": [
+          {
+            "name": "flow",
+            "in": "query",
+            "description": "A pending flow to resume after the IdP round trip",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "302": {
             "description": "Redirect to OIDC provider authorization URL"
@@ -7104,6 +7274,263 @@
           "role": null,
           "scope": [
             "security:rw"
+          ]
+        }
+      }
+    },
+    "/api/auth/pending-flow/{token}": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "GET /api/auth/pending-flow/{token} — what a pending flow is, and its deadline.",
+        "description": "The SPA calls this when it sees `?flow=<token>` on the login page, and\nuses `kind` to pick a destination from a CLOSED map in its own code.\nThat is the security property: the caller controls which flow, never\nwhere the browser lands. Returning a URL here instead would put a\nserver-supplied navigation target in the response, which is safe today\nand one refactor away from not being.\n\n`expires_in_secs` is what the deadline copy needs. An expired or unknown\nflow is a 404, and the SPA must present that as \"start again from your\nclient\" rather than offering a retry — the client polls the OLD token\nand cannot be told about a new one, because this flow has no\nfront-channel back to it.\n\n**Deliberately says nothing about who started the flow**, since the\ncaller is unauthenticated. It reveals only that a pairing is pending and\nhow long it has, which the holder of the token already knows.\n\nReachable with NO credential at all.",
+        "operationId": "describe_pending_flow",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "description": "Pending-flow token from the client",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The flow's kind and remaining lifetime",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PendingFlowDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such flow, or it expired — start again from the client",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "NextCloud compatibility is disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "x-oxicloud-policy": {
+          "principal": "public",
+          "role": null,
+          "scope": "none"
+        }
+      }
+    },
+    "/api/auth/pending-flow/{token}/deny": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "POST /api/auth/pending-flow/{token}/deny — refuse a pairing.",
+        "description": "**Not cosmetic.** Walking away from the consent step leaves the token\nlive for the rest of its TTL, completable by anyone still holding it.\nRefusing drops it immediately.\n\nAnswers 200 whether or not a flow was there. The caller refused; that\nthe token had already expired is not their problem to resolve, and\ndistinguishing the two would tell an unauthenticated prober which\ntokens are live — the one thing this endpoint must not do.",
+        "operationId": "deny_pending_flow",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "description": "Pending-flow token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Refused; the token can no longer be completed"
+          },
+          "401": {
+            "description": "Caller is not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "security:rw"
+          ]
+        }
+      }
+    },
+    "/api/auth/pending-flow/{token}/grant": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "POST /api/auth/pending-flow/{token}/grant — complete a pairing.",
+        "description": "**POST, never GET.** A GET that mints a credential is prefetchable and\nembeddable, which is most of what makes a one-click grant dangerous.\n\nRefuses when this browser is not the one that opened the login URL\nunless `confirmed_other_browser` is set. In Login Flow v2 whoever holds\nthe token can be granted, so a link sent to an already-signed-in victim\nwould otherwise hand a credential over on one click — already\nexploitable today on the OIDC path, where a live IdP session reaches the\ngrant step with no prompt. The confirmation does not make that\nimpossible, but it stops it being silent, and it is the same posture\n`redeem_magic_link` takes with `cross_browser_confirmed`.",
+        "operationId": "grant_pending_flow",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "description": "Pending-flow token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PendingFlowGrantDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Paired — the client's poll now succeeds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PendingFlowGrantedDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Caller is not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such flow, or it expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another browser opened this request and it was not confirmed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "security:rw"
+          ]
+        }
+      }
+    },
+    "/api/auth/pending-flow/{token}/options": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "GET /api/auth/pending-flow/{token}/options — what the grant step renders.",
+        "description": "Authenticated, unlike the public `pending-flow` lookup, because the\ndrives are the caller's.",
+        "operationId": "pending_flow_options",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "description": "Pending-flow token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Drives, suggested scopes, and whether this browser opened the flow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PendingFlowOptionsDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Caller is not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such flow, or it expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "security:ro"
           ]
         }
       }
@@ -17989,6 +18416,15 @@
           }
         }
       },
+      "AppPasswordOriginDto": {
+        "type": "string",
+        "description": "How a credential came to exist, on the wire.\n\nThe frontend previously inferred this by matching the label against\n`['Nextcloud', 'Nextcloud (OIDC)']`, which misfiled a user who chose\nthat name and made the label impossible to improve. It is a stored\ncolumn now; this is its serialisation.",
+        "enum": [
+          "user",
+          "nextcloud",
+          "unknown"
+        ]
+      },
       "AppPasswordRevokeResponseDto": {
         "type": "object",
         "description": "Response for revoke endpoint.",
@@ -18005,6 +18441,15 @@
           }
         }
       },
+      "AppPasswordStatus": {
+        "type": "string",
+        "description": "What state a credential is in, as one total value.\n\nReplaces the previous `active: bool`, which was DERIVED as\n`ap.active && !ap.is_expired()` and so reported an expired-but-enabled\ncredential as \"revoked\" — a state the user never chose. Three named\nstates cannot express that, and cannot express the meaningless\ncombinations a second boolean would have allowed.",
+        "enum": [
+          "active",
+          "disabled",
+          "expired"
+        ]
+      },
       "AppPasswordSummaryDto": {
         "type": "object",
         "description": "Summary of an app password (list view — never includes the plain-text password).",
@@ -18014,12 +18459,10 @@
           "prefix",
           "scopes",
           "created_at",
-          "active"
+          "status",
+          "origin"
         ],
         "properties": {
-          "active": {
-            "type": "boolean"
-          },
           "created_at": {
             "type": "string"
           },
@@ -18027,7 +18470,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "An explicit deadline the user asked for. Normally null: a credential\ndies by going quiet, not by a date."
           },
           "id": {
             "type": "string"
@@ -18041,12 +18485,32 @@
               "null"
             ]
           },
+          "last_used_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Source address at the last uncached verification.\n\nA sample rather than a log — written only when the Basic-auth cache\nmisses, so at most once per TTL per credential. Of limited use for\nidentifying a device, since everything behind one NAT reports the\nsame address."
+          },
+          "last_used_ua": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "User agent at the last uncached verification.\n\n**Client-controlled, so untrusted text.** This is the field that\nactually distinguishes devices, because NextCloud clients send\nrecognisable agents."
+          },
+          "origin": {
+            "$ref": "#/components/schemas/AppPasswordOriginDto"
+          },
           "prefix": {
             "type": "string",
-            "description": "First 8 chars of the token for identification."
+            "description": "First 8 chars of the token for identification.\n\nLoad-bearing in the UI, not decoration: every credential minted by\na NextCloud pairing used to carry the identical label, so this plus\nthe device fields are what let a user tell which of several rows is\nwhich before disabling or deleting one."
           },
           "scopes": {
             "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/AppPasswordStatus"
           }
         }
       },
@@ -18205,9 +18669,14 @@
           "registration",
           "password",
           "magic_link",
-          "oidc"
+          "oidc",
+          "credential_scopes"
         ],
         "properties": {
+          "credential_scopes": {
+            "$ref": "#/components/schemas/CredentialScopesDto",
+            "description": "What a non-interactive credential may be granted here.\n\nPublished so a scope picker cannot offer what the mint will drop:\nthe mint and every edit intersect the request with the credential\nkind's ceiling, so an area offered above it would be silently\nremoved and the user told they granted something they did not.\n\nDerived from the live ceilings rather than restated, so this list\nand the enforced one cannot disagree. See [`CredentialScopesDto`]."
+          },
           "magic_link": {
             "$ref": "#/components/schemas/MagicLinkAuthDto",
             "description": "Magic-link login + welcome flows. See [`MagicLinkAuthDto`]."
@@ -19489,6 +19958,22 @@
           },
           "upload_id": {
             "type": "string"
+          }
+        }
+      },
+      "CredentialScopesDto": {
+        "type": "object",
+        "description": "What an app password may be granted on this deployment.\n\nPublished so the picker cannot offer what the mint will drop. Without\nit the ceiling would live in a hardcoded frontend constant — which is\nthe `AUTO_LABELS` mistake in a different file, and it would go stale the\nmoment a credential kind's ceiling changed.\n\nDerived from [`CredentialKind::ceiling`] rather than restated, so the\npublished list and the enforced one cannot disagree.",
+        "required": [
+          "app_password"
+        ],
+        "properties": {
+          "app_password": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GrantableScopeDto"
+            },
+            "description": "Areas an app password may hold, weakest first."
           }
         }
       },
@@ -21709,6 +22194,28 @@
           }
         }
       },
+      "GrantableScopeDto": {
+        "type": "object",
+        "description": "An area a credential kind may be granted, and the most it may hold.",
+        "required": [
+          "area",
+          "max_access",
+          "token"
+        ],
+        "properties": {
+          "area": {
+            "$ref": "#/components/schemas/ScopeAreaDto"
+          },
+          "max_access": {
+            "$ref": "#/components/schemas/ScopeAccessDto",
+            "description": "The highest access the ceiling permits for this area.\n\nA UI offering more than this is not merely optimistic: the mint and\nevery edit intersect with the ceiling, so the extra would be\nsilently dropped and the user would be told they granted something\nthey did not."
+          },
+          "token": {
+            "type": "string",
+            "description": "The fully-qualified token, e.g. `oxicloud:files:rw`.\n\nIncluded so a client can build a scope string without reimplementing\nthe `oxicloud:` prefix rule — the namespace exists so OxiCloud areas\ncannot collide with OIDC's reserved names, and a client that guesses\nat it gets a value the parser rejects."
+          }
+        }
+      },
       "GroupDto": {
         "type": "object",
         "required": [
@@ -23397,6 +23904,136 @@
           }
         }
       },
+      "PendingFlowDriveDto": {
+        "type": "object",
+        "description": "One drive a pairing may be scoped to.",
+        "required": [
+          "id",
+          "name",
+          "is_home"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "is_home": {
+            "type": "boolean",
+            "description": "The user's own home drive. Pre-selected, and listed first."
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "PendingFlowDto": {
+        "type": "object",
+        "description": "What a pending flow is, for a caller mid-login.\n\n`kind` is a stable wire name the SPA keys a CLOSED destination map on —\ndeliberately not a URL, so nothing in this response can aim a browser.",
+        "required": [
+          "kind",
+          "expires_in_secs"
+        ],
+        "properties": {
+          "expires_in_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds before the flow expires. Shown to the user, because the\nemail path can easily outlive it and an expired flow cannot be\nrecovered in the browser.",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string",
+            "description": "e.g. `\"nextcloud_pairing\"`."
+          }
+        }
+      },
+      "PendingFlowGrantDto": {
+        "type": "object",
+        "description": "Complete a pending pairing.",
+        "properties": {
+          "confirmed_other_browser": {
+            "type": "boolean",
+            "description": "Set when `browser_matches` was false and the user confirmed anyway.\n\nRequired in that case: the server refuses otherwise, so a crafted\nlink cannot complete a pairing without the user having been told\nthe request came from somewhere else."
+          },
+          "drive_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Drive to scope the credential to. Omit for the only drive."
+          },
+          "scopes": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Scopes the user confirmed. Narrowed by the app-password ceiling, so\nthis cannot grant more than a pairing may hold."
+          }
+        }
+      },
+      "PendingFlowGrantedDto": {
+        "type": "object",
+        "description": "Outcome of completing a pairing.\n\nCarries no secret: the client receives the app password through its own\npoll, server to server. Putting it here too would duplicate a\nshow-once value into a response the browser keeps in memory, for a\nclient that never reads it.",
+        "required": [
+          "login_name",
+          "scopes"
+        ],
+        "properties": {
+          "login_name": {
+            "type": "string",
+            "description": "Basic-auth username the client will use — composite (`user~drive`)\nwhen a drive was chosen."
+          },
+          "scopes": {
+            "type": "string",
+            "description": "Scopes actually granted, after the ceiling applied. Echoed because\na narrowed request must not leave the UI claiming the wider set."
+          }
+        }
+      },
+      "PendingFlowOptionsDto": {
+        "type": "object",
+        "description": "What the grant step needs to render.\n\nAuthenticated: the drives are the caller's, so this cannot be the public\n`pending-flow` lookup.",
+        "required": [
+          "drives",
+          "suggested_scopes",
+          "browser_matches",
+          "expires_in_secs"
+        ],
+        "properties": {
+          "browser_matches": {
+            "type": "boolean",
+            "description": "`false` when this browser is NOT the one that opened the login URL.\n\n**The grant then requires an explicit confirmation.** In Login Flow\nv2 whoever holds the token can be granted, so a link sent to an\nalready-signed-in victim would otherwise be a one-click credential\nhandover. A lost cookie produces the same answer, which is why this\ngates a confirmation rather than a refusal."
+          },
+          "client_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The recognised client name, when the agent was recognisable — shown\nso the user can tell whether this is the client they just started."
+          },
+          "client_user_agent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Raw user agent the client sent, for the case the name is `None`."
+          },
+          "drives": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PendingFlowDriveDto"
+            },
+            "description": "Drives the caller may scope the credential to, home first."
+          },
+          "expires_in_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds before the flow expires.",
+            "minimum": 0
+          },
+          "suggested_scopes": {
+            "type": "string",
+            "description": "Scopes to PRESELECT, derived from the client's user agent captured\non the backchannel at initiate. A client we do not recognise gets\nthe full app-password ceiling, never a narrower guess."
+          }
+        }
+      },
       "PermissionDto": {
         "type": "string",
         "enum": [
@@ -24411,6 +25048,28 @@
           }
         }
       },
+      "ScopeAccessDto": {
+        "type": "string",
+        "description": "How much of an area a credential may use.",
+        "enum": [
+          "ro",
+          "rw"
+        ]
+      },
+      "ScopeAreaDto": {
+        "type": "string",
+        "description": "One of the eight areas a credential's scope can name.\n\nMirrors [`Scope`] variant for variant. The duplication is the layer\nboundary — `domain`/`ports` stay framework-free, as `UserRole` does —\nand [`Self::from`] plus the exhaustive match is what keeps them in step:\nadding a `Scope` variant fails to compile here until it is given a wire\nname.",
+        "enum": [
+          "files",
+          "calendar",
+          "contacts",
+          "faces",
+          "admin",
+          "sharing",
+          "account",
+          "security"
+        ]
+      },
       "SearchCriteriaDto": {
         "type": "object",
         "description": "\n * Data Transfer Object for file search criteria.\n *\n * This structure represents all possible search parameters that can be used\n * to filter files and folders in the system. It supports various filter types\n * including name matching, file types, date ranges, and size constraints.",
@@ -25014,6 +25673,13 @@
         "properties": {
           "email": {
             "type": "string"
+          },
+          "flow": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A pending flow to resume after the link is redeemed.\n\nPresent when the sign-in started from `/login?flow=<token>` — a\nNextCloud pairing today. Without it the email path loses the\ncontinuation entirely: the user clicks the link, gets a session,\nlands on their files, and the client goes on polling a pairing\nnobody will ever complete."
           }
         }
       },
@@ -25976,6 +26642,33 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "UpdateAppPasswordRequestDto": {
+        "type": "object",
+        "description": "PATCH /api/auth/app-passwords/{id} — change what a credential may do.\n\nEvery field is optional and only the present ones are applied, so a\nclient can toggle `enabled` without restating the scopes it does not\nwant to change. An empty body is a no-op rather than an error.",
+        "properties": {
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Turn the credential on or off. Disabling is a deliberate pause and\nthe janitor never collects a row for being disabled."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Set (`Some`) or clear (`Some(None)`) the explicit deadline.\n\nDouble option on purpose: omitting the field leaves the deadline\nalone, while sending `null` removes it. One level could not tell\nthose apart, and \"leave it\" is the common case."
+          },
+          "scopes": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Replace the scope string. Narrowed by the app-password ceiling\nexactly as at mint, so this cannot widen a credential into `admin`\nor `security`, and a request asking for more is reported narrowed."
           }
         }
       },

@@ -646,18 +646,96 @@ pub trait AppPasswordStoragePort: Send + Sync + 'static {
 
     /// Get all active app passwords for a user ID (for Basic auth verification).
     /// This includes the password hash for verification.
-    async fn get_active_by_user_id(&self, user_id: Uuid) -> Result<Vec<AppPassword>, DomainError>;
+    ///
+    /// Applies `policy` — see [`IdlePolicy`].
+    async fn get_active_by_user_id(
+        &self,
+        user_id: Uuid,
+        policy: IdlePolicy,
+    ) -> Result<Vec<AppPassword>, DomainError>;
 
-    /// Update the `last_used_at` timestamp after a successful authentication.
-    async fn touch_last_used(&self, id: Uuid) -> Result<(), DomainError>;
+    /// Record a successful authentication: `last_used_at`, and the source
+    /// address and user agent it came from.
+    ///
+    /// Called from the UNCACHED Basic-auth path only, so it runs at most
+    /// once per auth-cache TTL per credential and needs no throttling of
+    /// its own. That also makes `ip`/`ua` a SAMPLE rather than a log — two
+    /// addresses inside one window leave one unrecorded.
+    ///
+    /// `ip` must come from `trusted_proxy::client_ip`, never the raw socket:
+    /// behind a reverse proxy the socket is the proxy, and an untrusted
+    /// `X-Forwarded-For` must not be believed.
+    async fn touch_last_used(
+        &self,
+        id: Uuid,
+        ip: Option<&str>,
+        ua: Option<&str>,
+    ) -> Result<(), DomainError>;
 
     /// Get active app passwords for a user filtered by token prefix (first 8 chars).
     /// More efficient than `get_active_by_user_id` when the password prefix is known.
+    ///
+    /// Applies `policy` — see [`IdlePolicy`]. A credential that has gone
+    /// quiet is REFUSED here, not merely collected later by the janitor.
     async fn get_active_by_user_prefix(
         &self,
         user_id: Uuid,
         prefix: &str,
+        policy: IdlePolicy,
     ) -> Result<Vec<AppPassword>, DomainError>;
+
+    /// Every credential a user holds with this prefix, with NO filtering.
+    ///
+    /// Deliberately not [`Self::get_active_by_user_prefix`]: that one is the
+    /// authentication lookup and hides disabled, expired and idle rows.
+    /// Lifecycle operations must see exactly what authentication refuses —
+    /// otherwise a credential that went quiet could not be revoked, deleted
+    /// or rotated, which is the opposite of what a user asking to remove a
+    /// stale client wants.
+    async fn get_by_user_prefix_any(
+        &self,
+        user_id: Uuid,
+        prefix: &str,
+    ) -> Result<Vec<AppPassword>, DomainError>;
+
+    /// Set the enabled flag, scoped to the owning user. `false` when no row
+    /// matched, so the caller can 404 rather than claim success.
+    async fn set_active(&self, id: Uuid, user_id: Uuid, active: bool) -> Result<bool, DomainError>;
+
+    /// Replace the scope string, scoped to the owning user.
+    ///
+    /// The caller MUST have passed the value through
+    /// `CredentialKind::AppPassword::effective` first — the ceiling applies
+    /// on an edit exactly as it does at mint — and MUST invalidate the
+    /// Basic-auth cache afterwards, which caches the scope set.
+    async fn update_scopes(
+        &self,
+        id: Uuid,
+        user_id: Uuid,
+        scopes: &str,
+    ) -> Result<bool, DomainError>;
+
+    /// Replace the secret: a new hash and prefix, clearing the last-used
+    /// trail that described the OLD secret.
+    ///
+    /// Hash and prefix are rewritten TOGETHER and that is not stylistic:
+    /// verification looks candidates up by prefix and only then checks the
+    /// hash, so a hash written without its prefix is simply unreachable.
+    async fn rotate_secret(
+        &self,
+        id: Uuid,
+        user_id: Uuid,
+        password_hash: &str,
+        prefix: &str,
+    ) -> Result<bool, DomainError>;
+
+    /// Set or clear the explicit deadline, scoped to the owning user.
+    async fn set_expires_at(
+        &self,
+        id: Uuid,
+        user_id: Uuid,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, DomainError>;
 
     /// Deactivate (soft-delete) an app password, scoped to the owning user.
     async fn revoke(&self, id: Uuid, user_id: Uuid) -> Result<(), DomainError>;
@@ -674,6 +752,57 @@ pub trait AppPasswordStoragePort: Send + Sync + 'static {
     /// Delete an app password owned by a specific user. Returns true if found and deleted.
     async fn delete_by_user_and_id(&self, id: Uuid, user_id: Uuid) -> Result<bool, DomainError>;
 
-    /// Hard-delete expired/revoked app passwords (cleanup).
-    async fn delete_expired(&self) -> Result<u64, DomainError>;
+    /// Hard-delete credentials that are provably dead. Returns the count
+    /// per reason.
+    ///
+    /// **Neither rule may mention `active`.** That is why the previous
+    /// `delete_expired` — `WHERE (active = FALSE) OR expired` — was removed
+    /// rather than wired up: a disabled credential is a user's deliberate
+    /// pause, and collecting it would discard something they meant to keep.
+    /// A disabled row leaves only when it also goes quiet or was never used.
+    ///
+    /// `grace_days` is the gap between being REFUSED and being REMOVED, so
+    /// a user can see why a client stopped and re-enable or rotate rather
+    /// than finding the row gone. It does not apply to the never-used rule:
+    /// a credential that never authenticated has no client to inconvenience,
+    /// which is why that window is short in the first place.
+    async fn delete_dead(
+        &self,
+        policy: IdlePolicy,
+        grace_days: i32,
+    ) -> Result<DeadSweep, DomainError>;
+}
+
+/// How long a credential may stay quiet before it is refused.
+///
+/// Two windows rather than one, because the cases differ: a pairing
+/// abandoned mid-flow should go quickly, while a laptop that went silent
+/// deserves longer. Expressed in days and evaluated by PostgreSQL against
+/// `NOW()`, so the comparison never mixes the app clock with the DB clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdlePolicy {
+    /// A credential that HAS been used, counted from `last_used_at`.
+    pub idle_days: i32,
+    /// A credential never used, counted from `created_at`.
+    pub unused_days: i32,
+}
+
+/// What one janitor sweep removed, split by why.
+///
+/// Separate counters because a single total cannot answer the question an
+/// operator actually has — whether credentials are being abandoned at
+/// pairing time or dying of old age.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeadSweep {
+    /// Quiet past the applicable window.
+    pub expired: u64,
+    /// Never used, past the unused window.
+    pub never_used: u64,
+}
+
+impl DeadSweep {
+    /// Total rows removed.
+    pub const fn total(self) -> u64 {
+        self.expired + self.never_used
+    }
 }
