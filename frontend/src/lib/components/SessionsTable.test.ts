@@ -126,7 +126,28 @@ it('merges IP and user agent into one Last Used column', () => {
 	expect(headers).not.toContain('User agent');
 });
 
-it('stacks the three last-used facts in that one cell', () => {
+// Each cell carries facts observed at the SAME moment. `user_agent` is
+// stamped once at session creation — `last_seen_tracker` re-observes only
+// `last_seen_at` and `last_seen_ip` — so putting the agent under Last Used
+// would assert a freshness it does not have. These two tests are the pin on
+// that split, and they are what would fail if someone "tidied" the agent
+// back into the last-used cell to match the app-password list, where
+// `last_used_ua` genuinely IS re-sampled.
+it('puts the agent and the created-from address in the Created cell', () => {
+	render(SessionsTable, {
+		props: {
+			rows: [row({ created_ip: '10.0.0.1', user_agent: 'Mozilla/5.0 (Macintosh) Chrome/140' })],
+			onRevoke: vi.fn()
+		}
+	});
+
+	const cell = document.querySelector('td[data-area="created"]');
+	// When, with what, from where — all three from session creation.
+	expect(cell?.textContent).toContain('Chrome');
+	expect(cell?.textContent).toContain('10.0.0.1');
+});
+
+it('leaves Last Used with only what the tracker re-observes', () => {
 	render(SessionsTable, {
 		props: {
 			rows: [
@@ -141,23 +162,10 @@ it('stacks the three last-used facts in that one cell', () => {
 	});
 
 	const cell = document.querySelector('td[data-area="lastused"]');
-	expect(cell).toBeTruthy();
-	// When, with what, from where.
 	expect(cell?.textContent).toMatch(/min ago/);
-	expect(cell?.textContent).toContain('Chrome');
 	expect(cell?.textContent).toContain('203.0.113.9');
-});
-
-// The created-from address moved into the Created cell rather than being
-// dropped with the IP column: it is the other half of the roam comparison,
-// and without it "last used from 203.0.113.9" says nothing.
-it('keeps the created-from address, paired with the moment it belongs to', () => {
-	render(SessionsTable, {
-		props: { rows: [row({ created_ip: '10.0.0.1' })], onRevoke: vi.fn() }
-	});
-
-	const cell = document.querySelector('td[data-area="created"]');
-	expect(cell?.textContent).toContain('10.0.0.1');
+	// NOT the agent: it is not a last-used fact.
+	expect(cell?.textContent).not.toContain('Chrome');
 });
 
 // Card mode places cells by `data-area`, not by position. It used to use

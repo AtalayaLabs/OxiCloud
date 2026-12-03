@@ -105,31 +105,18 @@
 							{t(`admin.sessions.origin.${s.origin}`, s.origin)}
 						</span>
 					</td>
-					<!-- Created: when, and from where. The address stays paired with
-					     the moment it belongs to, which is what lets the next cell's
-					     address be read as a comparison. -->
+					<!-- Created: when, with what, from where. Every fact in this cell
+					     was observed at the same moment, which is the whole reason the
+					     agent lives HERE and not under Last Used.
+					     `user_agent` is stamped once, at session creation:
+					     `last_seen_tracker` updates exactly `last_seen_at` and
+					     `last_seen_ip`, and no `UPDATE auth.sessions` anywhere touches
+					     the agent. Showing it as a last-used fact would assert a
+					     freshness the column does not have — true of the
+					     app-password list's `last_used_ua`, which IS re-sampled per
+					     use, and not of this. -->
 					<td data-area="created" data-label={t('admin.sessions.col_created', 'Created')}>
 						<span>{shortDateTime.format(new Date(s.created_at))}</span>
-						{#if s.created_ip}
-							<small class="session-sub section-mono">{s.created_ip}</small>
-						{/if}
-					</td>
-					<!-- Last used: when, with what, from where — the same stacked
-					     shape as the app-password list's last-used cell, which
-					     replaced a separate IP and User-agent column each carrying
-					     one line.
-					     The agent is the session's, stamped when it was created and
-					     never rewritten (`last_seen_tracker` updates only
-					     `last_seen_at` and `last_seen_ip`). That is honest here in a
-					     way it would not be for an app password: a session IS one
-					     browser, so its agent cannot change, whereas successive
-					     requests on one credential can come from different clients. -->
-					<td data-area="lastused" data-label={t('profile.col_last_used', 'Last Used')}>
-						{#if s.last_seen_at}
-							<span>{coarseTimeAgo(s.last_seen_at)}</span>
-						{:else}
-							<span class="muted">{t('time.never', 'Never')}</span>
-						{/if}
 						{#if shortUserAgent(s.user_agent)}
 							<!-- `title` carries the full agent; the line shows the
 							     recognisable short form. Client-controlled text, escaped
@@ -137,6 +124,21 @@
 							<small class="session-sub" title={s.user_agent ?? ''}>
 								{shortUserAgent(s.user_agent)}
 							</small>
+						{/if}
+						{#if s.created_ip}
+							<small class="session-sub section-mono">{s.created_ip}</small>
+						{/if}
+					</td>
+					<!-- Last used: when, and from where — the two facts the tracker
+					     actually re-observes per request. Stacked like the
+					     app-password list's last-used cell, which is the shape this
+					     replaced a separate IP and User-agent column with.
+					     The agent is deliberately NOT here: see the Created cell. -->
+					<td data-area="lastused" data-label={t('profile.col_last_used', 'Last Used')}>
+						{#if s.last_seen_at}
+							<span>{coarseTimeAgo(s.last_seen_at)}</span>
+						{:else}
+							<span class="muted">{t('time.never', 'Never')}</span>
 						{/if}
 						{#if s.last_seen_ip}
 							<!-- Tinted only when it differs from the created-from
