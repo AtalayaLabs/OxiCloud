@@ -208,30 +208,31 @@ impl StorageUsageService {
     /// counter aligned with that envelope semantics. Idempotent + clamped
     /// at zero, same as the unconditional sibling.
     ///
-    /// Implementation note: the EXISTS subquery is two indexed PK probes
-    /// (folder by id, drive by id) so the personal/shared discrimination
-    /// adds no real cost vs. the unconditional update.
+    /// The charged user is the drive's Owner grant (same rule as the
+    /// sweep), never the uploader: a grantee or external writing into
+    /// someone else's Personal folder must not be charged (#970).
+    /// Indexed probes only: folder PK, drive PK, `idx_role_grants_resource`.
     pub async fn add_user_storage_usage_delta_if_personal(
         &self,
-        user_id: Uuid,
         folder_id: Uuid,
         delta: i64,
     ) -> Result<(), DomainError> {
         sqlx::query(
             "UPDATE auth.users u
                 SET storage_used_bytes = GREATEST(0, u.storage_used_bytes + $2)
-              WHERE u.id = $1
-                AND EXISTS (
-                    SELECT 1
-                      FROM storage.folders f
-                      JOIN storage.drives  d ON d.id = f.drive_id
-                     WHERE f.id = $3
-                       AND d.kind = 'personal'
-                )",
+               FROM storage.folders     f
+               JOIN storage.drives      d ON d.id = f.drive_id
+               JOIN storage.role_grants g ON g.resource_type = 'drive'
+                                         AND g.resource_id   = d.id
+                                         AND g.role          = 'owner'
+                                         AND g.subject_type  = 'user'
+              WHERE f.id = $1
+                AND d.kind = 'personal'
+                AND u.id = g.subject_id
+                AND NOT u.is_external",
         )
-        .bind(user_id)
-        .bind(delta)
         .bind(folder_id)
+        .bind(delta)
         .execute(self.pool.as_ref())
         .await
         .map_err(|e| {

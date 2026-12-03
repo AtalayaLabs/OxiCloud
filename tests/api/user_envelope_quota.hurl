@@ -251,6 +251,87 @@ jsonpath "$.full.storage_used_bytes" == 0
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 8b — Case 5: a grantee uploads into the owner's Personal
+#          folder. #970: the delta went to the uploader (caller),
+#          not the drive owner — a guest got charged, an external
+#          uploader hit `users_external_no_storage`. No sweep here:
+#          the sweep would hide the wrong delta.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/admin/users
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "username": "ue_guest",
+  "password": "UeGuestPwd1!",
+  "email":    "ue_guest@example.com",
+  "role":     "user"
+}
+
+HTTP 201
+
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "ue_guest", "password": "UeGuestPwd1!" }
+
+HTTP 200
+[Captures]
+guest_token:   jsonpath "$.access_token"
+guest_user_id: jsonpath "$.user.full.user.id"
+
+POST {{base_url}}/api/folders
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{ "name": "ue-guest-drop", "parent_id": "{{personal_root_id}}" }
+
+HTTP 201
+[Captures]
+drop_folder_id: jsonpath "$.id"
+
+POST {{base_url}}/api/grants
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user",   "id": "{{guest_user_id}}" },
+  "resource": { "type": "folder", "id": "{{drop_folder_id}}" },
+  "role":     "editor"
+}
+
+HTTP 201
+
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{guest_token}}
+[MultipartFormData]
+folder_id: {{drop_folder_id}}
+file: file,fixtures/hello.txt; text/plain
+
+HTTP 201
+
+# The owner's envelope takes the bytes …
+GET {{base_url}}/api/auth/me
+Authorization: Bearer {{owner_token}}
+[Options]
+retry: 10
+retry-interval: 200ms
+
+HTTP 200
+[Asserts]
+jsonpath "$.full.storage_used_bytes" == 32
+
+# … and the uploader's stays untouched.
+GET {{base_url}}/api/auth/me
+Authorization: Bearer {{guest_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.full.storage_used_bytes" == 0
+
+DELETE {{base_url}}/api/admin/users/{{guest_user_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 9 — Cleanup. Deleting `ue_owner` cascades through
 #          `default_for_user` (default Personal drive + root
 #          folder + files) and removes the `role_grants` rows
