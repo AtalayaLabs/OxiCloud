@@ -3626,7 +3626,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/SessionsPageDto"
                 }
               }
             }
@@ -7688,13 +7688,44 @@
         "summary": "GET /api/auth/sessions — the caller's own sessions.",
         "description": "The self-service half of `GET /api/admin/sessions`, and the same rows\nthrough the same DTO — `SessionSummaryDto` already withholds what a\nuser must not see (`dto_never_leaks_oidc_sid` pins that the IdP\ncorrelation handle stays out of the wire shape, not even a prefix), so\nno second projection is needed and none is introduced.",
         "operationId": "list_own_sessions",
+        "parameters": [
+          {
+            "name": "include_revoked",
+            "in": "query",
+            "description": "Include revoked / expired rows (default false)",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Max rows to return (default 100, max 500)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Pagination offset",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "The caller's sessions",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/SessionsPageDto"
                 }
               }
             }
@@ -25823,6 +25854,32 @@
           "user_id": {
             "type": "string",
             "format": "uuid"
+          }
+        }
+      },
+      "SessionsPageDto": {
+        "type": "object",
+        "description": "Paged envelope for the two session listings.\n\nONE type for both `GET /api/admin/sessions` and\n`GET /api/auth/sessions`, because they return the same rows: the\nservices behind them both yield `Vec<SessionSummaryDto>`, which was\nalready true and invisible — both handlers built the envelope with an\nad-hoc `json!` and both declared `body = Object`, so the generated\nTypeScript typed the response `{[key: string]: unknown}` and the\nfrontend hand-wrote the shape to compensate.\n\nA hand-written copy of a wire shape is the thing that drifts: it\ncompiles whatever the server does. Declaring it once means the SDK\ncarries it and a field added here reaches both callers.",
+        "required": [
+          "sessions",
+          "limit",
+          "offset"
+        ],
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Echoed back so a caller can tell a short page from the last one."
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionSummaryDto"
+            }
           }
         }
       },

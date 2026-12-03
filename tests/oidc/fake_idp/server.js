@@ -51,6 +51,22 @@ const TEST_USER_FAMILY_NAME = 'Test';
 // (a URL or data URI). We use a stable HTTP URL so a simple equality
 // check works in the Hurl assertion.
 const TEST_USER_PICTURE = 'https://example.com/oidc-test-user.png';
+// The second fixture: an identity this OP knows but has no picture for.
+// OxiCloud treats a missing `picture` claim as "the IdP does not manage
+// this avatar", so the user owns it and may set their own — and a later
+// sign-in must not wipe what they set. Reached with
+// `POST /control/set-sub {"sub": "sub-user-without-picture"}`.
+//
+// It needs its OWN email and username, not just its own sub. A new
+// subject presenting the FIRST user's email does not JIT-provision at
+// all: it lands in the auto-link path, which either refuses
+// (`AutoLinkRefused`) or rebinds the existing account's subject —
+// neither of which is a second user. The first version of this fixture
+// shared the email and the suite failed with no `oidc_code`, because
+// the callback had redirected to an error instead.
+const TEST_USER_SUB_NO_PICTURE = 'sub-user-without-picture';
+const TEST_USER_NO_PICTURE_EMAIL = 'oidc-no-picture@example.com';
+const TEST_USER_NO_PICTURE_USERNAME = 'oidcnopicture';
 // Group claim — paired with OXICLOUD_OIDC_ADMIN_GROUPS=admin-users in
 // server-with-oidc.env. The JIT path intersects this list against the
 // configured admin groups; a non-empty intersection escalates the new
@@ -246,15 +262,31 @@ const configuration = {
       // filters by the consented scope before issuing — values not in
       // a granted scope are dropped from the ID token / userinfo.
       async claims() {
+        // Which of the two fixtures is signing in. Everything that must
+        // be unique per account keys off this.
+        const noPicture = currentSub === TEST_USER_SUB_NO_PICTURE;
         return {
           sub: currentSub,
-          email: emailOverride ?? TEST_USER_EMAIL,
+          email:
+            emailOverride ??
+            (noPicture ? TEST_USER_NO_PICTURE_EMAIL : TEST_USER_EMAIL),
           email_verified: emailVerifiedState,
           name: TEST_USER_NAME,
           given_name: TEST_USER_GIVEN_NAME,
           family_name: TEST_USER_FAMILY_NAME,
-          preferred_username: TEST_USER_USERNAME,
-          picture: TEST_USER_PICTURE,
+          preferred_username: noPicture
+            ? TEST_USER_NO_PICTURE_USERNAME
+            : TEST_USER_USERNAME,
+          // Two fixtures, not a mutable flag: this OP sends a picture for
+          // every sub EXCEPT `TEST_USER_SUB_NO_PICTURE`. Swapping sub via
+          // `POST /control/set-sub` is how a test becomes the other user,
+          // and each is JIT-provisioned as its own OxiCloud account — so
+          // the two cases cannot interfere, and neither depends on the
+          // order the tests run in.
+          //
+          // The claim is omitted ENTIRELY for that sub: `picture: ""` is
+          // still a claim, and OxiCloud's rule turns on it being absent.
+          ...(noPicture ? {} : { picture: TEST_USER_PICTURE }),
           groups: TEST_USER_GROUPS,
         };
       },

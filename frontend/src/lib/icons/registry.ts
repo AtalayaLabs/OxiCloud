@@ -1,7 +1,16 @@
-// AUTO-PORTED from static/js/core/icons.js (Font Awesome Free 6.7.2, CC BY 4.0).
+// Font Awesome Free path data (CC BY 4.0), originally auto-ported from
+// `static/js/core/icons.js` at FA 6.7.2.
+//
 // Each entry: [viewBox-width, path-d]. All icons use viewBox "0 0 {width} 512"
 // and fill="currentColor". Keys use FA5 class names (without the "fa-" prefix).
-// Do not edit by hand; regenerate from the source registry if icons change.
+//
+// **This file is now the source.** The header used to say "do not edit by
+// hand; regenerate from the source registry" — that source was the legacy
+// vanilla-JS frontend's icons.js, which was deleted with the rest of
+// `static/js/`, so there is nothing left to regenerate from. Edit entries
+// here, one at a time, pasting the `d` and the viewBox width from the glyph
+// you want; individual icons may therefore come from a later FA release than
+// the port (`calendar` is 7.3.1).
 
 export type IconEntry = readonly [number, string];
 
@@ -90,9 +99,17 @@ export const OxiIcons: Record<string, IconEntry> = {
     512,
     "M448 256A192 192 0 1 0 64 256a192 192 0 1 0 384 0zM0 256a256 256 0 1 1 512 0A256 256 0 1 1 0 256zm320 0a64 64 0 1 0 -128 0 64 64 0 1 0 128 0zm-64-128a128 128 0 1 1 0 256 128 128 0 1 1 0-256z"
   ],
+  // Both solid, Font Awesome Free 7.3.1. `calendar` is the plain body;
+  // `calendar-days` adds the grid of day cells. Registered as two glyphs
+  // under their own FA names rather than one key swapped between them, so
+  // a callsite says which it means.
   "calendar": [
-    512,
-    "M120 0c13.3 0 24 10.7 24 24l0 40 160 0 0-40c0-13.3 10.7-24 24-24s24 10.7 24 24l0 40 32 0c35.3 0 64 28.7 64 64l0 288c0 35.3-28.7 64-64 64L64 480c-35.3 0-64-28.7-64-64L0 128C0 92.7 28.7 64 64 64l32 0 0-40c0-13.3 10.7-24 24-24zm0 112l-56 0c-8.8 0-16 7.2-16 16l0 48 352 0 0-48c0-8.8-7.2-16-16-16l-264 0zM48 224l0 192c0 8.8 7.2 16 16 16l320 0c8.8 0 16-7.2 16-16l0-192-352 0z"
+    448,
+    "M128 0C110.3 0 96 14.3 96 32l0 32-32 0C28.7 64 0 92.7 0 128l0 48 448 0 0-48c0-35.3-28.7-64-64-64l-32 0 0-32c0-17.7-14.3-32-32-32s-32 14.3-32 32l0 32-128 0 0-32c0-17.7-14.3-32-32-32zM0 224L0 416c0 35.3 28.7 64 64 64l320 0c35.3 0 64-28.7 64-64l0-192-448 0z"
+  ],
+  "calendar-days": [
+    448,
+    "M128 0c17.7 0 32 14.3 32 32l0 32 128 0 0-32c0-17.7 14.3-32 32-32s32 14.3 32 32l0 32 32 0c35.3 0 64 28.7 64 64l0 288c0 35.3-28.7 64-64 64L64 480c-35.3 0-64-28.7-64-64L0 128C0 92.7 28.7 64 64 64l32 0 0-32c0-17.7 14.3-32 32-32zM64 240l0 32c0 8.8 7.2 16 16 16l32 0c8.8 0 16-7.2 16-16l0-32c0-8.8-7.2-16-16-16l-32 0c-8.8 0-16 7.2-16 16zm128 0l0 32c0 8.8 7.2 16 16 16l32 0c8.8 0 16-7.2 16-16l0-32c0-8.8-7.2-16-16-16l-32 0c-8.8 0-16 7.2-16 16zm144-16c-8.8 0-16 7.2-16 16l0 32c0 8.8 7.2 16 16 16l32 0c8.8 0 16-7.2 16-16l0-32c0-8.8-7.2-16-16-16l-32 0zM64 368l0 32c0 8.8 7.2 16 16 16l32 0c8.8 0 16-7.2 16-16l0-32c0-8.8-7.2-16-16-16l-32 0c-8.8 0-16 7.2-16 16zm144-16c-8.8 0-16 7.2-16 16l0 32c0 8.8 7.2 16 16 16l32 0c8.8 0 16-7.2 16-16l0-32c0-8.8-7.2-16-16-16l-32 0zm112 16l0 32c0 8.8 7.2 16 16 16l32 0c8.8 0 16-7.2 16-16l0-32c0-8.8-7.2-16-16-16l-32 0c-8.8 0-16 7.2-16 16z"
   ],
   "camera": [
     512,

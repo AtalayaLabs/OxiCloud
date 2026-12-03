@@ -94,7 +94,8 @@
     "account": "Аккаунт",
     "section_library": "Библиотека",
     "section_sharing": "Общий доступ",
-    "calendars": "Календари"
+    "calendars": "Календари",
+    "profile_sections": "Разделы профиля"
   },
   "photos": {
     "empty_state": "Фотографий пока нет",
@@ -997,7 +998,6 @@
     "inactive": "Неактивен",
     "you_badge": "(вы)",
     "local": "Локальный",
-    "never": "Никогда",
     "just_now": "Только что",
     "minutes_ago": "{{n}} мин назад",
     "hours_ago": "{{n}} ч назад",
@@ -1154,7 +1154,6 @@
     "storage": "Хранилище",
     "storage_endpoint": "URL конечной точки",
     "storage_tab": "Хранилище",
-    "time_min_ago": "{{n}} мин назад",
     "title": "Админ",
     "user": "Пользователь",
     "username": "Имя пользователя",
@@ -1364,9 +1363,6 @@
     "storage_size": "Хранится",
     "storage_test": "Тест",
     "storage_backend_audit": "Согласованность серверной части",
-    "time_day_ago": "{{n}} дня назад",
-    "time_hour_ago": "{{n}} часа назад",
-    "time_just_now": "прямо сейчас",
     "unchanged": "Оставьте пустым, чтобы быть в курсе",
     "running": "Бег…",
     "maintenance": "Обслуживание",
@@ -1790,7 +1786,22 @@
     "origin_client": "клиент",
     "scopes_edit": "Области",
     "scopes_edit_title": "Доступ для этого пароля приложения",
-    "scopes_none": "Нет"
+    "scopes_none": "Нет",
+    "section_account": "Аккаунт",
+    "section_authentication": "Аутентификация",
+    "section_sessions": "Сеансы",
+    "section_app_passwords": "Пароли приложений",
+    "sessions": {
+      "intro": "Все браузеры, в которых выполнен вход в вашу учётную запись. Отзовите всё, что вам незнакомо.",
+      "include_revoked": "Показать отозванные",
+      "include_revoked_hint": "Показывать также отозванные и истёкшие сеансы.",
+      "revoke_title": "Отозвать этот сеанс?",
+      "revoke_body": "Этот браузер выйдет из системы при следующем запросе. Всё, что он делал, прекратится.",
+      "revoke_current_title": "Выйти в этом браузере?",
+      "revoke_current_body": "Это сеанс, который вы используете сейчас. Отзыв немедленно завершит его, и потребуется войти снова.",
+      "revoked": "Сеанс отозван.",
+      "revoked_current": "Выход выполнен в этом браузере."
+    }
   },
   "upload": {
     "uploading": "Загрузка...",
@@ -2317,5 +2328,12 @@
     "continue_as_this_account": "Продолжить",
     "use_another_account": "Использовать другую учётную запись",
     "signed_in_as": "Вы вошли как"
+  },
+  "time": {
+    "never": "Никогда",
+    "just_now": "прямо сейчас",
+    "min_ago": "{{n}} мин назад",
+    "hour_ago": "{{n}} часа назад",
+    "day_ago": "{{n}} дня назад"
   }
 }

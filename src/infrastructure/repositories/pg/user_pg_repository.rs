@@ -320,7 +320,7 @@ impl UserPgRepository {
         sqlx::query(
             r#"
             UPDATE auth.users
-            SET image = $2, updated_at = NOW()
+            SET image = $2, image_source = 'user', updated_at = NOW()
             WHERE id = $1
             "#,
         )
@@ -404,12 +404,33 @@ impl UserRepository for UserPgRepository {
                             storage_quota_bytes, storage_used_bytes,
                             created_at, updated_at, last_login_at, active,
                             federation_kind, federation_issuer, federation_subject,
-                            image, is_external,
+                            image, image_source, is_external,
                             given_name, family_name, email_verified_at,
                             preferred_locale, notify_on_share, ui_preferences
                         ) VALUES (
                             $1, $2, $3, $4, $5::auth.userrole, $6, $7, $8, $9, $10, $11,
-                            $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22
+                            $12, $13, $14, $15,
+                            -- Provenance, derived rather than bound: at
+                            -- CREATION a federated user's avatar can only
+                            -- have come from the IdP's `picture` claim,
+                            -- because nothing else has had a chance to set
+                            -- one yet. That is the one moment it IS
+                            -- derivable — later it is not, which is why the
+                            -- column exists.
+                            --
+                            -- Without this, a JIT-provisioned OIDC user
+                            -- took the column's 'user' default and so
+                            -- reported `can_edit_image: true` while the IdP
+                            -- was supplying the picture. Only the
+                            -- repeat-login sync stamped it, so the bug
+                            -- showed on the FIRST login and fixed itself on
+                            -- the second.
+                            CASE
+                                WHEN $15::text IS NOT NULL AND $13::text IS NOT NULL
+                                    THEN 'idp'
+                                ELSE 'user'
+                            END,
+                            $16, $17, $18, $19, $20, $21, $22
                         )
                         RETURNING *
                         "#,
@@ -537,7 +558,8 @@ impl UserRepository for UserPgRepository {
                      WHERE s.user_id = auth.users.id
                        AND s.revoked = FALSE
                        AND s.last_seen_at > NOW() - make_interval(secs => $2)
-                )                                 AS is_online
+                )                                 AS is_online,
+                (image_source = 'idp')            AS image_from_idp
             FROM auth.users
             WHERE id = $1
             "#,
@@ -581,6 +603,7 @@ impl UserRepository for UserPgRepository {
             opaque_registered: row.get("opaque_registered"),
             opaque_migrated: row.get("opaque_migrated"),
             is_online: row.get("is_online"),
+            image_from_idp: row.get("image_from_idp"),
         };
         Ok((user, flags))
     }
@@ -1057,7 +1080,8 @@ impl UserRepository for UserPgRepository {
                      WHERE s.user_id = auth.users.id
                        AND s.revoked = FALSE
                        AND s.last_seen_at > NOW() - make_interval(secs => $4)
-                )                                 AS is_online
+                )                                 AS is_online,
+                (image_source = 'idp')            AS image_from_idp
             FROM auth.users
             WHERE ($3 OR is_external = FALSE)
             ORDER BY created_at DESC, id DESC
@@ -1110,6 +1134,7 @@ impl UserRepository for UserPgRepository {
                     opaque_registered: row.get("opaque_registered"),
                     opaque_migrated: row.get("opaque_migrated"),
                     is_online: row.get("is_online"),
+                    image_from_idp: row.get("image_from_idp"),
                 };
                 Ok((user, flags))
             })
@@ -1685,25 +1710,73 @@ impl UserStoragePort for UserPgRepository {
         user_id: Uuid,
         image: Option<&str>,
     ) -> Result<(), DomainError> {
-        // `IS DISTINCT FROM` guard (the `update_storage_usage` pattern): the
-        // common repeat-login case — same IdP avatar, already verified —
-        // writes nothing at all (no dead tuple, no WAL).
-        sqlx::query(
-            r#"
-            UPDATE auth.users
-            SET image = $2,
-                email_verified_at = COALESCE(email_verified_at, NOW()),
-                updated_at = NOW()
-            WHERE id = $1
-              AND (image IS DISTINCT FROM $2 OR email_verified_at IS NULL)
-            "#,
-        )
-        .bind(user_id)
-        .bind(image)
-        .execute(&*self.pool)
-        .await
-        .map_err(Self::map_sqlx_error)
-        .map_err(DomainError::from)?;
+        // Three rules, one statement each. They were one statement with two
+        // nested `CASE`s, which hid a real bug: `email_verified_at IS NULL`
+        // alone satisfied the WHERE, so a first-time-verified user with a
+        // USER-owned avatar took the clearing branch and was only saved by
+        // the CASE's ordering. Split, each statement states one rule and
+        // cannot be satisfied by the other's condition.
+        //
+        // Each keeps its own guard, so the common repeat-login case — same
+        // picture, already verified — still writes nothing at all: no dead
+        // tuple, no WAL (the `update_storage_usage` pattern).
+
+        match image {
+            // The IdP sent a picture, so the IdP owns the avatar: store it
+            // and mark it theirs, overwriting whatever was there. The IdP is
+            // the source of truth whenever it speaks.
+            Some(picture) => {
+                sqlx::query(
+                    r#"
+                    UPDATE auth.users
+                    SET image = $2, image_source = 'idp', updated_at = NOW()
+                    WHERE id = $1
+                      AND (image IS DISTINCT FROM $2 OR image_source <> 'idp')
+                    "#,
+                )
+                .bind(user_id)
+                .bind(picture)
+                .execute(&*self.pool)
+                .await
+                .map_err(Self::map_sqlx_error)
+                .map_err(DomainError::from)?;
+            }
+            // The IdP sent no picture. Hand the avatar over rather than
+            // clearing it: whatever is there is what the user has been
+            // looking at, and blanking it would be a silent loss where
+            // "you can change this now" is the actual change. Only the
+            // OWNERSHIP moves, so `image` is deliberately not in the SET.
+            //
+            // The guard is what protects a user-set avatar: a row already
+            // at 'user' does not match, so repeated sign-ins with no claim
+            // write nothing and never touch it.
+            None => {
+                sqlx::query(
+                    r#"
+                    UPDATE auth.users
+                    SET image_source = 'user', updated_at = NOW()
+                    WHERE id = $1 AND image_source = 'idp'
+                    "#,
+                )
+                .bind(user_id)
+                .execute(&*self.pool)
+                .await
+                .map_err(Self::map_sqlx_error)
+                .map_err(DomainError::from)?;
+            }
+        }
+
+        // Retroactive email verification, its own concern and idempotent.
+        // The OIDC callback already enforced `email_verified == true`
+        // upstream, so any user reaching here is verified by the IdP's
+        // word; this only stamps the column for accounts that predate it.
+        //
+        // `mark_email_verified` already IS this statement, guard included —
+        // splitting the combined UPDATE revealed that the avatar sync had
+        // been carrying a second copy of it as a `COALESCE`. One method,
+        // called from here.
+        self.mark_email_verified(user_id).await?;
+
         Ok(())
     }
 

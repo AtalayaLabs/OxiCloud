@@ -94,7 +94,8 @@
     "account": "Konto",
     "section_library": "Biblioteka",
     "section_sharing": "Udostępnianie",
-    "calendars": "Kalendarze"
+    "calendars": "Kalendarze",
+    "profile_sections": "Sekcje profilu"
   },
   "photos": {
     "empty_state": "Brak zdjęć",
@@ -997,7 +998,6 @@
     "inactive": "Nieaktywny",
     "you_badge": "(ty)",
     "local": "Lokalny",
-    "never": "Nigdy",
     "just_now": "Przed chwilą",
     "minutes_ago": "{{n}} min temu",
     "hours_ago": "{{n}} godz. temu",
@@ -1154,7 +1154,6 @@
     "storage": "Pamięć masowa",
     "storage_endpoint": "URL endpointu",
     "storage_tab": "Pamięć masowa",
-    "time_min_ago": "{{n}} min temu",
     "title": "Administrator",
     "user": "Użytkownik",
     "username": "Nazwa użytkownika",
@@ -1364,9 +1363,6 @@
     "storage_size": "Przechowywane",
     "storage_test": "Testuj",
     "storage_backend_audit": "Spójność backendu",
-    "time_day_ago": "{{n}} dni temu",
-    "time_hour_ago": "{{n}} godz temu",
-    "time_just_now": "właśnie",
     "unchanged": "Pozostaw puste, aby zachować aktualność",
     "running": "Działanie…",
     "maintenance": "Konserwacja",
@@ -1790,7 +1786,22 @@
     "origin_client": "klient",
     "scopes_edit": "Zakresy",
     "scopes_edit_title": "Dostęp dla tego hasła aplikacji",
-    "scopes_none": "Brak"
+    "scopes_none": "Brak",
+    "section_account": "Konto",
+    "section_authentication": "Uwierzytelnianie",
+    "section_sessions": "Sesje",
+    "section_app_passwords": "Hasła aplikacji",
+    "sessions": {
+      "intro": "Wszystkie przeglądarki zalogowane na Twoim koncie. Unieważnij to, czego nie rozpoznajesz.",
+      "include_revoked": "Pokaż unieważnione",
+      "include_revoked_hint": "Pokaż także sesje unieważnione lub wygasłe.",
+      "revoke_title": "Unieważnić tę sesję?",
+      "revoke_body": "Ta przeglądarka zostanie wylogowana przy następnym żądaniu. Wszystko, co robiła, zostanie przerwane.",
+      "revoke_current_title": "Wylogować z tej przeglądarki?",
+      "revoke_current_body": "To sesja, z której korzystasz teraz. Unieważnienie wyloguje Cię natychmiast i trzeba będzie zalogować się ponownie.",
+      "revoked": "Sesja unieważniona.",
+      "revoked_current": "Wylogowano z tej przeglądarki."
+    }
   },
   "upload": {
     "uploading": "Przesyłanie...",
@@ -2317,5 +2328,12 @@
     "continue_as_this_account": "Kontynuuj",
     "use_another_account": "Użyj innego konta",
     "signed_in_as": "Jesteś zalogowany jako"
+  },
+  "time": {
+    "never": "Nigdy",
+    "just_now": "właśnie",
+    "min_ago": "{{n}} min temu",
+    "hour_ago": "{{n}} godz temu",
+    "day_ago": "{{n}} dni temu"
   }
 }

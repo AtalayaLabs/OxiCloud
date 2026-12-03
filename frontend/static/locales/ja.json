@@ -94,7 +94,8 @@
     "account": "アカウント",
     "section_library": "ライブラリ",
     "section_sharing": "共有",
-    "calendars": "カレンダー"
+    "calendars": "カレンダー",
+    "profile_sections": "プロフィールのセクション"
   },
   "photos": {
     "empty_state": "写真はまだありません",
@@ -997,7 +998,6 @@
     "inactive": "非アクティブ",
     "you_badge": "(あなた)",
     "local": "ローカル",
-    "never": "未ログイン",
     "just_now": "たった今",
     "minutes_ago": "{{n}}分前",
     "hours_ago": "{{n}}時間前",
@@ -1154,7 +1154,6 @@
     "storage": "ストレージ",
     "storage_endpoint": "エンドポイントURL",
     "storage_tab": "ストレージ",
-    "time_min_ago": "{{n}}分前",
     "title": "管理者",
     "user": "ユーザー",
     "username": "ユーザー名",
@@ -1364,9 +1363,6 @@
     "storage_size": "保存済み",
     "storage_test": "テスト",
     "storage_backend_audit": "バックエンドの一貫性",
-    "time_day_ago": "{{n}} 日前",
-    "time_hour_ago": "{{n}} 時間前",
-    "time_just_now": "ちょうど今",
     "unchanged": "最新の状態を保つには空白のままにしてください",
     "running": "実行中…",
     "maintenance": "メンテナンス",
@@ -1790,7 +1786,22 @@
     "origin_client": "クライアント",
     "scopes_edit": "スコープ",
     "scopes_edit_title": "このアプリパスワードのアクセス範囲",
-    "scopes_none": "なし"
+    "scopes_none": "なし",
+    "section_account": "アカウント",
+    "section_authentication": "認証",
+    "section_sessions": "セッション",
+    "section_app_passwords": "アプリパスワード",
+    "sessions": {
+      "intro": "アカウントにサインインしているすべてのブラウザー。見覚えのないものは失効させてください。",
+      "include_revoked": "失効済みを表示",
+      "include_revoked_hint": "失効または期限切れのセッションも一覧に表示します。",
+      "revoke_title": "このセッションを失効させますか？",
+      "revoke_body": "そのブラウザーは次のリクエストでサインアウトされます。実行中の処理は停止します。",
+      "revoke_current_title": "このブラウザーからサインアウトしますか？",
+      "revoke_current_body": "これは現在使用中のセッションです。失効させるとすぐにサインアウトされ、再度サインインが必要になります。",
+      "revoked": "セッションを失効させました。",
+      "revoked_current": "このブラウザーからサインアウトしました。"
+    }
   },
   "upload": {
     "uploading": "アップロード中...",
@@ -2317,5 +2328,12 @@
     "continue_as_this_account": "続行",
     "use_another_account": "別のアカウントを使用",
     "signed_in_as": "次のアカウントでサインインしています"
+  },
+  "time": {
+    "never": "未ログイン",
+    "just_now": "ちょうど今",
+    "min_ago": "{{n}}分前",
+    "hour_ago": "{{n}} 時間前",
+    "day_ago": "{{n}} 日前"
   }
 }

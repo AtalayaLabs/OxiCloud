@@ -94,7 +94,8 @@
     "account": "حساب",
     "section_library": "کتابخانه",
     "section_sharing": "اشتراک‌گذاری",
-    "calendars": "تقویم‌ها"
+    "calendars": "تقویم‌ها",
+    "profile_sections": "بخش‌های پروفایل"
   },
   "photos": {
     "empty_state": "هنوز عکسی نیست",
@@ -977,7 +978,6 @@
     "inactive": "غیرفعال",
     "you_badge": "(شما)",
     "local": "محلی",
-    "never": "هرگز",
     "just_now": "همین الان",
     "minutes_ago": "{{n}} دقیقه پیش",
     "hours_ago": "{{n}} ساعت پیش",
@@ -1134,7 +1134,6 @@
     "storage": "فضا",
     "storage_endpoint": "آدرس نقطه پایانی",
     "storage_tab": "فضا",
-    "time_min_ago": "{{n}} دقیقه پیش",
     "title": "مدیر",
     "user": "کاربر",
     "username": "نام کاربری",
@@ -1344,9 +1343,6 @@
     "storage_size": "ذخیره شده",
     "storage_test": "تست کنید",
     "storage_backend_audit": "سازگاری باطن",
-    "time_day_ago": "{{n}} روز پیش",
-    "time_hour_ago": "{{n}} ساعت پیش",
-    "time_just_now": "همین الان",
     "unchanged": "برای حفظ جریان، خالی بگذارید",
     "running": "در حال دویدن…",
     "maintenance": "تعمیر و نگهداری",
@@ -1770,7 +1766,22 @@
     "origin_client": "کارخواه",
     "scopes_edit": "دامنه‌ها",
     "scopes_edit_title": "دسترسی این رمز برنامه",
-    "scopes_none": "هیچ"
+    "scopes_none": "هیچ",
+    "section_account": "حساب",
+    "section_authentication": "احراز هویت",
+    "section_sessions": "نشست‌ها",
+    "section_app_passwords": "گذرواژه‌های برنامه",
+    "sessions": {
+      "intro": "همهٔ مرورگرهایی که به حساب شما وارد شده‌اند. هر چه را نمی‌شناسید ابطال کنید.",
+      "include_revoked": "نمایش ابطال‌شده‌ها",
+      "include_revoked_hint": "نشست‌های ابطال‌شده یا منقضی هم فهرست شوند.",
+      "revoke_title": "این نشست ابطال شود؟",
+      "revoke_body": "آن مرورگر در درخواست بعدی خارج می‌شود و هر کاری که در جریان بود متوقف می‌شود.",
+      "revoke_current_title": "از این مرورگر خارج شوید؟",
+      "revoke_current_body": "این همان نشستی است که اکنون استفاده می‌کنید. ابطال آن شما را فوراً خارج می‌کند و باید دوباره وارد شوید.",
+      "revoked": "نشست ابطال شد.",
+      "revoked_current": "از این مرورگر خارج شدید."
+    }
   },
   "notifications": {
     "file_renamed": "فایل تغییر نام داد",
@@ -2317,5 +2328,12 @@
     "continue_as_this_account": "ادامه",
     "use_another_account": "استفاده از حساب دیگر",
     "signed_in_as": "شما وارد شده‌اید با نام"
+  },
+  "time": {
+    "never": "هرگز",
+    "just_now": "همین الان",
+    "min_ago": "{{n}} دقیقه پیش",
+    "hour_ago": "{{n}} ساعت پیش",
+    "day_ago": "{{n}} روز پیش"
   }
 }

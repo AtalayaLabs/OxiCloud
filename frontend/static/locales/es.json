@@ -94,7 +94,8 @@
     "account": "Cuenta",
     "section_library": "Biblioteca",
     "section_sharing": "Compartir",
-    "calendars": "Calendarios"
+    "calendars": "Calendarios",
+    "profile_sections": "Secciones del perfil"
   },
   "photos": {
     "empty_state": "Aún no hay fotos",
@@ -997,7 +998,6 @@
     "inactive": "Inactivo",
     "you_badge": "(tú)",
     "local": "Local",
-    "never": "Nunca",
     "just_now": "Ahora mismo",
     "minutes_ago": "hace {{n}}m",
     "hours_ago": "hace {{n}}h",
@@ -1154,7 +1154,6 @@
     "storage": "Almacenamiento",
     "storage_endpoint": "URL del Endpoint",
     "storage_tab": "Almacenamiento",
-    "time_min_ago": "hace {{n}} min",
     "title": "Admin",
     "user": "Usuario",
     "username": "Nombre de usuario",
@@ -1371,9 +1370,6 @@
     "storage_size": "almacenado",
     "storage_test": "Prueba",
     "storage_backend_audit": "Consistencia del backend",
-    "time_day_ago": "Hace {{n}} d",
-    "time_hour_ago": "Hace {{n}} h",
-    "time_just_now": "En este momento",
     "unchanged": "Déjelo en blanco para mantenerse actualizado",
     "mounts": {
       "tab": "Montajes externos",
@@ -1790,7 +1786,22 @@
     "origin_client": "cliente",
     "scopes_edit": "Ámbitos",
     "scopes_edit_title": "Acceso de esta contraseña de aplicación",
-    "scopes_none": "Ninguno"
+    "scopes_none": "Ninguno",
+    "section_account": "Cuenta",
+    "section_authentication": "Autenticación",
+    "section_sessions": "Sesiones",
+    "section_app_passwords": "Contraseñas de aplicación",
+    "sessions": {
+      "intro": "Todos los navegadores con sesión iniciada en tu cuenta. Revoca lo que no reconozcas.",
+      "include_revoked": "Mostrar revocadas",
+      "include_revoked_hint": "Listar también las sesiones revocadas o caducadas.",
+      "revoke_title": "¿Revocar esta sesión?",
+      "revoke_body": "Ese navegador se cerrará en su próxima petición. Todo lo que estuviera haciendo se detiene.",
+      "revoke_current_title": "¿Cerrar la sesión de este navegador?",
+      "revoke_current_body": "Es la sesión que estás usando ahora mismo. Al revocarla se cerrará de inmediato y tendrás que iniciar sesión otra vez.",
+      "revoked": "Sesión revocada.",
+      "revoked_current": "Sesión cerrada en este navegador."
+    }
   },
   "upload": {
     "uploading": "Subiendo...",
@@ -2317,5 +2328,12 @@
     "continue_as_this_account": "Continuar",
     "use_another_account": "Usar otra cuenta",
     "signed_in_as": "Ha iniciado sesión como"
+  },
+  "time": {
+    "never": "Nunca",
+    "just_now": "En este momento",
+    "min_ago": "hace {{n}} min",
+    "hour_ago": "Hace {{n}} h",
+    "day_ago": "Hace {{n}} d"
   }
 }

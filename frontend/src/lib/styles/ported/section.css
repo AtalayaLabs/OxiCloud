@@ -2,13 +2,13 @@
  * Shared admin surface.
  *
  * Imported once by `routes/admin/[[tab]]/+page.svelte`. Every selector is
- * scoped under `.admin-page` because the stylesheet is global while the
+ * scoped under `.section-page` because the stylesheet is global while the
  * admin surface is not: `AdminJobsPanel` and `AdminDrivePoliciesPanel`
  * render inside that root and cannot see the route's scoped styles, which
  * is why their `.card` and `.status` blocks used to render unstyled.
  */
 
-.admin-page {
+.section-page {
     display: flex;
     flex-direction: column;
     gap: var(--space-4);
@@ -16,17 +16,17 @@
 
 /* Banner margins are the flex gap's job here; two sources of spacing made
    every banner sit 32px off the next block. */
-.admin-page > .banner {
+.section-page > .banner {
     margin-bottom: 0;
 }
 
-.admin-page .admin-card > .banner:last-child {
+.section-page .section-card > .banner:last-child {
     margin-bottom: 0;
 }
 
 /* ── Sticky header ─────────────────────────────────────────── */
 
-.admin-page .admin-title {
+.section-page .section-title {
     margin: 0;
     min-width: 0;
     white-space: nowrap;
@@ -34,18 +34,18 @@
     text-overflow: ellipsis;
 }
 
-.admin-page .admin-actions {
+.section-page .section-actions {
     flex: 1 1 auto;
     justify-content: flex-end;
     align-items: center;
     flex-wrap: wrap;
 }
 
-.admin-page .admin-actions--filters {
+.section-page .section-actions--filters {
     gap: var(--space-2);
 }
 
-.admin-page .admin-meta {
+.section-page .section-meta {
     display: inline-flex;
     align-items: center;
     gap: var(--space-1-5);
@@ -53,12 +53,12 @@
     color: var(--color-text-muted);
 }
 
-.admin-page .admin-meta code {
+.section-page .section-meta code {
     font-family: var(--font-mono);
     overflow-wrap: anywhere;
 }
 
-.admin-page .admin-filter {
+.section-page .section-filter {
     display: inline-flex;
     align-items: center;
     gap: var(--space-2);
@@ -66,11 +66,11 @@
     color: var(--color-text-muted);
 }
 
-.admin-page .admin-filter input[type='text'] {
+.section-page .section-filter input[type='text'] {
     min-width: 18ch;
 }
 
-.admin-page .admin-toggle {
+.section-page .section-toggle {
     display: inline-flex;
     align-items: center;
     gap: var(--space-2);
@@ -83,17 +83,17 @@
     /* The toolbar is title + controls on one row when they fit. A filter
        cluster is wider than that, so it takes its own row; `flex-wrap`
        is what lets the 100% basis below actually drop to a new line. */
-    .admin-page .actions-bar {
+    .section-page .actions-bar {
         flex-wrap: wrap;
         row-gap: var(--space-2);
     }
 
-    .admin-page .admin-actions--filters {
+    .section-page .section-actions--filters {
         flex: 1 1 100%;
         justify-content: flex-start;
     }
 
-    .admin-page .admin-filter input[type='text'] {
+    .section-page .section-filter input[type='text'] {
         flex: 1 1 auto;
         min-width: 0;
     }
@@ -102,12 +102,12 @@
 /* Phones: the primary action collapses to its glyph, like files' "+".
    The label is visually hidden, not removed — screen readers keep it. */
 @media (max-width: 640px) {
-    .admin-page .admin-primary {
+    .section-page .section-primary {
         min-width: 2.5rem;
         min-height: 2.5rem;
     }
 
-    .admin-page .admin-primary .admin-primary__label {
+    .section-page .section-primary .section-primary__label {
         position: absolute;
         width: 1px;
         height: 1px;
@@ -120,46 +120,46 @@
 
 /* ── Card ──────────────────────────────────────────────────── */
 
-.admin-page .admin-card {
+.section-page .section-card {
     background: var(--color-bg-surface);
     border-radius: var(--radius-xl);
     box-shadow: 0 1px 3px var(--color-shadow-xs);
     padding: var(--space-5);
 }
 
-.admin-page .admin-card > h2 {
+.section-page .section-card > h2 {
     margin: 0 0 var(--space-3);
     font-size: var(--text-md);
     font-weight: var(--weight-semibold);
     color: var(--color-text-heading);
 }
 
-.admin-page .admin-card > h2:only-child {
+.section-page .section-card > h2:only-child {
     margin-bottom: 0;
 }
 
 /* Nested panel inside a card — the storage entries and ops banners. Reads
    as a division of its parent, not as a second competing card. */
-.admin-page .admin-subcard {
+.section-page .section-subcard {
     background: var(--color-bg-subtle);
     border-radius: var(--radius-md);
     padding: var(--space-3);
 }
 
-.admin-page .admin-section-title {
+.section-page .section-section-title {
     margin: var(--space-2) 0 0;
     font-size: var(--text-lg);
     font-weight: var(--weight-semibold);
     color: var(--color-text-heading);
 }
 
-.admin-page .admin-section-title:first-child {
+.section-page .section-section-title:first-child {
     margin-top: 0;
 }
 
 /* ── Table ─────────────────────────────────────────────────── */
 
-.admin-page .admin-table {
+.section-page .section-table {
     background: var(--color-item);
     border-radius: var(--radius-xl);
     box-shadow: 0 1px 3px var(--color-shadow-xs);
@@ -168,43 +168,43 @@
     overflow-x: auto;
 }
 
-.admin-page .admin-table table {
+.section-page .section-table table {
     width: 100%;
     border-collapse: collapse;
 }
 
-.admin-page .admin-table th,
-.admin-page .admin-table td {
+.section-page .section-table th,
+.section-page .section-table td {
     text-align: left;
     padding: var(--space-2) 15px;
     border-bottom: 1px solid var(--color-border-faint);
     font-size: var(--text-base);
 }
 
-.admin-page .admin-table th {
+.section-page .section-table th {
     padding: 15px;
     font-weight: var(--weight-semibold);
     color: var(--color-text);
     background: var(--color-bg-subtle);
 }
 
-.admin-page .admin-table tbody tr {
+.section-page .section-table tbody tr {
     transition: background-color var(--motion-fast) var(--ease-standard);
 }
 
-.admin-page .admin-table tbody tr:hover {
+.section-page .section-table tbody tr:hover {
     background: var(--color-item-hover);
 }
 
-.admin-page .admin-table tbody tr:last-child td {
+.section-page .section-table tbody tr:last-child td {
     border-bottom: 0;
 }
 
-.admin-page .admin-table .col-center {
+.section-page .section-table .col-center {
     text-align: center;
 }
 
-.admin-page .admin-pager {
+.section-page .section-pager {
     display: flex;
     align-items: center;
     justify-content: center;
@@ -218,23 +218,23 @@
 /* Phones: the header row goes away and each row becomes a card. Cells whose
    value is ambiguous without its column header carry `data-label`. */
 @media (width <= 48rem) {
-    .admin-page .admin-table--cards {
+    .section-page .section-table--cards {
         background: transparent;
         box-shadow: none;
         border-radius: 0;
         overflow: visible;
     }
 
-    .admin-page .admin-table--cards table,
-    .admin-page .admin-table--cards tbody {
+    .section-page .section-table--cards table,
+    .section-page .section-table--cards tbody {
         display: block;
     }
 
-    .admin-page .admin-table--cards thead {
+    .section-page .section-table--cards thead {
         display: none;
     }
 
-    .admin-page .admin-table--cards tbody tr {
+    .section-page .section-table--cards tbody tr {
         display: grid;
         grid-template-columns: minmax(0, 1fr);
         align-items: center;
@@ -246,18 +246,18 @@
         box-shadow: 0 1px 3px var(--color-shadow-xs);
     }
 
-    .admin-page .admin-table--cards tbody td {
+    .section-page .section-table--cards tbody td {
         grid-column: 1;
     }
 
-    .admin-page .admin-table--cards tbody td:last-child {
+    .section-page .section-table--cards tbody td:last-child {
         justify-self: end;
     }
 
     /* Identity left, actions right, the rest in reading order. Each typed
        table names its own areas; a cell whose value is ambiguous without
        its header carries `data-label`. */
-    .admin-page .admin-table--users tbody tr {
+    .section-page .section-table--users tbody tr {
         grid-template-columns: minmax(0, 1fr) auto;
         grid-template-areas:
             'who actions'
@@ -266,39 +266,39 @@
             'quota last';
     }
 
-    .admin-page .admin-table--users tbody td:nth-child(1) {
+    .section-page .section-table--users tbody td:nth-child(1) {
         grid-area: who;
         min-width: 0;
     }
 
-    .admin-page .admin-table--users tbody td:nth-child(2) {
+    .section-page .section-table--users tbody td:nth-child(2) {
         grid-area: role;
     }
 
-    .admin-page .admin-table--users tbody td:nth-child(3) {
+    .section-page .section-table--users tbody td:nth-child(3) {
         grid-area: auth;
     }
 
-    .admin-page .admin-table--users tbody td:nth-child(4) {
+    .section-page .section-table--users tbody td:nth-child(4) {
         grid-area: status;
         justify-self: end;
     }
 
-    .admin-page .admin-table--users tbody td:nth-child(5) {
+    .section-page .section-table--users tbody td:nth-child(5) {
         grid-area: quota;
     }
 
-    .admin-page .admin-table--users tbody td:nth-child(6) {
+    .section-page .section-table--users tbody td:nth-child(6) {
         grid-area: last;
         justify-self: end;
     }
 
-    .admin-page .admin-table--users tbody td:nth-child(7) {
+    .section-page .section-table--users tbody td:nth-child(7) {
         grid-area: actions;
         place-self: start end;
     }
 
-    .admin-page .admin-table--sessions tbody tr {
+    .section-page .section-table--sessions tbody tr {
         grid-template-columns: minmax(0, 1fr) auto;
         grid-template-areas:
             'who actions'
@@ -310,46 +310,46 @@
             'bound bound';
     }
 
-    .admin-page .admin-table--sessions tbody td:nth-child(1) {
+    .section-page .section-table--sessions tbody td:nth-child(1) {
         grid-area: who;
         min-width: 0;
     }
 
-    .admin-page .admin-table--sessions tbody td:nth-child(2) {
+    .section-page .section-table--sessions tbody td:nth-child(2) {
         grid-area: origin;
     }
 
-    .admin-page .admin-table--sessions tbody td:nth-child(3) {
+    .section-page .section-table--sessions tbody td:nth-child(3) {
         grid-area: created;
     }
 
-    .admin-page .admin-table--sessions tbody td:nth-child(4) {
+    .section-page .section-table--sessions tbody td:nth-child(4) {
         grid-area: expires;
     }
 
-    .admin-page .admin-table--sessions tbody td:nth-child(5) {
+    .section-page .section-table--sessions tbody td:nth-child(5) {
         grid-area: ip;
     }
 
-    .admin-page .admin-table--sessions tbody td:nth-child(6) {
+    .section-page .section-table--sessions tbody td:nth-child(6) {
         grid-area: agent;
     }
 
-    .admin-page .admin-table--sessions tbody td:nth-child(7) {
+    .section-page .section-table--sessions tbody td:nth-child(7) {
         grid-area: bound;
     }
 
-    .admin-page .admin-table--sessions tbody td:nth-child(8) {
+    .section-page .section-table--sessions tbody td:nth-child(8) {
         grid-area: status;
         justify-self: end;
     }
 
-    .admin-page .admin-table--sessions tbody td:nth-child(9) {
+    .section-page .section-table--sessions tbody td:nth-child(9) {
         grid-area: actions;
         place-self: start end;
     }
 
-    .admin-page .admin-table--drives tbody tr {
+    .section-page .section-table--drives tbody tr {
         grid-template-columns: minmax(0, 1fr) auto;
         grid-template-areas:
             'who actions'
@@ -357,51 +357,51 @@
             'usage created';
     }
 
-    .admin-page .admin-table--drives tbody td:nth-child(1) {
+    .section-page .section-table--drives tbody td:nth-child(1) {
         grid-area: who;
         min-width: 0;
     }
 
-    .admin-page .admin-table--drives tbody td:nth-child(2) {
+    .section-page .section-table--drives tbody td:nth-child(2) {
         grid-area: kind;
     }
 
-    .admin-page .admin-table--drives tbody td:nth-child(3) {
+    .section-page .section-table--drives tbody td:nth-child(3) {
         grid-area: owners;
         justify-self: end;
     }
 
-    .admin-page .admin-table--drives tbody td:nth-child(4) {
+    .section-page .section-table--drives tbody td:nth-child(4) {
         grid-area: usage;
     }
 
-    .admin-page .admin-table--drives tbody td:nth-child(5) {
+    .section-page .section-table--drives tbody td:nth-child(5) {
         grid-area: created;
         justify-self: end;
     }
 
-    .admin-page .admin-table--drives tbody td:nth-child(6) {
+    .section-page .section-table--drives tbody td:nth-child(6) {
         grid-area: actions;
         place-self: start end;
     }
 
-    .admin-page .admin-table--cards tbody tr:last-child {
+    .section-page .section-table--cards tbody tr:last-child {
         margin-bottom: 0;
     }
 
-    .admin-page .admin-table--cards tbody td {
+    .section-page .section-table--cards tbody td {
         padding: 0;
         border: 0;
     }
 
-    .admin-page .admin-table--cards tbody td[data-label]::before {
+    .section-page .section-table--cards tbody td[data-label]::before {
         content: attr(data-label) ' ';
         color: var(--color-text-muted);
         font-size: var(--text-xs);
     }
 
     /* 32px is a mouse target; a thumb needs more, and the card has room. */
-    .admin-page .admin-table--cards .btn-action {
+    .section-page .section-table--cards .btn-action {
         width: 2.5rem;
         height: 2.5rem;
     }
@@ -409,7 +409,7 @@
 
 /* ── Chip ──────────────────────────────────────────────────── */
 
-.admin-page .admin-chip {
+.section-page .section-chip {
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
@@ -426,40 +426,40 @@
     vertical-align: middle;
 }
 
-.admin-page .admin-chip--success,
-.admin-page .admin-chip--active,
-.admin-page .admin-chip--opaque {
+.section-page .section-chip--success,
+.section-page .section-chip--active,
+.section-page .section-chip--opaque {
     background: var(--color-success-bg);
     color: var(--color-success-text);
 }
 
-.admin-page .admin-chip--info,
-.admin-page .admin-chip--admin,
-.admin-page .admin-chip--oidc,
-.admin-page .admin-chip--opaque-registered {
+.section-page .section-chip--info,
+.section-page .section-chip--admin,
+.section-page .section-chip--oidc,
+.section-page .section-chip--opaque-registered {
     background: var(--color-info-bg);
     color: var(--color-info-text);
 }
 
-.admin-page .admin-chip--warning,
-.admin-page .admin-chip--owner,
-.admin-page .admin-chip--external,
-.admin-page .admin-chip--mail,
-.admin-page .admin-chip--env {
+.section-page .section-chip--warning,
+.section-page .section-chip--owner,
+.section-page .section-chip--external,
+.section-page .section-chip--mail,
+.section-page .section-chip--env {
     background: var(--color-warning-bg);
     color: var(--color-warning-text);
 }
 
-.admin-page .admin-chip--inactive,
-.admin-page .admin-chip--user,
-.admin-page .admin-chip--password,
-.admin-page .admin-chip--local,
-.admin-page .admin-chip--origin {
+.section-page .section-chip--inactive,
+.section-page .section-chip--user,
+.section-page .section-chip--password,
+.section-page .section-chip--local,
+.section-page .section-chip--origin {
     background: var(--color-bg-muted);
     color: var(--color-text-muted);
 }
 
-.admin-page .admin-chip--self {
+.section-page .section-chip--self {
     background: var(--color-warning-bg);
     color: var(--color-warning-text);
     margin-left: var(--space-1);
@@ -467,51 +467,51 @@
 
 /* ── Result line ───────────────────────────────────────────── */
 
-.admin-page .admin-result {
+.section-page .section-result {
     margin: var(--space-2) 0 0;
     font-size: var(--text-sm);
 }
 
-.admin-page .admin-result--ok {
+.section-page .section-result--ok {
     color: var(--color-success-text);
 }
 
-.admin-page .admin-result--error {
+.section-page .section-result--error {
     color: var(--color-error-text);
 }
 
-.admin-page .admin-result--warn {
+.section-page .section-result--warn {
     color: var(--color-warning-text);
 }
 
 /* Row-action modifiers on top of the global `.btn-action`. */
-.admin-page .btn-action--delete {
+.section-page .btn-action--delete {
     color: var(--color-danger-alt);
 }
 
-.admin-page .btn-action--delete:hover {
+.section-page .btn-action--delete:hover {
     color: var(--color-danger-alt);
     background: var(--color-danger-light-bg);
 }
 
-.admin-page .btn-action--success {
+.section-page .btn-action--success {
     color: var(--color-success-text);
 }
 
-.admin-page .btn-action--placeholder {
+.section-page .btn-action--placeholder {
     visibility: hidden;
     pointer-events: none;
 }
 
 /* ── Form controls ─────────────────────────────────────────── */
 
-.admin-page input[type='text'],
-.admin-page input[type='email'],
-.admin-page input[type='password'],
-.admin-page input[type='number'],
-.admin-page input[type='datetime-local'],
-.admin-page select,
-.admin-page textarea {
+.section-page input[type='text'],
+.section-page input[type='email'],
+.section-page input[type='password'],
+.section-page input[type='number'],
+.section-page input[type='datetime-local'],
+.section-page select,
+.section-page textarea {
     padding: var(--space-2) var(--space-3);
     border: 1px solid var(--color-border);
     border-radius: var(--radius-md);
@@ -521,22 +521,22 @@
     font-size: var(--text-base);
 }
 
-.admin-page input[type='text']:focus-visible,
-.admin-page input[type='email']:focus-visible,
-.admin-page input[type='password']:focus-visible,
-.admin-page input[type='number']:focus-visible,
-.admin-page input[type='datetime-local']:focus-visible,
-.admin-page select:focus-visible,
-.admin-page textarea:focus-visible {
+.section-page input[type='text']:focus-visible,
+.section-page input[type='email']:focus-visible,
+.section-page input[type='password']:focus-visible,
+.section-page input[type='number']:focus-visible,
+.section-page input[type='datetime-local']:focus-visible,
+.section-page select:focus-visible,
+.section-page textarea:focus-visible {
     outline: 2px solid var(--color-focus-ring);
     outline-offset: 1px;
 }
 
-.admin-page input[type='checkbox'] {
+.section-page input[type='checkbox'] {
     accent-color: var(--color-accent);
 }
 
-.admin-page .admin-form {
+.section-page .section-form {
     display: flex;
     flex-direction: column;
     gap: var(--space-3);
@@ -544,11 +544,11 @@
 
 /* A 1200px-wide text field is unreadable. The card stays full width; its
    form does not. Modal forms keep the dialog's own width. */
-.admin-page .admin-card .admin-form {
+.section-page .section-card .section-form {
     max-width: 40rem;
 }
 
-.admin-page .admin-form > label {
+.section-page .section-form > label {
     display: flex;
     flex-direction: column;
     gap: var(--space-1);
@@ -556,7 +556,7 @@
     color: var(--color-text-secondary);
 }
 
-.admin-page .admin-check {
+.section-page .section-check {
     display: flex;
     align-items: center;
     gap: var(--space-2);
@@ -565,31 +565,31 @@
     cursor: pointer;
 }
 
-.admin-page .admin-form > label.admin-check {
+.section-page .section-form > label.section-check {
     flex-direction: row;
     align-items: center;
     gap: var(--space-2);
 }
 
-.admin-page .admin-form > .btn {
+.section-page .section-form > .btn {
     align-self: flex-start;
     min-width: 8rem;
 }
 
-.admin-page .admin-form > .btn.btn-block {
+.section-page .section-form > .btn.btn-block {
     align-self: stretch;
 }
 
-.admin-page .btn-sm {
+.section-page .btn-sm {
     padding: var(--space-2) var(--space-4);
     font-size: var(--text-sm);
 }
 
-.admin-page .admin-mono {
+.section-page .section-mono {
     font-family: var(--font-mono);
 }
 
-.admin-page .admin-truncate {
+.section-page .section-truncate {
     max-width: 28ch;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -598,7 +598,55 @@
 
 /* Route- and child-component-scoped styles cannot reach across Svelte
    component boundaries; both admin panels use `.muted` for secondary copy. */
-.admin-page .muted {
+.section-page .muted {
     color: var(--color-text-muted);
     font-size: var(--text-sm);
+}
+
+/*
+ * Shared by the sectioned pages and by `SessionsTable`, which renders in
+ * both of them. These lived in the admin page's scoped `<style>` until the
+ * sessions table became a component: a scoped rule cannot reach a child
+ * component's markup, and the admin users tab still uses them, so copying
+ * into the component would have created exactly the second definition this
+ * stylesheet exists to avoid.
+ */
+.user-vignette-cell {
+	display: flex;
+	align-items: center;
+	gap: var(--space-2);
+	flex-wrap: wrap;
+}
+.presence-dot {
+	display: inline-block;
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	margin-right: var(--space-1);
+	vertical-align: middle;
+	box-sizing: border-box;
+}
+.presence-dot--online {
+	background: var(--color-success-alt);
+}
+.presence-dot--idle {
+	background: transparent;
+	border: 1px solid var(--color-border);
+}
+
+/*
+ * A card's commit row. The eye runs down the fields and finds the action at
+ * the trailing edge, where one is looked for, while the card's prose stays
+ * left-anchored. The app-password list had this rule locally and the other
+ * profile forms did not, which is the inconsistency it now fixes.
+ *
+ * `flex-end`, not `right`: it follows the writing direction, so the Arabic
+ * and Farsi locales get the action on the left without a second rule.
+ */
+.section-page .section-card__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--space-2);
 }

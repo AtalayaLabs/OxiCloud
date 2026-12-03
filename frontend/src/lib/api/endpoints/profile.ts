@@ -5,12 +5,18 @@ import {
 	changePassword as sdkChangePassword,
 	createAppPassword as sdkCreateAppPassword,
 	listAppPasswords as sdkListAppPasswords,
+	listOwnSessions as sdkListOwnSessions,
+	revokeOwnSession as sdkRevokeOwnSession,
 	deleteAppPassword as sdkDeleteAppPassword,
 	updateAppPassword as sdkUpdateAppPassword,
 	updateProfile as sdkUpdateProfile,
 	updateUserImage as sdkUpdateUserImage
 } from '../generated/openapi/sdk.gen';
-import type { AppPasswordSummaryDto, UpdateProfileDto } from '../generated/openapi/types.gen';
+import type {
+	AppPasswordSummaryDto,
+	SessionsPageDto,
+	UpdateProfileDto
+} from '../generated/openapi/types.gen';
 
 export async function updateProfile(patch: UpdateProfileDto): Promise<SelfUser> {
 	// Phase 4 — SDK call. The pre-migration contract branched on three
@@ -249,4 +255,43 @@ export async function deleteAppPassword(id: string): Promise<void> {
 			cause: e
 		});
 	}
+}
+
+/**
+ * The caller's OWN signed-in sessions — `GET /api/auth/sessions`.
+ *
+ * The self twin of `listAdminSessions`: same `SessionsPageDto`, same rows,
+ * different authority. The server scopes the listing to the caller, so there
+ * is no user filter to pass — asking for someone else's sessions is not a
+ * parameter this endpoint has.
+ *
+ * Errors propagate, unlike `listAppPasswords`'s swallow-to-`[]`: an empty
+ * session list is impossible for a signed-in caller (they are holding one),
+ * so rendering "no sessions" on a transient failure would state something
+ * that cannot be true.
+ */
+export function listOwnSessions(
+	opts: { includeRevoked?: boolean; limit?: number; offset?: number } = {}
+): Promise<SessionsPageDto> {
+	// `responseStyle: 'data'` on the generated client — it resolves to the
+	// body, not an envelope.
+	return sdkListOwnSessions({
+		query: {
+			include_revoked: opts.includeRevoked,
+			limit: opts.limit,
+			offset: opts.offset
+		},
+		throwOnError: true
+	});
+}
+
+/**
+ * Revoke one of the caller's own sessions — `DELETE /api/auth/sessions/{id}`.
+ *
+ * Revoking the CURRENT session signs the caller out of the page they are
+ * clicking in; the confirmation wording is the caller's job, and
+ * `SessionsTable` hands `isCurrent` to its `onRevoke` for exactly that.
+ */
+export function revokeOwnSession(sessionId: string): Promise<void> {
+	return sdkRevokeOwnSession({ path: { id: sessionId }, throwOnError: true }).then(() => undefined);
 }

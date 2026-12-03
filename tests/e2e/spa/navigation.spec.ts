@@ -32,6 +32,12 @@ const SHELL_ROUTES: { path: string; name: string }[] = [
   { path: '/trash', name: 'trash' },
   { path: '/search?q=README', name: 'search' },
   { path: '/profile', name: 'profile' },
+  // One entry per profile section. The index alone would leave three routes
+  // unchecked, and a section that fails to mount inside the shell is exactly
+  // what splitting one page into four risks.
+  { path: '/profile/authentication', name: 'profile authentication' },
+  { path: '/profile/sessions', name: 'profile sessions' },
+  { path: '/profile/app-passwords', name: 'profile app passwords' },
   { path: '/groups', name: 'groups' },
   { path: '/admin', name: 'admin' },
 ];

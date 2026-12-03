@@ -94,7 +94,8 @@
     "account": "Account",
     "section_library": "Libreria",
     "section_sharing": "Condivisione",
-    "calendars": "Calendari"
+    "calendars": "Calendari",
+    "profile_sections": "Sezioni del profilo"
   },
   "photos": {
     "empty_state": "Nessuna foto ancora",
@@ -997,7 +998,6 @@
     "inactive": "Inattivo",
     "you_badge": "(tu)",
     "local": "Locale",
-    "never": "Mai",
     "just_now": "Proprio adesso",
     "minutes_ago": "{{n}}min fa",
     "hours_ago": "{{n}}h fa",
@@ -1154,7 +1154,6 @@
     "storage": "Archiviazione",
     "storage_endpoint": "URL endpoint",
     "storage_tab": "Archiviazione",
-    "time_min_ago": "{{n}} min fa",
     "title": "Admin",
     "user": "Utente",
     "username": "Nome utente",
@@ -1364,9 +1363,6 @@
     "storage_size": "Memorizzato",
     "storage_test": "Prova",
     "storage_backend_audit": "Coerenza del back-end",
-    "time_day_ago": "{{n}} giorni fa",
-    "time_hour_ago": "{{n}} h fa",
-    "time_just_now": "proprio adesso",
     "unchanged": "Lascia vuoto per rimanere aggiornato",
     "running": "Corsa…",
     "maintenance": "Manutenzione",
@@ -1790,7 +1786,22 @@
     "origin_client": "client",
     "scopes_edit": "Ambiti",
     "scopes_edit_title": "Accesso per questa password applicazione",
-    "scopes_none": "Nessuno"
+    "scopes_none": "Nessuno",
+    "section_account": "Account",
+    "section_authentication": "Autenticazione",
+    "section_sessions": "Sessioni",
+    "section_app_passwords": "Password per app",
+    "sessions": {
+      "intro": "Tutti i browser collegati al tuo account. Revoca ciò che non riconosci.",
+      "include_revoked": "Mostra revocate",
+      "include_revoked_hint": "Elenca anche le sessioni revocate o scadute.",
+      "revoke_title": "Revocare questa sessione?",
+      "revoke_body": "Quel browser verrà disconnesso alla richiesta successiva. Tutto ciò che stava facendo si interrompe.",
+      "revoke_current_title": "Disconnettere questo browser?",
+      "revoke_current_body": "È la sessione che stai usando adesso. Revocandola verrai disconnesso subito e dovrai accedere di nuovo.",
+      "revoked": "Sessione revocata.",
+      "revoked_current": "Disconnesso da questo browser."
+    }
   },
   "upload": {
     "uploading": "Caricamento in corso...",
@@ -2317,5 +2328,12 @@
     "continue_as_this_account": "Continua",
     "use_another_account": "Usa un altro account",
     "signed_in_as": "Hai effettuato l'accesso come"
+  },
+  "time": {
+    "never": "Mai",
+    "just_now": "proprio adesso",
+    "min_ago": "{{n}} min fa",
+    "hour_ago": "{{n}} h fa",
+    "day_ago": "{{n}} giorni fa"
   }
 }

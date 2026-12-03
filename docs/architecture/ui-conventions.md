@@ -1,0 +1,109 @@
+# UI conventions
+
+The rules a surface has to follow to look like the rest of OxiCloud.
+
+**Why this file exists:** [components.md](/architecture/components) answers
+*what already exists* so nobody writes a second one. This answers *how a
+surface behaves* — the decisions that are invisible until two screens
+disagree about them. Both of the norms below were already true in one place
+and false in another, which is how they got written down.
+
+A norm here is not advice. It is the expected behaviour of every surface, and
+a surface that breaks one is a defect rather than a variation. Where a norm is
+mechanically enforceable, the enforcement is named; where it is a convention,
+the place to copy from is named instead.
+
+## Action buttons sit at the trailing edge
+
+**Every commit row in a card — save, apply, update, connect, add — is aligned
+to the trailing edge.** In a left-to-right locale that is the right; in Arabic
+and Farsi it is the left.
+
+The eye runs down the fields and finds the action where it expects one, while
+the card's prose stays anchored at the leading edge. A left-aligned submit
+under a column of inputs reads as another field.
+
+Use the shared class rather than a local rule:
+
+```svelte
+<div class="section-card__actions">
+	<button type="submit">{t('profile.save_profile', 'Save changes')}</button>
+</div>
+```
+
+`.section-card__actions` lives in `frontend/src/lib/styles/ported/section.css`
+and is `display: flex` with `justify-content: flex-end`. **`flex-end`, never
+`right`:** it follows the writing direction, so the RTL locales are handled by
+the same rule rather than a second one. It also carries the gap and the wrap,
+so a pair of buttons (confirm + cancel) needs no extra styling.
+
+This is also why the class is in the shared sheet and not in a page: the rule
+existed as a local one-off in the app-password list for months while every
+other profile form was left-aligned. A norm kept in one component's `<style>`
+is a norm the next component does not inherit.
+
+Two things the norm does NOT cover:
+
+- **Row actions** inside a table cell (revoke, delete, toggle) belong with
+  their row, not at the card's edge.
+- **An affordance attached to a thing** — the pencil on an avatar — belongs on
+  the thing. It is not a commit row.
+
+## A dialog's errors stay in the dialog
+
+**A failure raised by a modal is rendered inside that modal. The modal stays
+open, and no toast is fired.**
+
+A toast fires *behind* the modal backdrop, where it can be missed completely,
+and closing the dialog to report the failure throws away everything the user
+typed. Either way the user is left looking at a surface that did not do what
+they asked and does not say why.
+
+The shape to copy is `frontend/src/routes/profile/app-passwords/+page.svelte`:
+
+```ts
+/**
+ * Failure text for the OPEN dialog.
+ *
+ * Not a toast: a dialog's errors belong inside it. A toast fires behind a
+ * modal backdrop, can be missed entirely, and leaves the user staring at a
+ * dialog that simply did not do anything.
+ */
+let dialogError = $state<string | null>(null);
+```
+
+rendered as the dialog's first child, with `role="alert"` so a screen reader
+announces it:
+
+```svelte
+{#if dialogError}
+	<p class="app-pw-dialog__error" role="alert" data-testid="profile-app-pw-dialog-error">
+		{dialogError}
+	</p>
+{/if}
+```
+
+Clear it when the dialog opens and when a retry starts, so a stale failure
+never greets the next attempt.
+
+**Pinned**, because it is the kind of rule a refactor quietly inverts:
+`routes/profile/app-passwords/page.test.ts` → *"reports a dialog error inside
+the dialog, not as a toast"*. A regression that moved the message to
+`ui.notify` would turn that test red.
+
+Toasts remain correct for a result the user is *not* waiting in front of — a
+background job finishing, a row saved from a list — and for a success that
+needs no acknowledgement.
+
+## Adding a norm
+
+Add one when two surfaces disagree and you have to pick, or when a reviewer
+asks "why is this one different?" and the answer is "nobody said". State the
+rule in the imperative, say what breaks without it, name the class, component
+or module to copy from, and name the test if one pins it. A norm with no
+rationale gets "improved" away by the next person who finds it inconvenient.
+
+Keep it here rather than in `AGENTS.md`: that file tells an agent how to work
+in this repo, while this one describes the product. Cross-link instead of
+copying — a rule in two files drifts, and the copy a reader finds first is as
+likely to be the stale one.

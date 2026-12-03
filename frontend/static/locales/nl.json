@@ -94,7 +94,8 @@
     "account": "Account",
     "section_library": "Bibliotheek",
     "section_sharing": "Delen",
-    "calendars": "Agenda's"
+    "calendars": "Agenda's",
+    "profile_sections": "Profielonderdelen"
   },
   "photos": {
     "empty_state": "Nog geen foto's",
@@ -997,7 +998,6 @@
     "inactive": "Inactief",
     "you_badge": "(jij)",
     "local": "Lokaal",
-    "never": "Nooit",
     "just_now": "Zojuist",
     "minutes_ago": "{{n}}min geleden",
     "hours_ago": "{{n}}u geleden",
@@ -1154,7 +1154,6 @@
     "storage": "Opslag",
     "storage_endpoint": "Eindpunt-URL",
     "storage_tab": "Opslag",
-    "time_min_ago": "{{n}} min geleden",
     "title": "Beheerder",
     "user": "Gebruiker",
     "username": "Gebruikersnaam",
@@ -1364,9 +1363,6 @@
     "storage_size": "Opgeslagen",
     "storage_test": "Testen",
     "storage_backend_audit": "Consistentie van de backend",
-    "time_day_ago": "{{n}} d geleden",
-    "time_hour_ago": "{{n}} uur geleden",
-    "time_just_now": "zojuist",
     "unchanged": "Laat dit leeg om actueel te blijven",
     "running": "Rennen…",
     "maintenance": "Onderhoud",
@@ -1790,7 +1786,22 @@
     "origin_client": "client",
     "scopes_edit": "Bereiken",
     "scopes_edit_title": "Toegang voor dit app-wachtwoord",
-    "scopes_none": "Geen"
+    "scopes_none": "Geen",
+    "section_account": "Account",
+    "section_authentication": "Authenticatie",
+    "section_sessions": "Sessies",
+    "section_app_passwords": "App-wachtwoorden",
+    "sessions": {
+      "intro": "Alle browsers die bij je account zijn aangemeld. Trek in wat je niet herkent.",
+      "include_revoked": "Ingetrokken weergeven",
+      "include_revoked_hint": "Toon ook ingetrokken of verlopen sessies.",
+      "revoke_title": "Deze sessie intrekken?",
+      "revoke_body": "Die browser wordt bij het volgende verzoek afgemeld. Alles wat die deed, stopt.",
+      "revoke_current_title": "Afmelden op deze browser?",
+      "revoke_current_body": "Dit is de sessie die je nu gebruikt. Intrekken meldt je direct af en je moet opnieuw inloggen.",
+      "revoked": "Sessie ingetrokken.",
+      "revoked_current": "Afgemeld op deze browser."
+    }
   },
   "upload": {
     "uploading": "Bezig met uploaden...",
@@ -2317,5 +2328,12 @@
     "continue_as_this_account": "Doorgaan",
     "use_another_account": "Ander account gebruiken",
     "signed_in_as": "Je bent aangemeld als"
+  },
+  "time": {
+    "never": "Nooit",
+    "just_now": "zojuist",
+    "min_ago": "{{n}} min geleden",
+    "hour_ago": "{{n}} uur geleden",
+    "day_ago": "{{n}} d geleden"
   }
 }

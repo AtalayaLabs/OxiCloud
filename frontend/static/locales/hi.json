@@ -94,7 +94,8 @@
     "account": "खाता",
     "section_library": "लाइब्रेरी",
     "section_sharing": "साझाकरण",
-    "calendars": "कैलेंडर"
+    "calendars": "कैलेंडर",
+    "profile_sections": "प्रोफाइल अनुब्रक"
   },
   "photos": {
     "empty_state": "अभी कोई फ़ोटो नहीं",
@@ -997,7 +998,6 @@
     "inactive": "निष्क्रिय",
     "you_badge": "(आप)",
     "local": "स्थानीय",
-    "never": "कभी नहीं",
     "just_now": "अभी",
     "minutes_ago": "{{n}} मिनट पहले",
     "hours_ago": "{{n}} घंटे पहले",
@@ -1154,7 +1154,6 @@
     "storage": "स्टोरेज",
     "storage_endpoint": "एंडपॉइंट URL",
     "storage_tab": "स्टोरेज",
-    "time_min_ago": "{{n}} मिनट पहले",
     "title": "व्यवस्थापक",
     "user": "उपयोगकर्ता",
     "username": "उपयोगकर्ता नाम",
@@ -1364,9 +1363,6 @@
     "storage_size": "संग्रहित",
     "storage_test": "परीक्षा",
     "storage_backend_audit": "बैकएंड संगति",
-    "time_day_ago": "{{n}} पहले",
-    "time_hour_ago": "{{n}} घंटे पहले",
-    "time_just_now": "बस अब",
     "unchanged": "चालू रखने के लिए खाली छोड़ें",
     "running": "दौड़ना…",
     "maintenance": "रखरखाव",
@@ -1790,7 +1786,22 @@
     "origin_client": "क्लाइंट",
     "scopes_edit": "क्षेत्र",
     "scopes_edit_title": "इस ऐप पासवर्ड की पहुँच",
-    "scopes_none": "कुछ नहीं"
+    "scopes_none": "कुछ नहीं",
+    "section_account": "खाता",
+    "section_authentication": "प्रमाणीकरण",
+    "section_sessions": "सत्र",
+    "section_app_passwords": "ऐप पासवर्ड",
+    "sessions": {
+      "intro": "आपके खाते में साइन इन सभी ब्राउज़र। जिसे आप न पहचानें, उसे रद्द करें।",
+      "include_revoked": "रद्द किए दिखाएँ",
+      "include_revoked_hint": "रद्द या समाप्त हो चुके सत्र भी सूची में दिखाएँ।",
+      "revoke_title": "यह सत्र रद्द करें?",
+      "revoke_body": "वह ब्राउज़र अगली रिक्वेस्ट पर साइन आउट हो जाएगा और उसका चालू काम रुक जाएगा।",
+      "revoke_current_title": "इस ब्राउज़र से साइन आउट करें?",
+      "revoke_current_body": "यह वही सत्र है जिसे आप अभी इस्तेमाल कर रहे हैं। रद्द करने पर आप तुरंत साइन आउट हो जाएँगे और दोबारा साइन इन करना होगा।",
+      "revoked": "सत्र रद्द कर दिया गया।",
+      "revoked_current": "इस ब्राउज़र से साइन आउट कर दिया गया।"
+    }
   },
   "upload": {
     "uploading": "अपलोड हो रहा है...",
@@ -2317,5 +2328,12 @@
     "continue_as_this_account": "जारी रखें",
     "use_another_account": "दूसरा खाता उपयोग करें",
     "signed_in_as": "आप इस रूप में साइन इन हैं"
+  },
+  "time": {
+    "never": "कभी नहीं",
+    "just_now": "बस अब",
+    "min_ago": "{{n}} मिनट पहले",
+    "hour_ago": "{{n}} घंटे पहले",
+    "day_ago": "{{n}} पहले"
   }
 }

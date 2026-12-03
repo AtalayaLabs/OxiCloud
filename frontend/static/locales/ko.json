@@ -94,7 +94,8 @@
     "account": "계정",
     "section_library": "라이브러리",
     "section_sharing": "공유",
-    "calendars": "캘린더"
+    "calendars": "캘린더",
+    "profile_sections": "프로필 섹션"
   },
   "photos": {
     "empty_state": "아직 사진이 없습니다",
@@ -997,7 +998,6 @@
     "inactive": "비활성",
     "you_badge": "(나)",
     "local": "로컬",
-    "never": "없음",
     "just_now": "방금",
     "minutes_ago": "{{n}}분 전",
     "hours_ago": "{{n}}시간 전",
@@ -1190,7 +1190,6 @@
     "storage": "스토리지",
     "storage_endpoint": "엔드포인트 URL",
     "storage_tab": "스토리지",
-    "time_min_ago": "{{n}}분 전",
     "title": "관리자",
     "user": "사용자",
     "username": "사용자 이름",
@@ -1363,9 +1362,6 @@
     "storage_preset": "프리셋",
     "storage_size": "저장됨",
     "storage_test": "연결 테스트",
-    "time_day_ago": "{{n}}일 전",
-    "time_hour_ago": "{{n}}시간 전",
-    "time_just_now": "방금",
     "unchanged": "현재 값을 유지하려면 비워두세요",
     "running": "실행 중…",
     "maintenance": "유지 관리",
@@ -1790,7 +1786,22 @@
     "origin_client": "클라이언트",
     "scopes_edit": "범위",
     "scopes_edit_title": "이 앱 비밀번호의 접근 범위",
-    "scopes_none": "없음"
+    "scopes_none": "없음",
+    "section_account": "계정",
+    "section_authentication": "인증",
+    "section_sessions": "세션",
+    "section_app_passwords": "앱 바밀번호",
+    "sessions": {
+      "intro": "계정에 로그인된 모든 브라우저입니다. 알 수 없는 항목은 취소하세요.",
+      "include_revoked": "취소된 항목 표시",
+      "include_revoked_hint": "취소되거나 만료된 세션도 함께 표시합니다.",
+      "revoke_title": "이 세션을 취소할까요?",
+      "revoke_body": "해당 브라우저는 다음 요청에서 로그아웃됩니다. 진행 중이던 작업도 중단됩니다.",
+      "revoke_current_title": "이 브라우저에서 로그아웃할까요?",
+      "revoke_current_body": "지금 사용 중인 세션입니다. 취소하면 즉시 로그아웃되며 다시 로그인해야 합니다.",
+      "revoked": "세션을 취소했습니다.",
+      "revoked_current": "이 브라우저에서 로그아웃했습니다."
+    }
   },
   "upload": {
     "uploading": "업로드 중...",
@@ -2317,5 +2328,12 @@
     "continue_as_this_account": "계속",
     "use_another_account": "다른 계정 사용",
     "signed_in_as": "다음 계정으로 로그인되어 있습니다"
+  },
+  "time": {
+    "never": "없음",
+    "just_now": "방금",
+    "min_ago": "{{n}}분 전",
+    "hour_ago": "{{n}}시간 전",
+    "day_ago": "{{n}}일 전"
   }
 }

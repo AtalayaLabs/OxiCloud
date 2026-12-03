@@ -94,7 +94,8 @@
     "account": "账户",
     "section_library": "资料库",
     "section_sharing": "共享",
-    "calendars": "日历"
+    "calendars": "日历",
+    "profile_sections": "个人资料分区"
   },
   "photos": {
     "empty_state": "还没有照片",
@@ -977,7 +978,6 @@
     "inactive": "未激活",
     "you_badge": "(你)",
     "local": "本地",
-    "never": "从未",
     "just_now": "刚刚",
     "minutes_ago": "{{n}}分钟前",
     "hours_ago": "{{n}}小时前",
@@ -1134,7 +1134,6 @@
     "storage": "存储",
     "storage_endpoint": "端点 URL",
     "storage_tab": "存储",
-    "time_min_ago": "{{n}}分钟前",
     "title": "管理员",
     "user": "用户",
     "username": "用户名",
@@ -1344,9 +1343,6 @@
     "storage_size": "已存储",
     "storage_test": "测试",
     "storage_backend_audit": "后端一致性",
-    "time_day_ago": "{{n}} d 前",
-    "time_hour_ago": "{{n}} 小时前",
-    "time_just_now": "现在",
     "unchanged": "留空以保持最新",
     "running": "跑步…",
     "maintenance": "维护",
@@ -1770,7 +1766,22 @@
     "origin_client": "客户端",
     "scopes_edit": "范围",
     "scopes_edit_title": "此应用密码的访问权限",
-    "scopes_none": "无"
+    "scopes_none": "无",
+    "section_account": "账户",
+    "section_authentication": "身份验证",
+    "section_sessions": "会话",
+    "section_app_passwords": "应用密码",
+    "sessions": {
+      "intro": "已登录你账号的所有浏览器。撤销任何你不认识的会话。",
+      "include_revoked": "显示已撤销",
+      "include_revoked_hint": "同时列出已撤销或已过期的会话。",
+      "revoke_title": "撤销此会话？",
+      "revoke_body": "该浏览器将在下一次请求时退出登录，正在进行的操作会中断。",
+      "revoke_current_title": "退出此浏览器的登录？",
+      "revoke_current_body": "这是你当前正在使用的会话。撤销后会立即退出登录，需要重新登录。",
+      "revoked": "已撤销会话。",
+      "revoked_current": "已退出此浏览器的登录。"
+    }
   },
   "notifications": {
     "file_renamed": "文件已重命名",
@@ -2317,5 +2328,12 @@
     "continue_as_this_account": "继续",
     "use_another_account": "使用其他账号",
     "signed_in_as": "您当前的登录账号是"
+  },
+  "time": {
+    "never": "从未",
+    "just_now": "现在",
+    "min_ago": "{{n}}分钟前",
+    "hour_ago": "{{n}} 小时前",
+    "day_ago": "{{n}} d 前"
   }
 }

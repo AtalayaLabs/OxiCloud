@@ -187,6 +187,12 @@ log "Server is ready."
 # Order matters: oidc.hurl bootstraps the admin and JIT-provisions the
 # `oidc_user` federated principal that link_unlink.hurl + the coaching
 # matrix then reuse.
+#
+# `avatar_idp_picture_absent.hurl` goes LAST: it drives the fake IdP's
+# sub override to reach the no-picture identity, and that override is
+# process state on the OP. It resets the override itself, but running it
+# after everything else means a failure part-way through cannot hand a
+# later file an identity it did not ask for.
 log "Running OIDC Hurl tests..."
 hurl --variables-file "$OIDC_DIR/test.env" \
      --file-root "$REPO_ROOT/tests" \
@@ -196,6 +202,7 @@ hurl --variables-file "$OIDC_DIR/test.env" \
      "$OIDC_DIR/magic_link_coaching.hurl" \
      "$OIDC_DIR/nc_pairing_via_magic_link.hurl" \
      "$OIDC_DIR/password_login_coaching.hurl" \
-     "$OIDC_DIR/link_unlink.hurl"
+     "$OIDC_DIR/link_unlink.hurl" \
+     "$OIDC_DIR/avatar_idp_picture_absent.hurl"
 
 log "OIDC tests passed."
