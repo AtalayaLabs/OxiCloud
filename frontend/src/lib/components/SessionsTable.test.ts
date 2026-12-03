@@ -112,3 +112,75 @@ it('shows the used-from address only when it differs from the created-from one',
 	});
 	expect(screen.getByTestId('sessions-ip-roamed-sess-1').textContent).toContain('203.0.113.9');
 });
+
+// The columns Ed asked to merge. IP and User agent each carried one line, and
+// a "Last used" cell carries all three facts — the shape the app-password list
+// already used. Asserting the two are GONE is what stops them creeping back
+// beside their replacement.
+it('merges IP and user agent into one Last Used column', () => {
+	render(SessionsTable, { props: { rows: [row()], onRevoke: vi.fn() } });
+
+	const headers = screen.getAllByRole('columnheader').map((h) => h.textContent?.trim());
+	expect(headers).toContain('Last Used');
+	expect(headers).not.toContain('IP');
+	expect(headers).not.toContain('User agent');
+});
+
+it('stacks the three last-used facts in that one cell', () => {
+	render(SessionsTable, {
+		props: {
+			rows: [
+				row({
+					last_seen_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+					last_seen_ip: '203.0.113.9',
+					user_agent: 'Mozilla/5.0 (Macintosh) Chrome/140'
+				})
+			],
+			onRevoke: vi.fn()
+		}
+	});
+
+	const cell = document.querySelector('td[data-area="lastused"]');
+	expect(cell).toBeTruthy();
+	// When, with what, from where.
+	expect(cell?.textContent).toMatch(/min ago/);
+	expect(cell?.textContent).toContain('Chrome');
+	expect(cell?.textContent).toContain('203.0.113.9');
+});
+
+// The created-from address moved into the Created cell rather than being
+// dropped with the IP column: it is the other half of the roam comparison,
+// and without it "last used from 203.0.113.9" says nothing.
+it('keeps the created-from address, paired with the moment it belongs to', () => {
+	render(SessionsTable, {
+		props: { rows: [row({ created_ip: '10.0.0.1' })], onRevoke: vi.fn() }
+	});
+
+	const cell = document.querySelector('td[data-area="created"]');
+	expect(cell?.textContent).toContain('10.0.0.1');
+});
+
+// Card mode places cells by `data-area`, not by position. It used to use
+// `nth-child` against a fixed nine-column order, which silently mis-laid out
+// the profile listing the moment the user column became conditional.
+it('labels every cell with its card-mode area, in both shapes', () => {
+	const areas = () =>
+		[...document.querySelectorAll('tbody td[data-area]')].map((td) => td.getAttribute('data-area'));
+
+	const { unmount } = render(SessionsTable, {
+		props: { rows: [row()], onRevoke: vi.fn() }
+	});
+	expect(areas()).toEqual([
+		'origin',
+		'created',
+		'lastused',
+		'expires',
+		'bound',
+		'status',
+		'actions'
+	]);
+	unmount();
+
+	render(SessionsTable, { props: { rows: [row()], showUser: true, onRevoke: vi.fn() } });
+	expect(areas()[0]).toBe('who');
+});

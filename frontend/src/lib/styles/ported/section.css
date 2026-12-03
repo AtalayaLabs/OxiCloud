@@ -298,53 +298,58 @@
         place-self: start end;
     }
 
+    /* Card mode, keyed on `data-area` rather than `nth-child`.
+       Positional rules were wrong the moment the user column became
+       conditional: `SessionsTable` omits it on My Profile, so every index
+       shifted by one and the whole card mis-laid out — silently, because a
+       grid-area that does not match simply places the cell in flow. The
+       attribute travels with the cell, so a column can be dropped or
+       reordered without touching this. */
     .section-page .section-table--sessions tbody tr {
         grid-template-columns: minmax(0, 1fr) auto;
+        /* `who` is absent on the profile listing. A named area with no cell
+           collapses, so one template serves both callers. */
         grid-template-areas:
             'who actions'
             'origin status'
             'created created'
+            'lastused lastused'
             'expires expires'
-            'ip ip'
-            'agent agent'
             'bound bound';
     }
 
-    .section-page .section-table--sessions tbody td:nth-child(1) {
+    .section-page .section-table--sessions tbody td[data-area='who'] {
         grid-area: who;
         min-width: 0;
     }
 
-    .section-page .section-table--sessions tbody td:nth-child(2) {
+    .section-page .section-table--sessions tbody td[data-area='origin'] {
         grid-area: origin;
     }
 
-    .section-page .section-table--sessions tbody td:nth-child(3) {
+    .section-page .section-table--sessions tbody td[data-area='created'] {
         grid-area: created;
     }
 
-    .section-page .section-table--sessions tbody td:nth-child(4) {
+    .section-page .section-table--sessions tbody td[data-area='lastused'] {
+        grid-area: lastused;
+        min-width: 0;
+    }
+
+    .section-page .section-table--sessions tbody td[data-area='expires'] {
         grid-area: expires;
     }
 
-    .section-page .section-table--sessions tbody td:nth-child(5) {
-        grid-area: ip;
-    }
-
-    .section-page .section-table--sessions tbody td:nth-child(6) {
-        grid-area: agent;
-    }
-
-    .section-page .section-table--sessions tbody td:nth-child(7) {
+    .section-page .section-table--sessions tbody td[data-area='bound'] {
         grid-area: bound;
     }
 
-    .section-page .section-table--sessions tbody td:nth-child(8) {
+    .section-page .section-table--sessions tbody td[data-area='status'] {
         grid-area: status;
         justify-self: end;
     }
 
-    .section-page .section-table--sessions tbody td:nth-child(9) {
+    .section-page .section-table--sessions tbody td[data-area='actions'] {
         grid-area: actions;
         place-self: start end;
     }

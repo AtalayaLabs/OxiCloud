@@ -75,9 +75,8 @@
 				{/if}
 				<th>{t('admin.sessions.col_origin', 'Origin')}</th>
 				<th>{t('admin.sessions.col_created', 'Created')}</th>
+				<th>{t('profile.col_last_used', 'Last Used')}</th>
 				<th>{t('admin.sessions.col_expires', 'Expires')}</th>
-				<th>{t('admin.sessions.col_ip', 'IP')}</th>
-				<th>{t('admin.sessions.col_user_agent', 'User agent')}</th>
 				<th>{t('admin.sessions.col_bound', 'Bound')}</th>
 				<th class="col-center">{t('admin.sessions.col_status', 'Status')}</th>
 				<th></th>
@@ -91,13 +90,14 @@
 					class:current-session={s.is_current}
 				>
 					{#if showUser}
-						<td>
+						<td data-area="who">
 							<div class="user-vignette-cell">
 								<UserVignette userId={s.user_id} fallbackLabel={s.user_id} />
 							</div>
 						</td>
 					{/if}
 					<td
+						data-area="origin"
 						data-label={t('admin.sessions.col_origin', 'Origin')}
 						data-testid={`${testIdPrefix}-origin-${s.id}`}
 					>
@@ -105,38 +105,66 @@
 							{t(`admin.sessions.origin.${s.origin}`, s.origin)}
 						</span>
 					</td>
-					<td data-label={t('admin.sessions.col_created', 'Created')}
-						>{shortDateTime.format(new Date(s.created_at))}</td
-					>
-					<td data-label={t('admin.sessions.col_expires', 'Expires')}
-						>{shortDateTime.format(new Date(s.expires_at))}</td
-					>
-					<td class="section-mono" data-label={t('admin.sessions.col_ip', 'IP')}>
-						{s.created_ip ?? '—'}
-						<!-- Both addresses, and only when they differ: the MISMATCH is
-						     the signal. A session authorised from one address and now
-						     used from another is the shape of a stolen credential,
-						     which neither column shows alone. Equal addresses stay
-						     quiet so the common case does not look like an alert. -->
-						{#if s.last_seen_ip && s.last_seen_ip !== s.created_ip}
-							<span
-								class="session-ip-roamed"
-								title={t(
-									'admin.sessions.ip_roamed_hint',
-									'Last used from a different address than it was created from. Normal for a roaming device; worth a look otherwise.'
-								)}
-								data-testid={`${testIdPrefix}-ip-roamed-${s.id}`}>→ {s.last_seen_ip}</span
-							>
+					<!-- Created: when, and from where. The address stays paired with
+					     the moment it belongs to, which is what lets the next cell's
+					     address be read as a comparison. -->
+					<td data-area="created" data-label={t('admin.sessions.col_created', 'Created')}>
+						<span>{shortDateTime.format(new Date(s.created_at))}</span>
+						{#if s.created_ip}
+							<small class="session-sub section-mono">{s.created_ip}</small>
 						{/if}
 					</td>
-					<td
-						class="section-truncate"
-						data-label={t('admin.sessions.col_user_agent', 'User agent')}
-						title={s.user_agent ?? ''}
-					>
-						{shortUserAgent(s.user_agent)}
+					<!-- Last used: when, with what, from where — the same stacked
+					     shape as the app-password list's last-used cell, which
+					     replaced a separate IP and User-agent column each carrying
+					     one line.
+					     The agent is the session's, stamped when it was created and
+					     never rewritten (`last_seen_tracker` updates only
+					     `last_seen_at` and `last_seen_ip`). That is honest here in a
+					     way it would not be for an app password: a session IS one
+					     browser, so its agent cannot change, whereas successive
+					     requests on one credential can come from different clients. -->
+					<td data-area="lastused" data-label={t('profile.col_last_used', 'Last Used')}>
+						{#if s.last_seen_at}
+							<span>{coarseTimeAgo(s.last_seen_at)}</span>
+						{:else}
+							<span class="muted">{t('time.never', 'Never')}</span>
+						{/if}
+						{#if shortUserAgent(s.user_agent)}
+							<!-- `title` carries the full agent; the line shows the
+							     recognisable short form. Client-controlled text, escaped
+							     by Svelte on interpolation. -->
+							<small class="session-sub" title={s.user_agent ?? ''}>
+								{shortUserAgent(s.user_agent)}
+							</small>
+						{/if}
+						{#if s.last_seen_ip}
+							<!-- Tinted only when it differs from the created-from
+							     address: the MISMATCH is the signal. A session
+							     authorised from one address and now used from another is
+							     the shape of a stolen credential, which neither address
+							     shows alone — and the two now sit in adjacent cells, so
+							     the comparison is there to be made rather than encoded
+							     in an arrow. Equal addresses stay quiet so the common
+							     case does not look like an alert. -->
+							{#if s.last_seen_ip !== s.created_ip}
+								<small
+									class="session-sub section-mono session-ip-roamed"
+									title={t(
+										'admin.sessions.ip_roamed_hint',
+										'Last used from a different address than it was created from. Normal for a roaming device; worth a look otherwise.'
+									)}
+									data-testid={`${testIdPrefix}-ip-roamed-${s.id}`}>{s.last_seen_ip}</small
+								>
+							{:else}
+								<small class="session-sub section-mono">{s.last_seen_ip}</small>
+							{/if}
+						{/if}
 					</td>
-					<td data-label={t('admin.sessions.col_bound', 'Bound')}>
+					<td data-area="expires" data-label={t('admin.sessions.col_expires', 'Expires')}
+						>{shortDateTime.format(new Date(s.expires_at))}</td
+					>
+					<td data-area="bound" data-label={t('admin.sessions.col_bound', 'Bound')}>
 						{#if s.is_bound}
 							<span
 								class="bound-cell"
@@ -153,7 +181,7 @@
 							<span class="muted">{t('admin.sessions.unbound', 'unbound')}</span>
 						{/if}
 					</td>
-					<td class="col-center">
+					<td data-area="status" class="col-center">
 						{#if s.is_revoked}
 							<span class="section-chip section-chip--inactive">
 								{t('admin.sessions.revoked', 'revoked')}
@@ -206,7 +234,7 @@
 							</span>
 						{/if}
 					</td>
-					<td>
+					<td data-area="actions">
 						{#if !s.is_revoked}
 							<button
 								class="revoke-btn"
@@ -244,11 +272,23 @@
 	   one. Warning-coloured rather than danger: a roaming phone trips this
 	   constantly and legitimately, so it is a "look at this", not a
 	   "something is wrong". */
-	.session-ip-roamed {
-		display: inline-block;
-		margin-left: 0.35rem;
-		color: var(--color-warning-text);
+	/* The sub-lines under a cell's primary value — agent, addresses. Same
+	   shape as the app-password list's `pw-table__sub`, which is the cell
+	   this one was asked to mirror. */
+	.session-sub {
+		display: block;
+		color: var(--text-secondary);
+		font-size: 0.75rem;
 		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	/* Warning-coloured rather than danger: a roaming phone trips this
+	   constantly and legitimately, so it is a "look at this", not a
+	   "something is wrong". */
+	.session-ip-roamed {
+		color: var(--color-warning-text);
 	}
 
 	.bound-cell {
