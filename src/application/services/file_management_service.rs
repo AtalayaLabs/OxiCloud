@@ -412,9 +412,15 @@ impl FileManagementService {
         Ok(FileDto::from(renamed_file))
     }
 
-    async fn delete_file(&self, id: &str) -> Result<(), DomainError> {
+    async fn delete_file(
+        &self,
+        id: &str,
+        expected_blob_hash: Option<&str>,
+    ) -> Result<(), DomainError> {
         warn!("Permanently deleting file: {}", id);
-        self.file_repository.delete_file(id).await?;
+        self.file_repository
+            .delete_file(id, expected_blob_hash)
+            .await?;
         if let Some(cc) = &self.content_cache {
             cc.invalidate(id).await;
         }
@@ -732,7 +738,14 @@ impl FileManagementUseCase for FileManagementService {
         Ok(dto)
     }
 
-    async fn delete_file_with_perms(&self, id: &str, caller_id: Uuid) -> Result<(), DomainError> {
+    async fn delete_file_with_perms(
+        &self,
+        id: &str,
+        caller_id: Uuid,
+        expected_blob_hash: Option<&str>,
+    ) -> Result<(), DomainError> {
+        // A mount child has no `blob_hash` row to guard; the provider
+        // delete is unconditional and `expected_blob_hash` is not used.
         if let ResolvedId::MountChild { cfg, node_id } = self.classify(id) {
             self.require_mount_perm(&cfg, Permission::Delete, caller_id)
                 .await?;
@@ -748,7 +761,7 @@ impl FileManagementUseCase for FileManagementService {
         // time `delete_file` returns.
         let snapshot = self.snapshot_for_publish(id).await;
 
-        self.delete_file(id).await?;
+        self.delete_file(id, expected_blob_hash).await?;
         self.publish_file_deleted(caller_id, snapshot);
         Ok(())
     }
@@ -828,7 +841,7 @@ impl FileManagementUseCase for FileManagementService {
 
         // Step 2: Permanent delete — trigger handles blob ref_count
 
-        self.delete_file(id).await?;
+        self.delete_file(id, None).await?;
         self.publish_file_deleted(caller_id, snapshot);
         Ok(false) // permanently deleted
     }

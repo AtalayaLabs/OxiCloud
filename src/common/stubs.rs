@@ -186,7 +186,11 @@ impl FileWritePort for StubFileWritePort {
         Ok(File::default())
     }
 
-    async fn delete_file(&self, _id: &str) -> Result<(), DomainError> {
+    async fn delete_file(
+        &self,
+        _id: &str,
+        _expected_blob_hash: Option<&str>,
+    ) -> Result<(), DomainError> {
         Ok(())
     }
 
@@ -213,7 +217,12 @@ impl FileWritePort for StubFileWritePort {
         Ok((File::default(), PathBuf::from("/tmp/dummy")))
     }
 
-    async fn move_to_trash(&self, _file_id: &str, _caller_id: Uuid) -> Result<(), DomainError> {
+    async fn move_to_trash(
+        &self,
+        _file_id: &str,
+        _caller_id: Uuid,
+        _expected_blob_hash: Option<&str>,
+    ) -> Result<(), DomainError> {
         Ok(())
     }
 
@@ -308,7 +317,7 @@ impl FolderRepository for StubFolderStoragePort {
         Ok(Folder::default())
     }
 
-    async fn delete_folder(&self, _id: &str) -> Result<(), DomainError> {
+    async fn delete_folder(&self, _id: &str, _expected: Option<i64>) -> Result<(), DomainError> {
         Ok(())
     }
 
@@ -324,7 +333,12 @@ impl FolderRepository for StubFolderStoragePort {
         Ok(StoragePath::from_string("/"))
     }
 
-    async fn move_to_trash(&self, _folder_id: &str, _caller_id: Uuid) -> Result<(), DomainError> {
+    async fn move_to_trash(
+        &self,
+        _folder_id: &str,
+        _caller_id: Uuid,
+        _expected: Option<i64>,
+    ) -> Result<(), DomainError> {
         Ok(())
     }
 
@@ -470,6 +484,7 @@ impl FolderUseCase for StubFolderUseCase {
         &self,
         _id: &str,
         _caller_id: Uuid,
+        _expected_tree_etag: Option<i64>,
     ) -> Result<(), DomainError> {
         Ok(())
     }
@@ -671,7 +686,12 @@ impl FileManagementUseCase for StubFileManagementUseCase {
         Ok(FileDto::default())
     }
 
-    async fn delete_file_with_perms(&self, _id: &str, _caller_id: Uuid) -> Result<(), DomainError> {
+    async fn delete_file_with_perms(
+        &self,
+        _id: &str,
+        _caller_id: Uuid,
+        _expected_blob_hash: Option<&str>,
+    ) -> Result<(), DomainError> {
         Ok(())
     }
 
