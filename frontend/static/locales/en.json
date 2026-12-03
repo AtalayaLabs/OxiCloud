@@ -2332,6 +2332,7 @@
   },
   "group": {
     "members_empty": "No members",
+    "members_unavailable": "Members unavailable",
     "member_count": "{{n}} members"
   },
   "resource_list": {
