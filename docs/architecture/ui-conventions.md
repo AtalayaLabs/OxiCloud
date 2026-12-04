@@ -128,6 +128,15 @@ freshness the column does not have. An app password's `last_used_ua` IS
 re-sampled per use, so there it belongs under Last Used. Same grammar,
 different cell, for a reason that is about the data rather than the layout.
 
+**Both tables render through `DataTable`** (`lib/components/DataTable.svelte`),
+which owns the chrome and writes each cell's `data-area` / `data-label` from
+its column. A new table needs a `grid-template-areas` block in `section.css`
+under `section-table--<variant>` and nothing else — the component sets
+`grid-area` inline per cell. Two constraints come with that: a `cellClass`,
+and any row-level rule, must be GLOBAL, because the `<td>` and `<tr>` belong
+to the component rather than to the caller's scoped `<style>`. svelte-check
+reports the mistake as an unused selector, which is how both were found.
+
 Pinned on both surfaces, because the tidy-up that breaks it looks like
 making the two consistent: `SessionsTable.test.ts` asserts the agent is
 absent from Last Used and that the address is the second line;

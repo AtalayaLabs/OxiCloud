@@ -298,13 +298,12 @@
         place-self: start end;
     }
 
-    /* Card mode, keyed on `data-area` rather than `nth-child`.
-       Positional rules were wrong the moment the user column became
-       conditional: `SessionsTable` omits it on My Profile, so every index
-       shifted by one and the whole card mis-laid out — silently, because a
-       grid-area that does not match simply places the cell in flow. The
-       attribute travels with the cell, so a column can be dropped or
-       reordered without touching this. */
+    /* Card mode. Only the TEMPLATE lives here now: `DataTable` writes each
+       cell's `grid-area` inline from its column, so adding a column to a
+       variant means naming it in the areas below and nothing else.
+       Before the component, these were `nth-child` rules — wrong the moment
+       the user column became conditional, because every index shifted and the
+       card silently mis-laid out. */
     .section-page .section-table--sessions tbody tr {
         grid-template-columns: minmax(0, 1fr) auto;
         /* `who` is absent on the profile listing. A named area with no cell
@@ -319,38 +318,55 @@
     }
 
     .section-page .section-table--sessions tbody td[data-area='who'] {
-        grid-area: who;
         min-width: 0;
     }
 
-    .section-page .section-table--sessions tbody td[data-area='origin'] {
-        grid-area: origin;
-    }
 
-    .section-page .section-table--sessions tbody td[data-area='created'] {
-        grid-area: created;
-    }
 
     .section-page .section-table--sessions tbody td[data-area='lastused'] {
-        grid-area: lastused;
         min-width: 0;
     }
 
-    .section-page .section-table--sessions tbody td[data-area='expires'] {
-        grid-area: expires;
-    }
 
-    .section-page .section-table--sessions tbody td[data-area='bound'] {
-        grid-area: bound;
-    }
 
     .section-page .section-table--sessions tbody td[data-area='status'] {
-        grid-area: status;
         justify-self: end;
     }
 
     .section-page .section-table--sessions tbody td[data-area='actions'] {
-        grid-area: actions;
+        place-self: start end;
+    }
+
+    /* Credentials (app passwords). The list had no card mode at all: at
+       phone width a six-column table overflowed sideways while the sessions
+       table beside it collapsed into cards. Moving it onto `DataTable` made
+       the fix a template.
+       `access` and `lastused` get their own full-width rows because both
+       stack several lines; label and status pair with the actions column the
+       way the sessions table pairs `who` with it. */
+    .section-page .section-table--credentials tbody tr {
+        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-areas:
+            'label actions'
+            'status status'
+            'access access'
+            'created created'
+            'lastused lastused';
+    }
+
+    .section-page .section-table--credentials tbody td[data-area='label'] {
+        min-width: 0;
+    }
+
+    .section-page .section-table--credentials tbody td[data-area='lastused'] {
+        min-width: 0;
+    }
+
+    .section-page .section-table--credentials tbody td[data-area='status'] {
+        justify-self: start;
+    }
+
+    .section-page .section-table--credentials tbody td[data-area='actions'] {
         place-self: start end;
     }
 
@@ -681,4 +697,24 @@
    misaligned rather than as a column. */
 .section-page .section-cell--top {
     vertical-align: top;
+}
+
+/* Accent the caller's own session row so revoking it cannot happen by muscle
+   memory.
+   Global, and here rather than in `SessionsTable.svelte`, because the `<tr>`
+   is rendered by `DataTable` — a rule scoped to the component that supplies
+   the CELLS cannot reach the ROW that contains them. svelte-check caught this
+   as an unused selector when the table moved onto the component; the pins did
+   not, because they assert DOM and this is paint. Row-level styling for any
+   DataTable variant belongs in this file for the same reason. */
+.section-page .section-table--sessions tbody tr.current-session td:first-child {
+    border-left: 3px solid var(--color-accent);
+}
+
+/* The credential list's action cell. Global because it is passed to
+   `DataTable` as a `cellClass` and lands on a `<td>` that component renders
+   — a rule scoped to the page cannot reach it. Same reason as the sessions
+   row accent above. */
+.section-page .section-table--credentials td.credential-actions {
+    white-space: nowrap;
 }
