@@ -1,0 +1,190 @@
+# Plan — country for an IP address
+
+**Status: PLANNED.** Nothing implemented.
+
+Show which country a session's address belongs to, so "do I recognise
+this?" is answerable from the sessions list. **Country only.** City is not
+in scope and does not need to be: it is the question nobody asked, it is
+the half that is unreliable, and the upgrade path costs nothing later
+(below).
+
+## Decisions taken
+
+- **Country only to start.** Ed's call.
+- **A local database, never an API.** A lookup service would receive every
+  session address of every user on every render of that column. Resolving
+  locally means nothing leaves the instance, which is the privacy direction
+  `AGENTS.md` already commits to — and it is why this is worth building
+  rather than wiring to a free API tier.
+- **DB-IP Lite, read as MMDB.** CC BY 4.0, no account to download, and
+  `maxminddb` (MIT) reads it. Attribution goes in the About dialog, which
+  Ed has accepted.
+- **No mirror.** We do not host the data. See *Why not mirror it*.
+- **Off by default, operator supplies the file.** No bundled data, no
+  download at boot, no network call at runtime.
+
+## The shape
+
+```
+OXICLOUD_GEOIP_DATABASE_PATH=/var/lib/oxicloud/dbip-country-lite.mmdb
+```
+
+Absent → the feature is off and nothing in the UI mentions location.
+Present but unreadable → **boot panic**, per the fail-fast rule: an
+operator who configured a path and silently got no locations has no way to
+tell that from "no match for this address".
+
+Read through the `maxminddb` crate, memory-mapped, so a lookup is
+microseconds and the sessions page does one per row — bounded by page size,
+no concern at the 10k target.
+
+**Depend on the FORMAT, not the vendor.** Any MMDB works, so an operator
+already running MaxMind's `geoipupdate` with their own licence key points
+at their file and it behaves identically. That is also what makes city a
+non-event later: the city file is the same format read by the same code,
+so "upgrade" means pointing at a different file, and the only work is
+rendering a second line.
+
+## Who downloads it: `oxicloud geoip update`
+
+A subcommand, not a flag and not the server. It joins the existing
+`opaque | migrate | storage | user` nouns dispatched at `src/main.rs:234`
+— **and that `matches!` list is the line everyone forgets**: without
+`"geoip"` in it, `oxicloud geoip update` falls through and tries to boot a
+server.
+
+```
+oxicloud geoip update    # fetch this month's file to the configured path
+oxicloud geoip verify    # load the configured file, print a sample lookup
+```
+
+Not `--download-ip-db`: the v0.9.0 help text shows flags were deliberately
+migrated to `<noun> <action>` (`--select-storage` → `storage select`,
+`--fingerprint` → `storage fingerprint`), so a new top-level flag would be
+going backwards.
+
+Four reasons this beats documenting a URL for the operator to `curl`:
+
+- **The URL is month-stamped.** DB-IP's free files carry the month
+  (`dbip-country-lite-YYYY-MM.mmdb.gz`), so a documented URL rots every
+  month and an operator's cron silently 404s. The subcommand computes the
+  current month and falls back to the previous one — the new month's file
+  is not published at 00:00 on the 1st.
+- **It can be atomic.** Download → gunzip → open with `maxminddb` and
+  resolve a known address → only then move into place. A truncated file at
+  the configured path is a boot panic under the fail-fast rule above, so
+  verify-then-move is not optional.
+- **The operator owns the schedule.** `oxicloud geoip update` in their own
+  cron or systemd timer gives refresh with no mirror of ours and no
+  in-server timer phoning db-ip.com.
+- **It refuses to clobber.** A file the operator placed by hand is theirs;
+  overwriting it needs `--force`.
+
+`verify` exists because the failure it catches is otherwise invisible: a
+stale or wrong-variant file resolves nothing and looks exactly like "no
+match for this address".
+
+**Not a scheduled job, at least not first.** There is a job registry
+(`OXICLOUD_SCHEDULED_JOBS`) and a `geoip_refresh` job could wrap this
+later, but it would have to ship OFF by default: a server that quietly
+reaches out to a third party every month is the thing `AGENTS.md` means by
+"nothing may silently depend on a cloud service". The subcommand is the
+primitive; the job is a convenience on top of it, and the operator opting
+in is what makes it acceptable.
+
+## Why not mirror it
+
+NetBird does mirror, and the reason not to copy them is instructive.
+Their management server has four hardcoded URLs
+(`management/server/geolocation/database.go`):
+
+```go
+geoLiteCityTarGZURL = "https://pkgs.netbird.io/geolocation-dbs/GeoLite2-City/download?suffix=tar.gz"
+geoLiteCitySha256TarURL = ".../GeoLite2-City/download?suffix=tar.gz.sha256"
+```
+
+No MaxMind credential exists anywhere in their tree — `grep -rln
+'MM_LICENSE_KEY\|MM_ACCOUNT_ID'` finds nothing. The key lives in their
+pipeline, which pulls from MaxMind and republishes; the commit *"Update
+download-geolite2.sh to use packages URLs (#1624)"* is the moment
+self-hosters stopped needing one.
+
+That works because they already operate `pkgs.netbird.io` for their
+packages. For us it would mean becoming the redistributor of someone
+else's data under their terms, plus hosting, plus a refresh job — on a
+project that currently depends on no service we run. The operator-supplied
+path gets the same result with none of it.
+
+**Worth stealing from them:** they fetch a `.sha256` separately and verify
+before use, because the mirror is their own infrastructure rather than the
+data's origin. If we ever add an optional fetch helper, it does that.
+
+## Attribution — bigger than this feature
+
+CC BY 4.0 requires crediting db-ip.com, and Ed's answer is the About
+dialog. Checking it first surfaced that **OxiCloud makes no user-visible
+third-party attribution today**, and already owes some:
+
+- **Font Awesome Free** icon paths in `lib/icons/registry.ts` are CC BY
+  4.0 — credited in a source comment, which is not attribution to a user.
+- `frontend/static/vendors/` holds maplibre-gl, pmtiles, pdf.js and
+  hash-wasm with **no recorded licence**, which `AGENTS.md` asks for when
+  vendoring.
+- There is no `THIRD-PARTY` or `NOTICE` file.
+
+So the work is an **attributions section in `AboutDialog.svelte`** that
+lists what we actually use, with db-ip as one entry. Adding it for db-ip
+alone would leave the existing obligations unmet while demonstrating we
+know how to meet them.
+
+## Present it as a hint, never a fact
+
+Country from an address is an inference. A VPN exit, CGNAT, or a
+multinational ISP's address block will mislead, and the UI must not state
+it as though it were a location.
+
+- The flag or country name sits beside the address as a secondary line, in
+  the `when / where / what` grammar the sessions cells already use
+  (`docs/architecture/ui-conventions.md`).
+- No match renders the address alone, not "Unknown".
+- Never used for a decision — not in authz, not in alerting, not in a
+  posture check. It answers one question for a human reading their own
+  session list.
+
+## The alternative, recorded because it is better on one axis
+
+**RIR delegated-extended statistics** (ARIN/RIPE/APNIC/LACNIC/AFRINIC):
+daily, free, no account, no attribution, **no third-party data licence at
+all** — because it is registry allocation data rather than inferred
+geolocation. For a country-only feature it is arguably the more honest
+claim: it says where a block is *registered*.
+
+Rejected for now because it means parsing five files and building our own
+range→country index, where MMDB is a crate and a file; and because it
+forecloses the city upgrade. If the db-ip attribution ever becomes
+unwelcome, this is the escape hatch, and the lookup interface should be
+narrow enough to swap behind.
+
+## Verification
+
+- `maxminddb` against a real downloaded file, pinning that a known address
+  resolves and an RFC 1918 address does not.
+- The config: absent → feature off and no UI mention; present-but-bad →
+  boot panic with a message naming the path.
+- `tests/api/auth_own_sessions.hurl` — the envelope must be unchanged when
+  the feature is off, since the DTO gains an optional field.
+- The About dialog's attributions render, including db-ip, with a Vitest
+  pin — the one thing here with a legal obligation attached is the one
+  thing worth a test.
+
+## Open
+
+- **Which field, where.** Country on `SessionSummaryDto` next to
+  `last_seen_ip`, or resolved client-side from a lookup endpoint? Server
+  is simpler and keeps the file off the wire; it also means the sessions
+  query does N lookups, which is fine memory-mapped.
+- **App passwords too?** They carry `last_used_ip` and the same cell
+  grammar. Probably yes, same field, once sessions proves it.
+- **Does the free db-ip file actually need checking before we document
+  it?** Sources disagree on whether the Lite country file is what it says.
+  Settle it by downloading one and inspecting, not by reading comparisons.
