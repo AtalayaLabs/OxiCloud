@@ -79,6 +79,13 @@ set -a
 source "$COMMON/server.env"
 OXICLOUD_SERVER_PORT=$SERVER_PORT
 OXICLOUD_STORAGE_PATH="$CALDAV_DIR/storage"
+# Small on purpose: makes the RFC 6578 row-cap retention path
+# (test_sync_collection.py's expiry test) deterministically
+# reachable by generating a handful of changes, instead of waiting
+# out a real time-based retention window. Harmless to every other
+# test in this suite — none of them generate anywhere near 5
+# change-log rows on a single collection.
+OXICLOUD_SYNC_LOG_MAX_ROWS_PER_COLLECTION=5
 set +a
 
 # Wipe storage between runs so a stale run doesn't leak into fresh state.
@@ -104,11 +111,11 @@ OXICLOUD_BIN="$REPO_ROOT/target/$BUILD_TARGET/oxicloud"
 # `just test-caldav` for the record.
 if [[ ! -x "$OXICLOUD_BIN" ]]; then
     log "Building OxiCloud ($BUILD_TARGET) — no pre-built binary at $OXICLOUD_BIN..."
-    # `--features plugins` to share one artifact with every other build of
+    # `--features dev` (debug; `plugins` for release) to share one artifact with every other build of
     # this binary — see `tests/common/cargo_build.sh`.
     case "$BUILD_TARGET" in
-        debug)   (cd "$REPO_ROOT" && cargo build --features plugins           2>&1 | tail -n 20) || die "cargo build failed" ;;
-        release) (cd "$REPO_ROOT" && cargo build --features plugins --release 2>&1 | tail -n 20) || die "cargo build --release failed" ;;
+        debug)   (cd "$REPO_ROOT" && cargo build --features dev --bin oxicloud               2>&1 | tail -n 20) || die "cargo build failed" ;;
+        release) (cd "$REPO_ROOT" && cargo build --features plugins --release --bin oxicloud 2>&1 | tail -n 20) || die "cargo build --release failed" ;;
         *)       die "Unsupported BUILD_TARGET='$BUILD_TARGET' (expected 'debug' or 'release')" ;;
     esac
     [[ -x "$OXICLOUD_BIN" ]] || die "Build completed but $OXICLOUD_BIN is missing"
@@ -194,6 +201,12 @@ log "Running pytest suite in $CALDAV_DIR/"
 export OXICLOUD_CALDAV_URL="$base_url/caldav/"
 export OXICLOUD_CALDAV_USERNAME="$username"
 export OXICLOUD_CALDAV_APP_PASSWORD="$APP_PASSWORD"
+# Admin JWT minted in step 3 above (used there to mint the app
+# password) — also needed by test_sync_collection.py's
+# retention/expiry test, which triggers the admin-only
+# `POST /api/admin/jobs/sync_log_retention/trigger` endpoint. App
+# passwords / DAV Basic Auth don't satisfy `require_admin`.
+export OXICLOUD_ADMIN_JWT="$JWT"
 
 cd "$CALDAV_DIR"
 # `--show-capture=no` hides pytest's "Captured log setup/call" section

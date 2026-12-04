@@ -1,31 +1,58 @@
 use axum::{
-    Router,
     extract::{ConnectInfo, Json, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
-    routing::{get, post, put},
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::application::dtos::session_dto::SessionsPageDto;
 use crate::application::dtos::user_dto::{
     AuthResponseDto, ChangePasswordDto, LoginDto, OidcCallbackQueryDto, OidcExchangeDto,
     PublicUserDto, RefreshTokenDto, RegisterDto, SelfUserDto, SetupAdminDto, UpgradeToInternalDto,
 };
+use crate::application::ports::scope_ports::{Condition, Scope};
 use crate::application::services::auth_application_service::{OidcCallbackResult, RegisterResult};
 use crate::application::services::registration_policy::domain_allowed;
 use crate::common::di::AppState;
 use crate::interfaces::api::cookie_auth;
+use crate::interfaces::api::policy_router::{GatedRouter, delete, get, patch, post, put};
+
+/// Public AND scopeless. The two travel together: no credential exists
+/// yet to carry a scope on a login or pre-auth flow, and the compile step
+/// refuses `public` combined with an area in any case. Declaring both
+/// states the scope axis rather than leaving it `Undefined`, which spec
+/// generation refuses.
+const PUBLIC_SCOPELESS: [Condition; 2] = [Condition::public(), Condition::scopeless()];
+
+/// The caller's OWN profile and preferences.
+const ACCOUNT: [Condition; 1] = [Condition::scope_by_verb(Scope::Account)];
+/// The caller's OWN credentials and identities — passwords, sessions,
+/// linked IdPs, the internal-account upgrade. Withheld from every
+/// non-interactive ceiling, which is the whole mechanism by which an app
+/// password cannot mint another one.
+const SECURITY: [Condition; 1] = [Condition::scope_by_verb(Scope::Security)];
+/// No scope required, declared. `logout` ends the caller's own session
+/// and `dpop/bind` binds a key to it — § Deliberately scopeless argues
+/// that any credential should be able to do both.
+const SCOPELESS: [Condition; 1] = [Condition::scopeless()];
 use crate::interfaces::errors::AppError;
 use crate::interfaces::middleware::auth::{AuthUser, CurrentUserId};
 use crate::interfaces::middleware::trusted_proxy::client_ip_from_parts;
+use crate::interfaces::middleware::trusted_proxy::request_origin;
 use serde::Deserialize;
 
 /// Public auth routes, no authentication required.
-pub fn auth_public_routes() -> Router<Arc<AppState>> {
-    Router::new()
+/// Returns the router AND its declarations.
+///
+/// Every route here is PUBLIC — reachable with no credential — and says so
+/// per verb. Without that, the default policy is an authenticated user, so
+/// the spec would claim a bearer these need, and `just openapi` reports
+/// each one.
+pub fn auth_public_routes() -> GatedRouter<Arc<AppState>> {
+    GatedRouter::new()
         // /status endpoint retired. The one unique signal it carried
         // (`initialized`) moved to `/api/config.initialized`; the
         // other three fields (admin_count, registration_allowed,
@@ -34,52 +61,110 @@ pub fn auth_public_routes() -> Router<Arc<AppState>> {
         // at `/oidc/providers`; it was retired on feat/registration —
         // the same payload (plus `password`/`magic_link`/`registration`
         // sibling blocks) is now carried by `GET /api/config.auth.oidc`.
-        .route("/oidc/authorize", get(oidc_authorize))
-        .route("/oidc/callback", get(oidc_callback))
-        .route("/oidc/exchange", post(oidc_exchange))
+        // Resolve a pending flow so the SPA knows where to continue after
+        // login, and how long it has. PUBLIC by necessity: the caller is
+        // mid-login and holds no credential yet.
+        .route(
+            "/pending-flow/{token}",
+            get(describe_pending_flow).policy(PUBLIC_SCOPELESS),
+        )
+        .route(
+            "/oidc/authorize",
+            get(oidc_authorize).policy(PUBLIC_SCOPELESS),
+        )
+        .route(
+            "/oidc/callback",
+            get(oidc_callback).policy(PUBLIC_SCOPELESS),
+        )
+        .route(
+            "/oidc/exchange",
+            post(oidc_exchange).policy(PUBLIC_SCOPELESS),
+        )
         // OIDC Back-Channel Logout 1.0 — public (server-to-server call
         // from the IdP with a signed logout_token; no cookies, no CSRF).
-        .route("/oidc/backchannel-logout", post(oidc_backchannel_logout))
+        .route(
+            "/oidc/backchannel-logout",
+            post(oidc_backchannel_logout).policy(PUBLIC_SCOPELESS),
+        )
         // Login-via-email — sends a magic-link to the user's email so
         // accounts with no other login credential can sign in.
-        .route("/magic-link/send", post(send_magic_link))
+        .route(
+            "/magic-link/send",
+            post(send_magic_link).policy(PUBLIC_SCOPELESS),
+        )
 }
 
 /// Protected auth routes, require authentication (auth + CSRF middleware
 /// must be applied by the caller in main.rs).
-pub fn auth_protected_routes() -> Router<Arc<AppState>> {
-    use axum::routing::patch;
-    Router::new()
-        .route("/me", get(get_current_user))
-        .route("/me/image", put(update_user_image))
-        .route("/me/profile", patch(update_profile))
-        .route("/change-password", put(change_password))
-        .route("/upgrade-to-internal", post(upgrade_to_internal))
-        .route("/logout", post(logout))
+pub fn auth_protected_routes() -> GatedRouter<Arc<AppState>> {
+    // A `GatedRouter` even though it declares nothing yet: these
+    // operations are `account` (`/me*`) and `security`
+    // (`change-password`, `upgrade-to-internal`) in § Areas, not
+    // protocols, so PR 2 declares scopes here. Returning a bare `Router`
+    // would mean no route in it could declare per verb.
+    GatedRouter::new()
+        // The grant step of a pending flow. `security` because completing
+        // one MINTS A CREDENTIAL — the same reason `/app-passwords`
+        // carries it, and the reason a pairing cannot grant itself
+        // another: an app password never holds `security`.
+        .route(
+            "/pending-flow/{token}/options",
+            get(pending_flow_options).policy(SECURITY),
+        )
+        .route(
+            "/pending-flow/{token}/grant",
+            post(grant_pending_flow).policy(SECURITY),
+        )
+        // Refusing is the other half of consenting. Same policy as the
+        // grant: it mutates the same object, and a caller allowed to
+        // complete a pairing is allowed to refuse it.
+        .route(
+            "/pending-flow/{token}/deny",
+            post(deny_pending_flow).policy(SECURITY),
+        )
+        .route("/me", get(get_current_user).policy(ACCOUNT))
+        .route("/me/image", put(update_user_image).policy(ACCOUNT))
+        .route("/me/profile", patch(update_profile).policy(ACCOUNT))
+        .route("/change-password", put(change_password).policy(SECURITY))
+        .route(
+            "/upgrade-to-internal",
+            post(upgrade_to_internal).policy(SECURITY),
+        )
+        .route("/logout", post(logout).policy(SCOPELESS))
+        // Self-service session management — the user-scoped mirror of
+        // /api/admin/sessions. Protected, so the caller is already
+        // authenticated and the scope is their own id by construction.
+        .route("/sessions", get(list_own_sessions).policy(SECURITY))
+        .route(
+            "/sessions/{id}",
+            // OUR `delete`, not axum's: `.policy()` needs the verb, and
+            // revoking a session is credential management.
+            delete(revoke_own_session).policy(SECURITY),
+        )
         // Self-service OIDC identity linking — see
         // docs/plan/oidc-account-linking.md.
-        .route("/oidc/link/start", post(oidc_link_start))
-        .route("/oidc/unlink", post(oidc_unlink))
-        .route("/dpop/bind", post(dpop_bind))
+        .route("/oidc/link/start", post(oidc_link_start).policy(SECURITY))
+        .route("/oidc/unlink", post(oidc_unlink).policy(SECURITY))
+        .route("/dpop/bind", post(dpop_bind).policy(SCOPELESS))
 }
 
 /// Rate-limited auth routes, split out so main.rs can apply per-endpoint
 /// rate limiting middleware independently.
-pub fn login_route() -> Router<Arc<AppState>> {
-    Router::new().route("/login", post(login))
+pub fn login_route() -> GatedRouter<Arc<AppState>> {
+    GatedRouter::new().route("/login", post(login).policy(PUBLIC_SCOPELESS))
 }
 
-pub fn register_route() -> Router<Arc<AppState>> {
-    Router::new().route("/register", post(register))
+pub fn register_route() -> GatedRouter<Arc<AppState>> {
+    GatedRouter::new().route("/register", post(register).policy(PUBLIC_SCOPELESS))
 }
 
-pub fn refresh_route() -> Router<Arc<AppState>> {
-    Router::new().route("/refresh", post(refresh_token))
+pub fn refresh_route() -> GatedRouter<Arc<AppState>> {
+    GatedRouter::new().route("/refresh", post(refresh_token).policy(PUBLIC_SCOPELESS))
 }
 
 /// Public setup route, only active before the first admin is created.
-pub fn setup_route() -> Router<Arc<AppState>> {
-    Router::new().route("/setup", post(setup_admin))
+pub fn setup_route() -> GatedRouter<Arc<AppState>> {
+    GatedRouter::new().route("/setup", post(setup_admin).policy(PUBLIC_SCOPELESS))
 }
 
 /// `OXICLOUD_REGISTRATION_ALLOWED_EMAIL_DOMAINS` gate, shared by the two
@@ -169,6 +254,7 @@ fn require_registration_domain_allowed(
         (status = 409, description = "Username or email already taken (SMTP not configured)", body = crate::interfaces::errors::ApiErrorBody),
         (status = 503, description = "Email-only signup requires SMTP to be configured", body = crate::interfaces::errors::ApiErrorBody),
     ),
+    // Public — account creation precedes any credential to present.
     tag = "auth"
 )]
 pub async fn register(
@@ -276,7 +362,7 @@ pub async fn register(
             let login_ttl_secs = (state.core.config.magic_link.login_ttl_minutes * 60) as i64;
             if was_passwordless
                 && let Some(invite) = state.magic_link_invite_service.as_ref()
-                && let Err(e) = invite.send_login_link(&email, &challenge).await
+                && let Err(e) = invite.send_login_link(&email, &challenge, None).await
             {
                 tracing::warn!(
                     target: "audit",
@@ -348,6 +434,7 @@ pub async fn register(
         (status = 403, description = "Account disabled", body = crate::interfaces::errors::ApiErrorBody),
         (status = 429, description = "Account temporarily locked (too many failed attempts)", body = crate::interfaces::errors::ApiErrorBody),
     ),
+    // Public — this endpoint is what issues the bearer token.
     tag = "auth"
 )]
 pub async fn login(
@@ -527,7 +614,7 @@ pub async fn login(
                 // administrator") instead of the generic "Invalid
                 // credentials" we return for bad passwords. 403 matches
                 // the other post-credential-match policy refusals
-                // above. See `AuthApplicationService::ensure_user_is_active`
+                // above. See `auth_application_service::check_user_is_active`
                 // for the ordering that keeps a wrong-password attempt
                 // on a deactivated account indistinguishable from a
                 // wrong-password attempt on an active one.
@@ -600,6 +687,11 @@ pub async fn login(
         (status = 200, description = "New tokens issued", body = AuthResponseDto),
         (status = 401, description = "Refresh token missing, expired, or revoked", body = crate::interfaces::errors::ApiErrorBody),
     ),
+    // No `bearerAuth` — the caller authenticates with the refresh token
+    // (HttpOnly cookie or request body), which is a different credential
+    // from the access token and deliberately usable once the access token
+    // has expired. Empty rather than a scheme, because the spec declares
+    // only `bearerAuth`.
     tag = "auth"
 )]
 pub async fn refresh_token(
@@ -627,7 +719,7 @@ pub async fn refresh_token(
     };
 
     // Refresh rotates the session row — capture current IP + UA so the
-    // NEW row's `ip_address`/`user_agent` reflect the latest observed
+    // NEW row's `created_ip`/`user_agent` reflect the latest observed
     // client (see `sessions.rotate_session`). Old row keeps its own
     // capture from creation time.
     let client_ip = client_ip_from_parts(&headers, Some(peer), false);
@@ -669,7 +761,6 @@ pub async fn refresh_token(
         (status = 200, description = "Current user profile", body = SelfUserDto),
         (status = 401, description = "Not authenticated", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "auth"
 )]
 pub async fn get_current_user(
@@ -726,7 +817,6 @@ pub struct UpdateUserImageDto {
         (status = 400, description = "New password does not meet requirements", body = crate::interfaces::errors::ApiErrorBody),
         (status = 401, description = "Not authenticated or current password incorrect", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "auth"
 )]
 pub async fn change_password(
@@ -774,6 +864,24 @@ pub async fn change_password(
         .await
     {
         Ok(()) => {
+            // Drop cached Basic-auth verifications.
+            //
+            // The app passwords themselves SURVIVE a password change —
+            // they are independent credentials with their own secrets, and
+            // the cache key is `blake3(username:app_password)`, so the
+            // account password never enters it. So this is not closing a
+            // hole; it is making a password change mean what a user thinks
+            // it means, and it costs one Argon2id per live Basic client.
+            //
+            // If app passwords should be REVOKED on a password change —
+            // defensible, since a change is often the response to a
+            // compromise — that is a policy decision and belongs in
+            // `change_password` beside the session revocation, not here.
+            // The eviction is then already in place for it.
+            if let Some(ap_svc) = state.app_password_service.as_ref() {
+                ap_svc.invalidate_auth_cache_for_user(user_id);
+            }
+
             // Fire-and-forget security notification: password changed
             // at [now] from [client_ip]. Reaches the user out-of-band
             // so a compromised-account victim can notice and alert
@@ -876,7 +984,6 @@ pub async fn change_password(
         (status = 403, description = "OIDC user, or domain not in allowlist", body = crate::interfaces::errors::ApiErrorBody),
         (status = 409, description = "Already internal", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "auth"
 )]
 pub async fn upgrade_to_internal(
@@ -995,7 +1102,6 @@ pub async fn upgrade_to_internal(
         (status = 403, description = "OIDC-managed profile — edit at the IdP", body = crate::interfaces::errors::ApiErrorBody),
         (status = 409, description = "Username already claimed (immutable) or taken by another user", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "auth"
 )]
 pub async fn update_profile(
@@ -1054,7 +1160,6 @@ pub async fn update_profile(
         (status = 400, description = "Validation error (invalid data URI / unsupported MIME / oversized / malformed URL)", body = crate::interfaces::errors::ApiErrorBody),
         (status = 401, description = "Not authenticated", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "auth"
 )]
 pub async fn update_user_image(
@@ -1080,6 +1185,115 @@ pub async fn update_user_image(
     }
 }
 
+/// GET /api/auth/sessions — the caller's own sessions.
+///
+/// The self-service half of `GET /api/admin/sessions`, and the same rows
+/// through the same DTO — `SessionSummaryDto` already withholds what a
+/// user must not see (`dto_never_leaks_oidc_sid` pins that the IdP
+/// correlation handle stays out of the wire shape, not even a prefix), so
+/// no second projection is needed and none is introduced.
+#[utoipa::path(
+    get,
+    path = "/api/auth/sessions",
+    // The handler reads all three off `ListOwnSessionsQueryDto` and always
+    // has; they were simply never declared, so the generated TypeScript
+    // typed this operation's query as `never` and no caller could page or
+    // ask for revoked rows without bypassing the SDK. There is deliberately
+    // no `user_id` here, unlike the admin twin: asking for someone else's
+    // sessions is not a parameter this endpoint has.
+    params(
+        ("include_revoked" = Option<bool>, Query, description = "Include revoked / expired rows (default false)"),
+        ("limit" = Option<i64>, Query, description = "Max rows to return (default 100, max 500)"),
+        ("offset" = Option<i64>, Query, description = "Pagination offset")
+    ),
+    responses(
+        (status = 200, body = SessionsPageDto, description = "The caller's sessions"),
+        (status = 401, description = "Not authenticated", body = crate::interfaces::errors::ApiErrorBody),
+    ),
+    tag = "auth"
+)]
+pub async fn list_own_sessions(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Query(query): Query<crate::application::dtos::settings_dto::ListOwnSessionsQueryDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let auth = state
+        .auth_service
+        .as_ref()
+        .ok_or_else(|| AppError::internal_error("Auth service not configured"))?;
+
+    let limit = query.limit.unwrap_or(100).min(500);
+    let offset = query.offset.unwrap_or(0);
+    let include_revoked = query.include_revoked.unwrap_or(false);
+
+    // The thumbprint is what lets the DTO flag `is_current` — "this is
+    // the browser you are reading this in". More load-bearing here than
+    // on the admin surface: a user revoking their own sessions needs to
+    // know which row logs them out.
+    let caller = crate::application::dtos::session_dto::SessionCaller {
+        id: auth_user.id,
+        dpop_jkt: auth_user.dpop_jkt.as_deref(),
+        session_id: auth_user.token.session_id,
+    };
+
+    let sessions = auth
+        .auth_application_service
+        .list_own_sessions(caller, include_revoked, limit, offset)
+        .await
+        .map_err(AppError::from)?;
+
+    Ok(Json(SessionsPageDto {
+        sessions,
+        limit,
+        offset,
+    }))
+}
+
+/// DELETE /api/auth/sessions/{id} — revoke one of the caller's own
+/// sessions.
+///
+/// 404 both when the session does not exist and when it belongs to
+/// someone else: see `revoke_own_session`, which decides that and audits
+/// the real reason.
+#[utoipa::path(
+    delete,
+    path = "/api/auth/sessions/{id}",
+    params(("id" = String, Path, description = "Session UUID")),
+    responses(
+        (status = 200, body = Object, description = "Session revoked"),
+        (status = 400, description = "Invalid UUID", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 401, description = "Not authenticated", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 404, description = "No such session for this caller", body = crate::interfaces::errors::ApiErrorBody),
+    ),
+    tag = "auth"
+)]
+pub async fn revoke_own_session(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    let session_id = Uuid::parse_str(&id).map_err(|_| AppError::bad_request("Invalid UUID"))?;
+    let auth = state
+        .auth_service
+        .as_ref()
+        .ok_or_else(|| AppError::internal_error("Auth service not configured"))?;
+
+    let caller = crate::application::dtos::session_dto::SessionCaller {
+        id: auth_user.id,
+        dpop_jkt: auth_user.dpop_jkt.as_deref(),
+        session_id: auth_user.token.session_id,
+    };
+    auth.auth_application_service
+        .revoke_own_session(caller, session_id)
+        .await
+        .map_err(AppError::from)?;
+
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "message": "Session revoked" })),
+    ))
+}
+
 /// Revoke the current session and clear auth cookies.
 ///
 /// Accepts the refresh token from **either** a JSON body
@@ -1094,7 +1308,6 @@ pub async fn update_user_image(
         (status = 200, body = Object, description = "Logged out, auth cookies cleared"),
         (status = 401, description = "Not authenticated or refresh token missing", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "auth"
 )]
 pub async fn logout(
@@ -1122,7 +1335,16 @@ pub async fn logout(
     // Post-logout redirect URI = OxiCloud's `/login`. Must be registered on
     // the OIDC client (Keycloak: "Valid post logout redirect URIs"), else
     // the IdP will refuse the redirect and strand the user on its error page.
-    let post_logout_redirect_uri = format!("{}/login", state.core.config.base_url());
+    // #117: a non-primary origin lands back on its own frontend; the primary
+    // keeps base_url exactly (no change for single-origin deployments).
+    let post_logout_redirect_uri = match auth_service
+        .auth_application_service
+        .oidc_config()
+        .map(|c| c.redirect_for_origin(request_origin(&headers).as_deref()))
+    {
+        Some(r) if !r.is_primary => format!("{}/login", r.frontend_url),
+        _ => format!("{}/login", state.core.config.base_url()),
+    };
 
     let post_logout_url = auth_service
         .auth_application_service
@@ -1174,7 +1396,6 @@ pub struct DpopBindDto {
         (status = 401, description = "Not authenticated", body = crate::interfaces::errors::ApiErrorBody),
         (status = 409, description = "Session already bound", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "auth"
 )]
 pub async fn dpop_bind(
@@ -1237,6 +1458,8 @@ pub async fn dpop_bind(
         (status = 400, description = "logout_token missing, malformed, or failed validation — RFC 6749 §5.2 OAuth error body", body = crate::interfaces::errors::OAuthErrorResponse),
         (status = 503, description = "OIDC not configured on this deployment — RFC 6749 §5.2 OAuth error body", body = crate::interfaces::errors::OAuthErrorResponse),
     ),
+    // Public — called by the IdP, not a user. Trust comes from the signed
+    // `logout_token` JWT in the body, not from a session.
     tag = "auth"
 )]
 pub async fn oidc_backchannel_logout(
@@ -1303,9 +1526,25 @@ pub struct BackchannelLogoutForm {
     pub logout_token: String,
 }
 
+fn setup_already_initialized(username: &str) -> AppError {
+    tracing::info!(
+        target: "audit",
+        event = "setup.rejected",
+        reason = "already_initialized",
+        attempted_username = %username,
+        "👮🏻‍♂️ setup rejected: system already initialized",
+    );
+    AppError::new(
+        StatusCode::FORBIDDEN,
+        "System is already initialized. Use the admin panel to manage users.",
+        "SystemAlreadyInitialized",
+    )
+}
+
 /// One-time endpoint to create the first admin user.
 ///
-/// Available only when the system is not yet initialized (no admin exists).
+/// Available only when the system is not yet initialized (no admin exists)
+/// and password login is allowed.
 /// Once the admin is created the endpoint permanently returns 403.
 /// Uses an atomic "claim" operation so concurrent requests cannot both succeed.
 #[utoipa::path(
@@ -1314,9 +1553,13 @@ pub struct BackchannelLogoutForm {
     request_body = SetupAdminDto,
     responses(
         (status = 201, description = "First admin created and system initialized", body = PublicUserDto),
-        (status = 403, description = "System already initialized", body = crate::interfaces::errors::ApiErrorBody),
-        (status = 503, description = "Auth service not configured", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 400, description = "Invalid username, email or password", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 403, description = "System already initialized, or password login disabled (SSO-only installs bootstrap via OIDC)", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 409, description = "Username or email already exists", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 500, description = "Auth service not configured or database error", body = crate::interfaces::errors::ApiErrorBody),
     ),
+    // Public — first-run bootstrap. There is no admin yet to authenticate
+    // as; the 403 arm is what closes it once one exists.
     tag = "auth"
 )]
 pub async fn setup_admin(
@@ -1338,18 +1581,17 @@ pub async fn setup_admin(
         .ok_or_else(|| AppError::internal_error("Admin settings service not configured"))?;
 
     // 3. Quick pre-check: if the system is already initialized, reject early
-    //    (avoids Argon2 work on obviously-late requests)
-    if admin_svc.is_system_initialized().await {
-        tracing::warn!(
-            "Setup admin rejected: system already initialized (user: {})",
-            dto.username
-        );
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
-            "System is already initialized. Use the admin panel to manage users.",
-            "SystemAlreadyInitialized",
-        ));
+    //    (avoids Argon2 work on obviously-late requests). Also closed once
+    //    an admin was bootstrapped via OIDC or the CLI (#112).
+    if state.is_system_initialized().await? {
+        return Err(setup_already_initialized(&dto.username));
     }
+
+    // 3b. Refuse before claiming when policy forbids a password admin, so a
+    //     rejected request never touches the claim (#112).
+    auth_service
+        .auth_application_service
+        .ensure_setup_allowed(&dto.username)?;
 
     // 4. ATOMIC: claim initialization, only one concurrent request can win.
     //    We use Uuid::nil() as a placeholder because the admin user
@@ -1363,15 +1605,7 @@ pub async fn setup_admin(
         })?;
 
     if !claimed {
-        tracing::warn!(
-            "Setup admin rejected: another request already claimed initialization (user: {})",
-            dto.username
-        );
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
-            "System is already initialized. Use the admin panel to manage users.",
-            "SystemAlreadyInitialized",
-        ));
+        return Err(setup_already_initialized(&dto.username));
     }
 
     // 5. Create the first admin user (we hold the exclusive claim).
@@ -1441,15 +1675,29 @@ pub async fn setup_admin(
 #[utoipa::path(
     get,
     path = "/api/auth/oidc/authorize",
+    params((
+        "flow" = Option<String>,
+        Query,
+        description = "A pending flow to resume after the IdP round trip"
+    )),
     responses(
         (status = 302, description = "Redirect to OIDC provider authorization URL"),
         (status = 404, description = "OIDC not enabled", body = crate::interfaces::errors::ApiErrorBody),
         (status = 503, description = "Auth service not configured", body = crate::interfaces::errors::ApiErrorBody),
     ),
+    // Public — the entry point of the OIDC redirect dance, reached by a
+    // browser that has no token yet.
     tag = "auth"
 )]
 pub async fn oidc_authorize(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    // A pairing that started before the user chose SSO. Without it an OIDC
+    // login silently loses the continuation and the user lands on /files
+    // with the client still waiting — the gap that appeared the moment the
+    // NextCloud-specific `/login/v2/flow/{token}/oidc` route went away,
+    // because that route was where the association used to be made.
+    Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Result<impl IntoResponse, AppError> {
     let auth_service = state
         .auth_service
@@ -1467,7 +1715,12 @@ pub async fn oidc_authorize(
     }
 
     // Prepare OIDC authorization flow (generates CSRF state, PKCE pair, nonce)
-    let authorize_url = auth_app.prepare_oidc_authorize().await?;
+    let authorize_url = auth_app
+        .prepare_oidc_authorize(
+            params.get("flow").map(String::as_str),
+            request_origin(&headers).as_deref(),
+        )
+        .await?;
 
     tracing::info!("OIDC authorize redirect generated");
 
@@ -1488,12 +1741,12 @@ pub async fn oidc_authorize(
         (status = 404, description = "OIDC not enabled", body = crate::interfaces::errors::ApiErrorBody),
         (status = 409, description = "User is already linked — unlink first", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "auth"
 )]
 pub async fn oidc_link_start(
     State(state): State<Arc<AppState>>,
     CurrentUserId(user_id): CurrentUserId,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, AppError> {
     let auth_service = state
         .auth_service
@@ -1509,7 +1762,9 @@ pub async fn oidc_link_start(
         ));
     }
 
-    let authorize_url = auth_app.prepare_oidc_link(user_id).await?;
+    let authorize_url = auth_app
+        .prepare_oidc_link(user_id, request_origin(&headers).as_deref())
+        .await?;
 
     Ok(Json(serde_json::json!({
         "authorize_url": authorize_url,
@@ -1527,7 +1782,6 @@ pub async fn oidc_link_start(
         (status = 401, description = "Not authenticated", body = crate::interfaces::errors::ApiErrorBody),
         (status = 403, description = "Refused — user has no other credential and would be locked out", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "auth"
 )]
 pub async fn oidc_unlink(
@@ -1576,6 +1830,8 @@ pub async fn oidc_unlink(
         (status = 401, description = "OIDC validation failed (bad state, nonce, or code)", body = crate::interfaces::errors::ApiErrorBody),
         (status = 404, description = "OIDC not enabled", body = crate::interfaces::errors::ApiErrorBody),
     ),
+    // Public — the IdP redirects the browser here. Trust comes from the
+    // `state` / `nonce` validation, not from a bearer token.
     tag = "auth"
 )]
 pub async fn oidc_callback(
@@ -1600,6 +1856,16 @@ pub async fn oidc_callback(
     }
 
     tracing::info!("OIDC callback received with code");
+
+    // #117: the IdP redirected the browser to whichever listed redirect_uri the
+    // flow used, so the callback's own request origin picks that entry's
+    // frontend base. Unlisted/absent origin falls back to the primary. Computed
+    // once here, reused by every redirect arm below.
+    let frontend_url = auth_app
+        .oidc_config()
+        .unwrap()
+        .redirect_for_origin(request_origin(&headers).as_deref())
+        .frontend_url;
 
     // Capture IP + UA so the OIDC-minted session row lands populated
     // (admin panel would otherwise show "—" for SSO logins). Callback
@@ -1631,8 +1897,6 @@ pub async fn oidc_callback(
         Ok(r) => r,
         Err(e) => {
             tracing::error!("OIDC callback failed: {}", e);
-            let config = auth_app.oidc_config().unwrap();
-            let frontend_url = config.frontend_url.trim_end_matches('/');
             // AccessDenied covers the CSRF/state/code/nonce validation
             // failures (the common "refresh replayed a consumed state"
             // case). Everything else is bucketed as a generic callback
@@ -1648,52 +1912,35 @@ pub async fn oidc_callback(
     };
 
     match result {
-        OidcCallbackResult::WebLogin { exchange_code } => {
-            // Regular web login, redirect to frontend with exchange code
-            let config = auth_app.oidc_config().unwrap();
-            let frontend_url = config.frontend_url.trim_end_matches('/');
-            let redirect_url = format!("{}/login?oidc_code={}", frontend_url, exchange_code);
-            tracing::info!("OIDC login successful, redirecting with exchange code");
-            Ok(Redirect::temporary(&redirect_url).into_response())
-        }
-        OidcCallbackResult::NextcloudLogin {
-            nc_flow_token,
-            user_id,
-            username,
+        OidcCallbackResult::WebLogin {
+            exchange_code,
+            pending_flow,
         } => {
-            // Hand the browser off to the shared LFv2 completion path.
-            // That path lists the user's drives, renders the picker
-            // when there are ≥ 2, and only completes the flow (via the
-            // poll backchannel) when the user has picked. Prior to
-            // this refactor the OIDC arm minted the app password
-            // inline and completed with the bare username — customers
-            // with multiple drives had no way to pick a non-home
-            // drive under SSO, and the deprecated `nc://` redirect
-            // caused the "Impossible de valider la requête" dialog on
-            // NC clients that had already picked up credentials via
-            // the poll endpoint. Routing through the shared helper
-            // fixes both.
+            // One redirect for every OIDC login, pairing or not. A pairing
+            // rides back as `&flow=`, which the SPA resolves to a
+            // destination through its own closed map — the token is a
+            // handle, so nothing here aims the browser.
+            //
+            // The pairing arm this replaced completed the flow server-side
+            // on a GET: no session, no consent, nothing binding it to the
+            // browser that asked. A live IdP session therefore reached a
+            // credential with no prompt at all. Now SSO lands on the same
+            // grant step as every other login method.
+            let mut redirect_url = format!("{frontend_url}/login?oidc_code={exchange_code}");
+            if let Some(flow) = pending_flow.as_deref() {
+                redirect_url.push_str(&format!("&flow={}", urlencoding::encode(flow)));
+            }
             tracing::info!(
-                user = %username,
-                "OIDC callback → NC Login Flow v2: handing off to picker/completion path"
+                has_pending_flow = pending_flow.is_some(),
+                "OIDC login successful, redirecting with exchange code"
             );
-            Ok(
-                crate::interfaces::nextcloud::login_v2_handler::handle_oidc_login_completion(
-                    &state,
-                    &nc_flow_token,
-                    user_id,
-                    &username,
-                )
-                .await,
-            )
+            Ok(Redirect::temporary(&redirect_url).into_response())
         }
         // Self-service link flow completion — redirect the user back
         // to their profile with a query-param signal the SPA reads on
         // mount to render a toast + strip the param via history.
         // See docs/plan/oidc-account-linking.md § UX flow — link.
         OidcCallbackResult::LinkCompleted { user_id } => {
-            let config = auth_app.oidc_config().unwrap();
-            let frontend_url = config.frontend_url.trim_end_matches('/');
             let redirect_url = format!("{}/profile?linked=1", frontend_url);
             tracing::info!(
                 user_id = %user_id,
@@ -1702,8 +1949,6 @@ pub async fn oidc_callback(
             Ok(Redirect::temporary(&redirect_url).into_response())
         }
         OidcCallbackResult::LinkRefused { reason } => {
-            let config = auth_app.oidc_config().unwrap();
-            let frontend_url = config.frontend_url.trim_end_matches('/');
             let redirect_url = format!("{}/profile?link_error={}", frontend_url, reason);
             tracing::info!(
                 reason = reason,
@@ -1724,8 +1969,6 @@ pub async fn oidc_callback(
         // auto_link_email_not_verified, already_linked_elsewhere,
         // email_ambiguous.
         OidcCallbackResult::AutoLinkRefused { reason } => {
-            let config = auth_app.oidc_config().unwrap();
-            let frontend_url = config.frontend_url.trim_end_matches('/');
             let redirect_url = format!("{}/login?login_error={}", frontend_url, reason);
             tracing::info!(
                 reason = reason,
@@ -1748,8 +1991,6 @@ pub async fn oidc_callback(
                 // than silently 200'ing the user through.
                 _ => "callback_denied",
             };
-            let config = auth_app.oidc_config().unwrap();
-            let frontend_url = config.frontend_url.trim_end_matches('/');
             let redirect_url = format!("{}/login?login_error={}", frontend_url, key);
             tracing::info!(
                 reason = reason,
@@ -1773,6 +2014,8 @@ pub async fn oidc_callback(
         (status = 200, description = "Tokens issued, auth cookies set", body = AuthResponseDto),
         (status = 401, description = "Exchange code invalid or expired", body = crate::interfaces::errors::ApiErrorBody),
     ),
+    // Public — trades the one-time code minted by the OIDC callback for
+    // tokens, so it necessarily runs before the caller holds one.
     tag = "auth"
 )]
 pub async fn oidc_exchange(
@@ -1826,6 +2069,15 @@ pub async fn oidc_exchange(
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 pub struct SendMagicLinkDto {
     pub email: String,
+    /// A pending flow to resume after the link is redeemed.
+    ///
+    /// Present when the sign-in started from `/login?flow=<token>` — a
+    /// NextCloud pairing today. Without it the email path loses the
+    /// continuation entirely: the user clicks the link, gets a session,
+    /// lands on their files, and the client goes on polling a pairing
+    /// nobody will ever complete.
+    #[serde(default)]
+    pub flow: Option<String>,
 }
 
 /// POST /api/auth/magic-link/send — request a sign-in link by email.
@@ -1861,6 +2113,8 @@ pub struct SendMagicLinkDto {
         (status = 200, body = Object, description = "Uniform 'if an account exists, a link will be sent' response"),
         (status = 503, description = "Magic-link / SMTP is not configured on this server", body = crate::interfaces::errors::ApiErrorBody),
     ),
+    // Public — the caller is by definition not signed in; the whole point
+    // is to mail them a way in.
     tag = "auth",
 )]
 pub async fn send_magic_link(
@@ -2023,7 +2277,10 @@ pub async fn send_magic_link(
     // bare unknown identifier, the service still audits it as
     // malformed_email / no_account.
     invite_svc
-        .send_login_link(&resolved_email, &challenge)
+        // The pairing the user was in the middle of, if any. Stored on the
+        // token row rather than put in the emailed URL, so a crafted
+        // redemption cannot aim at someone else's flow.
+        .send_login_link(&resolved_email, &challenge, body.flow.as_deref())
         .await
         .map_err(AppError::from)?;
 
@@ -2063,4 +2320,457 @@ mod registration_domain_gate_tests {
         assert_eq!(err.status_code, axum::http::StatusCode::FORBIDDEN);
         assert_eq!(err.error_type, "RegistrationDomainNotAllowed");
     }
+}
+
+/// GET /api/auth/pending-flow/{token} — what a pending flow is, and its deadline.
+///
+/// The SPA calls this when it sees `?flow=<token>` on the login page, and
+/// uses `kind` to pick a destination from a CLOSED map in its own code.
+/// That is the security property: the caller controls which flow, never
+/// where the browser lands. Returning a URL here instead would put a
+/// server-supplied navigation target in the response, which is safe today
+/// and one refactor away from not being.
+///
+/// `expires_in_secs` is what the deadline copy needs. An expired or unknown
+/// flow is a 404, and the SPA must present that as "start again from your
+/// client" rather than offering a retry — the client polls the OLD token
+/// and cannot be told about a new one, because this flow has no
+/// front-channel back to it.
+///
+/// **Deliberately says nothing about who started the flow**, since the
+/// caller is unauthenticated. It reveals only that a pairing is pending and
+/// how long it has, which the holder of the token already knows.
+#[utoipa::path(
+    get,
+    path = "/api/auth/pending-flow/{token}",
+    params(("token" = String, Path, description = "Pending-flow token from the client")),
+    responses(
+        (status = 200, description = "The flow's kind and remaining lifetime", body = crate::application::dtos::user_dto::PendingFlowDto),
+        (status = 404, description = "No such flow, or it expired — start again from the client", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 503, description = "NextCloud compatibility is disabled", body = crate::interfaces::errors::ApiErrorBody),
+    ),
+    tag = "auth"
+)]
+pub async fn describe_pending_flow(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+) -> Result<Json<crate::application::dtos::user_dto::PendingFlowDto>, AppError> {
+    let nextcloud = state.nextcloud.as_ref().ok_or_else(|| {
+        AppError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "NextCloud compatibility is not enabled.",
+            "NextcloudDisabled",
+        )
+    })?;
+
+    let info = nextcloud.login_flow.describe(&token).ok_or_else(|| {
+        AppError::new(
+            axum::http::StatusCode::NOT_FOUND,
+            "This request has expired. Start again from your client.",
+            "PendingFlowNotFound",
+        )
+    })?;
+
+    Ok(Json(crate::application::dtos::user_dto::PendingFlowDto {
+        kind: info.kind.as_str().to_string(),
+        expires_in_secs: info.expires_in_secs,
+    }))
+}
+
+/// GET /api/auth/pending-flow/{token}/options — what the grant step renders.
+///
+/// Authenticated, unlike the public `pending-flow` lookup, because the
+/// drives are the caller's.
+#[utoipa::path(
+    get,
+    path = "/api/auth/pending-flow/{token}/options",
+    params(("token" = String, Path, description = "Pending-flow token")),
+    responses(
+        (status = 200, description = "Drives, suggested scopes, and whether this browser opened the flow", body = crate::application::dtos::user_dto::PendingFlowOptionsDto),
+        (status = 401, description = "Caller is not signed in", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 404, description = "No such flow, or it expired", body = crate::interfaces::errors::ApiErrorBody),
+    ),
+    tag = "auth"
+)]
+pub async fn pending_flow_options(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<axum::response::Response, AppError> {
+    // The trait that carries `list_folders_with_perms`.
+    use crate::application::services::nextcloud_login_flow_service::BrowserClaim;
+
+    let nextcloud = state.nextcloud.as_ref().ok_or_else(|| {
+        AppError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "NextCloud compatibility is not enabled.",
+            "NextcloudDisabled",
+        )
+    })?;
+
+    let info = nextcloud.login_flow.describe(&token).ok_or_else(|| {
+        AppError::new(
+            axum::http::StatusCode::NOT_FOUND,
+            "This request has expired. Start again from your client.",
+            "PendingFlowNotFound",
+        )
+    })?;
+
+    // The agent captured on the BACKCHANNEL at initiate — the client's own
+    // request. Everything since has been this browser, so reading the
+    // request's own agent here would describe the browser instead.
+    let client_ua = nextcloud.login_flow.client_user_agent(&token);
+    let profile =
+        crate::application::services::nextcloud_client_profile::profile_for(client_ua.as_deref());
+
+    let presented = flow_browser_nonce(&headers, &token);
+    let claim = nextcloud
+        .login_flow
+        .claim_browser(&token, presented.as_deref());
+    let browser_matches = matches!(claim, BrowserClaim::Claimed { .. } | BrowserClaim::Matches);
+    let set_cookie = match &claim {
+        BrowserClaim::Claimed { nonce } => Some(flow_cookie(&token, nonce)),
+        _ => None,
+    };
+
+    let (drives, home_idx) = drives_and_home(&state, user.id).await?;
+
+    let mut out: Vec<crate::application::dtos::user_dto::PendingFlowDriveDto> = drives
+        .iter()
+        .enumerate()
+        .map(
+            |(i, d)| crate::application::dtos::user_dto::PendingFlowDriveDto {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                is_home: home_idx == Some(i),
+            },
+        )
+        .collect();
+    // Home first, matching the convention the old picker encoded through
+    // `loop.first`.
+    if let Some(idx) = home_idx
+        && idx != 0
+        && idx < out.len()
+    {
+        let home = out.remove(idx);
+        out.insert(0, home);
+    }
+
+    let body = Json(crate::application::dtos::user_dto::PendingFlowOptionsDto {
+        drives: out,
+        suggested_scopes: crate::application::services::nextcloud_client_profile::suggested_scopes(
+            client_ua.as_deref(),
+        )
+        .to_wire(),
+        client_name: profile.map(|p| p.label),
+        client_user_agent: client_ua,
+        browser_matches,
+        expires_in_secs: info.expires_in_secs,
+    });
+
+    // Claiming is what BINDS the flow to a browser, so the nonce has to
+    // come back as a cookie — otherwise the server remembers a binding the
+    // browser can never present, and every later request looks like a
+    // different browser.
+    let mut response = axum::response::IntoResponse::into_response(body);
+    if let Some(cookie) = set_cookie
+        && let Ok(value) = axum::http::HeaderValue::from_str(&cookie)
+    {
+        response
+            .headers_mut()
+            .append(axum::http::header::SET_COOKIE, value);
+    }
+    Ok(response)
+}
+
+/// POST /api/auth/pending-flow/{token}/deny — refuse a pairing.
+///
+/// **Not cosmetic.** Walking away from the consent step leaves the token
+/// live for the rest of its TTL, completable by anyone still holding it.
+/// Refusing drops it immediately.
+///
+/// Answers 200 whether or not a flow was there. The caller refused; that
+/// the token had already expired is not their problem to resolve, and
+/// distinguishing the two would tell an unauthenticated prober which
+/// tokens are live — the one thing this endpoint must not do.
+#[utoipa::path(
+    post,
+    path = "/api/auth/pending-flow/{token}/deny",
+    params(("token" = String, Path, description = "Pending-flow token")),
+    responses(
+        (status = 200, description = "Refused; the token can no longer be completed"),
+        (status = 401, description = "Caller is not signed in", body = crate::interfaces::errors::ApiErrorBody),
+    ),
+    tag = "auth"
+)]
+pub async fn deny_pending_flow(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    axum::extract::Path(token): axum::extract::Path<String>,
+) -> Result<StatusCode, AppError> {
+    let nextcloud = state.nextcloud.as_ref().ok_or_else(|| {
+        AppError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "NextCloud compatibility is not enabled.",
+            "NextcloudDisabled",
+        )
+    })?;
+
+    let removed = nextcloud.login_flow.deny(&token);
+    tracing::info!(
+        target: "audit",
+        event = "nc_login_flow.denied",
+        reason = if removed { "refused_by_user" } else { "already_gone" },
+        caller_id = %user.id,
+        "👮🏻‍♂️ Pairing refused at the consent step"
+    );
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The binding cookie for one flow.
+///
+/// `HttpOnly` and `SameSite=Lax`: the nonce is never read by script, and
+/// Lax still arrives on the top-level navigation that brings a user back
+/// from an IdP or an email link — which is exactly when the binding has to
+/// be presented.
+///
+/// Scoped to the flow endpoints so it is not sent anywhere else, and capped
+/// near the flow's own lifetime: a binding that outlived its flow would be a
+/// cookie with nothing left to protect.
+fn flow_cookie(token: &str, nonce: &str) -> String {
+    let name = format!("oxicloud_flow_{}", &token[..token.len().min(16)]);
+    format!("{name}={nonce}; Path=/api/auth/pending-flow; HttpOnly; SameSite=Lax; Max-Age=900")
+}
+
+/// The caller's default drive, and the drives they can reach.
+///
+/// One home answer shared by the two pairing endpoints: the options
+/// listing marks `is_home` with it, and the grant NORMALISES against it.
+/// Two copies would be two chances for them to disagree about which drive
+/// needs a chroot marker, and disagreeing is what produces a credential
+/// that authenticates and is then refused on every request.
+async fn drives_and_home(
+    state: &Arc<AppState>,
+    user_id: uuid::Uuid,
+) -> Result<
+    (
+        Vec<crate::application::dtos::folder_dto::FolderDto>,
+        Option<usize>,
+    ),
+    AppError,
+> {
+    use crate::application::ports::folder_ports::FolderUseCase;
+
+    let drives = state
+        .applications
+        .folder_service
+        .list_folders_with_perms(None, user_id)
+        .await
+        .map_err(AppError::from)?;
+
+    let home_idx =
+        crate::domain::repositories::drive_repository::position_of_user_home_root_folder(
+            state.drive_repo.as_ref(),
+            user_id,
+            &drives,
+            |f| uuid::Uuid::parse_str(&f.id).ok(),
+        )
+        .await;
+
+    Ok((drives, home_idx))
+}
+
+/// Read this flow's browser nonce from the cookie jar.
+///
+/// Named per flow so two concurrent pairings in one browser cannot
+/// overwrite each other's binding.
+fn flow_browser_nonce(headers: &axum::http::HeaderMap, token: &str) -> Option<String> {
+    let name = format!("oxicloud_flow_{}", &token[..token.len().min(16)]);
+    headers
+        .get(axum::http::header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .filter_map(|c| c.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v.to_string())
+}
+
+/// POST /api/auth/pending-flow/{token}/grant — complete a pairing.
+///
+/// **POST, never GET.** A GET that mints a credential is prefetchable and
+/// embeddable, which is most of what makes a one-click grant dangerous.
+///
+/// Refuses when this browser is not the one that opened the login URL
+/// unless `confirmed_other_browser` is set. In Login Flow v2 whoever holds
+/// the token can be granted, so a link sent to an already-signed-in victim
+/// would otherwise hand a credential over on one click — already
+/// exploitable today on the OIDC path, where a live IdP session reaches the
+/// grant step with no prompt. The confirmation does not make that
+/// impossible, but it stops it being silent, and it is the same posture
+/// `redeem_magic_link` takes with `cross_browser_confirmed`.
+#[utoipa::path(
+    post,
+    path = "/api/auth/pending-flow/{token}/grant",
+    params(("token" = String, Path, description = "Pending-flow token")),
+    request_body = crate::application::dtos::user_dto::PendingFlowGrantDto,
+    responses(
+        (status = 200, description = "Paired — the client's poll now succeeds", body = crate::application::dtos::user_dto::PendingFlowGrantedDto),
+        (status = 401, description = "Caller is not signed in", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 409, description = "Another browser opened this request and it was not confirmed", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 404, description = "No such flow, or it expired", body = crate::interfaces::errors::ApiErrorBody),
+    ),
+    tag = "auth"
+)]
+pub async fn grant_pending_flow(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<crate::application::dtos::user_dto::PendingFlowGrantDto>,
+) -> Result<Json<crate::application::dtos::user_dto::PendingFlowGrantedDto>, AppError> {
+    use crate::application::services::nextcloud_login_flow_service::BrowserClaim;
+
+    let nextcloud = state.nextcloud.as_ref().ok_or_else(|| {
+        AppError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "NextCloud compatibility is not enabled.",
+            "NextcloudDisabled",
+        )
+    })?;
+
+    if nextcloud.login_flow.describe(&token).is_none() {
+        return Err(AppError::new(
+            axum::http::StatusCode::NOT_FOUND,
+            "This request has expired. Start again from your client.",
+            "PendingFlowNotFound",
+        ));
+    }
+
+    let presented = flow_browser_nonce(&headers, &token);
+    let claim = nextcloud
+        .login_flow
+        .claim_browser(&token, presented.as_deref());
+    if matches!(claim, BrowserClaim::Mismatch) && !request.confirmed_other_browser {
+        tracing::info!(
+            target: "audit",
+            event = "nc_login_flow.grant_rejected",
+            reason = "other_browser_unconfirmed",
+            caller_id = %user.id,
+            "👮🏻‍♂️ Pairing grant refused: a different browser opened this request"
+        );
+        return Err(AppError::new(
+            axum::http::StatusCode::CONFLICT,
+            "This request was started in another browser. Confirm to continue.",
+            "PendingFlowOtherBrowser",
+        ));
+    }
+
+    // **The default drive gets NO chroot marker**, whether or not the
+    // caller asked for one.
+    //
+    // A drive id puts `~{uuid}` in the Basic-auth login name, and
+    // `SharedNcSession` then requires the DAV path's user segment to equal
+    // that whole composite. A client never sends it: it asks for
+    // `/remote.php/dav/files/<user>/` with the plain name, is told
+    // `user@drivename` by OCS, and an already-configured account keeps the
+    // name it was set up with. So marking the default drive mints a
+    // credential that authenticates, resolves its chroot, and is then
+    // refused 403 on every request.
+    //
+    // Normalised HERE rather than trusted from the caller because that is
+    // the mistake that already happened: the server-side picker passed
+    // `None` for the home choice, the replacement grant page sent the id
+    // unconditionally, and nothing in between could notice. A caller that
+    // sends the home drive now gets the same credential as one that sends
+    // nothing.
+    let drive_id = match request.drive_id.as_deref() {
+        Some(requested) => {
+            let (drives, home_idx) = drives_and_home(&state, user.id).await?;
+            let is_home = home_idx
+                .and_then(|i| drives.get(i))
+                .is_some_and(|home| home.id == requested);
+            if is_home { None } else { Some(requested) }
+        }
+        None => None,
+    };
+
+    // Refuse early with a NAMED error_type, so the UI can say what to do
+    // about it. `mint_for_flow` enforces the same rule via `can_pair` —
+    // that guard covers every door — but a `DomainError` arrives here as a
+    // generic `InvalidInput`, and the SPA renders a localised message by
+    // switching on `error_type` (see `interfaces/errors.rs`). Without a
+    // name of its own, "this account cannot connect a client until it has
+    // a username" collapses into "could not complete the request".
+    if !crate::interfaces::nextcloud::login_v2_handler::can_pair(&user.username) {
+        tracing::info!(
+            target: "audit",
+            event = "nc_login_flow.grant_rejected",
+            reason = "account_has_no_username",
+            caller_id = %user.id,
+            "👮🏻‍♂️ Pairing refused: the account has no username, so Basic auth could never resolve it"
+        );
+        return Err(AppError::new(
+            axum::http::StatusCode::BAD_REQUEST,
+            "This account has no username, so it cannot connect a NextCloud client.",
+            "AccountHasNoUsername",
+        ));
+    }
+
+    // The label comes from the client's agent, captured on the
+    // backchannel; `"Nextcloud"` is the provenance fallback for a client
+    // we do not recognise.
+    let client_ua = nextcloud.login_flow.client_user_agent(&token);
+    let label = crate::application::services::nextcloud_client_profile::label_for(
+        client_ua.as_deref(),
+        "Nextcloud",
+    );
+
+    let minted = crate::interfaces::nextcloud::login_v2_handler::mint_for_flow(
+        &state,
+        &nextcloud.login_flow,
+        crate::interfaces::nextcloud::login_v2_handler::MintRequest {
+            token: &token,
+            username: &user.username,
+            user_id: user.id,
+            drive_id,
+            label: &label,
+            scopes: request.scopes.as_deref(),
+        },
+    )
+    .await
+    .map_err(AppError::from)?
+    .ok_or_else(|| {
+        // Already consumed — two tabs, or a double submit. The client has
+        // its credential either way, so this is not an error state for the
+        // user to act on.
+        AppError::new(
+            axum::http::StatusCode::CONFLICT,
+            "This request was already completed.",
+            "PendingFlowAlreadyCompleted",
+        )
+    })?;
+
+    let granted_scopes = crate::application::ports::scope_ports::CredentialKind::AppPassword
+        .effective(request.scopes.as_deref())
+        .map(|s| s.to_wire())
+        .unwrap_or_default();
+
+    tracing::info!(
+        target: "audit",
+        event = "nc_login_flow.granted",
+        caller_id = %user.id,
+        confirmed_other_browser = request.confirmed_other_browser,
+        scopes = %granted_scopes,
+        "👮🏻‍♂️ Pairing completed"
+    );
+
+    Ok(Json(
+        crate::application::dtos::user_dto::PendingFlowGrantedDto {
+            login_name: minted.login_name,
+            scopes: granted_scopes,
+        },
+    ))
 }

@@ -46,9 +46,9 @@ const DEFAULT_FEATURES: ServerFeatures = {
 	caldav: true,
 	carddav: true,
 	contacts: true,
-	// Placeholder — nothing gates on it yet; the `/calendar` page and
-	// `/api/calendars` arrive with PR #853. Defaults true so the feature
-	// shows the moment it exists.
+	// Calendar browse UI + `/api/calendars`; gated separately from
+	// `caldav` (the sync protocol) for the same reason `contacts` is
+	// separate from `carddav`.
 	calendars: true,
 	nextcloud: false,
 	markdown_collab: false,
@@ -107,7 +107,15 @@ const DEFAULT_AUTH: ServerAuth = {
 		// renders one SSO button per entry — a future multi-provider
 		// deployment would ship >1 element here with no FE change.
 		providers: []
-	}
+	},
+	// Empty rather than a guess at the ceiling. The fallback must not
+	// claim a credential may hold areas the server has not confirmed:
+	// a picker reading this before `/api/config` lands offers nothing,
+	// which is correct and visibly incomplete, whereas a hardcoded copy
+	// of the ceiling would look right and go stale the moment the
+	// server's changed. The real list is derived from
+	// `CredentialKind::ceiling()` server-side.
+	credential_scopes: { app_password: [] }
 };
 
 const cfgLog = log.getLogger('oxi:config');

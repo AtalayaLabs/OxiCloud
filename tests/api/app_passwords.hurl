@@ -59,6 +59,10 @@ Content-Type: application/json
 HTTP 200
 [Captures]
 ap1_id: jsonpath "$.id"
+# Captured so the credential can actually be USED below — the
+# revocation pin needs a live Basic request, not just the row.
+ap1_password: jsonpath "$.password"
+ap1_username: jsonpath "$.username"
 [Asserts]
 # Identity / lifecycle fields.
 jsonpath "$.id" exists
@@ -71,9 +75,16 @@ jsonpath "$.password" matches "^oxicloud-[A-Za-z0-9]{20,}$"
 # `username` is what NC Basic Auth expects for this account.
 jsonpath "$.username" == "{{admin_username}}"
 # `scopes` falls back to the handler's default when the request
-# omits the field — pins the three-scope default so a backend
+# omits the field — pins the three-area default so a backend
 # change to it surfaces here, not downstream.
-jsonpath "$.scopes" == "webdav,caldav,carddav"
+#
+# This assertion used to read `webdav,caldav,carddav`, and updating
+# it is the whole point of having it: the AREA vocabulary replaced
+# the protocol one, and a credential now names WHAT it reaches
+# rather than which protocol it speaks. The SPA never sends this
+# field (it relies on the default), so the rename reached clients
+# only through this value.
+jsonpath "$.scopes" == "oxicloud:files:rw,oxicloud:calendar:rw,oxicloud:contacts:rw,oxicloud:sharing:ro"
 # Request omitted `expires_in_days` → server stores NULL → wire
 # emits the field as JSON null (no `skip_serializing_if` on the
 # DTO). `null` is a legitimate "never expires" marker, so pin the
@@ -96,13 +107,16 @@ jsonpath "$.instructions.curl_example" exists
 POST {{base_url}}/api/auth/app-passwords
 Authorization: Bearer {{admin_token}}
 Content-Type: application/json
-{ "label": "app-passwords hurl #2", "scopes": "webdav", "expires_in_days": 7 }
+{ "label": "app-passwords hurl #2", "scopes": "oxicloud:files:rw", "expires_in_days": 7 }
 
 HTTP 200
 [Captures]
 ap2_id: jsonpath "$.id"
+# Captured so step 8 can log this credential out through the OCS
+# endpoint a real client uses, and then prove it stopped working.
+ap2_password: jsonpath "$.password"
 [Asserts]
-jsonpath "$.scopes" == "webdav"
+jsonpath "$.scopes" == "oxicloud:files:rw"
 # Explicit `expires_in_days` → non-null wire field, ISO-8601 string.
 jsonpath "$.expires_at" exists
 jsonpath "$.expires_at" matches "^[0-9]{4}-[0-9]{2}-[0-9]{2}T"
@@ -140,10 +154,31 @@ jsonpath "$.app_passwords[0].prefix" exists
 jsonpath "$.app_passwords[0].prefix" matches "^oxicloud-[A-Za-z0-9]{8}\\.\\.\\.$"
 jsonpath "$.app_passwords[0].scopes" exists
 jsonpath "$.app_passwords[0].created_at" exists
-jsonpath "$.app_passwords[0].active" == true
+# Was `.active == true`. The boolean was DERIVED as
+# `active && !is_expired()`, so an expired-but-enabled credential
+# reported as "revoked" — a state the user never chose. Three
+# named states cannot express that.
+jsonpath "$.app_passwords[0].status" == "active"
+# Provenance is a stored column now, not a label guess: the
+# frontend used to infer it by matching the label against
+# ['Nextcloud', 'Nextcloud (OIDC)'], which misfiled a user who
+# picked that name. A REST create is `user`.
+jsonpath "$.app_passwords[0].origin" == "user"
 # `last_used_at` is nullable (fresh rows have never been used);
 # only pin that the key is addressable as a path, not a value.
 # `expires_at` is nullable too (ap1 has none; ap2 has one).
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 4b — The credential WORKS, which also warms the Basic-auth
+#           cache. Required for the pin below: a cold cache would
+#           reach the row and refuse correctly even with the bug.
+# ─────────────────────────────────────────────────────────────
+GET {{base_url}}/api/folders
+[BasicAuth]
+{{ap1_username}}: {{ap1_password}}
+
+HTTP 200
 
 
 # ─────────────────────────────────────────────────────────────
@@ -154,8 +189,39 @@ Authorization: Bearer {{admin_token}}
 
 HTTP 200
 [Asserts]
-jsonpath "$.status" == "revoked"
+jsonpath "$.status" == "deleted"
 jsonpath "$.id" == "{{ap1_id}}"
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 5b — REGRESSION PIN: a deleted credential stops working
+#           NOW, not in 300 seconds.
+#
+# `verify_basic_auth` caches successful verifications for
+# `BASIC_AUTH_CACHE_TTL_SECS` (300 s) keyed on
+# `blake3(username:password)`, and a cache HIT never reads the
+# row at all — which is why a HARD delete needs the same
+# invalidation a soft revoke did: the row being gone changes
+# nothing for a warm cache entry. So before
+# `invalidate_auth_cache()`, this request answered 200 for up to
+# five minutes after the revoke above — and those are precisely
+# the five minutes that matter, because revoking is what a user
+# does when a credential leaks.
+#
+# Step 4b warming the cache is what makes this pin real: on a cold
+# cache the refusal comes from the row and the bug is invisible.
+#
+# Targeted eviction is impossible — the key is derived from the
+# PLAINTEXT, which the server never stores, and revoke holds only
+# a row id — so the fix drops the whole cache. The cost is one
+# Argon2id for each live Basic client; the alternative was serving
+# a revoked credential.
+# ─────────────────────────────────────────────────────────────
+GET {{base_url}}/api/folders
+[BasicAuth]
+{{ap1_username}}: {{ap1_password}}
+
+HTTP 401
 
 
 # ─────────────────────────────────────────────────────────────
@@ -163,21 +229,27 @@ jsonpath "$.id" == "{{ap1_id}}"
 #
 # `AppPasswordPgRepository::revoke` is a SOFT delete
 # (`UPDATE ... SET active = FALSE`), and Postgres' rows_affected
-# counts WHERE-matched rows (not value-changed rows). So the
-# second revoke still matches the (now-inactive) row and returns
-# 200 — the delete is UPSERT-idempotent by construction.
+# **This pin was FLIPPED on purpose, and it is the pin that
+# predicted the change.** It used to assert 200, with the note:
+# "a future migration to HARD delete would silently flip this to
+# 404, breaking that retry logic". That migration is here.
 #
-# Pinned here because a Phase-4 FE might retry on a network blip,
-# and a future migration to HARD delete would silently flip this
-# to 404, breaking that retry logic.
+# DELETE is now a hard delete, because `active = FALSE` became
+# the user-facing enable/disable toggle and one column cannot
+# mean both "the user paused this" and "this is gone" — the
+# janitor could not tell them apart and would collect
+# credentials someone deliberately kept.
+#
+# So the retry concern the original note raised is now real
+# rather than hypothetical: a client that retries DELETE after a
+# network blip sees 404 on the second attempt. That is correct —
+# the credential IS gone — and the frontend handles it by
+# re-fetching the list, which shows the row absent either way.
 # ─────────────────────────────────────────────────────────────
 DELETE {{base_url}}/api/auth/app-passwords/{{ap1_id}}
 Authorization: Bearer {{admin_token}}
 
-HTTP 200
-[Asserts]
-jsonpath "$.status" == "revoked"
-jsonpath "$.id" == "{{ap1_id}}"
+HTTP 404
 
 
 # ─────────────────────────────────────────────────────────────
@@ -208,12 +280,137 @@ HTTP 400
 
 
 # ─────────────────────────────────────────────────────────────
-# Teardown — revoke ap2 so the suite's shared DB leaves no
-# dangling rows. Per `feedback_hurl_teardown_shared_db` memory:
-# Hurl files share state across the whole run, every created
-# row has to be revoked or deleted explicitly.
+# Step 8 — OCS client logout: `DELETE /ocs/v2.php/core/apppassword`.
+#
+# This is what a NextCloud client calls when you log out, and
+# the ONLY lifecycle action a client can trigger. It had NO test
+# anywhere, which is how two bugs lived in it:
+#
+#   1. it resolved only the NextCloud token format, so an
+#      `oxicloud-`-prefixed secret normalised to prefix
+#      `OXICLOUD`, matched no row, and nothing was deleted;
+#   2. it reported success unconditionally — prefix-resolution
+#      failure, no-match, and a swallowed error all returned
+#      `ocs_ok(200)`.
+#
+# Together those meant a logout told the client its token was
+# dead while the token kept working. The assertion that catches
+# it is NOT the 200 below — the broken version returned 200 too.
+# It is the 401 after it: the credential must actually stop
+# working.
+#
+# `ap2` is an `oxicloud-` credential, which is precisely the
+# format that silently failed.
 # ─────────────────────────────────────────────────────────────
-DELETE {{base_url}}/api/auth/app-passwords/{{ap2_id}}
+GET {{base_url}}/api/folders
+[BasicAuth]
+{{admin_username}}: {{ap2_password}}
+
+HTTP 200
+
+
+DELETE {{base_url}}/ocs/v2.php/core/apppassword
+OCS-APIRequest: true
+[BasicAuth]
+{{admin_username}}: {{ap2_password}}
+
+HTTP 200
+
+
+# The load-bearing half: the credential is GONE, not merely
+# reported gone. Pre-fix this answered 200.
+GET {{base_url}}/api/folders
+[BasicAuth]
+{{admin_username}}: {{ap2_password}}
+
+HTTP 401
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 8b — The SAME delete under OCS v1.
+#
+#           Upstream serves this route under both versions, and so do
+#           `cloud/user` and `cloud/users/{userid}` here — only
+#           `apppassword` was v2-only. A version we answer with 404 is
+#           one the client will not retry, and the credential then
+#           outlives the account that was removed: the leftover an
+#           operator finds months later and cannot explain.
+#
+#           Added after a disconnect left a credential alive. That
+#           turned out to be the client never asking at all, not a
+#           missing route — but a route that exists under one version
+#           and not the other is a trap regardless, and the janitor's
+#           idle expiry is the backstop for clients that never ask.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/auth/app-passwords
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "label": "app-passwords hurl ocs v1" }
+
+HTTP 200
+[Captures]
+ap_v1_password: jsonpath "$.password"
+
+
+# It works before the delete, so the 401 below means something.
+GET {{base_url}}/api/folders
+[BasicAuth]
+{{admin_username}}: {{ap_v1_password}}
+
+HTTP 200
+
+
+DELETE {{base_url}}/ocs/v1.php/core/apppassword
+OCS-APIRequest: true
+[BasicAuth]
+{{admin_username}}: {{ap_v1_password}}
+
+HTTP 200
+
+
+# Gone, not merely reported gone — the same claim Step 8 makes for v2.
+GET {{base_url}}/api/folders
+[BasicAuth]
+{{admin_username}}: {{ap_v1_password}}
+
+HTTP 401
+
+
+# And it is a hard delete, so the row is absent from the list
+# rather than sitting there disabled.
+#
+# A Hurl JSONPath FILTER that matches nothing yields "no value"
+# rather than an empty collection, so `[?(@.id==…)] count == 0`
+# fails with "missing value to apply filter" — the one assertion
+# shape that cannot express absence.
+#
+# Recursive descent instead: `$..id` returns a flat list that is
+# genuinely EMPTY when there are no matches, so `not contains`
+# evaluates correctly. Preferred over asserting the whole list is
+# empty, because this stays true if a later step adds a credential
+# — it names the row that must be gone rather than relying on
+# nothing else existing.
+GET {{base_url}}/api/auth/app-passwords
 Authorization: Bearer {{admin_token}}
 
 HTTP 200
+[Asserts]
+jsonpath "$..id" not contains "{{ap2_id}}"
+
+
+# ─────────────────────────────────────────────────────────────
+# Teardown — nothing left to remove: ap1 was deleted in step 6
+# and ap2 by the client logout above. Per
+# `feedback_hurl_teardown_shared_db`, every row this file
+# creates is accounted for.
+#
+# Asserting the list is empty IS the teardown check: a row that
+# escaped would show up here rather than breaking a later file
+# with a confusing count.
+# ─────────────────────────────────────────────────────────────
+GET {{base_url}}/api/auth/app-passwords
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.app_passwords" count == 0

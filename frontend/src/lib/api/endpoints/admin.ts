@@ -617,6 +617,9 @@ export interface OidcSettings {
 	disable_password_login: boolean;
 	provider_name: string | null;
 	callback_url?: string;
+	// #117: every callback URL to register in the IdP, one per configured
+	// origin. Single-origin deployments have exactly one, equal to callback_url.
+	callback_urls?: string[];
 	client_secret_set?: boolean;
 	env_overrides?: string[];
 }
@@ -1181,4 +1184,26 @@ export function subscribePluginLogs(
 		/* Closing the view cancels the stream. */
 	});
 	return { close: () => controller.abort() };
+}
+
+/** Global appearance is admin-only; CSS itself remains public for login. */
+export function getAppearance(): Promise<import('$lib/api/types').AppearanceDto> {
+	return apiJson('/api/admin/settings/appearance', { credentials: 'same-origin' });
+}
+export function selectTheme(themeId: string): Promise<import('$lib/api/types').AppearanceDto> {
+	return apiJson('/api/admin/settings/appearance', {
+		method: 'PUT',
+		credentials: 'same-origin',
+		headers: { ...JSON_HEADERS, ...getCsrfHeaders() },
+		body: JSON.stringify({ theme_id: themeId })
+	});
+}
+
+/** Rescan operator theme files; the server publishes a validated snapshot. */
+export function reloadThemes(): Promise<import('$lib/api/types').AppearanceDto> {
+	return apiJson('/api/admin/settings/appearance/reload', {
+		method: 'POST',
+		credentials: 'same-origin',
+		headers: getCsrfHeaders()
+	});
 }

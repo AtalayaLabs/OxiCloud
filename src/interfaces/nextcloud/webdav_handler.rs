@@ -471,7 +471,10 @@ async fn handle_propfind(
 /// to the double-query `get_*_by_path` pair when the resolver isn't
 /// configured. Same shape and drive-scope as the native surface —
 /// callers `authz.require(…)` on the returned resource.
-async fn nc_resolve_or_fallback(
+///
+/// `pub(crate)` so `report_handler.rs::handle_sync_collection` can reuse
+/// it instead of duplicating the resolver/fallback logic.
+pub(crate) async fn nc_resolve_or_fallback(
     state: &Arc<AppState>,
     internal_path: &str,
     drive_id: Uuid,
@@ -1354,6 +1357,7 @@ async fn handle_mkcol(
     let dto = CreateFolderDto {
         name: normalized_target.clone(),
         parent_id: Some(parent_folder.id.clone()),
+        on_conflict: Default::default(),
     };
     // AuthZ audit #7 (2026-07-12): route `_with_perms` errors through
     // `AppError::from` so authz denials surface as 404 (the anti-enum
@@ -1522,6 +1526,22 @@ async fn handle_move(
     // `authz.require(Read, …)` explicitly and the downstream delete
     // enforces `Permission::Delete`.
     let dest_internal_precheck = nc_to_internal_path(chroot, &dest_subpath)?;
+
+    // #906: overlap + source checks BEFORE the Overwrite delete below.
+    // Path-only overlap is enough here: source and destination share one chroot.
+    if let Some(err) = crate::interfaces::api::handlers::dav_paths::move_copy_overlap_error(
+        &src_internal,
+        &dest_internal_precheck,
+    ) {
+        return Err(err);
+    }
+    if nc_resolve_or_fallback(&state, &src_internal, chroot.drive_id)
+        .await
+        .is_none()
+    {
+        return Err(AppError::not_found("Resource not found"));
+    }
+
     let dest_existing =
         nc_resolve_or_fallback(&state, &dest_internal_precheck, chroot.drive_id).await;
     let dest_existed_before = dest_existing.is_some();
@@ -1752,7 +1772,11 @@ pub fn extract_nc_subpath_from_dest(dest: &str, username: &str) -> Option<String
     } else {
         dest
     };
-    let decoded = urlencoding::decode(path).ok()?;
+
+    // Decode segment-by-segment to reject paths where a segment decodes to
+    // contain '/' or '\' (issue #315). Use the shared validator.
+    let decoded =
+        crate::interfaces::api::handlers::dav_paths::decode_and_validate_path(path).ok()?;
     let decoded = decoded.trim_end_matches('/');
     decoded
         .strip_prefix(prefix.trim_end_matches('/'))
@@ -2793,6 +2817,23 @@ mod tests {
             "alice",
         );
         assert_eq!(result.as_deref(), Some("My Folder/file.txt"));
+    }
+
+    // #315: a Destination with `%2F` inside a name used to decode to a
+    // nested path, so MOVE/COPY silently landed in a sub-folder. Must be
+    // refused (None → 400 "Invalid Destination URL" at the caller).
+    #[test]
+    fn test_extract_encoded_slash_in_name_rejected() {
+        for dest in [
+            "/remote.php/dav/files/alice/a%2Fb.txt",
+            "/remote.php/dav/files/alice/dir/a%2fb.txt",
+            "/remote.php/dav/files/alice/a%5Cb.txt",
+        ] {
+            assert!(
+                extract_nc_subpath_from_dest(dest, "alice").is_none(),
+                "{dest}"
+            );
+        }
     }
 
     #[test]

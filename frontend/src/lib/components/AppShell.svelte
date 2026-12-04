@@ -23,6 +23,7 @@
 	// OS-file drops on a drive row: same "is this an OS drag?" test the rest of
 	// the app uses, read into the two shapes an uploader takes, then staged for
 	// `/files` to perform (see `pendingUpload` for why it is a handoff).
+	import { emitRowFlags } from '$lib/utils/listActions';
 	import { isOsFileDrag } from '$lib/utils/osFileDropGuard';
 	import { readDroppedUpload } from '$lib/utils/droppedEntries';
 	import { pendingUpload } from '$lib/stores/pendingUpload.svelte';
@@ -144,6 +145,28 @@
 				section: 'music'
 			});
 		}
+		// `features.calendars`, NOT `features.caldav`: that flag governs the
+		// CalDAV sync endpoint, this one governs `/api/calendars` + this
+		// page, and a deployment may want either without the other.
+		if (serverConfig.features.calendars) {
+			library.push({
+				href: '/calendars',
+				label: t('nav.calendars', 'Calendars'),
+				icon: 'calendar',
+				section: 'calendars'
+			});
+		}
+		// `features.contacts`, NOT `features.carddav`: that flag governs the
+		// DAV sync endpoint, this one governs `/api/contacts` + this page,
+		// and a deployment may want either without the other.
+		if (serverConfig.features.contacts) {
+			library.push({
+				href: '/contacts',
+				label: t('nav.contacts', 'Contacts'),
+				icon: 'id-card',
+				section: 'contacts'
+			});
+		}
 
 		const sharing: NavLink[] = [];
 		if (serverConfig.features.sharing) {
@@ -162,17 +185,6 @@
 				}
 			);
 		}
-		// `features.contacts`, NOT `features.carddav`: that flag governs the
-		// DAV sync endpoint, this one governs `/api/contacts` + this page,
-		// and a deployment may want either without the other.
-		if (serverConfig.features.contacts) {
-			sharing.push({
-				href: '/contacts',
-				label: t('nav.contacts', 'Contacts'),
-				icon: 'id-card',
-				section: 'contacts'
-			});
-		}
 
 		const groups: NavGroup[] = [
 			{
@@ -183,13 +195,8 @@
 			},
 			{ label: t('nav.section_library', 'Library'), nested: true, links: library }
 		];
-		// Pushed unconditionally — the `filter` at the end of this block is
-		// what drops it when `features.sharing` and `features.contacts` are
-		// both off. This used to carry its own `if (sharing.length > 0)`
-		// guard, which made the emptiness rule exist in two places: here
-		// by hand, and there structurally. One enforcement point means a
-		// new group cannot forget it, and it keeps the filter load-bearing
-		// rather than belt-and-braces that no test can reach.
+		// Pushed unconditionally — the filter below drops empty groups,
+		// including Sharing when `features.sharing` is off.
 		groups.push({
 			label: t('nav.section_sharing', 'Sharing'),
 			nested: true,
@@ -241,13 +248,7 @@
 		// This is not cosmetic. The render keys the group list on
 		// `group.links[0].href`, so an empty group makes `links[0]`
 		// undefined and that dereference a TypeError — which takes the
-		// whole sidebar down on every page, not just the affected
-		// section. `Sharing` empties for real whenever `features.sharing`
-		// and `features.contacts` are both off; `Library` survives only
-		// because `/recent` and `/favorites` are unconditional while
-		// Photos and Music are flagged, which is luck rather than design
-		// and stops being true the day either gets a flag (see the
-		// `features.calendars` note above for how often that happens).
+		// whole sidebar down on every page, not just the affected section.
 		return groups.filter((g) => g.links.length > 0);
 	});
 
@@ -262,6 +263,50 @@
 	// keeps the sidebar consistent with what the backend actually
 	// serves; a stale link would land on a 404. See
 	// `$lib/stores/serverConfig.svelte.ts`.
+	/**
+	 * My Profile's sections, in menu order. Same mechanism as
+	 * `ADMIN_LINKS`: a URL prefix swaps the sidebar, so the menu is
+	 * identical whether the sections are routes or a tab parameter —
+	 * which is why they are routes (four readable files, code-split,
+	 * one spec each) rather than one growing page.
+	 *
+	 * Sessions sits before App passwords deliberately: it narrows from
+	 * "who is signed in as me right now" to "what long-lived
+	 * credentials exist", and the list someone opens when something
+	 * feels wrong is the session list.
+	 *
+	 * Unlike the admin links these are not feature-gated — every
+	 * account has all four sections. What varies INSIDE a section
+	 * (no password form where password login is disabled, connect vs
+	 * disconnect for SSO) is the section's own business.
+	 */
+	const PROFILE_LINKS = $derived.by<NavLink[]>(() => [
+		{
+			href: '/profile',
+			label: t('profile.section_account', 'Account'),
+			icon: 'id-card',
+			section: 'profile-account'
+		},
+		{
+			href: '/profile/authentication',
+			label: t('profile.section_authentication', 'Authentication'),
+			icon: 'lock',
+			section: 'profile-authentication'
+		},
+		{
+			href: '/profile/sessions',
+			label: t('profile.section_sessions', 'Sessions'),
+			icon: 'desktop',
+			section: 'profile-sessions'
+		},
+		{
+			href: '/profile/app-passwords',
+			label: t('profile.section_app_passwords', 'App passwords'),
+			icon: 'key',
+			section: 'profile-app-passwords'
+		}
+	]);
+
 	const ADMIN_LINKS = $derived.by<NavLink[]>(() => {
 		const links: NavLink[] = [
 			{
@@ -279,7 +324,15 @@
 			{
 				href: '/admin/sessions',
 				label: t('admin.sessions', 'Sessions'),
-				icon: 'key',
+				// `desktop`, not `key`. A session is a signed-in BROWSER; a key
+				// is a credential, and `key` is what the app-password surfaces
+				// use. Keeping both meanings on one glyph was survivable while
+				// sessions and credentials lived in different menus — the
+				// profile sidebar puts Sessions and App passwords side by side,
+				// where one icon for two things reads as a mistake. Changed
+				// here at the same time so the two sidebars cannot disagree,
+				// which is the whole reason they share this component.
+				icon: 'desktop',
 				section: 'admin-sessions'
 			},
 			{
@@ -304,6 +357,12 @@
 			});
 		}
 		links.push(
+			{
+				href: '/admin/appearance',
+				label: t('admin.appearance.title', 'Appearance'),
+				icon: 'palette',
+				section: 'admin-appearance'
+			},
 			{
 				href: '/admin/oidc',
 				label: t('admin.oidc', 'OIDC / SSO'),
@@ -333,7 +392,7 @@
 				// home.
 				href: '/admin/maintenance',
 				label: t('admin.maintenance_tab', 'Maintenance'),
-				icon: 'cog',
+				icon: 'person-digging',
 				section: 'admin-maintenance'
 			},
 			{
@@ -407,8 +466,17 @@
 	// startsWith so a trailing slash / query params / hash don't
 	// desync. Root `/admin` counts too (dashboard).
 	const isAdminSection = $derived(appPath(page.url.pathname).startsWith('/admin'));
+	// Same rule for My Profile. `isSectionView` is what the chrome keys
+	// off — the back link, the aria-label, the modifier class — so a
+	// third section view only has to join this disjunction.
+	const isProfileSection = $derived(appPath(page.url.pathname).startsWith('/profile'));
+	const isSectionView = $derived(isAdminSection || isProfileSection);
 	const navGroups: NavGroup[] = $derived(
-		isAdminSection ? [{ label: null, links: ADMIN_LINKS }] : NAV_GROUPS
+		isAdminSection
+			? [{ label: null, links: ADMIN_LINKS }]
+			: isProfileSection
+				? [{ label: null, links: PROFILE_LINKS }]
+				: NAV_GROUPS
 	);
 
 	function active(href: string): boolean {
@@ -423,7 +491,9 @@
 	// So `/admin` matches ONLY the exact path; every other admin
 	// item uses the same startsWith rule as before.
 	function activeLink(href: string): boolean {
-		if (href === '/admin') return appPath(page.url.pathname) === '/admin';
+		if (href === '/admin' || href === '/profile') {
+			return appPath(page.url.pathname) === href;
+		}
 		return active(href);
 	}
 
@@ -688,14 +758,11 @@
 				await addFavorite(it.kind, it.id);
 				// Broadcast so a mounted resource-list source page (e.g. /files,
 				// /recent, /shared-with-me) can flip the row's `is_favorite` in
-				// place without a re-fetch. ResourceList listens for the same
-				// event and patches its `items` prop. Uses the existing
-				// window-event pattern (see `oxicloud:upload-files`).
-				window.dispatchEvent(
-					new CustomEvent('oxicloud:favorite-changed', {
-						detail: { id: it.id, is_favorite: true }
-					})
-				);
+				// place without a re-fetch. `ResourceList` patches its `items`;
+				// a page whose rows are derived copies (`/changes`) patches its
+				// own source. Same helper the row star uses, so this path and
+				// that one cannot drift on the event name or its payload.
+				emitRowFlags({ id: it.id, is_favorite: true });
 			});
 			ui.notify(
 				t('favorites.added_n', { n: items.length }, 'Added {{n}} item(s) to favorites'),
@@ -1123,18 +1190,24 @@
 
 	<nav
 		class="nav-menu"
-		class:nav-menu--admin={isAdminSection}
+		class:nav-menu--admin={isSectionView}
 		aria-label={isAdminSection
 			? t('nav.admin_sections', 'Admin sections')
-			: t('nav.primary', 'Primary')}
+			: isProfileSection
+				? t('nav.profile_sections', 'Profile sections')
+				: t('nav.primary', 'Primary')}
 	>
-		{#if isAdminSection}
+		{#if isSectionView}
 			<!--
-			  "Back to app" escape hatch — the sidebar swaps to
-			  admin mode when the URL is under /admin/*, so the
-			  usual Files/Shared links disappear. A dedicated back
-			  entry gives the operator a one-click way out without
-			  having to hunt through the user menu.
+			  "Back to app" escape hatch — the sidebar swaps to a
+			  section menu when the URL is under /admin/* or
+			  /profile/*, so the usual Files/Shared links disappear.
+			  A dedicated back entry gives a one-click way out
+			  without having to hunt through the user menu.
+
+			  The testid keeps its `admin` name: it is what the
+			  existing specs select on, and renaming it would break
+			  them to describe the same affordance.
 			-->
 			<a
 				class="nav-item nav-item--back"
@@ -1163,8 +1236,12 @@
 					<div class="nav-group__label">{group.label}</div>
 				{/if}
 				{#each group.links as link (link.href)}
+					<!-- Drop targets belong to the primary nav only. A no-op in a
+					     section view by construction (no section menu carries
+					     `/favorites` or `/trash`), but keyed off the section flag so
+					     it stays a no-op if one ever does. -->
 					{@const isDropTarget =
-						!isAdminSection && (link.href === '/favorites' || link.href === '/trash')}
+						!isSectionView && (link.href === '/favorites' || link.href === '/trash')}
 					<a
 						class="nav-item"
 						class:active={activeLink(link.href)}
@@ -1181,7 +1258,7 @@
 						<Icon name={link.icon} />
 						<span>{link.label}</span>
 					</a>
-					{#if !isAdminSection && link.href === '/files' && !session.isExternalUser}
+					{#if !isSectionView && link.href === '/files' && !session.isExternalUser}
 						<DrivePicker
 							onnavigate={() => (sidebarOpen = false)}
 							dropTargetId={driveDropId}

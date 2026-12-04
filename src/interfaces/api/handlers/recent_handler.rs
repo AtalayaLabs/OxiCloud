@@ -17,7 +17,9 @@ use crate::application::dtos::recent_dto::{
 use crate::application::ports::recent_ports::RecentItemsUseCase;
 use crate::application::services::recent_service::RecentService;
 use crate::domain::entities::file::File;
-use crate::interfaces::api::etag::{if_none_match_matches, not_modified, with_cache_headers};
+use crate::interfaces::api::etag::{
+    if_none_match_matches, mix_row_state, not_modified, with_cache_headers,
+};
 use crate::interfaces::errors::AppError;
 use crate::interfaces::middleware::auth::AuthUser;
 use uuid::Uuid;
@@ -34,7 +36,6 @@ use uuid::Uuid;
         (status = 200, body = Object, description = "Access recorded"),
         (status = 400, description = "Invalid item type", body = crate::interfaces::errors::ApiErrorBody)
     ),
-    security(("bearerAuth" = [])),
     tag = "recent"
 )]
 pub async fn record_item_access(
@@ -84,7 +85,6 @@ pub async fn record_item_access(
         (status = 200, body = Object, description = "Item removed from recents"),
         (status = 404, description = "Item not in recents", body = crate::interfaces::errors::ApiErrorBody)
     ),
-    security(("bearerAuth" = [])),
     tag = "recent"
 )]
 pub async fn remove_from_recent(
@@ -128,7 +128,6 @@ pub async fn remove_from_recent(
     responses(
         (status = 200, body = Object, description = "Recent items cleared")
     ),
-    security(("bearerAuth" = [])),
     tag = "recent"
 )]
 pub async fn clear_recent_items(
@@ -167,7 +166,6 @@ pub async fn clear_recent_items(
          body = crate::application::dtos::cursor::CursorListResponse<crate::application::dtos::recent_dto::RecentResourceItemDto>),
         (status = 400, description = "Invalid cursor or query parameters", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "recent"
 )]
 pub async fn list_recent_resources(
@@ -286,13 +284,20 @@ pub async fn list_recent_resources(
                 .collect();
 
             let envelope = RecentResourcesDto::with_cursor(items, next_cursor);
-            // Fresh signal: newest `accessed_at` on the page.
+            // Fresh signal: newest `accessed_at` on the page, mixed with the
+            // per-row favourite / shared flags — favouriting moves no
+            // timestamp here, so without them a star landed in the DB and the
+            // next load got a 304 with the pre-star body.
             let fresh_signal: u64 = envelope
                 .items
                 .iter()
                 .map(|i| i.accessed_at.timestamp().max(0) as u64)
                 .max()
                 .unwrap_or(0);
+            let fresh_signal = mix_row_state(
+                fresh_signal,
+                envelope.items.iter().map(|i| i.resource.favorite_shared()),
+            );
             let etag = envelope.weak_etag(cursor_input.as_deref(), limit, fresh_signal);
             if if_none_match_matches(&headers, &etag) {
                 return not_modified(&etag).into_response();

@@ -16,11 +16,16 @@
 #      single-use enforcement)
 #   6. POST /api/auth/logout     (revokes the current refresh)
 #   7. Refresh after logout → 401 (revocation actually took effect)
-#   8. Access token still works briefly until it expires — we
-#      don't assert that explicitly because TTL is configurable
-#      and the access-token revocation semantics are documented
-#      as "JWT remains valid until exp"; logout only kills the
-#      refresh path.
+#   8. Sanity re-check of /api/config after logout.
+#
+# This file used to record, here, that an access token "still
+# works briefly until it expires" because "logout only kills the
+# refresh path". That was true and it was the defect: logging out
+# left the bearer able to read and write until the token aged
+# out. Per-session revocation changed it — logout now refuses the
+# access token on the next request — and the assertion lives in
+# `auth_session_revocation.hurl` rather than here, since this
+# file is about rotation and family semantics.
 # =============================================================
 
 
@@ -105,6 +110,14 @@ jsonpath "$.full.updated_at" matches "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]
 #     is 403: the refresh service raises `ErrorKind::AccessDenied`
 #     which maps to HTTP 403 in this codebase. Pinning the
 #     observed-and-correct behavior here.
+#
+#     Step 4 above is load-bearing for this assertion since the
+#     refresh grace landed (`docs/plan/refresh-token-grace.md`): a
+#     replay is forgiven while the token the rotation minted has
+#     never been used, and step 4 is what uses it. Delete step 4
+#     and this 403 becomes a graced 200 — not a regression, just
+#     a different case, which `auth_refresh_grace.hurl` pins from
+#     the other side.
 # ─────────────────────────────────────────────────────────────
 POST {{base_url}}/api/auth/refresh
 Content-Type: application/json

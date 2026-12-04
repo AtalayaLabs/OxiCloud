@@ -164,14 +164,14 @@ OXICLOUD_BIN="$REPO_ROOT/target/$BUILD_TARGET/oxicloud"
 
 if [[ ! -x "$OXICLOUD_BIN" ]]; then
   log "Building OxiCloud server ($BUILD_TARGET)..."
-  # `--features plugins` matches every other build of this binary — `just
+  # `--features dev` (debug; `plugins` for release) matches every other build of this binary — `just
   # build`/`run`/`dev`, the other harnesses, and the Playwright config. They
   # share one `target/` and cargo's fingerprint includes the feature set, so a
   # harness that builds bare invalidates all of them. See
   # `tests/common/cargo_build.sh`.
   case "$BUILD_TARGET" in
-    debug)   (cd "$REPO_ROOT" && cargo build --features plugins           2>&1 | tail -n 20) || die "cargo build failed" ;;
-    release) (cd "$REPO_ROOT" && cargo build --features plugins --release 2>&1 | tail -n 20) || die "cargo build --release failed" ;;
+    debug)   (cd "$REPO_ROOT" && cargo build --features dev --bin oxicloud               2>&1 | tail -n 20) || die "cargo build failed" ;;
+    release) (cd "$REPO_ROOT" && cargo build --features plugins --release --bin oxicloud 2>&1 | tail -n 20) || die "cargo build --release failed" ;;
     *)       die "Unsupported BUILD_TARGET='$BUILD_TARGET' (expected 'debug' or 'release')" ;;
   esac
 fi
@@ -187,13 +187,22 @@ log "Server is ready."
 # Order matters: oidc.hurl bootstraps the admin and JIT-provisions the
 # `oidc_user` federated principal that link_unlink.hurl + the coaching
 # matrix then reuse.
+#
+# `avatar_idp_picture_absent.hurl` goes LAST: it drives the fake IdP's
+# sub override to reach the no-picture identity, and that override is
+# process state on the OP. It resets the override itself, but running it
+# after everything else means a failure part-way through cannot hand a
+# later file an identity it did not ask for.
 log "Running OIDC Hurl tests..."
 hurl --variables-file "$OIDC_DIR/test.env" \
      --file-root "$REPO_ROOT/tests" \
      --test --jobs 1 \
      "$OIDC_DIR/oidc.hurl" \
+     "$OIDC_DIR/multi_origin.hurl" \
      "$OIDC_DIR/magic_link_coaching.hurl" \
+     "$OIDC_DIR/nc_pairing_via_magic_link.hurl" \
      "$OIDC_DIR/password_login_coaching.hurl" \
-     "$OIDC_DIR/link_unlink.hurl"
+     "$OIDC_DIR/link_unlink.hurl" \
+     "$OIDC_DIR/avatar_idp_picture_absent.hurl"
 
 log "OIDC tests passed."

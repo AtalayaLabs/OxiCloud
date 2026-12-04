@@ -1,30 +1,9 @@
 import { it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte';
+import { buildSelfMe } from './profileTestFixtures';
 
-// Test-double session store. Post the three-layer UserDto refactor
-// (docs/plan/userdto-refactor.md), production `session.user` is a
-// derived accessor over `session.me.full.user`. The stub here mirrors
-// that shape: `me` carries the whole SelfUser tree, and `user` mirrors
-// `me.full.user` so any legacy `session.user.foo` read on the tested
-// page keeps working through the mock without reproducing the derived
-// mechanism.
-const buildSelfMe = () => ({
-	full: {
-		user: {
-			id: '1',
-			username: 'admin',
-			email: 'a@x.test',
-			given_name: 'A',
-			family_name: 'B',
-			role: 'admin',
-			is_external: false
-		},
-		storage_used_bytes: 100,
-		storage_quota_bytes: 1000,
-		has_password: true
-	}
-});
-
+// `vi.mock` / `vi.hoisted` are hoisted per module, so the mock wiring stays
+// in each spec; only the session SHAPE is shared (see profileTestFixtures).
 const { session, ui } = vi.hoisted(() => {
 	const me = {
 		full: {
@@ -43,12 +22,7 @@ const { session, ui } = vi.hoisted(() => {
 		}
 	};
 	return {
-		session: {
-			loaded: true,
-			load: vi.fn(),
-			me,
-			user: me.full.user
-		},
+		session: { loaded: true, load: vi.fn(), me, user: me.full.user },
 		ui: { notify: vi.fn() }
 	};
 });
@@ -56,11 +30,9 @@ vi.mock('$lib/stores/session.svelte', () => ({ session }));
 vi.mock('$lib/stores/ui.svelte', () => ({ ui }));
 vi.mock('$lib/stores/dialogs.svelte', () => ({ confirmDialog: vi.fn() }));
 vi.mock('$lib/utils/errors', () => ({ errorToast: vi.fn() }));
-// The profile page now reads OIDC + auth-method state from
-// `serverConfig.auth.*` (post-/api/auth/oidc/providers retirement),
-// so the test file no longer needs to mock any auth-endpoint
-// function — the default `serverConfig` singleton defaults match
-// what these tests expect (`password.enabled: true`, OIDC off).
+// Auth-method state is read from `serverConfig.auth.*`, whose singleton
+// defaults already match what these specs expect (`password.enabled: true`,
+// OIDC off) — so no auth-endpoint behaviour needs mocking, only the module.
 vi.mock('$lib/api/endpoints/auth', () => ({
 	fetchMe: vi.fn(),
 	startOidcLink: vi.fn(),
@@ -71,7 +43,7 @@ vi.mock('$lib/api/endpoints/profile', () => ({
 	createAppPassword: vi.fn(),
 	isAutoAppPassword: () => false,
 	listAppPasswords: vi.fn(),
-	revokeAppPassword: vi.fn(),
+	deleteAppPassword: vi.fn(),
 	updateAvatar: vi.fn(),
 	updateProfile: vi.fn()
 }));
@@ -83,9 +55,6 @@ const m = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
 	vi.clearAllMocks();
-	// Reset the shared session each test (handlers may mutate session.me
-	// on save / refresh). `me` is the SelfUser tree; `user` mirrors
-	// `me.full.user` for legacy `session.user.foo` reads.
 	session.loaded = true;
 	const me = buildSelfMe();
 	session.me = me;
@@ -105,59 +74,53 @@ it('renders and saves the profile form', async () => {
 	await waitFor(() => expect(profile.updateProfile).toHaveBeenCalled());
 });
 
-it('generates an app password', async () => {
-	m(profile.createAppPassword).mockResolvedValue({ id: 'ap1', secret: 'xyz', label: 'tok' });
+// The avatar affordance follows the SERVER's `can_edit_image`, with no
+// client-side federation test of its own.
+//
+// It used to be `can_edit_image && isLocal`, which re-implemented the old
+// server rule in the client. The server now says false for a federated
+// account only while the IdP actually sends a `picture` claim — so an OIDC
+// user whose provider sends none owns their avatar, and the stale `isLocal`
+// conjunction would have withheld an affordance the server permits. These
+// two tests are what makes that conjunction impossible to reintroduce
+// without going red.
+it('offers the avatar editor to a federated account the server permits', async () => {
+	// Spread into a variable rather than casting through `Record`: the
+	// session double's type is inferred from the hoisted fixture, and a
+	// cast to `Record<string, unknown>` is not assignable back to it.
+	const base = buildSelfMe();
+	const me = {
+		...base,
+		full: { ...base.full, federation_kind: 'oidc' },
+		can_edit_image: true
+	};
+	session.me = me;
+	session.user = base.full.user;
+
 	render(ProfilePage);
-	await screen.findByTestId('profile-app-pw-label-input');
-	await fireEvent.input(screen.getByTestId('profile-app-pw-label-input'), {
-		target: { value: 'tok' }
-	});
-	await fireEvent.click(screen.getByTestId('profile-app-pw-generate-btn'));
-	await waitFor(() => expect(profile.createAppPassword).toHaveBeenCalledWith('tok'));
+
+	expect(await screen.findByTestId('profile-avatar-edit-btn')).toBeTruthy();
+	// …and does not simultaneously claim the provider is managing it.
+	expect(screen.queryByText(/managed by your identity provider/i)).toBeNull();
 });
 
-it('rejects a mismatched password change without calling the API', async () => {
-	render(ProfilePage);
-	await screen.findByTestId('profile-password-form');
-	await fireEvent.input(screen.getByTestId('profile-current-password-input'), {
-		target: { value: 'old' }
-	});
-	await fireEvent.input(screen.getByTestId('profile-new-password-input'), {
-		target: { value: 'new1' }
-	});
-	await fireEvent.input(screen.getByTestId('profile-confirm-password-input'), {
-		target: { value: 'new2' }
-	});
-	await fireEvent.click(screen.getByTestId('profile-update-password-btn'));
-	expect(profile.changePassword).not.toHaveBeenCalled();
-});
+it('withholds it, and says why, when the provider supplies the picture', async () => {
+	// Spread into a variable rather than casting through `Record`: the
+	// session double's type is inferred from the hoisted fixture, and a
+	// cast to `Record<string, unknown>` is not assignable back to it.
+	const base = buildSelfMe();
+	const me = {
+		...base,
+		full: { ...base.full, federation_kind: 'oidc' },
+		can_edit_image: false
+	};
+	session.me = me;
+	session.user = base.full.user;
 
-it('changes the password when the confirmation matches', async () => {
-	m(profile.changePassword).mockResolvedValue(undefined);
 	render(ProfilePage);
-	await screen.findByTestId('profile-password-form');
-	await fireEvent.input(screen.getByTestId('profile-current-password-input'), {
-		target: { value: 'OldPassword1!' }
-	});
-	await fireEvent.input(screen.getByTestId('profile-new-password-input'), {
-		target: { value: 'NewPassword1!' }
-	});
-	await fireEvent.input(screen.getByTestId('profile-confirm-password-input'), {
-		target: { value: 'NewPassword1!' }
-	});
-	await fireEvent.click(screen.getByTestId('profile-update-password-btn'));
-	await waitFor(() => expect(profile.changePassword).toHaveBeenCalled());
-});
 
-it('revokes an existing app password on the second click', async () => {
-	m(profile.listAppPasswords).mockResolvedValue([
-		{ id: 'ap1', label: 'CLI token', created_at: '2024-01-01T00:00:00Z' }
-	]);
-	m(profile.revokeAppPassword).mockResolvedValue(undefined);
-	render(ProfilePage);
-	const revoke = await screen.findByTestId('profile-app-pw-revoke-ap1');
-	await fireEvent.click(revoke);
-	expect(profile.revokeAppPassword).not.toHaveBeenCalled();
-	await fireEvent.click(revoke);
-	await waitFor(() => expect(profile.revokeAppPassword).toHaveBeenCalledWith('ap1'));
+	// Not `profile-edit-form` as the anchor: the Edit Profile card is
+	// hidden for a federated account, so waiting on it would never resolve.
+	expect(await screen.findByText(/managed by your identity provider/i)).toBeTruthy();
+	expect(screen.queryByTestId('profile-avatar-edit-btn')).toBeNull();
 });

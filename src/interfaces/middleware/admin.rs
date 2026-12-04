@@ -8,15 +8,15 @@
 //! for audit / ownership purposes.
 
 use axum::http::{HeaderMap, StatusCode, header};
-use smol_str::SmolStr;
 use uuid::Uuid;
 
 use crate::application::ports::auth_ports::TokenServicePort;
 use crate::common::di::AppState;
-use crate::domain::entities::user::UserRole;
+use crate::domain::entities::presented_token::PresentedToken;
+use crate::domain::entities::user::{CallerKind, UserRole};
 use crate::interfaces::api::cookie_auth::{ACCESS_COOKIE, extract_cookie_value};
 use crate::interfaces::errors::AppError;
-use crate::interfaces::middleware::user::{LiveRole, resolve_live_role};
+use crate::interfaces::middleware::user::{LiveRole, indeterminate_app_error, resolve_live_role};
 
 /// Validate the request's JWT (from the `Authorization: Bearer …` header
 /// or the access-token cookie) and require `claims.role == "admin"`.
@@ -28,7 +28,7 @@ use crate::interfaces::middleware::user::{LiveRole, resolve_live_role};
 pub async fn require_admin(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<(Uuid, SmolStr), AppError> {
+) -> Result<(Uuid, CallerKind), AppError> {
     let auth = state
         .auth_service
         .as_ref()
@@ -56,20 +56,25 @@ pub async fn require_admin(
         auth.auth_application_service.as_ref(),
         user_id,
         &claims.role,
+        PresentedToken {
+            issued_at: Some(claims.iat),
+            session_id: claims.sid,
+        },
     )
     .await
     {
         // Rank, not spelling — the owner outranks admin and must pass.
-        LiveRole::Active(role) if UserRole::str_at_least(&role, UserRole::Admin) => {
-            Ok((user_id, role))
-        }
-        LiveRole::Active(role) => {
+        // Rank on the typed role, not a string compare: `CallerKind::role()`
+        // reports `User` for an external, which is what the CHECK
+        // guarantees, so an external can never satisfy this.
+        LiveRole::Active(kind) if kind.role().at_least(UserRole::Admin) => Ok((user_id, kind)),
+        LiveRole::Active(kind) => {
             tracing::info!(
                 target: "audit",
                 event = "authz.admin_denied",
                 reason = "not_admin",
                 caller_id = %user_id,
-                role = %role,
+                role = kind.role().as_str(),
                 "👮🏻‍♂️ admin-only endpoint denied for non-admin caller"
             );
             Err(AppError::new(
@@ -79,6 +84,11 @@ pub async fn require_admin(
             ))
         }
         LiveRole::Revoked => Err(AppError::unauthorized("Account is no longer active")),
+        // Unknown role, so the admin question has no answer. Fails
+        // closed — but as 503/500, not 403: an admin told "forbidden"
+        // during a database blip would reasonably conclude their access
+        // was taken away.
+        LiveRole::Indeterminate { retryable } => Err(indeterminate_app_error(retryable)),
     }
 }
 
@@ -90,7 +100,7 @@ pub async fn require_admin(
 pub async fn require_authenticated(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<(Uuid, SmolStr), AppError> {
+) -> Result<(Uuid, CallerKind), AppError> {
     let auth = state
         .auth_service
         .as_ref()
@@ -117,31 +127,40 @@ pub async fn require_authenticated(
         auth.auth_application_service.as_ref(),
         user_id,
         &claims.role,
+        PresentedToken {
+            issued_at: Some(claims.iat),
+            session_id: claims.sid,
+        },
     )
     .await
     {
-        LiveRole::Active(role) => {
+        LiveRole::Active(kind) => {
             // This function re-parses the token itself and never touches the
             // `AuthUser` / `CurrentUserId` extractors, so any rule added there
             // does not reach it. An anonymous public-share session must not
             // satisfy "is authenticated" — its one consumer,
             // `GET /api/groups/search`, is a group-directory enumeration.
             // See `src/AGENTS.md` § AuthZ enforcement points.
-            if crate::domain::entities::user::UserRole::from_session(&role)
-                .is_none_or(|r| r.is_anonymous())
-            {
+            // `is_visitor()` rather than parsing a role string and asking
+            // whether it is anonymous: the state is named now, and an
+            // unparseable value is no longer possible.
+            if kind.is_visitor() {
                 tracing::info!(
                     target: "audit",
                     event = "authz.denied",
                     reason = "anonymous_not_authenticated",
                     caller_id = %user_id,
-                    role = %role,
+                    role = kind.role().as_str(),
                     "👮🏻‍♂️ anonymous session refused a user-scoped endpoint",
                 );
                 return Err(AppError::forbidden("This endpoint requires a user account"));
             }
-            Ok((user_id, role))
+            Ok((user_id, kind))
         }
         LiveRole::Revoked => Err(AppError::unauthorized("Account is no longer active")),
+        // Same reasoning as `require_admin` above: unknown is not
+        // revoked, so this must not render as 401 and send the SPA to
+        // the login screen over a blip.
+        LiveRole::Indeterminate { retryable } => Err(indeterminate_app_error(retryable)),
     }
 }

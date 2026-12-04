@@ -1,10 +1,11 @@
 default:
     @just --list
 
-# Dev build. Carries `--features plugins` so the binary it produces is the
-# one the e2e suite can reuse: `playwright.coverage.config.ts` boots
-# `target/debug/oxicloud` when it is fresh AND plugins-linked, and otherwise
-# falls back to `cargo run --features plugins` — a 5-minute rebuild on every
+# Dev build. Carries `--features dev` (= plugins + dev_tools + test_utils, see
+# Cargo.toml) so the binary it produces is the one the e2e suite can reuse:
+# `playwright.coverage.config.ts` boots `target/debug/oxicloud` when it is
+# fresh AND plugins-linked, and otherwise falls back to
+# `cargo run --features dev` — a 5-minute rebuild on every
 # e2e run. One flag here spends ~0 extra seconds (you were going to pay the
 # wasmtime compile on the first e2e run anyway) and saves it every time after.
 #
@@ -19,17 +20,20 @@ default:
 # switching is a one-time cost, not a rebuild each way. The binary PATH is
 # what is shared: a bare `cargo run` overwrites the plugins binary with a
 # non-plugins one, the e2e config's wasmtime probe then rejects it, and the
-# next `just front-test` falls back to a full `cargo run --features plugins`.
+# next `just front-test` falls back to a full `cargo run --features dev`.
 # One `just dev` session would otherwise silently undo this optimisation.
 #
 # `dev` also wants the feature on its own merits: without it the admin
 # Plugins tab is dead in the local dev server, so it cannot be exercised.
 #
-# NOT aligned, on purpose: `test` / `test-mocks` build test harnesses rather
-# than this binary (and `test-plugins` covers the plugins path separately),
-# and the `dev_tools` generators build a different bin entirely.
+# ALIGNED, on purpose: `test`, `test-mocks`, `test-integration` and the
+# `dev_tools` generators use the same `dev` set. Every feature of this
+# package is part of the lib's fingerprint, so a recipe with its own set
+# recompiles the whole ~250k-line lib each time you switch to it — that is
+# what made every `just fe-*` recipe (which runs the generators) rebuild
+# Rust after a `just build`.
 build:
-    cargo build --features plugins
+    cargo build --features dev --bin oxicloud
 
 release:
     # Build the SvelteKit SPA into static-dist/ (build.rs no longer bundles),
@@ -38,7 +42,7 @@ release:
     cargo build --release
 
 run:
-    cargo run --features plugins
+    cargo run --features dev
 
 # ── Docker image builds ──────────────────────────────────────────────────────
 # Build the runtime image locally with BuildKit cargo cache mounts so repeat
@@ -67,13 +71,125 @@ docker-build-e2e tag="oxicloud-e2e:latest":
         .
 
 run-debug:
-    RUST_LOG=debug cargo run --features plugins
+    RUST_LOG=debug cargo run --features dev
 
-test:
-    cargo test --workspace
+# `--lib --bins --tests` instead of a bare `cargo test`: a bare run also
+# COMPILES AND LINKS all ~80 `examples/bench_*` binaries (each one a full
+# link against the lib) without running anything in them. `just check`
+# (clippy `--all-targets`) still type-checks the examples. This also skips
+# doctests — the crate has none (every fenced block in doc comments is
+# tagged `text` / `ignore` / a non-Rust language); add `--doc` if that changes.
+#
+# `CARGO_BUILD_WARNINGS=deny` fails on warnings like CI's `-Dwarnings`, but
+# without touching RUSTFLAGS — RUSTFLAGS is part of every dependency's
+# fingerprint, so setting it here would rebuild all of them.
+test_targets := "--lib --bins --tests"
 
-test-mocks:
-    cargo test --features test_utils
+# Older cargo silently ignores `CARGO_BUILD_WARNINGS`, so `test` would pass
+# with warnings CI then rejects. Probe the running cargo on a throwaway crate
+# (~1 s) rather than trusting a version number.
+[private]
+require-warnings-deny:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+    mkdir "$d/src"
+    printf '[package]\nname = "probe"\nversion = "0.0.0"\nedition = "2021"\n' > "$d/Cargo.toml"
+    echo 'fn main() { let unused = 0; }' > "$d/src/main.rs"
+    if CARGO_BUILD_WARNINGS=deny CARGO_TARGET_DIR="$d/target" \
+        cargo check -q --offline --manifest-path "$d/Cargo.toml" 2>/dev/null; then
+        echo "error: $(cargo --version) ignores CARGO_BUILD_WARNINGS=deny, so warnings would not fail this run the way they fail CI. Update the toolchain: rustup update" >&2
+        exit 1
+    fi
+
+test: require-warnings-deny
+    CARGO_BUILD_WARNINGS=deny cargo test --workspace --features dev {{test_targets}}
+
+# Mocks are generated under `cfg(test)`, so `test` already runs them.
+test-mocks: test
+
+# Run one benchmark by name, or every registered bench when no name
+# is passed. `name` is the `bench_*` basename under `benches/` (omit
+# the `.rs`); `args` are forwarded verbatim to the bench binary,
+# which may define its own CLI flags.
+#
+# Examples:
+#   just benchmark                              # every bench — ~80, long
+#   just benchmark bench_db_pool
+#   just benchmark bench_blob_manifest --iterations 100
+#
+# The recipe owns the Postgres lifecycle: it spawns the shared test
+# container on port 5433 via `tests/common/spawn-db.sh` (which does a
+# `docker compose down -v` first, so every run starts on a blank
+# schema — leftover fixtures from a prior run cannot skew the numbers)
+# and tears it down with `tests/common/stop-db.sh` on exit, pass or
+# fail. `DATABASE_URL` points at that container; DB-free benches
+# ignore the variable.
+#
+# Sharing the test DB (5433) with the Hurl / integration-tests harness
+# rather than carrying a dedicated bench container means there is only
+# one piece of docker plumbing to maintain and the azurite/backend
+# setup already wired for tests comes along for free. The cost is
+# mutual exclusion: do NOT run `just benchmark` while `just api-test`
+# or `just test-integration` is in flight — the spawn-side `down -v`
+# would wipe that run's DB. The dev sandbox (5432) is untouched.
+#
+# Benchmarks are compiled with the bench profile (release-like) and
+# gated on the `bench` feature, matching the one-off invocation each
+# `[[bench]]` entry in `Cargo.toml` expects.
+benchmark name='' *args='':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # `trap` on EXIT so a bench panic or `cargo bench` non-zero exit
+    # still returns the container to a stopped state. `|| true` on the
+    # stop so a teardown that races a concurrent teardown doesn't
+    # overwrite the real exit code with its own.
+    trap './tests/common/stop-db.sh || true' EXIT
+    ./tests/common/spawn-db.sh
+    # spawn-db only starts the container; migrations are a separate
+    # step. Mirror `test-integration`'s sequence so DB-touching benches
+    # see `auth.users`, `storage.*`, etc. instead of "relation does not
+    # exist".
+    PGHOST=localhost PGPORT=5433 PGUSER=oxicloud_test PGPASSWORD=oxicloud_test \
+        PGDATABASE=oxicloud_test \
+        bash tests/common/init-test-schema.sh
+    # `OXICLOUD_BASE_URL` points at a dedicated bench port (8088) rather
+    # than the sandbox default of 8086. Mirrors the `api-test` discipline
+    # (which uses 8087 via `tests/api/test.env`) so a bench that hits a
+    # live oxicloud (today only `bench_capabilities_static`) cannot
+    # accidentally touch the dev sandbox. Nothing listens on 8088 by
+    # default — the HTTP calls fail fast with a connection-refused
+    # rather than exfiltrating to the sandbox. Operators who want
+    # meaningful end-to-end numbers spawn an oxicloud server on 8088
+    # themselves before invoking the bench.
+    #
+    # Empty `name` = sweep everything (`cargo bench` with no `--bench`
+    # filter builds and runs every registered bench). A named bench
+    # scopes the build to its single binary, which is the fast path
+    # for iterating on one regression anchor.
+    export DATABASE_URL=postgres://oxicloud_test:oxicloud_test@localhost:5433/oxicloud_test
+    export OXICLOUD_BASE_URL=http://127.0.0.1:8088
+    # Just `bench` — NOT `dev,bench`. AGENTS.md § "Keep one feature
+    # set locally" advises folding into `dev` to share fingerprints
+    # across recipes, but `dev` pulls in `plugins` → `extism` →
+    # `wasmtime` + `cranelift-*` (~40 crates, ~10 min the first
+    # time). None of the benchmarks exercise wasmtime, so paying
+    # that cost to share incremental cache with other recipes is a
+    # net loss if the operator's day-to-day isn't `--features dev`.
+    # The cache divergence is acceptable: benchmarks are run rarely
+    # and target the release profile anyway, which already has its
+    # own `target/release/` cache separate from `target/debug/`.
+    if [[ -z "{{name}}" ]]; then
+        cargo bench --features=bench -- {{args}}
+    else
+        cargo bench --features=bench --bench {{name}} -- {{args}}
+    fi
+
+# List every bench target so `just benchmark <TAB>` has something to
+# complete against. Reads the `[[bench]]` names out of Cargo.toml
+# without invoking cargo — cheap, independent of the build state.
+benchmark-list:
+    @grep -A1 '^\[\[bench\]\]' Cargo.toml | grep '^name =' | sed 's/name = "\(.*\)"/\1/'
 
 # Source-based line coverage (HTML + summary) via cargo-llvm-cov.
 # Requires `cargo install cargo-llvm-cov` and llvm-tools (rustup component
@@ -85,9 +201,9 @@ coverage filter='':
 
 # Coverage including the testcontainers integration tests (needs docker).
 coverage-integration filter='mount':
-    RUSTFLAGS='--cfg integration_tests' cargo llvm-cov --lib --summary-only -- {{filter}}
+    cargo llvm-cov --features integration_tests --lib --summary-only -- {{filter}}
 
-# DB-dependent integration tests gated on `--cfg integration_tests`.
+# DB-dependent integration tests gated on `--features integration_tests`.
 # Spins up the test postgres on port 5433 first. Requires one row in
 # auth.users on the test DB (start the server against it once to seed).
 #
@@ -96,18 +212,18 @@ coverage-integration filter='mount':
 # of this file would otherwise leak in) cannot point the tests at the
 # real dev DB. The test pool helpers also refuse non-`oxicloud_test`
 # URLs as defence in depth.
-test-integration filter='':
+test-integration filter='': require-warnings-deny
     bash tests/common/spawn-db.sh
     PGHOST=localhost PGPORT=5433 PGUSER=oxicloud_test PGPASSWORD=oxicloud_test \
       PGDATABASE=oxicloud_test \
       bash tests/common/init-test-schema.sh
     DATABASE_URL='postgres://oxicloud_test:oxicloud_test@localhost:5433/oxicloud_test' \
-      RUSTFLAGS='--cfg integration_tests' \
-      cargo test --workspace --tests {{filter}}
+      CARGO_BUILD_WARNINGS=deny \
+      cargo test --workspace --features dev,integration_tests --tests {{filter}}
     bash tests/common/stop-db.sh
 
 test-one name:
-    cargo test {{name}}
+    cargo test --features dev {{test_targets}} {{name}}
 
 fmt:
     cargo fmt --all
@@ -120,6 +236,13 @@ lint:
 
 check:
     cargo fmt --all --check
+    # `--all-features` includes `integration_tests`, so the
+    # `#[cfg(feature = "integration_tests")]` modules are COMPILED and linted
+    # here. Without them a warning inside one reaches nobody until CI, which
+    # builds them with `-Dwarnings` — that gap sent a red run on
+    # `feat/refresh-token-grace` (2026-11-14) after four green local recipes.
+    # (This used to need `RUSTFLAGS='--cfg integration_tests'`, which made
+    # every switch between this recipe and `test`/`build` rebuild all deps.)
     cargo clippy --all-features --all-targets -- -D warnings
 
 
@@ -195,8 +318,11 @@ wasm-test:
     cd wasm/oxicloud-hash; cargo test --release
 
 # Run the host plugin-runtime tests (compiles the Extism/wasmtime runtime).
+# Every test with "plugin" in its path — the `plugins::` module plus the
+# plugin wiring elsewhere (admin endpoints, lifecycle hooks, DI). `just test`
+# runs them too, since `dev` includes `plugins`.
 test-plugins:
-    cargo test --features plugins
+    cargo test --features dev {{test_targets}} plugin
 
 # Rebuild the committed plugin .wasm fixtures from wasm/oxicloud-plugin-hello/.
 # Requires the wasm32 target (devenv provides it; else `rustup target add
@@ -220,31 +346,103 @@ audit:
 
 # Regenerate `resources/gen/asyncapi.json`
 gen-openapi-schema:
-    cargo run --features dev_tools --bin generate-openapi
+    cargo run --features dev --bin generate-openapi
 
+# ─── The three OpenAPI gates ────────────────────────────────────────────
+#
+# `resources/gen/openapi.json` is a COMMITTED artefact generated from the
+# `#[utoipa::path(...)]` attributes. Three separate recipes guard it, and
+# they answer three different questions — none substitutes for another:
+#
+#   check-openapi-gen       Is the committed spec REPRODUCIBLE?
+#                           Regenerates it (plus the TS SDK) and fails on
+#                           any diff. Catches "edited a handler, forgot to
+#                           regenerate". Compares committed vs generated,
+#                           both on THIS branch. No network, no base ref.
+#                           PRE-PUSH ONLY — it fails by construction while
+#                           a regenerated spec is uncommitted, so it is
+#                           not part of `just check-openapi`.
+#                           CI job: `openapi-spec-drift`.
+#
+#   check-openapi-lint      Is it TRUE?
+#                           Semantic lint via Redocly. Reads the spec on
+#                           its own — no second copy to compare against —
+#                           and asks whether it describes the server that
+#                           actually exists: chiefly, does every operation
+#                           declare whether it needs a token.
+#                           CI: a step inside `openapi-spec-drift`.
+#
+#   check-openapi-breaking  Is it COMPATIBLE with what shipped?
+#                           Diffs this branch's spec against the base
+#                           branch's via `oasdiff` and fails on an
+#                           unlisted breaking change. Compares two
+#                           branches. Needs `oasdiff` + a fetched base.
+#                           CI job: `openapi-breaking-check`.
+#
+# Mnemonic: -gen is fresh, -lint is correct, -breaking is compatible.
+#
+# `just check-openapi` runs the last two — the pair that is meaningful on
+# uncommitted work. Freshness is a question about what you COMMITTED, so
+# it belongs to `just pre-pull-request` and CI, not to the dev loop.
+#
+# ────────────────────────────────────────────────────────────────────────
+
+# Gate 1 of 3 — REPRODUCIBILITY. See the block above for how this differs
+# from `check-openapi-breaking` and `check-openapi-lint`.
+#
 # Local mirror of the `openapi-spec-drift` CI job. Regenerates
 # `resources/gen/openapi.json` from the `#[utoipa::path(...)]`
 # attributes scattered across the handlers and fails if the
 # committed file differs from the fresh output. Included in
 # `pre-pull-request` so developers catch drift BEFORE pushing —
 # the CI job is belt-and-braces, not the only defence.
+#
+# Run this when you are ready to push, not while iterating: the git
+# assertion fails for as long as the regenerated spec is uncommitted,
+# which is why `just check-openapi` leaves it out.
+#
+# OpenAPI gate 1/3 — is the committed spec reproducible (pre-push)?
 check-openapi-gen: gen-openapi-schema
     #!/usr/bin/env bash
     set -euo pipefail
-    if ! git diff --exit-code \
-            resources/gen/openapi.json \
-            frontend/src/lib/api/generated; then
+    # Split the drift check into two halves so `.info.version` churn
+    # (build.rs feeds `git describe`'s nearest-tag output into it, so
+    # the value depends on the clone's history / tag state) doesn't
+    # false-positive on schema-clean regenerations. SCHEMA drift is
+    # the signal; `info.version` is build metadata.
+    #
+    #   1. openapi.json: structural diff via jq, ignoring `.info.version`.
+    #   2. SDK tree: raw `git diff --exit-code` — nothing there embeds
+    #      the version (verified by grep), so a plain byte diff is
+    #      still the right gate.
+    schema_drift=0
+    if ! diff -u \
+            <(git show HEAD:resources/gen/openapi.json | jq --sort-keys 'del(.info.version)') \
+            <(jq --sort-keys 'del(.info.version)' resources/gen/openapi.json); then
+        schema_drift=1
+    fi
+    sdk_drift=0
+    if ! git diff --exit-code frontend/src/lib/api/generated; then
+        sdk_drift=1
+    fi
+    if [ $schema_drift -ne 0 ] || [ $sdk_drift -ne 0 ]; then
         echo ""
-        echo "❌ OpenAPI spec drift: committed openapi.json differs from the fresh"
-        echo "   generator output. Someone edited a #[utoipa::path] attribute"
-        echo "   (added a handler, changed a schema, renamed a path) without"
-        echo "   regenerating. Fix:"
+        echo "❌ OpenAPI drift: committed files differ from the fresh generator output."
+        echo "   Someone edited a #[utoipa::path] attribute (added a handler, changed"
+        echo "   a schema, renamed a path) without regenerating. Fix:"
         echo "     git add resources/gen/openapi.json frontend/src/lib/api/generated/"
         echo "     git commit -m 'chore(openapi): regenerate spec'"
         exit 1
     fi
-    echo "✅ OpenAPI spec: committed file matches generator output"
+    echo "✅ OpenAPI spec: committed files match generator output (ignoring info.version)"
 
+# Gate 3 of 3 — COMPATIBILITY. See the block above for how this differs
+# from `check-openapi-gen` and `check-openapi-lint`.
+#
+# Was named `check-openapi` until the third gate landed, which made the
+# bare name misleading: it reads as the umbrella but only ever ran the
+# breaking-change diff. `check-openapi` is now that umbrella.
+#
 # Local mirror of the `openapi-breaking-check` CI job. Diffs
 # `resources/gen/openapi.json` on this branch against `origin/main`
 # via `oasdiff breaking`, tuned by `checks/openapi/severity.conf` and
@@ -254,7 +452,11 @@ check-openapi-gen: gen-openapi-schema
 #
 # Requires `oasdiff` on PATH. Install via `brew install oasdiff` on
 # macOS or grab a release binary from https://github.com/oasdiff/oasdiff/releases.
-check-openapi: gen-openapi-schema
+# That dependency is why `pre-pull-request` runs the other two gates but
+# not this one.
+#
+# OpenAPI gate 3/3 — is the spec compatible with the base branch?
+check-openapi-breaking: gen-openapi-schema
     #!/usr/bin/env bash
     set -euo pipefail
     if ! command -v oasdiff >/dev/null; then
@@ -293,12 +495,75 @@ check-openapi: gen-openapi-schema
         resources/gen/openapi.json
     echo "✅ OpenAPI: no breaking changes vs ${BASE_REF}"
 
+# Gate 2 of 3 — CORRECTNESS. See the block above `check-openapi-gen` for
+# how this differs from the other two.
+#
+# Local mirror of the lint step in the `openapi-spec-drift` CI job.
+# Semantic lint of `resources/gen/openapi.json` via Redocly, tuned by
+# `checks/openapi/redocly.yaml` — which carries the rationale for every
+# rule that is on AND every rule that is deliberately off.
+#
+# Unlike the other two gates this one needs nothing to compare against —
+# no regenerated copy, no base branch. It reads the spec alone and asks
+# whether it describes the server that exists.
+#
+# Chiefly it enforces `security-defined`: every operation must say whether
+# it needs a token. `security(("bearerAuth" = []))` for the protected
+# ones, `security()` — an empty requirement — for the genuinely public
+# ones. Omitting it entirely is what this catches, and it caught 14 on
+# introduction (all of `/api/people*`, the app-password endpoints, and
+# the authenticated half of `/api/auth/device/*`).
+#
+# Note the spec is OpenAPI 3.1, which Redocly lints natively. Most
+# Swagger-branded tooling is 3.0-only and will object to valid 3.1
+# constructs here (`type: ["string","null"]`, `$ref` with siblings) —
+# those are not defects. See the header of `checks/openapi/redocly.yaml`.
+#
+# Needs no install step: `npx` fetches Redocly on demand. Pinned so the
+# gate can't shift under us when upstream adds a rule.
+#
+# OpenAPI gate 2/3 — does the spec describe the server that exists?
+check-openapi-lint: gen-openapi-schema
+    #!/usr/bin/env bash
+    set -euo pipefail
+    npx --yes @redocly/cli@2.78.0 lint \
+        resources/gen/openapi.json \
+        --config checks/openapi/redocly.yaml \
+        --format=stylish \
+        --max-problems=400
+    echo "✅ OpenAPI: semantic lint clean"
+
+# The dev-loop OpenAPI check: gates 2 and 3, correct then compatible.
+#
+# This name used to mean only the breaking-change diff, which is now
+# `check-openapi-breaking`.
+#
+# Deliberately NOT including gate 1. `check-openapi-gen` asserts
+# `git diff --exit-code` over the generated files, so it necessarily
+# FAILS for as long as a regenerated spec sits uncommitted — which is
+# the entire time you are working on a handler. Running it here would
+# report drift on every invocation and train you to ignore the output.
+# It also adds nothing while iterating: `gen-openapi-schema` is already
+# a dependency of all three recipes, so the spec is regenerated either
+# way; only the git assertion differs. Drift is a pre-push question, and
+# `pre-pull-request` + the CI job ask it there.
+#
+# Both legs below are happy with uncommitted work: the lint reads the
+# file on disk, and `oasdiff` compares that file against the base ref
+# rather than against the index.
+#
+# Needs `oasdiff` on PATH for the breaking leg, which is why
+# `pre-pull-request` lists the individual recipes rather than this one.
+#
+# The OpenAPI gates that are meaningful on uncommitted work.
+check-openapi: check-openapi-lint check-openapi-breaking
+
 # Regenerate `resources/gen/asyncapi.json` — the WS surface's spec,
 # analogue of openapi.json. Built from the `Topic`, `MessageBusEvent`,
 # and `error_code` constants in `application/ports/message_bus_ports.rs`
 # so the spec stays in sync with the wire by construction.
 gen-asyncapi-schema:
-    cargo run --features dev_tools --bin generate-asyncapi
+    cargo run --features dev --bin generate-asyncapi
 
 # Regenerate frontend TypeScript DTOs from `resources/gen/asyncapi.json`
 # via `@asyncapi/modelina`. Chained to `asyncapi` so the JSON spec is
@@ -327,9 +592,21 @@ gen-asyncapi: gen-asyncapi-schema
 check-asyncapi-gen: gen-asyncapi
     #!/usr/bin/env bash
     set -euo pipefail
-    if ! git diff --exit-code \
-             resources/gen/asyncapi.json \
-             frontend/src/lib/api/generated/asyncapi/; then
+    # Split as in `check-openapi-gen` — ignore `.info.version` on the
+    # spec file (build.rs derives it from `git describe`, so dev and
+    # CI can produce different values for a schema-clean regeneration),
+    # byte-compare the DTO tree (nothing there carries the version).
+    schema_drift=0
+    if ! diff -u \
+             <(git show HEAD:resources/gen/asyncapi.json | jq --sort-keys 'del(.info.version)') \
+             <(jq --sort-keys 'del(.info.version)' resources/gen/asyncapi.json); then
+        schema_drift=1
+    fi
+    dto_drift=0
+    if ! git diff --exit-code frontend/src/lib/api/generated/asyncapi/; then
+        dto_drift=1
+    fi
+    if [ $schema_drift -ne 0 ] || [ $dto_drift -ne 0 ]; then
         echo ""
         echo "❌ message-bus spec drift: committed files differ from the fresh"
         echo "   generator output. Fix:"
@@ -337,7 +614,7 @@ check-asyncapi-gen: gen-asyncapi
         echo "     git commit -m 'chore(bus): regenerate spec + DTOs'"
         exit 1
     fi
-    echo "✅ message-bus spec: committed files match generator output"
+    echo "✅ message-bus spec: committed files match generator output (ignoring info.version)"
 
 # Regenerate the backend OpenAPI document and the typed frontend client.
 # The generated directory is disposable: never edit its contents by hand.
@@ -373,6 +650,7 @@ front-test: fe-build-e2e
 # brand-mark drift. For the full svelte-check/eslint/stylelint/prettier gate use
 # `just fe-check` (needs the frontend devDependencies installed).
 front-design:
+    node --test scripts/theme-tools.test.mjs
     node scripts/check-locales.mjs
     node scripts/check-dead-tokens.mjs
     node scripts/check-brand-drift.mjs
@@ -397,6 +675,8 @@ front-design:
 #                                     --config server-with-oidc.env so the
 #                                     api and webdav suites stay on the
 #                                     OIDC-off config.
+#   * tests/oidc/run-sso-only.sh    — SSO-only posture + first-admin
+#                                     bootstrap (#112), own ports 8090/1081.
 #   * tests/oidc/run-manual-sso-only.sh — NOT part of this chain (see
 #                                     `oidc-manual-sso-only` below): a
 #                                http://localhost:8090/files/1bf4713c-891e-46fb-acf0-b10231fe32c8     human-run check that OIDC-as-only-
@@ -415,6 +695,7 @@ test-api:
     ./tests/webdav/run.sh
     ./tests/webdav-drive-root/run.sh
     ./tests/oidc/run.sh
+    ./tests/oidc/run-sso-only.sh
     if which litmus >/dev/null 2>/dev/null
     then
         ./tests/webdav/run-litmus.sh
@@ -454,7 +735,7 @@ test-caldav:
         echo "XXX python3 not found — skipping CalDAV client-driven tests"
         exit 0
     fi
-    cargo build --features plugins
+    cargo build --features dev --bin oxicloud
     ./tests/caldav/run-pycaldav.sh
 
 # Sync-convergence suite: the real Nextcloud desktop sync engine
@@ -463,7 +744,7 @@ test-caldav:
 # local and server trees must end byte-identical. Same fresh-binary rule
 # as test-caldav. Extra args go to pytest, e.g. `just test-nextcloudcmd -k churn`.
 test-nextcloudcmd *ARGS:
-    cargo build
+    cargo build --features dev --bin oxicloud
     ./tests/nextcloudcmd/run.sh {{ARGS}}
 
 # Manual, human-run: launches OxiCloud with OIDC as the ONLY login method
@@ -565,7 +846,7 @@ docs-specs: gen-openapi gen-asyncapi docs-install
 dev:
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo run --features plugins &
+    cargo run --features dev &
     backend=$!
     trap 'kill $backend 2>/dev/null' EXIT INT TERM
     cd frontend && npm run dev
@@ -598,4 +879,4 @@ test-docker-tags:
 
 # Check and test everything
 # recommanded before pull request
-pre-pull-request: test-docker-tags check fe-check audit check-migrations check-asyncapi-gen check-openapi-gen test test-integration fe-test build test-bundle test-api fe-build-e2e  front-test
+pre-pull-request: test-docker-tags check fe-check audit check-migrations check-asyncapi-gen check-openapi-gen check-openapi-lint test test-integration fe-test build test-bundle test-api fe-build-e2e  front-test

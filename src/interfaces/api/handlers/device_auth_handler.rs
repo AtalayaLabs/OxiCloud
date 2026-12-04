@@ -9,41 +9,62 @@
 //!   DELETE /api/auth/device/devices/{id} — Revoke a device (authenticated)
 
 use axum::{
-    Router,
     extract::{ConnectInfo, Json, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::{delete, get, post},
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::application::dtos::device_auth_dto::*;
+use crate::application::ports::scope_ports::{Condition, Scope};
 use crate::application::services::device_auth_service::{DeviceAuthService, DeviceInfoDto};
+
 use crate::common::di::AppState;
+use crate::interfaces::api::policy_router::{GatedRouter, delete, get, post};
+
+/// Public AND scopeless. The two travel together: no credential exists
+/// yet to carry a scope on a login or pre-auth flow, and the compile step
+/// refuses `public` combined with an area in any case. Declaring both
+/// states the scope axis rather than leaving it `Undefined`, which spec
+/// generation refuses.
+const PUBLIC_SCOPELESS: [Condition; 2] = [Condition::public(), Condition::scopeless()];
 use crate::interfaces::errors::AppError;
 use crate::interfaces::middleware::auth::AuthUser;
 use crate::interfaces::middleware::trusted_proxy::client_ip_from_parts;
+
+/// The caller's OWN credentials. The app-password and device ceilings
+/// grant no `security`, which is the whole mechanism by which a
+/// non-interactive credential cannot mint or alter another one — not
+/// anything noticing what kind it is.
+const SECURITY: [Condition; 1] = [Condition::scope_by_verb(Scope::Security)];
 
 /// Create the device auth router.
 ///
 /// Public endpoints (no auth middleware): authorize, token
 /// Protected endpoints (behind auth middleware): verify (GET+POST), devices
-pub fn device_auth_public_routes() -> Router<Arc<AppState>> {
-    Router::new()
-        // Client-facing endpoints (no auth needed — the client doesn't have tokens yet)
-        .route("/authorize", post(device_authorize))
-        .route("/token", post(device_token))
+pub fn device_auth_public_routes() -> GatedRouter<Arc<AppState>> {
+    GatedRouter::new()
+        // Client-facing endpoints: no credential exists yet — acquiring
+        // one is what they are for.
+        .route(
+            "/authorize",
+            post(device_authorize).policy(PUBLIC_SCOPELESS),
+        )
+        .route("/token", post(device_token).policy(PUBLIC_SCOPELESS))
 }
 
-pub fn device_auth_protected_routes() -> Router<Arc<AppState>> {
-    Router::new()
+pub fn device_auth_protected_routes() -> GatedRouter<Arc<AppState>> {
+    GatedRouter::new()
+        // Per route, for the reason in `app_password_handler`: this
+        // router is nested at `/auth/device`, which it shares with the
+        // PUBLIC `authorize` and `token` endpoints.
         // User-facing endpoints (require valid session)
-        .route("/verify", get(device_verify_info))
-        .route("/verify", post(device_verify_action))
-        .route("/devices", get(list_devices))
-        .route("/devices/{id}", delete(revoke_device))
+        .route("/verify", get(device_verify_info).policy(SECURITY))
+        .route("/verify", post(device_verify_action).policy(SECURITY))
+        .route("/devices", get(list_devices).policy(SECURITY))
+        .route("/devices/{id}", delete(revoke_device).policy(SECURITY))
 }
 
 // ============================================================================
@@ -59,6 +80,12 @@ pub fn device_auth_protected_routes() -> Router<Arc<AppState>> {
     responses(
         (status = 200, description = "Device flow initiated — hand `user_code` to the end user", body = DeviceAuthorizeResponseDto),
     ),
+    // Public by design — RFC 8628 step 1. The device has no user and no
+    // token yet; it asks for a code here, then polls `/token` until someone
+    // approves it in a browser. An EMPTY `security` publishes that fact
+    // instead of leaving it unspecified: the `security-defined` rule in
+    // `checks/openapi/redocly.yaml` requires every operation to state one
+    // way or the other, so a new endpoint can't silently omit auth.
     tag = "device-auth"
 )]
 pub async fn device_authorize(
@@ -89,6 +116,8 @@ pub async fn device_authorize(
         (status = 200, description = "Authorization granted — tokens issued", body = DeviceTokenSuccessDto),
         (status = 400, description = "RFC 8628 error — `authorization_pending`, `slow_down`, `access_denied`, `expired_token`, …", body = DeviceTokenPendingDto),
     ),
+    // Public by design — RFC 8628 step 2, the poll loop. Authenticating
+    // this would defeat the flow: the token it returns IS the credential.
     tag = "device-auth"
 )]
 pub async fn device_token(

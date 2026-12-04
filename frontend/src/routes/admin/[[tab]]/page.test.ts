@@ -281,11 +281,77 @@ it('loads OIDC settings when the OIDC tab is opened', async () => {
 	await waitFor(() => expect(admin.getOidcSettings).toHaveBeenCalled());
 });
 
+// #117: multi-origin deployments must show every callback URL to register in
+// the IdP. Before, the panel rendered a single `callback_url` (the comma-joined
+// redirect_uri string); this pins that each entry of `callback_urls` renders as
+// its own row with its own copy button. A regression collapsing back to the
+// single field would drop every non-primary URL and this would go red.
+it('renders every callback URL from callback_urls', async () => {
+	m(admin.getOidcSettings).mockResolvedValue({
+		enabled: true,
+		issuer_url: 'https://idp.example',
+		client_id: 'oxi',
+		scopes: null,
+		auto_provision: false,
+		admin_groups: null,
+		disable_password_login: false,
+		provider_name: null,
+		callback_url: 'http://localhost:8087/api/auth/oidc/callback',
+		callback_urls: [
+			'http://localhost:8087/api/auth/oidc/callback',
+			'http://127.0.0.1:8087/api/auth/oidc/callback'
+		],
+		client_secret_set: true,
+		env_overrides: []
+	});
+	setTab('oidc');
+	render(AdminPage);
+	await screen.findByTestId('admin-oidc-callback-copy-btn');
+	// second origin's URL gets its own indexed copy button + code cell
+	expect(await screen.findByTestId('admin-oidc-callback-copy-btn-1')).toBeTruthy();
+	expect(screen.getByText('http://127.0.0.1:8087/api/auth/oidc/callback')).toBeTruthy();
+});
+
 it('loads storage + migration when the storage tab is opened', async () => {
 	setTab('storage');
 	render(AdminPage);
 	await waitFor(() => expect(admin.getStorageSettings).toHaveBeenCalled());
 	await waitFor(() => expect(admin.getMigration).toHaveBeenCalled());
+});
+
+// #924: a migration poll still in flight when the admin left the Storage
+// tab re-armed `setInterval` on completion — after the tab's cleanup had
+// already run — so polling (every 5 s) continued on other pages. The
+// control below proves the same setup DOES arm the poll while mounted, so
+// the unmount pin cannot pass by never polling at all.
+function runningMigration() {
+	return { status: 'running', total_blobs: 2, migrated_blobs: 1, migrated_bytes: 1 };
+}
+const migrationPolls = (spy: { mock: { calls: unknown[][] } }) =>
+	spy.mock.calls.filter((c) => c[1] === 5000).length;
+
+it('a poll in flight while leaving the storage tab does not re-arm the timer', async () => {
+	let resolve!: (v: unknown) => void;
+	m(admin.getMigration).mockReturnValueOnce(new Promise((r) => (resolve = r)));
+	const spy = vi.spyOn(globalThis, 'setInterval');
+	setTab('storage');
+	const { unmount } = render(AdminPage);
+	await waitFor(() => expect(admin.getMigration).toHaveBeenCalled());
+	unmount();
+	resolve(runningMigration());
+	await new Promise((r) => setTimeout(r, 0));
+	expect(migrationPolls(spy)).toBe(0);
+	spy.mockRestore();
+});
+
+it('control: the same running migration arms the poll while mounted', async () => {
+	m(admin.getMigration).mockResolvedValueOnce(runningMigration());
+	const spy = vi.spyOn(globalThis, 'setInterval');
+	setTab('storage');
+	const { unmount } = render(AdminPage);
+	await waitFor(() => expect(migrationPolls(spy)).toBe(1));
+	unmount();
+	spy.mockRestore();
 });
 
 it('loads both transports when the Notifications tab is opened', async () => {
@@ -390,6 +456,32 @@ it('saves OIDC settings from the OIDC form', async () => {
 	});
 	await fireEvent.submit(await screen.findByTestId('admin-oidc-form'));
 	await waitFor(() => expect(admin.saveOidc).toHaveBeenCalled());
+});
+
+// #251: the enable toggle stayed editable under OXICLOUD_OIDC_ENABLED, so a
+// save "succeeded" while the env value silently won.
+it('locks OIDC checkboxes pinned by an env var', async () => {
+	m(admin.getOidcSettings).mockResolvedValue({
+		enabled: false,
+		issuer_url: '',
+		client_id: '',
+		scopes: null,
+		auto_provision: false,
+		admin_groups: null,
+		disable_password_login: false,
+		provider_name: null,
+		callback_url: 'http://localhost/callback',
+		client_secret_set: false,
+		env_overrides: ['enabled']
+	});
+	setTab('oidc');
+	render(AdminPage);
+	const enabled = (await screen.findByTestId('admin-oidc-enabled-checkbox')) as HTMLInputElement;
+	expect(enabled.disabled).toBe(true);
+	const autoProvision = screen.getByTestId(
+		'admin-oidc-auto-provision-checkbox'
+	) as HTMLInputElement;
+	expect(autoProvision.disabled).toBe(false);
 });
 
 it('sends an SMTP test email', async () => {

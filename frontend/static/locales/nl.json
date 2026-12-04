@@ -93,7 +93,9 @@
     "toggle": "Schakel navigatiemenu in",
     "account": "Account",
     "section_library": "Bibliotheek",
-    "section_sharing": "Delen"
+    "section_sharing": "Delen",
+    "calendars": "Agenda's",
+    "profile_sections": "Profielonderdelen"
   },
   "photos": {
     "empty_state": "Nog geen foto's",
@@ -399,6 +401,10 @@
     "add": "Toevoegen",
     "adding": "Toevoegen…",
     "clear_selection": "Iemand anders kiezen",
+    "already_via": "heeft al toegang via {{source}}",
+    "add_someone_else": "Iemand anders toevoegen…",
+    "add_n": "{{n}} toevoegen",
+    "remove_pick": "Uit de lijst verwijderen",
     "preview": "Voorbeeld",
     "the_drive": "de schijf",
     "none_direct": "Geen openbare link op dit item zelf.",
@@ -611,7 +617,36 @@
     "new_text_file_binary_ext_title": "Niet-tekst-extensie",
     "new_text_file_binary_ext_message": "\"{{name}}\" lijkt geen tekstbestand. De editor opent het als tekst — dat beschadigt doorgaans binaire formaten. Toch doorgaan?",
     "confirm_delete_permanent": "\"{{name}}\" definitief verwijderen? Deze actie kan niet ongedaan worden gemaakt.",
-    "confirm_batch_delete_permanent": "{{n}} items definitief verwijderen? Deze actie kan niet ongedaan worden gemaakt."
+    "confirm_batch_delete_permanent": "{{n}} items definitief verwijderen? Deze actie kan niet ongedaan worden gemaakt.",
+    "comparing_n": "{{done}}/{{total}} bestanden vergelijken…",
+    "upload_up_to_date": "Alles is al up-to-date — {{n}} ongewijzigd(e) bestand(en) overgeslagen",
+    "uploaded_with_skipped": "{{ok}} geüpload · {{skipped}} ongewijzigd overgeslagen",
+    "upload_conflict": {
+      "title": "Uploadconflicten ({{n}})",
+      "intro": "Sommige items bestaan al in deze map met een andere inhoud.",
+      "summary_new": "{{n}} nieuw",
+      "summary_identical": "{{n}} ongewijzigd (overgeslagen)",
+      "summary_conflicts": "{{n}} conflict(en)",
+      "skip_all": "Alles overslaan",
+      "replace_if_newer": "Vervangen indien nieuwer",
+      "replace_all": "Alles vervangen",
+      "keep_both_all": "Beide behouden",
+      "action_skip": "Overslaan",
+      "action_replace": "Vervangen",
+      "action_keep_both": "Beide behouden",
+      "badge_local_newer": "Lokaal nieuwer",
+      "badge_remote_newer": "Server nieuwer",
+      "badge_same_mtime": "Zelfde wijzigingstijd",
+      "badge_readonly": "Alleen-lezen",
+      "badge_kind_mismatch": "Map/bestand-conflict",
+      "local_label": "Dit apparaat: {{size}} · {{date}}",
+      "local_label_nodate": "Dit apparaat: {{size}}",
+      "remote_label": "Server: {{size}} · {{date}}",
+      "kind_mismatch_hint": "Kan \"{{path}}\" niet overschrijven omdat er op de server al een ander itemtype bestaat. Kies Overslaan of Beide behouden.",
+      "keep_both_hint": "Ernaast opgeslagen als bijv. {{name}}",
+      "confirm_continue": "Doorgaan ({{n}} te uploaden)",
+      "confirm_skip_all": "Alle conflicten overslaan"
+    }
   },
   "dialogs": {
     "rename_folder": "Map hernoemen",
@@ -684,7 +719,8 @@
     "not_found": "Dit item bestaat niet meer.",
     "conflict": "Er bestaat al een item met die naam.",
     "transient_backend": "Opslag is tijdelijk niet beschikbaar. Probeer het opnieuw.",
-    "network": "Kan geen verbinding maken met de server. Controleer je verbinding en probeer het opnieuw."
+    "network": "Kan geen verbinding maken met de server. Controleer je verbinding en probeer het opnieuw.",
+    "precondition_failed": "Dit bestand is door iemand anders gewijzigd. Vernieuw en probeer het opnieuw."
   },
   "breadcrumb": {
     "home": "Start",
@@ -962,7 +998,6 @@
     "inactive": "Inactief",
     "you_badge": "(jij)",
     "local": "Lokaal",
-    "never": "Nooit",
     "just_now": "Zojuist",
     "minutes_ago": "{{n}}min geleden",
     "hours_ago": "{{n}}u geleden",
@@ -1119,7 +1154,6 @@
     "storage": "Opslag",
     "storage_endpoint": "Eindpunt-URL",
     "storage_tab": "Opslag",
-    "time_min_ago": "{{n}} min geleden",
     "title": "Beheerder",
     "user": "Gebruiker",
     "username": "Gebruikersnaam",
@@ -1329,9 +1363,6 @@
     "storage_size": "Opgeslagen",
     "storage_test": "Testen",
     "storage_backend_audit": "Consistentie van de backend",
-    "time_day_ago": "{{n}} d geleden",
-    "time_hour_ago": "{{n}} uur geleden",
-    "time_just_now": "zojuist",
     "unchanged": "Laat dit leeg om actueel te blijven",
     "running": "Rennen…",
     "maintenance": "Onderhoud",
@@ -1462,7 +1493,6 @@
       "empty": "Geen sessies komen overeen met het huidige filter.",
       "revoke_self_confirm": "⚠️  Dit is UW huidige sessie. Intrekken meldt u direct af en u moet opnieuw inloggen. Doorgaan?",
       "revoke_confirm": "Deze sessie intrekken? Het volgende verzoek van die browser krijgt 401.",
-      "revoke_lag_notice": "Het intrekken van een sessie verbreekt onmiddellijk het vernieuwingspad, maar elke JWT die al in de browser aanwezig is, blijft geldig tot {{secs}} seconden, tot de volgende vernieuwingspoging.",
       "origin": {
         "password": "Wachtwoord",
         "opaque": "OPAQUE",
@@ -1474,7 +1504,8 @@
       "online": "online",
       "idle": "inactief",
       "presence_online_tooltip": "Online — laatst gezien {{ago}}",
-      "presence_idle_tooltip": "Inactief — laatst gezien {{ago}}"
+      "presence_idle_tooltip": "Inactief — laatst gezien {{ago}}",
+      "ip_roamed_hint": "Laatst gebruikt vanaf een ander adres dan waar hij is aangemaakt. Normaal bij een mobiele client; bij een langlopende sessie wel even nakijken."
     },
     "storage_backend_audit_triggered": "backend_consistency geactiveerd voor `{{name}}` — volg het op het tabblad Achtergrondtaken.",
     "drive_policies": {
@@ -1617,7 +1648,20 @@
     "backend_stored": "Opgeslagen",
     "backend_dedup_ratio": "Deduplicatieverhouding",
     "backend_referenced": "Gerefereerd",
-    "backend_referenced_hint": "Som van blob-referenties (grootte × ref_count). Kan het schijftotaal overschrijden omdat miniaturen, afgeleide assets en nog-op-GC-wachtende blobs nog referenties houden."
+    "backend_referenced_hint": "Som van blob-referenties (grootte × ref_count). Kan het schijftotaal overschrijden omdat miniaturen, afgeleide assets en nog-op-GC-wachtende blobs nog referenties houden.",
+    "appearance": {
+      "title": "Vormgeving",
+      "description": "Kies de vormgeving voor iedereen op deze instantie. De lichte, donkere en systeemmodus blijven individuele voorkeuren.",
+      "active": "Actief thema: {{theme}}",
+      "unavailable": "Het opgeslagen thema ‘{{theme}}’ is niet beschikbaar. Het ingebouwde standaardthema wordt gebruikt.",
+      "theme": "Globaal thema",
+      "saved": "Opgeslagen. Het thema wordt toegepast wanneer de pagina opnieuw volledig wordt geladen.",
+      "invalid": "Sommige geïnstalleerde thema’s zijn uitgesloten. Raadpleeg de serverlogboeken voor meer informatie.",
+      "refresh": "Vernieuwen",
+      "refreshed": "Themabestanden opnieuw geladen. Herlaad de pagina om de CSS-wijzigingen toe te passen.",
+      "recovery": "De beheerder heeft het ingebouwde thema afgedwongen voor herstel. De opgeslagen selectie blijft behouden."
+    },
+    "oidc_callbacks": "Callback-URL's"
   },
   "profile": {
     "page_title": "Profiel",
@@ -1724,7 +1768,40 @@
     "sso_disconnect_confirm_message": "Hierna kunt u zich alleen nog aanmelden met uw wachtwoord of OPAQUE-inloggegevens.",
     "sso_disconnect_confirm_button": "Verbreek de verbinding",
     "sso_unlinked_success": "Eenmalige aanmelding is verbroken.",
-    "sso_unlink_no_alt_auth": "Stel eerst een wachtwoord in, anders wordt u buitengesloten."
+    "sso_unlink_no_alt_auth": "Stel eerst een wachtwoord in, anders wordt u buitengesloten.",
+    "add": "Toevoegen",
+    "app_pw_created_title": "Kopieer dit wachtwoord nu",
+    "app_pw_label": "Label",
+    "app_pw_label_required": "Geef het wachtwoord een label.",
+    "app_pw_new_title": "Nieuw app-wachtwoord",
+    "app_pw_saved_it": "Ik heb het opgeslagen",
+    "app_pw_scopes": "Toegang die dit wachtwoord geeft",
+    "col_access": "Toegang",
+    "copy": "Kopiëren",
+    "delete_title": "Verwijderen",
+    "disable": "Uitschakelen",
+    "disabled": "Uitgeschakeld",
+    "enable": "Inschakelen",
+    "expired": "Verlopen",
+    "origin_client": "client",
+    "scopes_edit": "Bereiken",
+    "scopes_edit_title": "Toegang voor dit app-wachtwoord",
+    "scopes_none": "Geen",
+    "section_account": "Account",
+    "section_authentication": "Authenticatie",
+    "section_sessions": "Sessies",
+    "section_app_passwords": "App-wachtwoorden",
+    "sessions": {
+      "intro": "Alle browsers die bij je account zijn aangemeld. Trek in wat je niet herkent.",
+      "include_revoked": "Ingetrokken weergeven",
+      "include_revoked_hint": "Toon ook ingetrokken of verlopen sessies.",
+      "revoke_title": "Deze sessie intrekken?",
+      "revoke_body": "Die browser wordt bij het volgende verzoek afgemeld. Alles wat die deed, stopt.",
+      "revoke_current_title": "Afmelden op deze browser?",
+      "revoke_current_body": "Dit is de sessie die je nu gebruikt. Intrekken meldt je direct af en je moet opnieuw inloggen.",
+      "revoked": "Sessie ingetrokken.",
+      "revoked_current": "Afgemeld op deze browser."
+    }
   },
   "upload": {
     "uploading": "Bezig met uploaden...",
@@ -1975,7 +2052,8 @@
     "not_found": "Code niet gevonden of verlopen. Controleer het en probeer het opnieuw.",
     "scopes": "Toegang",
     "title": "Apparaatverificatie",
-    "unauthorized": "U moet ingelogd zijn om een ​​apparaat te autoriseren. Gelieve eerst in te loggen."
+    "unauthorized": "U moet ingelogd zijn om een ​​apparaat te autoriseren. Gelieve eerst in te loggen.",
+    "scopes_none": "Geen — dit verzoek geeft geen toegang."
   },
   "expiryBucket": {
     "expired": "Verlopen",
@@ -2002,7 +2080,26 @@
     "grant_title": "Toegang verlenen",
     "invalid_token": "Ongeldige sessietoken.",
     "success_body": "U kunt nu terugkeren naar uw applicatie: deze is verbonden.",
-    "success_title": "Toegang verleend"
+    "success_title": "Toegang verleend",
+    "change_access": "Wijzigen",
+    "choose_drive": "Welke schijf?",
+    "confirm_other_browser": "Dit verzoek is op een ander apparaat of in een andere browser gestart. Dat was ik.",
+    "continue_to_app": "Doorgaan naar OxiCloud",
+    "flow_expired": "Dit verzoek is verlopen. Begin opnieuw vanuit je Nextcloud-client.",
+    "grant_btn": "Toegang geven",
+    "grant_expired_inline": "Dit verzoek is verlopen. Begin opnieuw vanuit je client.",
+    "grant_expires_in": "Verloopt over",
+    "grant_failed": "Het verzoek kon niet worden voltooid.",
+    "grant_subtitle_client": "Verbinden met",
+    "home": "Persoonlijk",
+    "other_browser": "Dit verzoek is elders gestart. Ga alleen verder als het van jou kwam.",
+    "scopes_restriction": "Bereikbeperking",
+    "scopes_restriction_help": "Deze client kan alleen bij de hier genoemde gebieden.",
+    "sign_out_here": "Afmelden in deze browser",
+    "unknown_client": "Een client",
+    "deny_btn": "Weigeren",
+    "refused_body": "Verzoek geweigerd. Er is niets verbonden en dit verzoek kan niet meer worden gebruikt.",
+    "needs_username": "Dit account heeft geen gebruikersnaam, dus een client kan er niet mee aanmelden. Voeg een gebruikersnaam toe in je profiel en probeer het opnieuw."
   },
   "search": {
     "size_label": "Grootte",
@@ -2201,5 +2298,42 @@
       "body": "Probeer het over een moment opnieuw."
     },
     "go_home": "Naar de startpagina"
+  },
+  "scopes": {
+    "access_none": "Geen toegang",
+    "access_ro": "Alleen lezen",
+    "access_rw": "Lezen en schrijven",
+    "account": "Je profiel",
+    "account_help": "Je naam, e-mailadres en voorkeuren.",
+    "admin": "Beheer",
+    "admin_help": "Serverbeheer. Wordt nooit aan een app-wachtwoord of apparaat gegeven.",
+    "calendar": "Agenda's",
+    "calendar_help": "Agenda's, gebeurtenissen en taken via CalDAV.",
+    "contacts": "Contacten",
+    "contacts_help": "Adresboeken en contacten via CardDAV.",
+    "faces": "Personen op foto's",
+    "faces_help": "Herkende personen en hun namen op je foto's.",
+    "files": "Bestanden",
+    "files_help": "Bestanden en mappen, inclusief foto's en muziek — dat zijn weergaven van dezelfde bestanden.",
+    "none_available": "Er zijn geen gebieden beschikbaar voor dit soort inloggegevens.",
+    "not_granted": "Niet gegeven",
+    "security": "Inloggegevens",
+    "security_help": "Inloggegevens aanmaken en intrekken. Wordt nooit aan een app-wachtwoord gegeven, zodat het er geen nieuwe kan maken.",
+    "sharing": "Delen",
+    "sharing_help": "Shares en wie toegang heeft. Alleen lezen is genoeg om te zien met wie een bestand is gedeeld."
+  },
+  "login": {
+    "flow_nextcloud_pairing": "Meld je aan om het verbinden van je Nextcloud-client af te ronden.",
+    "flow_expired": "Het verzoek is verlopen — begin opnieuw vanuit je client.",
+    "continue_as_this_account": "Doorgaan",
+    "use_another_account": "Ander account gebruiken",
+    "signed_in_as": "Je bent aangemeld als"
+  },
+  "time": {
+    "never": "Nooit",
+    "just_now": "zojuist",
+    "min_ago": "{{n}} min geleden",
+    "hour_ago": "{{n}} uur geleden",
+    "day_ago": "{{n}} d geleden"
   }
 }

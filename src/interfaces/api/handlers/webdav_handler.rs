@@ -39,6 +39,7 @@ use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::path_service::normalize_storage_name;
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
 use crate::infrastructure::services::webdav_dead_property_store::{DeadPropertyStore, ResourceRef};
+use crate::interfaces::api::handlers::sync_collection;
 use crate::interfaces::errors::AppError;
 use crate::interfaces::middleware::auth::AuthUser;
 use crate::interfaces::range_requests::{not_modified_response, range_response};
@@ -71,8 +72,9 @@ const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b':')
     .remove(b'@');
 
-/// Percent-encode a single URI path segment (folder/file name).
-/// Percent-encode a full slash-separated path, encoding each segment individually.
+/// Percent-encode a full slash-separated path, encoding each segment
+/// individually — also safe for a single segment (folder/file name),
+/// which just has no `/` to split on.
 pub(crate) fn encode_uri_path(path: &str) -> String {
     use std::fmt::Write as _;
     // `utf8_percent_encode` returns a `Display` adapter, so write each encoded
@@ -154,7 +156,7 @@ pub(crate) const PROPFIND_BATCH_SIZE: i64 = 500;
 // Security helpers (Sol.1 — handler-level user extraction & ownership guard)
 // ────────────────────────────────────────────────────────────────────────
 
-/// Extract the authenticated [`CurrentUser`] from the request extensions.
+/// Extract the authenticated [`CurrentCaller`] from the request extensions.
 ///
 /// Every mutating or data-returning WebDAV handler **must** call this so
 /// that the real `user.id` is available for ownership checks and for the
@@ -201,9 +203,12 @@ fn reject_path_traversal(path: &str) -> Result<(), AppError> {
 }
 
 /// Extract the resource path from the request URI, stripping the `/webdav/` prefix
-/// and percent-decoding the result so that folder/file names with spaces and
+/// and percent-decoding each path segment so that folder/file names with spaces and
 /// special characters match the values stored in the database.
-fn extract_webdav_path(uri: &axum::http::Uri) -> String {
+///
+/// Security: rejects paths where any segment decodes to contain `/` or `\`, which
+/// would violate storage constraints (issue #315).
+fn extract_webdav_path(uri: &axum::http::Uri) -> Result<String, AppError> {
     let raw = uri.path();
     let encoded = if let Some(rest) = raw.strip_prefix("/webdav/") {
         rest.trim_end_matches('/')
@@ -214,8 +219,10 @@ fn extract_webdav_path(uri: &axum::http::Uri) -> String {
         let trimmed = raw.strip_prefix('/').unwrap_or(raw);
         trimmed.trim_end_matches('/')
     };
-    // Decode percent-encoded characters (e.g. %20 → space)
-    percent_decode_str(encoded).decode_utf8_lossy().into_owned()
+
+    // Use the shared safe decoder that validates segment boundaries
+    crate::interfaces::api::handlers::dav_paths::decode_and_validate_path(encoded)
+        .map_err(|_| AppError::bad_request("Invalid or unsafe path in URL"))
 }
 
 async fn handle_webdav_methods_root(
@@ -229,7 +236,7 @@ async fn handle_webdav_methods(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     req: Request<Body>,
 ) -> Result<Response<Body>, AppError> {
-    let path = extract_webdav_path(req.uri());
+    let path = extract_webdav_path(req.uri())?;
     reject_path_traversal(&path)?;
     handle_webdav_dispatch(state, req, path).await
 }
@@ -429,6 +436,7 @@ async fn handle_webdav_dispatch(
         "COPY" => handle_copy(state, req, path).await,
         "PROPFIND" => handle_propfind(state, req, path).await,
         "PROPPATCH" => handle_proppatch(state, req, path).await,
+        "REPORT" => handle_report(state, req, path).await,
         "LOCK" => handle_lock(state, req, path).await,
         "UNLOCK" => handle_unlock(state, req, path).await,
         _ => Err(AppError::method_not_allowed(format!(
@@ -454,7 +462,7 @@ async fn handle_options(_path: String) -> Result<Response<Body>, AppError> {
         .header(HEADER_DAV, "1, 2") // Class 1 and 2 WebDAV support
         .header(
             header::ALLOW,
-            "OPTIONS, GET, HEAD, PUT, PATCH, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK",
+            "OPTIONS, GET, HEAD, PUT, PATCH, DELETE, PROPFIND, PROPPATCH, REPORT, MKCOL, COPY, MOVE, LOCK, UNLOCK",
         )
         .body(Body::empty())
         .unwrap())
@@ -519,7 +527,7 @@ async fn handle_propfind(
     // req.into_body() consumes the request. The `path` parameter already has
     // the home-folder prefix prepended (e.g. `admin/docs`) so it's correct for
     // DB lookups but wrong for WebDAV hrefs (clients see `/webdav/docs`).
-    let client_path = extract_webdav_path(req.uri());
+    let client_path = extract_webdav_path(req.uri())?;
 
     // ── 3. Parse PROPFIND XML body ───────────────────────────────
     let body_bytes = {
@@ -851,6 +859,175 @@ async fn build_streaming_propfind_response(
 }
 
 /**
+ * Handles REPORT requests (currently: RFC 6578 sync-collection).
+ *
+ * Real incremental sync for ordinary folder collections, backed by
+ * `storage.folder_sync_changes` (`WebdavSyncCollectionService`): an
+ * absent/empty client `sync-token` renders a full listing (paired with a
+ * freshly minted token); a present token renders only what changed,
+ * including RFC 6578 §3.7 404 sub-responses for removed members.
+ * The Depth header is ignored and only sync-level 1 is served (see
+ * `sync_collection::check_sync_level`).
+ *
+ * The synthetic multi-drive root (`path.is_empty()`, no real
+ * `storage.folders` row to log against — see
+ * `migrations/20261126000000_folder_sync_changes.sql`'s header) is out of
+ * scope for this phase and keeps the old full-listing-every-call
+ * behavior with a fake timestamp token.
+ *
+ * @param state The application state containing service dependencies
+ * @param req   The HTTP request containing the REPORT XML body
+ * @param path  The requested collection path
+ * @return HTTP response: 207 multistatus + trailing `<D:sync-token>`,
+ *         or 403 `DAV:valid-sync-token` for any token the server will
+ *         not answer (`AppError::invalid_sync_token`)
+ */
+async fn handle_report(
+    state: Arc<AppState>,
+    req: Request<Body>,
+    path: String,
+) -> Result<Response<Body>, AppError> {
+    let user = extract_user(&req)?;
+
+    let client_path = extract_webdav_path(req.uri())?;
+    let base_href = if client_path.is_empty() || client_path == "/" {
+        "/webdav/".to_string()
+    } else {
+        format!("/webdav/{}/", encode_uri_path(&client_path))
+    };
+
+    let body_bytes = body::to_bytes(req.into_body(), MAX_XML_BODY)
+        .await
+        .map_err(|e| AppError::bad_request(format!("Failed to read request body: {}", e)))?;
+
+    let sync_req = WebDavAdapter::parse_sync_collection(body_bytes.reader())
+        .map_err(|e| AppError::bad_request(format!("Failed to parse REPORT: {}", e)))?;
+    sync_collection::check_sync_level(sync_req.sync_level.as_deref())?;
+
+    let scope = resolve_webdav_scope_or_405(&state, user.id, &path).await?;
+    let drive_id = scope.drive_id;
+    let path = scope.db_path;
+
+    // Resolve the target — must be a collection (folder), drive root
+    // included. No authz here: the service checks Read on the folder.
+    let folder_id: Option<String> = if path.is_empty() {
+        None
+    } else if let Some(resolver) = &state.path_resolver {
+        match resolver.resolve_path_in_drive(&path, drive_id).await {
+            Ok(ResolvedResource::Folder(f)) => Some(f.id),
+            Ok(ResolvedResource::File(_)) => {
+                return Err(AppError::conflict(
+                    "sync-collection REPORT target must be a collection",
+                ));
+            }
+            Err(_) => {
+                return Err(AppError::not_found(format!("Resource not found: {}", path)));
+            }
+        }
+    } else {
+        let f = state
+            .applications
+            .folder_service
+            .get_folder_by_path(&path, drive_id)
+            .await
+            .map_err(|_| AppError::not_found(format!("Resource not found: {}", path)))?;
+        Some(f.id)
+    };
+
+    let (subfolders, files, deleted, sync_token) = match folder_id {
+        Some(folder_id) => {
+            let folder_uuid = Uuid::parse_str(&folder_id)
+                .map_err(|_| AppError::not_found(format!("Resource not found: {}", path)))?;
+            let since = sync_req
+                .sync_token
+                .as_deref()
+                .map(|raw| sync_collection::parse_sync_token(raw, folder_uuid, user.id))
+                .transpose()?;
+            let view = state
+                .applications
+                .webdav_sync_collection_service
+                .sync_folder_with_perms(folder_uuid, since, user.id)
+                .await?;
+            let deleted = view
+                .deleted
+                .iter()
+                .map(|d| member_href(&base_href, &d.name, d.is_collection))
+                .collect();
+            (view.subfolders, view.files, deleted, view.token.to_string())
+        }
+        None => synthetic_root_sync(&state, user.id).await?,
+    };
+
+    let subfolders: Vec<(FolderDto, String)> = subfolders
+        .into_iter()
+        .map(|f| {
+            let href = member_href(&base_href, &f.name, true);
+            (f, href)
+        })
+        .collect();
+    let files: Vec<(FileDto, String)> = files
+        .into_iter()
+        .map(|f| {
+            let href = member_href(&base_href, &f.name, false);
+            (f, href)
+        })
+        .collect();
+
+    let mut response_body = Vec::new();
+    WebDavAdapter::generate_sync_collection_response(
+        &mut response_body,
+        &subfolders,
+        &files,
+        &deleted,
+        &sync_req.request,
+        &sync_token,
+    )
+    .map_err(|e| AppError::internal_error(format!("Failed to generate XML: {}", e)))?;
+
+    Ok(Response::builder()
+        .status(StatusCode::MULTI_STATUS)
+        .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+        .body(Body::from(response_body))
+        .unwrap())
+}
+
+/// `{base_href}{encoded name}`, with a trailing slash for a collection.
+fn member_href(base_href: &str, name: &str, is_collection: bool) -> String {
+    let mut href = format!(
+        "{base_href}{}",
+        utf8_percent_encode(name, PATH_SEGMENT_ENCODE_SET)
+    );
+    if is_collection {
+        href.push('/');
+    }
+    href
+}
+
+/// The synthetic multi-drive root has no `storage.folders` row to log
+/// changes against, so it keeps the full-listing-every-call behaviour with
+/// a throwaway timestamp token (see `handle_report`'s doc comment).
+async fn synthetic_root_sync(
+    state: &AppState,
+    caller_id: Uuid,
+) -> Result<(Vec<FolderDto>, Vec<FileDto>, Vec<String>, String), AppError> {
+    let subfolders = state
+        .applications
+        .folder_service
+        .list_folders_with_perms(None, caller_id)
+        .await?;
+    let files = state
+        .applications
+        .file_retrieval_service
+        .list_files_with_perms(None, caller_id)
+        .await?;
+    let token = format!(
+        "http://oxicloud.local/ns/sync/{}",
+        Utc::now().timestamp_millis()
+    );
+    Ok((subfolders, files, Vec::new(), token))
+}
+
+/**
  * Handles PROPPATCH requests to set or remove resource properties.
  *
  * This handler processes WebDAV PROPPATCH requests according to RFC 4918,
@@ -869,7 +1046,7 @@ async fn handle_proppatch(
 ) -> Result<Response<Body>, AppError> {
     let user = extract_user(&req)?;
     // Client-facing path for href construction (without home folder prefix).
-    let client_path = extract_webdav_path(req.uri());
+    let client_path = extract_webdav_path(req.uri())?;
     // Scope the URL → (drive_id, db_path). The synthetic drive-listing
     // pseudo-root has no DB row to anchor dead properties on; treat
     // it as an empty target and reject the PROPPATCH itself below.
@@ -2554,6 +2731,7 @@ async fn handle_mkcol(
     let create_dto = crate::application::dtos::folder_dto::CreateFolderDto {
         name: normalized_segment.clone(),
         parent_id,
+        on_conflict: Default::default(),
     };
     folder_service
         .create_folder_with_perms(create_dto, user.id)
@@ -2756,7 +2934,8 @@ async fn handle_move(
     let destination_path = if let Some(webdav_prefix) = destination.find("/webdav/") {
         let after_prefix = &destination[webdav_prefix + 8..];
         let trimmed = after_prefix.trim_end_matches('/');
-        percent_decode_str(trimmed).decode_utf8_lossy().into_owned()
+        crate::interfaces::api::handlers::dav_paths::decode_and_validate_path(trimmed)
+            .map_err(|_| AppError::bad_request("Invalid or unsafe path in destination URL"))?
     } else {
         return Err(AppError::bad_request("Invalid destination URL"));
     };
@@ -2781,9 +2960,11 @@ async fn handle_move(
     let path = source_path.clone();
     let destination_path = dst_scope.db_path;
 
-    // RFC 4918 §9.9.3: MOVE to self MUST return 403 Forbidden.
-    if destination_path == path {
-        return Err(AppError::forbidden("Cannot MOVE a resource to itself"));
+    // MOVE to self → 403, into own subtree / onto own ancestor → 409 (#906).
+    if src_drive_id == dst_drive_id
+        && let Some(err) = super::dav_paths::move_copy_overlap_error(&path, &destination_path)
+    {
+        return Err(err);
     }
 
     // Active-lock guard on the SOURCE (RFC 4918 §9.10.4): the move
@@ -2814,6 +2995,12 @@ async fn handle_move(
     let file_retrieval_service = &state.applications.file_retrieval_service;
     let file_management_service = &state.applications.file_management_service;
     let folder_service = &state.applications.folder_service;
+
+    // Resolve the source BEFORE the Overwrite delete below: a missing
+    // source must be a plain 404 with the destination untouched (#906).
+    let resolved = resolve_or_legacy(&state, &source_path, src_drive_id)
+        .await
+        .ok_or_else(|| AppError::not_found(format!("Resource not found: {}", source_path)))?;
 
     // Probe destination existence for Overwrite semantics and 201 vs 204.
     let dest_existed = if let Some(resolver) = &state.path_resolver {
@@ -2864,9 +3051,6 @@ async fn handle_move(
     }
 
     let _ = file_retrieval_service;
-    let resolved = resolve_or_legacy(&state, &source_path, src_drive_id)
-        .await
-        .ok_or_else(|| AppError::not_found(format!("Resource not found: {}", source_path)))?;
 
     let dest_name = destination_path
         .rsplit('/')
@@ -3055,7 +3239,8 @@ async fn handle_copy(
     let destination_path = if let Some(webdav_prefix) = destination.find("/webdav/") {
         let after_prefix = &destination[webdav_prefix + 8..];
         let trimmed = after_prefix.trim_end_matches('/');
-        percent_decode_str(trimmed).decode_utf8_lossy().into_owned()
+        crate::interfaces::api::handlers::dav_paths::decode_and_validate_path(trimmed)
+            .map_err(|_| AppError::bad_request("Invalid or unsafe path in destination URL"))?
     } else {
         return Err(AppError::bad_request("Invalid destination URL"));
     };
@@ -3078,9 +3263,12 @@ async fn handle_copy(
     let source_path = src_scope.db_path;
     let destination_path = dst_scope.db_path;
 
-    // RFC 4918 §9.8.5: COPY to self MUST return 403 Forbidden.
-    if destination_path == source_path {
-        return Err(AppError::forbidden("Cannot COPY a resource to itself"));
+    // COPY to self → 403, into own subtree / onto own ancestor → 409 (#906).
+    if src_drive_id == dst_drive_id
+        && let Some(err) =
+            super::dav_paths::move_copy_overlap_error(&source_path, &destination_path)
+    {
+        return Err(err);
     }
 
     // Active-lock guard on the destination (RFC 4918 §9.10.4).
@@ -3108,6 +3296,12 @@ async fn handle_copy(
     // Scope already resolved above; keep `path` alias for downstream code
     // that still reads `path` under its original name.
     let _path = source_path.clone();
+
+    // Resolve the source BEFORE the Overwrite delete below: a missing
+    // source must be a plain 404 with the destination untouched (#906).
+    let resolved = resolve_or_legacy(&state, &source_path, src_drive_id)
+        .await
+        .ok_or_else(|| AppError::not_found(format!("Resource not found: {}", source_path)))?;
 
     // Probe destination existence for Overwrite semantics and 201 vs 204.
     let dest_existed = if let Some(resolver) = &state.path_resolver {
@@ -3158,9 +3352,6 @@ async fn handle_copy(
     }
 
     let _ = file_retrieval_service;
-    let resolved = resolve_or_legacy(&state, &source_path, src_drive_id)
-        .await
-        .ok_or_else(|| AppError::not_found(format!("Resource not found: {}", source_path)))?;
 
     let dest_name = destination_path
         .rsplit('/')
@@ -3228,6 +3419,7 @@ async fn handle_copy(
                 let create_dto = crate::application::dtos::folder_dto::CreateFolderDto {
                     name: dest_name.to_string(),
                     parent_id: target_parent_id,
+                    on_conflict: Default::default(),
                 };
                 folder_service
                     .create_folder_with_perms(create_dto, user.id)
@@ -3595,6 +3787,19 @@ async fn handle_unlock(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #315: `/webdav/a%2Fb` was decoded before splitting and resolved as
+    // the nested path `a/b`. The request path must be refused instead;
+    // ordinary escapes still decode.
+    #[test]
+    fn extract_webdav_path_rejects_encoded_separator() {
+        for raw in ["/webdav/a%2Fb", "/webdav/dir/a%2fb", "/webdav/a%5Cb"] {
+            let uri: axum::http::Uri = raw.parse().unwrap();
+            assert!(extract_webdav_path(&uri).is_err(), "{raw}");
+        }
+        let uri: axum::http::Uri = "/webdav/My%20Folder/caf%C3%A9.txt".parse().unwrap();
+        assert_eq!(extract_webdav_path(&uri).unwrap(), "My Folder/café.txt");
+    }
 
     // ── RFC 4918 §10.4 If: header parser + evaluator ────────────────
 

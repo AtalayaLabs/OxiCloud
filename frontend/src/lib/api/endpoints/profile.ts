@@ -5,11 +5,18 @@ import {
 	changePassword as sdkChangePassword,
 	createAppPassword as sdkCreateAppPassword,
 	listAppPasswords as sdkListAppPasswords,
-	revokeAppPassword as sdkRevokeAppPassword,
+	listOwnSessions as sdkListOwnSessions,
+	revokeOwnSession as sdkRevokeOwnSession,
+	deleteAppPassword as sdkDeleteAppPassword,
+	updateAppPassword as sdkUpdateAppPassword,
 	updateProfile as sdkUpdateProfile,
 	updateUserImage as sdkUpdateUserImage
 } from '../generated/openapi/sdk.gen';
-import type { AppPasswordSummaryDto, UpdateProfileDto } from '../generated/openapi/types.gen';
+import type {
+	AppPasswordSummaryDto,
+	SessionsPageDto,
+	UpdateProfileDto
+} from '../generated/openapi/types.gen';
 
 export async function updateProfile(patch: UpdateProfileDto): Promise<SelfUser> {
 	// Phase 4 — SDK call. The pre-migration contract branched on three
@@ -163,7 +170,7 @@ export async function listAppPasswords(): Promise<AppPasswordSummaryDto[]> {
 }
 
 /** Returns the one-time generated password (shown once). */
-export async function createAppPassword(label: string): Promise<string> {
+export async function createAppPassword(label: string, scopes?: string): Promise<string> {
 	// Phase 4 — SDK call. Server returns `AppPasswordCreatedResponseDto`
 	// which is a rich envelope (`password`, `username`, `scopes`,
 	// `instructions`, `id`, `label`, `expires_at`). The pre-migration
@@ -183,7 +190,12 @@ export async function createAppPassword(label: string): Promise<string> {
 	// shape as `ErrorResponseDto`), so we read it directly off `e.data`
 	// without a second JSON parse.
 	try {
-		const data = await sdkCreateAppPassword({ body: { label }, throwOnError: true });
+		// `scopes` omitted entirely when not given, so the server applies its
+		// own default set rather than this client deciding what that is.
+		const data = await sdkCreateAppPassword({
+			body: scopes ? { label, scopes } : { label },
+			throwOnError: true
+		});
 		return data.password;
 	} catch (e) {
 		const err = e as {
@@ -197,16 +209,89 @@ export async function createAppPassword(label: string): Promise<string> {
 	}
 }
 
-export async function revokeAppPassword(id: string): Promise<void> {
-	// Phase 4 — SDK call. Server returns `AppPasswordRevokeResponseDto`
-	// (`{status: "revoked", id}`); the wrapper ignores it because the
-	// Svelte page just re-fetches the list after a successful revoke.
+/**
+ * Change what a credential may do: enable/disable, scopes, or deadline.
+ *
+ * Only the fields passed are applied — the server leaves the rest alone,
+ * so a caller toggling `enabled` need not restate scopes.
+ *
+ * Returns the credential as it now stands rather than as requested: the
+ * server narrows a scope request by the app-password ceiling, so echoing
+ * the request back would tell a user they granted something they did not.
+ */
+export async function updateAppPassword(
+	id: string,
+	patch: { enabled?: boolean; scopes?: string; expires_at?: string | null }
+): Promise<AppPasswordSummaryDto> {
 	try {
-		await sdkRevokeAppPassword({ path: { id }, throwOnError: true });
+		// `throwOnError: true` makes the SDK return the parsed body
+		// directly rather than a `{ data }` envelope.
+		return await sdkUpdateAppPassword({
+			path: { id },
+			body: patch,
+			throwOnError: true
+		});
 	} catch (e) {
 		const err = e as { response?: { status?: number } };
-		throw new Error(`revoke app password failed: ${err.response?.status ?? 0}`, {
+		throw new Error(`update app password failed: ${err.response?.status ?? 0}`, {
 			cause: e
 		});
 	}
+}
+
+export async function deleteAppPassword(id: string): Promise<void> {
+	// Renamed from `revokeAppPassword` with the semantics: DELETE is now a
+	// hard delete, because `active` became the user-facing enable/disable
+	// toggle. The practical difference for callers is that it is no longer
+	// idempotent — a second call answers 404.
+	//
+	// Server returns `AppPasswordRevokeResponseDto` (`{status: "deleted",
+	// id}`); the wrapper ignores it because the page re-fetches the list.
+	try {
+		await sdkDeleteAppPassword({ path: { id }, throwOnError: true });
+	} catch (e) {
+		const err = e as { response?: { status?: number } };
+		throw new Error(`delete app password failed: ${err.response?.status ?? 0}`, {
+			cause: e
+		});
+	}
+}
+
+/**
+ * The caller's OWN signed-in sessions — `GET /api/auth/sessions`.
+ *
+ * The self twin of `listAdminSessions`: same `SessionsPageDto`, same rows,
+ * different authority. The server scopes the listing to the caller, so there
+ * is no user filter to pass — asking for someone else's sessions is not a
+ * parameter this endpoint has.
+ *
+ * Errors propagate, unlike `listAppPasswords`'s swallow-to-`[]`: an empty
+ * session list is impossible for a signed-in caller (they are holding one),
+ * so rendering "no sessions" on a transient failure would state something
+ * that cannot be true.
+ */
+export function listOwnSessions(
+	opts: { includeRevoked?: boolean; limit?: number; offset?: number } = {}
+): Promise<SessionsPageDto> {
+	// `responseStyle: 'data'` on the generated client — it resolves to the
+	// body, not an envelope.
+	return sdkListOwnSessions({
+		query: {
+			include_revoked: opts.includeRevoked,
+			limit: opts.limit,
+			offset: opts.offset
+		},
+		throwOnError: true
+	});
+}
+
+/**
+ * Revoke one of the caller's own sessions — `DELETE /api/auth/sessions/{id}`.
+ *
+ * Revoking the CURRENT session signs the caller out of the page they are
+ * clicking in; the confirmation wording is the caller's job, and
+ * `SessionsTable` hands `isCurrent` to its `onRevoke` for exactly that.
+ */
+export function revokeOwnSession(sessionId: string): Promise<void> {
+	return sdkRevokeOwnSession({ path: { id: sessionId }, throwOnError: true }).then(() => undefined);
 }

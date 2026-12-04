@@ -276,6 +276,7 @@ seed_mount_fixtures() {
 }
 
 cleanup() {
+  if [[ -n "${THEME_FIXTURE_ROOT:-}" ]]; then rm -rf "$THEME_FIXTURE_ROOT"; fi
   # Before the server goes down, so a wedged provider handle can't keep the
   # tree alive on platforms that refuse to unlink open files.
   rm -rf "$MOUNT_FIXTURE_ROOT"
@@ -369,8 +370,8 @@ if (( NEED_BUILD )); then
   # — there is NO `--profile debug` flag (it would error). Only the
   # release path needs an explicit flag.
   case "$BUILD_TARGET" in
-    debug)   cargo_build_logged "OxiCloud server (debug)"             || die "cargo build failed" ;;
-    release) cargo_build_logged "OxiCloud server (release)" --release || die "cargo build --release failed" ;;
+    debug)   cargo_build_logged "OxiCloud server (debug)"             --bin oxicloud || die "cargo build failed" ;;
+    release) cargo_build_logged "OxiCloud server (release)" --release --bin oxicloud || die "cargo build --release failed" ;;
     *)       die "Unsupported BUILD_TARGET='$BUILD_TARGET' (expected 'debug' or 'release')" ;;
   esac
 fi
@@ -379,6 +380,11 @@ if [[ ! -x "$OXICLOUD_BIN" ]]; then
   die "Build completed but $OXICLOUD_BIN is missing — wrong BUILD_TARGET?"
 fi
 
+# Themes are discovered at boot; fixtures must exist before starting the server.
+THEME_FIXTURE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/oxicloud-themes.XXXXXX")
+mkdir -p "$THEME_FIXTURE_ROOT/hurl-sober"
+printf ':root { --color-accent: \043123456; }\n.theme-smoke { border-radius: 2rem !important; }\n' > "$THEME_FIXTURE_ROOT/hurl-sober/index.css"
+export OXICLOUD_THEMES_PATH="$THEME_FIXTURE_ROOT"
 log "Starting OxiCloud server ($BUILD_TARGET) on port $SERVER_PORT..."
 # `--config` pins the env file the binary reads AND suppresses the default
 # `.env` probe in main.rs, so a developer's repo-root `.env` can never leak
@@ -489,9 +495,38 @@ HURL_FILES=( \
   "$API_DIR/opaque_substrate.hurl" \
   "$API_DIR/user_ui_preferences.hurl" \
   "$API_DIR/auth_session_lifecycle.hurl" \
+  "$API_DIR/auth_refresh_grace.hurl" \
   "$API_DIR/auth_magic_link_login.hurl" \
   "$API_DIR/auth_upgrade_to_internal.hurl" \
   "$API_DIR/app_passwords.hurl" \
+  # OWNERSHIP of the five mutating endpoints: the owner may enable,
+  # disable, re-scope, re-date, rotate and delete; a stranger gets 404
+  # on every one. Runs AFTER app_passwords.hurl so a shape failure
+  # there is attributed to that file. Creates and removes its own two
+  # fixture users, so it leaves no account a later scenario could log
+  # in with.
+  "$API_DIR/app_password_ownership.hurl" \
+  # The SCOPE axis: a narrow credential refused on an area it lacks
+  # and allowed on the one it holds. Runs AFTER app_passwords.hurl so
+  # a shape failure there is attributed to that file; this one creates
+  # and revokes its own credentials.
+  "$API_DIR/credential_scopes.hurl" \
+  # Cross-door gate pin: a deactivated account is refused by every
+  # surface that can grant a credential. Runs AFTER app_passwords.hurl
+  # so a failure there is attributed to that file rather than to this
+  # one borrowing the same endpoint. Its fixture is its own user, so it
+  # cannot deactivate an account a later scenario logs in with.
+  "$API_DIR/auth_doors_deactivated_account.hurl" \
+  # Revocation takes effect NOW, not at renewal: logout kills its own
+  # access token, change-password kills the other devices but keeps the
+  # caller, and an admin reset kills everything via the user-wide cutoff.
+  "$API_DIR/auth_session_revocation.hurl" \
+  "$API_DIR/auth_own_sessions.hurl" \
+  # created_ip vs last_seen_ip. Spoofs addresses via X-Forwarded-For,
+  # which only works because server.env sets TRUST_PROXY_CIDR=0.0.0.0/0.
+  # Retries rather than sleeps: the last-seen write is batched on a 30 s
+  # flush, so it polls until the flush lands.
+  "$API_DIR/auth_session_ip_columns.hurl" \
   "$API_DIR/auth_profile_image.hurl" \
   "$API_DIR/registration.hurl" \
   # Registers mixed-case usernames and asserts they land lowercased, so it
@@ -566,11 +601,13 @@ HURL_FILES=( \
   "$API_DIR/transcode_import.hurl" \
   "$API_DIR/dedup_admin_gate.hurl" \
   "$API_DIR/admin_jobs.hurl" \
+  "$API_DIR/admin_oidc_env_locked.hurl" \
   # Both read/write admin-scoped global state and clean up after themselves
   # (ops_banners asserts an empty list at the end). admin_advisories pins
   # dashboard flags derived from the ACTIVE BACKEND, so it must stay above the
   # backend_* group at the bottom of this array.
   "$API_DIR/admin_advisories.hurl" \
+  "$API_DIR/themes.hurl" \
   "$API_DIR/ops_banners.hurl" \
   "$API_DIR/recoverable_jobs.hurl" \
   # Adjacent to recoverable_jobs.hurl, which pins the INLINE trigger
@@ -586,12 +623,15 @@ HURL_FILES=( \
   "$API_DIR/carddav_vcard_properties.hurl" \
   "$API_DIR/webdav_carddav_param_encoding.hurl" \
   "$API_DIR/contacts.hurl" \
+  "$API_DIR/contact_sync_collection.hurl" \
   "$API_DIR/calendar.hurl" \
+  "$API_DIR/calendar_rest.hurl" \
   "$API_DIR/caldav_shared_roles.hurl" \
   "$API_DIR/caldav_recurring.hurl" \
   "$API_DIR/caldav_tzid.hurl" \
   "$API_DIR/caldav_vtodo.hurl" \
   "$API_DIR/caldav_calendar_query.hurl" \
+  "$API_DIR/calendar_sync_collection.hurl" \
   "$API_DIR/playlists.hurl" \
   # Adjacent to playlists.hurl because it drives the same
   # /api/playlists/audio-metadata endpoint — but it is about the
@@ -617,6 +657,7 @@ HURL_FILES=( \
   "$API_DIR/nc_admin_views_other_user.hurl" \
   "$API_DIR/admin_user_ops.hurl" \
   "$API_DIR/admin_role_hierarchy.hurl" \
+  "$API_DIR/gate_matrix.hurl" \
   "$API_DIR/dto_shape_regression_guards.hurl" \
   "$API_DIR/shared_worker_bus_discovery.hurl" \
   "$API_DIR/auth_config_discovery.hurl" \
@@ -633,6 +674,7 @@ HURL_FILES=( \
   "$API_DIR/dedup_create.hurl" \
   "$API_DIR/dedup_instant_upload_quota.hurl" \
   "$API_DIR/duplicate_name_conflict.hurl" \
+  "$API_DIR/upload_conflict_resolution.hurl" \
   "$API_DIR/trash_restore_duplicate.hurl" \
   "$API_DIR/trash_restore_quota.hurl" \
   "$API_DIR/trash_per_drive.hurl" \
@@ -647,6 +689,7 @@ HURL_FILES=( \
   "$API_DIR/cross_drive_copy.hurl" \
   "$API_DIR/nc_multidrive_move_regression.hurl" \
   "$API_DIR/nc_write_response_headers.hurl" \
+  "$API_DIR/nc_assembly_failed_refcount.hurl" \
   "$API_DIR/webdav_dead_properties.hurl" \
   "$API_DIR/nc_webdav_dead_properties.hurl" \
   "$API_DIR/webdav_protected_properties.hurl" \
@@ -654,6 +697,7 @@ HURL_FILES=( \
   "$API_DIR/nc_webdav_quota_properties.hurl" \
   "$API_DIR/webdav_patch.hurl" \
   "$API_DIR/nc_webdav_patch.hurl" \
+  "$API_DIR/webdav_encoded_slash.hurl" \
   "$API_DIR/webdav_patch_consistency.hurl" \
   "$API_DIR/nc_webdav_patch_consistency.hurl" \
   "$API_DIR/nc_webdav_put_gaps.hurl" \
@@ -684,7 +728,10 @@ HURL_FILES=( \
   "$API_DIR/webdav_drive_root.hurl" \
   "$API_DIR/webdav_permissions.hurl" \
   "$API_DIR/webdav_nested_move_cascade.hurl" \
+  "$API_DIR/webdav_move_copy_overwrite_regression.hurl" \
   "$API_DIR/nfc_normalization.hurl" \
+  "$API_DIR/webdav_sync_collection.hurl" \
+  "$API_DIR/nc_webdav_sync_collection.hurl" \
   "$API_DIR/wopi_authz.hurl" \
   "$API_DIR/wopi_shared_drive.hurl" \
   `# Engages the operator write-lock, which refuses user writes and makes` \
@@ -788,9 +835,16 @@ selected storage_cleanup_check && bash "$API_DIR/storage_cleanup_check.sh"
 
 # ── 5. Message bus — WebSocket smoke test ───────────────────────────────
 # Runs BEFORE the OPAQUE helper so its user registration + login uses
-# the legacy password path (opaque_substrate.hurl migrates the admin
-# account, but by running first this check is unaffected by whatever
-# order later scenarios touch the auth substrate). Four scenarios:
+# the legacy password path — the helper performs a real handshake as the
+# admin and MIGRATES that account, after which the legacy door refuses it
+# (`reason="opaque_migrated_use_opaque"`). By running first this check is
+# unaffected by whatever order later scenarios touch the auth substrate.
+#
+# (The migrator is the helper. `opaque_substrate.hurl` only pins error
+# shapes — every `register/finish` in it asserts 4xx — so it completes no
+# registration; an earlier version of this comment blamed it, and the
+# verified-email phase in section 8 was debugged against that wrong
+# attribution.) Four scenarios:
 # positive delivery, topic isolation, AuthZ denial on subscribe,
 # anti-enumeration parity. See `tests/api/rt_bus_check.sh` and
 # `docs/plan/message-bus.md`.
@@ -851,6 +905,78 @@ DPOP_HELPER_BASE_URL="$base_url" \
 DPOP_HELPER_USERNAME="$username" \
 DPOP_HELPER_PASSWORD="$password" \
   "$DPOP_HELPER_BIN" || die "DPoP wire-protocol test failed"
+fi
+
+# ── 8. Second server pass — the verified-email policy ──────────────────
+# The only phase that needs a DIFFERENT server config, so it is the only
+# one that restarts the server.
+#
+# `OXICLOUD_REQUIRE_VERIFIED_EMAIL=true` cannot be on for the rest of the
+# suite: 14 scenarios create users through `POST /api/auth/register`, which
+# does NOT stamp `email_verified_at`, and those users then log in. With the
+# flag on they would all be refused. So the policy gets its own pass
+# instead of its own config file.
+#
+# The override is a per-command env prefix on the launch line below:
+#   * nothing ambient is read, so a developer's exported OXICLOUD_* cannot
+#     reach a test server — the failure mode would be a test run pointed at
+#     a sandbox database or storage path;
+#   * `--config` still does both of its jobs, including suppressing the
+#     repo-root `.env` probe;
+#   * it needs no new CLI flag, because the binary's precedence is already
+#     defaults < file < environment (`load_config_file`).
+#
+# Postgres is NOT restarted, so the admin that `setup.hurl` seeded is still
+# there — but its CREDENTIAL is not what it was. The OPAQUE helper in
+# section 6 runs the real handshake as `$username`, which MIGRATES the admin
+# account, and a migrated user is refused on the legacy password door
+# (`auth.login_rejected`, reason `opaque_migrated_use_opaque`) — which is this
+# scenario's Step 0 and the precondition for everything after it. Running the
+# whole suite therefore failed where running this scenario alone passed.
+#
+# It is the HELPER, not `opaque_substrate.hurl`. That file only pins error
+# shapes — every one of its `register/finish` calls asserts 4xx — so it
+# completes no registration and migrates nobody. The ordering is what makes
+# this phase the only casualty: the helper runs after the main Hurl batch
+# (hence `auth_session_revocation.hurl`, which also logs the admin in with a
+# password, is unaffected) and before this pass.
+#
+# Hence `OXICLOUD_AUTH_OPAQUE_MODE=off` for this pass. With OPAQUE off,
+# `opaque_repo_for_auth` is not wired at all (`common/di.rs`: built only when
+# `effective_mode(...) != OpaqueMode::Off`), so the `is_migrated` lookup never
+# runs and the password door answers for the seeded admin again.
+#
+# That is isolation, not papering over: the scenario under test is the
+# verified-email policy, and it should not depend on whether some earlier
+# scenario happened to migrate the account it logs in with. The OPAQUE door's
+# own account-state refusals are covered where they can actually be driven —
+# `opaque-hurl-helper`, which speaks the real ciphersuite (Hurl cannot).
+#
+# The alternative was to run this pass BEFORE `opaque_substrate.hurl`, which
+# is the convention section 5 follows for `rt_bus_check`. Rejected here: that
+# file runs inside the main Hurl batch, so this phase would have to move ahead
+# of the batch and then restart the server a second time to put the flag back,
+# for no gain over turning off the one subsystem that interferes.
+#
+# Selector name: the scenario's own, `auth_email_verified_required`.
+if selected auth_email_verified_required; then
+  log "Restarting OxiCloud with OXICLOUD_REQUIRE_VERIFIED_EMAIL=true..."
+  if [[ -n "$SERVER_PID" ]]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  OXICLOUD_REQUIRE_VERIFIED_EMAIL=true \
+  OXICLOUD_AUTH_OPAQUE_MODE=off \
+    "$OXICLOUD_BIN" --config "$COMMON/server.env" &
+  # Reassign so the EXIT trap kills THIS server. Without it the trap would
+  # kill a dead pid and leave the second server holding the port.
+  SERVER_PID=$!
+  wait_for_http "$base_url/ready" 120
+  log "Server ready with the verified-email policy ON."
+
+  hurl --variables-file "$API_DIR/test.env" --file-root "$REPO_ROOT/tests" --test --jobs 1 \
+    "$API_DIR/auth_email_verified_required.hurl" \
+    || die "verified-email policy pass failed"
 fi
 
 if (( ${#SELECTORS[@]} > 0 )); then

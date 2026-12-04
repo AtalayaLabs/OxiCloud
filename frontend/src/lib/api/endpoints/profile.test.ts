@@ -17,7 +17,7 @@ vi.mock('../generated/openapi/sdk.gen', () => ({
 	changePassword: vi.fn(),
 	createAppPassword: vi.fn(),
 	listAppPasswords: vi.fn(),
-	revokeAppPassword: vi.fn(),
+	deleteAppPassword: vi.fn(),
 	updateProfile: vi.fn(),
 	updateUserImage: vi.fn()
 }));
@@ -36,7 +36,7 @@ const sdkChangePw = sdk.changePassword as unknown as ReturnType<typeof vi.fn>;
 const sdkUpdateImage = sdk.updateUserImage as unknown as ReturnType<typeof vi.fn>;
 const sdkList = sdk.listAppPasswords as unknown as ReturnType<typeof vi.fn>;
 const sdkCreate = sdk.createAppPassword as unknown as ReturnType<typeof vi.fn>;
-const sdkRevoke = sdk.revokeAppPassword as unknown as ReturnType<typeof vi.fn>;
+const sdkDelete = sdk.deleteAppPassword as unknown as ReturnType<typeof vi.fn>;
 beforeEach(() => {
 	vi.clearAllMocks();
 	// SDK stubs default to permissive success — happy-path returns the
@@ -47,7 +47,7 @@ beforeEach(() => {
 	sdkUpdateImage.mockResolvedValue(undefined);
 	sdkList.mockResolvedValue({ app_passwords: [] });
 	sdkCreate.mockResolvedValue({ password: 'oxicloud-stub' });
-	sdkRevoke.mockResolvedValue(undefined);
+	sdkDelete.mockResolvedValue(undefined);
 });
 it('isAutoAppPassword flags generated labels', () => {
 	const r1 = profile.isAutoAppPassword({ label: 'Device login (auto)' });
@@ -62,7 +62,7 @@ it('exercises the profile endpoints', async () => {
 	await profile.updateAvatar(null).catch(() => {});
 	await profile.listAppPasswords().catch(() => {});
 	await profile.createAppPassword('label').catch(() => {});
-	await profile.revokeAppPassword('id').catch(() => {});
+	await profile.deleteAppPassword('id').catch(() => {});
 	// Every endpoint went through its SDK stub, not through anything
 	// else. Count across all six — any wrapper that silently fell back
 	// to a raw fetch or an untracked path would drop this count below
@@ -73,7 +73,7 @@ it('exercises the profile endpoints', async () => {
 		sdkUpdateImage.mock.calls.length +
 		sdkList.mock.calls.length +
 		sdkCreate.mock.calls.length +
-		sdkRevoke.mock.calls.length;
+		sdkDelete.mock.calls.length;
 	expect(total).toBeGreaterThanOrEqual(6);
 });
 
@@ -151,7 +151,7 @@ it('createAppPassword unwraps .password out of the DTO envelope', async () => {
 		label: 'test',
 		password: 'oxicloud-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345',
 		username: 'alice',
-		scopes: 'webdav,caldav,carddav',
+		scopes: 'oxicloud:files:rw,oxicloud:calendar:rw,oxicloud:contacts:rw,oxicloud:sharing:ro',
 		expires_at: null,
 		instructions: {} as never
 	});

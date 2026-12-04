@@ -19,6 +19,14 @@ pub enum UserRepositoryError {
     #[error("Timeout error: {0}")]
     Timeout(String),
 
+    /// The database could not answer, as opposed to answering "no row".
+    /// Kept distinct from [`Self::DatabaseError`] because a caller that
+    /// must act on the answer — an auth gate, a retry decorator — has to
+    /// tell "unknown" from "malformed" or it ends up guessing. Maps to
+    /// `ErrorKind::TransientBackend`, hence 503 rather than 500.
+    #[error("Transient database error: {0}")]
+    Transient(String),
+
     #[error("Operation not allowed: {0}")]
     OperationNotAllowed(String),
 }
@@ -33,8 +41,8 @@ pub type UserRepositoryResult<T> = Result<T, UserRepositoryError>;
 /// repo computes both, the application layer packs them into
 /// [`FullUserDto`](crate::application::dtos::user_dto::FullUserDto).
 ///
-/// Not "admin-only" — every field ends up on `FullUserDto`, which
-/// both admin AND self read. The name reflects "derived from the DB
+/// Not "admin-only" — every field but `image_from_idp` ends up on
+/// `FullUserDto`, which both admin AND self read. The name reflects "derived from the DB
 /// row, not intrinsic to the User entity".
 ///
 /// See `docs/plan/userdto-refactor.md` for the design; this type
@@ -45,6 +53,15 @@ pub struct UserDerivedFlags {
     pub opaque_registered: bool,
     pub opaque_migrated: bool,
     pub is_online: bool,
+    /// The stored avatar came from the identity provider's `picture`
+    /// claim (`auth.users.image_source = 'idp'`).
+    ///
+    /// The one field here that does NOT reach `FullUserDto`: it is an
+    /// input to `SelfUserDto::can_edit_image`, not something admin or
+    /// self reads. It lives on this struct rather than in its own query
+    /// because `/me` is a hot path and the flags SELECT already has the
+    /// row open.
+    pub image_from_idp: bool,
 }
 
 // Conversion from UserRepositoryError to DomainError
@@ -56,6 +73,7 @@ impl From<UserRepositoryError> for DomainError {
             UserRepositoryError::DatabaseError(msg) => DomainError::internal_error("Database", msg),
             UserRepositoryError::ValidationError(msg) => DomainError::validation_error(msg),
             UserRepositoryError::Timeout(msg) => DomainError::timeout("Database", msg),
+            UserRepositoryError::Transient(msg) => DomainError::transient_backend("Database", msg),
             UserRepositoryError::OperationNotAllowed(msg) => {
                 DomainError::access_denied("User", msg)
             }

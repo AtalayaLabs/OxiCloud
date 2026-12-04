@@ -74,30 +74,45 @@ This project is split into two parts:
 - `/src` — OxiCloud Backend server in **Rust**
 - `/frontend` — OxiCloud Frontend: a **SvelteKit (Svelte 5) + TypeScript** single-page app built with Vite
 
-> The original vanilla-JS/CSS frontend still lives in `/static` and is retained
-> during the migration, but new frontend work goes in `/frontend`. Vite builds
-> the SvelteKit app to `static-dist/`, which the Rust web layer serves in
-> release.
+> Vite builds the SvelteKit app to `static-dist/`, which the Rust web layer
+> serves in release. The legacy vanilla-JS `/static` frontend has been removed.
 
 # Backend part
 
 ## Backend Build & Dev Commands
 
 ```bash
-cargo build                          # Dev build
-cargo build --release                # Optimized release build
-cargo run                            # Run server (port 8086)
-cargo test --workspace               # Run all tests (~208)
-cargo test <test_name>               # Run a single test by name
-cargo test --features test_utils     # Run tests that use mockall mocks
-cargo clippy -- -D warnings          # Lint (zero warnings policy)
-cargo fmt --all --check              # Format check
-cargo fmt --all                      # Auto-format
-RUST_LOG=debug cargo run             # Run with debug logging
-cargo run --bin generate-openapi     # Regenerate resources/gen/openapi.json
+cargo build --features dev --bin oxicloud          # Dev build
+cargo build --release                              # Optimized release build
+cargo run --features dev                           # Run server (port 8086)
+cargo test --features dev --lib --bins --tests     # Run all unit tests
+cargo test --features dev --lib <test_name>        # Run a single test by name
+cargo clippy --all-features --all-targets -- -D warnings  # Lint (zero warnings policy)
+cargo fmt --all --check                            # Format check
+cargo fmt --all                                    # Auto-format
+RUST_LOG=debug cargo run --features dev            # Run with debug logging
+just gen-openapi                                   # Regenerate the spec AND the committed TS SDK
 ```
 
-A `justfile` is available for common tasks (`just --list` to see all). Key recipes: `just check` (fmt + clippy), `just test`, `just openapi`.
+A `justfile` is available for common tasks (`just --list` to see all). Key recipes: `just check` (fmt + clippy), `just test`, `just gen-openapi`.
+
+**`just gen-openapi`, not `cargo run --bin generate-openapi`.** Two
+artefacts are committed and generated from the same source: the spec
+(`resources/gen/openapi.json`) and the TypeScript SDK
+(`frontend/src/lib/api/generated/openapi/`). The bare cargo command
+regenerates only the first, so the SDK is left stale and a reviewer
+commits the other half by hand. `just check-openapi-gen` is the gate that
+catches it.
+
+**Keep one feature set locally: `--features dev`** (= `plugins` + `dev_tools` +
+`test_utils`). Every feature of this package — even an empty marker — is part
+of the lib's build fingerprint, so switching feature sets recompiles the whole
+~250k-line lib. All `just` recipes and `tests/*/run.sh` debug builds use `dev`.
+**Never put `--cfg` or other flags in `RUSTFLAGS`** for a local recipe: RUSTFLAGS
+is in every dependency's fingerprint, so changing it rebuilds all ~700 crates.
+Use a cargo feature, or `CARGO_BUILD_WARNINGS=deny` in place of `-Dwarnings`.
+Skip `examples/` in test runs (`--lib --bins --tests`): a bare `cargo test`
+links all ~80 `bench_*` examples without running them.
 
 Requires **Rust 1.93+** (edition 2024) and **PostgreSQL 13+** (with `pg_trgm` and `ltree` extensions).
 
@@ -114,14 +129,18 @@ cargo clippy --all-features --all-targets -- -D warnings     # Lint (must pass w
 
 CI enforces both — commits that fail either check will not merge.
 
-**`--all-targets` does NOT cover the integration tests.** They live in
-`#[cfg(integration_tests)]` modules, which that command never compiles — so a
-warning in one passes clippy and shows up only when someone runs the suite.
-When the change touches such a module, lint it too:
+DB integration test modules are gated on the `integration_tests` cargo
+feature (`#[cfg(feature = "integration_tests")]`), which `--all-features`
+turns on, so the clippy line above compiles and lints them. Do not gate on
+a bare `#[cfg(integration_tests)]`: it is no longer set anywhere, the module
+would silently drop out of every build, and `unexpected_cfgs` fails clippy
+on it for exactly that reason.
 
-```bash
-RUSTFLAGS='--cfg integration_tests' cargo clippy --all-features --all-targets -- -D warnings
-```
+Every new `#[cfg(feature = "integration_tests")]` module needs `#[allow(dead_code)]` on
+it, and all the existing ones have it: CI's `cargo test --tests` builds the
+lib as a plain DEPENDENCY of the `tests/` binaries, where no harness collects
+the `#[tokio::test]` functions, so their fixture helpers look unused and
+`-Dwarnings` makes that a failed build.
 
 ## Backend Pre-push checks
 
@@ -131,8 +150,8 @@ is slower and a red CI run after a public push wastes maintainer attention:
 
 ```bash
 just check               # cargo fmt --check + cargo clippy -D warnings
-just test                # cargo test --workspace
-just test-integration    # cargo test --tests with integration cfg
+just test                # cargo test --features dev --lib --bins --tests
+just test-integration    # same + --features integration_tests, against PG on 5433
 just api-test            # Hurl API + WebDAV scenarios
 ```
 
@@ -174,22 +193,23 @@ Hexagonal / Clean Architecture with four layers. Dependencies point inward only.
 
 - **DI via `AppState`**: All services are `Arc`-wrapped and assembled in `common/di.rs`. `AppState` is wrapped in `Arc` and passed as Axum state. Many services are `Option<Arc<T>>` because they depend on features being enabled (auth, WOPI, trash, etc.).
 
-- **Content-addressable storage**: Files use BLAKE3 blob dedup. `storage.file_blobs` stores content; `storage.file_metadata` references blobs with ref-counting. See `file_blob_write_repository.rs` and `file_blob_read_repository.rs`.
+- **Content-addressable storage**: Files use BLAKE3 blob dedup. `storage.blobs` stores content (ref-counted, chunked via `storage.chunk_manifests`); `storage.files` references blobs. See `file_blob_write_repository.rs` and `file_blob_read_repository.rs`.
 
 - **ltree paths**: Folder hierarchy uses PostgreSQL `ltree` for efficient subtree queries (recursive copies, moves, searches).
 
 - **Dual DB pools**: `DbPools` in `infrastructure/db.rs` separates user-facing queries from maintenance/background tasks to prevent starvation.
 
-- **Feature flags**: Major features (auth, trash, search, sharing, quotas) are toggled via `OXICLOUD_ENABLE_*` env vars in `FeaturesConfig`.
+- **Feature flags**: Major features (trash, search, file sharing, WebDAV, CalDAV/CardDAV, NextCloud, photos, music, external mounts, …) are toggled via `OXICLOUD_ENABLE_*` env vars in `FeaturesConfig`.
 
 - **UUID columns**: All ID columns use native PostgreSQL `UUID` type. SQL queries must use `::uuid` casts when passing string parameters to UUID columns.
 
 ### Database schemas
 
-- `auth` schema: `users`, `sessions`, `app_passwords`, `device_codes`, `admin_settings`
-- `storage` schema: `folders`, `file_metadata`, `file_blobs`, `trash`, `shares`, `favorites`, `recent_items`, `nextcloud_object_ids`
+- `auth` schema: `users`, `sessions`, `app_passwords`, `device_codes`, `magic_link_tokens`, `admin_settings`, `subject_groups`, `user_favorites`, `user_recent_files`
+- `storage` schema: `folders`, `files`, `blobs`, `chunk_manifests`, `drives`, `role_grants`, `shares`, `external_mounts`, `nextcloud_object_ids`, … — trash is an `is_trashed` flag on files/folders, read via the `storage.trash_items` view
 - `caldav` schema: `calendars`, `calendar_events` (VEVENT), `calendar_todos` (VTODO — both object kinds share the calendar collection; `ical_data` blob is authoritative, columns are the filter index)
-- `carddav` schema: `address_books`, `contacts`, `contact_groups`, `contact_group_members`
+- `carddav` schema: `address_books`, `contacts`, `contact_groups`, `group_memberships`
+- also: `audio`, `faces`, `jobs`, `notif`, `collab` schemas
 
 Schema definition: `migrations/` (sqlx migrations, applied on startup)
 
@@ -206,11 +226,11 @@ The server exposes multiple protocol interfaces simultaneously:
 
 ### Test organization
 
-Tests are primarily `#[cfg(test)]` modules within source files (~36 files have inline tests). Dedicated test files exist at `*_test.rs` alongside their source. The `test_utils` feature flag enables `mockall` mock generation for trait-heavy testing. No separate `tests/` directory.
+Tests are primarily `#[cfg(test)]` modules within source files (~36 files have inline tests). Dedicated test files exist at `*_test.rs` alongside their source. Port traits get `mockall` mocks via `#[cfg_attr(test, mockall::automock)]` (`mockall` is a dev-dependency, so mocks exist only in test builds). The `test_utils` feature gates the Hurl helper bins used by `just api-test`. `tests/` holds the out-of-process suites (Hurl API, Playwright e2e, CalDAV, nextcloudcmd, WebDAV litmus, load) and shared scripts in `tests/common/`.
 
 ### DB integration tests share one database
 
-`#[cfg(integration_tests)]` modules all run against the single Postgres on
+`#[cfg(feature = "integration_tests")]` modules all run against the single Postgres on
 5433, across several test binaries, concurrently. Three rules follow, and
 ignoring them produces failures that look like bugs in the code under test:
 
@@ -288,6 +308,130 @@ adding one:
 - pin it in `tests/api/external_users.hurl`: the refusal **and** an allowed
   caller succeeding — a gate that refuses everyone passes the refusal pin.
 
+**So: Gate and Scope on the declaration, Grant in the service.** That is the
+whole rule, and the door problem is why the declaration is keyed by
+OPERATION rather than by route: a router layer can only gate the door it is
+attached to, but `Op::Rest` / `Op::Dav` / `Op::Ws` / `Op::CollabFrame` can
+name every door of one service method. Declaring each is the remedy —
+*not* keeping the gate in the service.
+
+A role check found inside a service is therefore misfiled, not deliberate:
+`transfer_ownership`'s `caller.role != UserRole::Owner`
+(`auth_application_service.rs`) is a gate in the grant layer. Still count
+the doors before moving one — `git grep '<method>(' -- src/ | grep
+interfaces/` — but to be sure you DECLARE them all, not to decide where the
+check lives. Declaring one and deleting the service check is the
+`create_calendar` bug above.
+
+Moving a check also changes its **audit event** — e.g.
+`server_owner.transfer_rejected` / `caller_not_owner` becomes an `authz.*`
+event. `event` must stay stable (below), so either keep emitting the
+original from the new denial path or treat it as a breaking audit change.
+
+**Declare the policy where the route is — a central table is for what has
+no route.** Route, layer and policy belong in one place, so a reader of
+`routes.rs` sees all three without cross-referencing:
+
+```rust
+// per VERB — the default, and the only form that cannot widen
+.route("/{id}", get(get_file).policy([Condition::visitor_allowed()]))
+
+// per SUBTREE — one declaration for a whole nested router
+router.nest("/admin", admin_router.policy([Condition::role(MinRole::Admin)]))
+GatedRouter::new().policy(PUBLIC).route("/locales", get(get_locales))
+```
+
+`get`/`post`/… come from `interfaces/api/policy_router.rs`, NOT
+`axum::routing` — they are call-compatible, so a file switches by changing
+its import. Ours carries the verb, which is what lets `.policy()` declare
+for one METHOD; axum's `MethodRouter` has forgotten it. A chained
+`get(a).post(b)` has no equivalent — write one `.route()` per verb on the
+same path, which axum merges.
+
+**A subtree declaration covers every METHOD on every path beneath it**, so
+a write endpoint added later inherits it silently. Use it where that is
+true by construction (a router of public GETs); prefer per-verb elsewhere.
+
+**On the SCOPE axis a leaf APPENDS, it cannot change.** A route's
+declaration adds to what its prefix declared, so
+`GET /api/drives/{id}/members` under a `files` prefix with a `sharing`
+route declaration requires BOTH. Three consequences:
+
+- the same area twice tightens the ACCESS by `max`;
+- a MIXED subtree must declare per route, never at its prefix — a leaf
+  cannot shed what the prefix imposed. `/api/groups` is the worked case:
+  declaring `admin` on the nest made the share picker's `/search` require
+  admin scope;
+- **where you mount a route decides what it requires**, so check the
+  prefix's area fits before mounting there. Adding a route under an
+  existing prefix inherits silently, which is what stops it being
+  `Undefined` — and also how an operation ends up requiring an area it
+  has nothing to do with.
+
+Visitors carry exactly `files:ro` (`ScopeSet::ring()`), so a
+visitor-admitting operation requiring more is a generation failure. Full
+rule: `docs/architecture/authorization-axes.md` § Scope APPENDS.
+
+`policy_declarations.rs` holds only what cannot be written at a route: the
+DAV operations (one `any` handler each, so no route per operation) and
+per-METHOD gates, since a `MethodRouter` does not expose its methods.
+Anything else there is drift — and NEVER a copy of a list that already
+exists elsewhere. A duplicated list with a test cross-checking the two
+copies defends the duplication instead of removing it; declare from the
+original, or move the original here.
+
+Two traps, both of which produced real holes on `feat/scopes`:
+
+- **A path-level declaration covers every METHOD on that path.** Check
+  what else the path carries before writing one. `ANONYMOUS_ALLOWLIST` is
+  GET-only, so a path-level `visitor_allowed()` on `/api/files/{id}`
+  silently granted a share visitor `DELETE`.
+- **A grep for `.layer(` on a `MethodRouter` does not find per-method
+  gating.** Two sub-routers achieve it by ROUTING — a router holding only
+  the create route, with the layer on it — so the gate is per-method while
+  looking per-path.
+
+**Which routers must be gated: the ones in the OpenAPI spec.** Anything
+nested INTO the API tree must be a `GatedRouter` — `GatedRouter::nest` and
+`.policy()` accept nothing else, so a bare `Router::new()` there does not
+compile. Anything mounted BESIDE it on `main.rs`'s plain router need not
+be, and should not pretend to:
+
+| plain `Router` is correct | why |
+|---|---|
+| `/metrics`, the web pages, `magic/v1/*` | not in the spec; no operation to project a policy onto |
+| WebDAV, CalDAV, CardDAV, WOPI, `/remote.php/*` | mounted beside `/api`; DAV declares by `(area, access)` in `policy_declarations` instead |
+| inner routers merged into an already-gated parent | the parent carries the declaration |
+| tests, benches | throwaway routers |
+
+The test is the spec, not the path: if an operation appears in
+`resources/gen/openapi.json`, a policy can be projected onto it and
+`just gen-openapi` will police it. If it does not, the engine is silent about
+it by construction.
+
+**Do not write `security(...)` in `#[utoipa::path]`.** The engine derives
+the spec's auth markers from the operation's policy — `x-oxicloud-policy`
+and the `security` array itself. A hand-written one can only agree or be
+wrong, and `just gen-openapi` reports every disagreement.
+
+`x-oxicloud-policy` is `Policy` field for field, on EVERY operation, with
+explicit nulls:
+
+```json
+"x-oxicloud-policy": { "role": null, "principal": "user", "scope": null }
+```
+
+Keys are the struct's field names deliberately, so the published contract
+evolves exactly when the Rust type does — `elevation` is already a
+commented field on `Policy` and will appear here when it is uncommented.
+Nothing is omitted when it equals the default: a consumer could not tell
+"a user session is required" from "no requirement", which is what a
+frontend needs in order to decide whether to prompt before issuing a
+call.
+
+The engine is in `docs/architecture/authorization-axes.md` (concepts) and
+`docs/plan/scope-gates.md` (design and rollout).
+
 ### Audit logging for denials and rejections
 
 **Every permission denial or auth rejection MUST emit a structured audit log line before returning the error.** Without one, security-relevant outcomes are invisible to operators and incident response loses its primary signal.
@@ -325,8 +469,7 @@ Canonical examples to mirror: `authz.denied` in `application/ports/authorization
 The frontend is a **SvelteKit** single-page app (Svelte 5 + TypeScript, Vite,
 `adapter-static`) under `frontend/`. Vite builds it to `static-dist/`, which the
 Rust web layer serves in release (unmatched client routes fall back to the SPA
-shell); `PROFILE=dev` serves the unbuilt source. The legacy vanilla frontend in
-`static/` is retained for now but is **not** where new work goes.
+shell); `PROFILE=dev` serves the unbuilt source.
 
 ## Frontend Build & Dev Commands
 
@@ -380,6 +523,10 @@ Never duplicate logic across modules/components. Extract shared behaviour:
 - **All colors must use `var(--*)`** — no raw hex, rgb, or named colors (Stylelint enforces `function-disallowed-list`); define tokens in `lib/styles/base/variables.css`.
 - Mobile-first: media queries expand, they don't restrict.
 - Dark mode keys off `<html data-color-scheme="dark">`.
+- **Product norms live in `docs/architecture/ui-conventions.md`** — where a
+  card's action buttons sit, where a dialog's errors are rendered. Read it
+  before building a surface; add to it when two surfaces disagree and you
+  have to pick.
 
 ## Frontend Pre-commit checks
 
@@ -391,6 +538,33 @@ npm run test:unit   # Vitest
 ```
 
 CI runs the same `npm run check` (plus Vitest) — commits that fail will not merge.
+
+# Findings go in the repo
+
+**If a finding is about the project, write it where the project keeps it: a
+code comment, an architecture page under `docs/architecture/`, or a plan
+under `docs/plan/`.** An agent's own memory or scratch notes are private to
+one tool and one session — recording a project fact only there loses it for
+every other contributor and every later agent, including a later run of the
+same one.
+
+The test is who needs it. "Pending login flows are in process, so
+multi-instance needs sticky sessions" is a property of the system: it
+belongs in `docs/architecture/auth-state-storage.md`, which is where it now
+is. "Ed prefers terse docs" is about working with a person, not about the
+system, and does not belong in the repo.
+
+Pick the home by lifespan and audience:
+
+- a constraint a reader of one module must know → **doc comment on that
+  module**, as `nextcloud_login_flow_service.rs` does;
+- a property spanning several modules → **`docs/architecture/`**, linked
+  from `index.md` and cross-referenced from the code that depends on it;
+- a decision and its rejected alternatives → **`docs/plan/`**;
+- a rule for agents working here → **this file**.
+
+Cross-link rather than duplicate. A fact in two places drifts, and the copy
+a reader finds first is as likely to be the stale one.
 
 # What agents must NOT do
 - Edit `Cargo.lock` or `frontend/package-lock.json` by hand

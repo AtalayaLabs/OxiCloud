@@ -70,7 +70,9 @@ src/
 
 ## Further Reading
 
+- [Authorization Axes →](/architecture/authorization-axes) — gate vs scope vs grant: which question each answers, where each is enforced, and what a classic API request actually checks
 - [ReBAC Authorization →](/architecture/rebac-authorization)
+- [Where Authentication State Lives →](/architecture/auth-state-storage) — in-process handshakes vs persisted credentials; why multi-instance needs sticky sessions
 - [Caching Architecture →](/architecture/caching)
 - [Resource Listing API →](/architecture/resource-listing)
 - [Storage Quotas →](/architecture/storage-quotas)
@@ -80,3 +82,4 @@ src/
 - [Message Bus & Notifications →](/architecture/message-bus-and-notifications) — real-time WebSocket bus (topics, AuthZ scopes, tab-visibility grace-close), persistent notifications (bell), AsyncAPI vs OpenAPI schema ownership
 - [Dates and Timestamps →](/architecture/dates) — which column means `btime`, `mtime`, `ctime` or capture time, which WebDAV / NextCloud slot each one feeds, and how far a client-supplied date is trusted
 - [Frontend Components →](/architecture/components) — every reusable component in the SvelteKit app, what it is and why it exists; read before building UI, so the next menu or gesture list is reused rather than written a second time
+- [UI Conventions →](/architecture/ui-conventions) — the norms every surface follows: where action buttons sit, where a dialog's errors go

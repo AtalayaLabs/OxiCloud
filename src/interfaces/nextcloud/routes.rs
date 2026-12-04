@@ -50,27 +50,24 @@ pub fn nextcloud_routes_with_state(state: Arc<AppState>) -> Router<Arc<AppState>
             "/index.php/login/v2",
             post(login_v2_handler::handle_login_initiate),
         )
+        // The pairing entry point, and now only a redirect into the SPA
+        // login. The credential POST, the drive picker and the OIDC
+        // initiation that used to hang off this path are gone: all three
+        // were a SECOND login UI, reachable without the policies
+        // `/login` enforces — `is_password_login_allowed` was checked in
+        // `auth_handler` and nowhere here, so an operator who disabled
+        // password login still had one on this form.
+        //
+        // Keeping the path (rather than pointing clients straight at
+        // `/login?flow=`) preserves the `login` URL already issued to
+        // paired clients, and gives one server-side place to reject a
+        // token that no longer exists.
         .route(
             "/login/v2/flow/{token}",
-            get(login_v2_handler::handle_login_page)
-                .post(login_v2_handler::handle_login_submit)
-                .layer(axum::middleware::from_fn_with_state(
-                    nc_login_limiter,
-                    rate_limit_login,
-                )),
-        )
-        // Drive picker submission — finalises a multi-drive flow that
-        // paused after password verification. Public route by design:
-        // the flow token + single-use `pending_user_id` slot is the
-        // proof of authentication. See `login_v2_handler::handle_drive_pick`.
-        .route(
-            "/login/v2/flow/{token}/drive",
-            post(login_v2_handler::handle_drive_pick),
-        )
-        // OIDC initiation from Nextcloud login page
-        .route(
-            "/login/v2/flow/{token}/oidc",
-            get(login_v2_handler::handle_login_oidc),
+            get(login_v2_handler::handle_login_page).layer(axum::middleware::from_fn_with_state(
+                nc_login_limiter,
+                rate_limit_login,
+            )),
         )
         .route(
             "/index.php/login/v2/poll",
@@ -130,6 +127,16 @@ pub fn nextcloud_routes_with_state(state: Arc<AppState>) -> Router<Arc<AppState>
         .route(
             "/ocs/v2.php/cloud/users/{userid}",
             get(ocs_handler::handle_user_provisioning_v2),
+        )
+        // Both OCS versions, as upstream serves them and as
+        // `cloud/user` and `cloud/users/{userid}` already do here. The
+        // client deletes its own app password through this on disconnect,
+        // and a version we do not answer is a 404 it will not retry — the
+        // credential then outlives the account that was removed, which is
+        // exactly the leftover an operator later cannot explain.
+        .route(
+            "/ocs/v1.php/core/apppassword",
+            delete(ocs_handler::handle_revoke_apppassword),
         )
         .route(
             "/ocs/v2.php/core/apppassword",
@@ -206,6 +213,30 @@ pub fn nextcloud_routes_with_state(state: Arc<AppState>) -> Router<Arc<AppState>
         .route("/remote.php/webdav/{*subpath}", any(handle_legacy_webdav))
         .route("/remote.php/webdav/", any(handle_legacy_webdav_root))
         .route("/remote.php/webdav", any(handle_legacy_webdav_root))
+        // The policy gate, so the SCOPE axis runs on the NextCloud
+        // surface. `/remote.php/webdav`, `/dav/files`, `/trashbin` and
+        // `/uploads` resolve to the same `Op::Dav(Files, …)` as native
+        // `/webdav`, and avatars to `Op::Dav(Account, …)` — so this adds
+        // enforcement, not declarations.
+        //
+        // **Applied BEFORE the basic-auth layer, and the order is the
+        // whole point.** Both `layer` and `route_layer` wrap a route's
+        // service, so the LAST one applied is OUTERMOST and runs FIRST.
+        // Applying the gate in `main.rs` — after this router was already
+        // wrapped in `basic_auth_middleware` — put it outside the auth
+        // layer, so it ran before any `CurrentCaller` existed and 401'd
+        // every authenticated NC request. Three Hurl scenarios caught it:
+        // `nc_auth_failures` lost its `WWW-Authenticate: Basic`
+        // challenge, and `nc_assembly_failed_refcount` and
+        // `folder_listing_cursor_clocks` got 401 where they expected 201.
+        //
+        // Applied here, `basic_auth_middleware` is outermost: it
+        // authenticates, inserts `Arc<CurrentCaller>`, and the gate then
+        // has a caller to evaluate.
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::interfaces::middleware::policy::policy_gate_layer,
+        ))
         .layer(middleware::from_fn_with_state(state, basic_auth_middleware));
 
     Router::new().merge(public).merge(protected)
@@ -213,12 +244,22 @@ pub fn nextcloud_routes_with_state(state: Arc<AppState>) -> Router<Arc<AppState>
 
 // ──────────────── Handler glue ────────────────
 
+/// #315: axum's `Path` percent-decodes the whole wildcard, so `a%2Fb` arrives
+/// here as the nested path `a/b`. Check the RAW path with the shared DAV
+/// decoder and refuse a segment that decodes to `/` or `\`.
+fn reject_encoded_separators(uri: &axum::http::Uri) -> Result<(), Response> {
+    crate::interfaces::api::handlers::dav_paths::decode_and_validate_path(uri.path())
+        .map(|_| ())
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid or unsafe path in URL").into_response())
+}
+
 async fn handle_dav_files(
     State(state): State<Arc<AppState>>,
     Path((_url_user, subpath)): Path<(String, String)>,
     session: SharedNcSession,
     req: Request<Body>,
 ) -> Result<Response, Response> {
+    reject_encoded_separators(req.uri())?;
     webdav_handler::handle_nc_webdav(state, req, session, subpath)
         .await
         .map_err(|e| e.into_response())
@@ -241,6 +282,7 @@ async fn handle_dav_uploads(
     session: SharedNcSession,
     req: Request<Body>,
 ) -> Result<Response, Response> {
+    reject_encoded_separators(req.uri())?;
     uploads_handler::handle_nc_uploads(state, req, session, upload_id, rest)
         .await
         .map_err(|e| e.into_response())
@@ -258,7 +300,14 @@ async fn handle_dav_uploads_root(
 }
 
 /// Legacy /remote.php/webdav/* — redirect to /remote.php/dav/files/{user}/*
-async fn handle_legacy_webdav(Path(subpath): Path<String>, user_ext: AuthUser) -> Response {
+async fn handle_legacy_webdav(
+    Path(subpath): Path<String>,
+    uri: axum::http::Uri,
+    user_ext: AuthUser,
+) -> Response {
+    if let Err(r) = reject_encoded_separators(&uri) {
+        return r;
+    }
     let location = format!(
         "{}/remote.php/dav/files/{}/{}",
         crate::common::config::server_base_path(),
@@ -291,6 +340,7 @@ async fn handle_dav_trashbin(
     session: SharedNcSession,
     req: Request<Body>,
 ) -> Result<Response, Response> {
+    reject_encoded_separators(req.uri())?;
     trashbin_handler::handle_nc_trashbin(state, req, session, subpath)
         .await
         .map_err(|e| e.into_response())
@@ -335,4 +385,28 @@ async fn handle_nc_not_found() -> Response {
         .status(StatusCode::NOT_FOUND)
         .body(Body::empty())
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // #315: axum `Path` hands the NC handlers an already-decoded subpath,
+    // so `a%2Fb` arrived as `a/b`. The guard must see the RAW uri.
+    #[test]
+    fn reject_encoded_separators_on_raw_nc_path() {
+        for raw in [
+            "/remote.php/dav/files/alice/a%2Fb",
+            "/remote.php/dav/trashbin/alice/x%2fy",
+            "/remote.php/webdav/a%5Cb",
+        ] {
+            let uri: axum::http::Uri = raw.parse().unwrap();
+            let r = reject_encoded_separators(&uri).unwrap_err();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{raw}");
+        }
+        let ok: axum::http::Uri = "/remote.php/dav/files/alice/My%20Docs/a.txt"
+            .parse()
+            .unwrap();
+        assert!(reject_encoded_separators(&ok).is_ok());
+    }
 }

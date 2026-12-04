@@ -1,0 +1,652 @@
+/*
+ * Shared admin surface.
+ *
+ * Imported once by `routes/admin/[[tab]]/+page.svelte`. Every selector is
+ * scoped under `.section-page` because the stylesheet is global while the
+ * admin surface is not: `AdminJobsPanel` and `AdminDrivePoliciesPanel`
+ * render inside that root and cannot see the route's scoped styles, which
+ * is why their `.card` and `.status` blocks used to render unstyled.
+ */
+
+.section-page {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+}
+
+/* Banner margins are the flex gap's job here; two sources of spacing made
+   every banner sit 32px off the next block. */
+.section-page > .banner {
+    margin-bottom: 0;
+}
+
+.section-page .section-card > .banner:last-child {
+    margin-bottom: 0;
+}
+
+/* ── Sticky header ─────────────────────────────────────────── */
+
+.section-page .section-title {
+    margin: 0;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.section-page .section-actions {
+    flex: 1 1 auto;
+    justify-content: flex-end;
+    align-items: center;
+    flex-wrap: wrap;
+}
+
+.section-page .section-actions--filters {
+    gap: var(--space-2);
+}
+
+.section-page .section-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1-5);
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
+}
+
+.section-page .section-meta code {
+    font-family: var(--font-mono);
+    overflow-wrap: anywhere;
+}
+
+.section-page .section-filter {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
+}
+
+.section-page .section-filter input[type='text'] {
+    min-width: 18ch;
+}
+
+.section-page .section-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
+    cursor: pointer;
+}
+
+@media (max-width: 768px) {
+    /* The toolbar is title + controls on one row when they fit. A filter
+       cluster is wider than that, so it takes its own row; `flex-wrap`
+       is what lets the 100% basis below actually drop to a new line. */
+    .section-page .actions-bar {
+        flex-wrap: wrap;
+        row-gap: var(--space-2);
+    }
+
+    .section-page .section-actions--filters {
+        flex: 1 1 100%;
+        justify-content: flex-start;
+    }
+
+    .section-page .section-filter input[type='text'] {
+        flex: 1 1 auto;
+        min-width: 0;
+    }
+}
+
+/* Phones: the primary action collapses to its glyph, like files' "+".
+   The label is visually hidden, not removed — screen readers keep it. */
+@media (max-width: 640px) {
+    .section-page .section-primary {
+        min-width: 2.5rem;
+        min-height: 2.5rem;
+    }
+
+    .section-page .section-primary .section-primary__label {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        margin: -1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+    }
+}
+
+/* ── Card ──────────────────────────────────────────────────── */
+
+.section-page .section-card {
+    background: var(--color-bg-surface);
+    border-radius: var(--radius-xl);
+    box-shadow: 0 1px 3px var(--color-shadow-xs);
+    padding: var(--space-5);
+}
+
+.section-page .section-card > h2 {
+    margin: 0 0 var(--space-3);
+    font-size: var(--text-md);
+    font-weight: var(--weight-semibold);
+    color: var(--color-text-heading);
+}
+
+.section-page .section-card > h2:only-child {
+    margin-bottom: 0;
+}
+
+/* Nested panel inside a card — the storage entries and ops banners. Reads
+   as a division of its parent, not as a second competing card. */
+.section-page .section-subcard {
+    background: var(--color-bg-subtle);
+    border-radius: var(--radius-md);
+    padding: var(--space-3);
+}
+
+.section-page .section-section-title {
+    margin: var(--space-2) 0 0;
+    font-size: var(--text-lg);
+    font-weight: var(--weight-semibold);
+    color: var(--color-text-heading);
+}
+
+.section-page .section-section-title:first-child {
+    margin-top: 0;
+}
+
+/* ── Table ─────────────────────────────────────────────────── */
+
+.section-page .section-table {
+    background: var(--color-item);
+    border-radius: var(--radius-xl);
+    box-shadow: 0 1px 3px var(--color-shadow-xs);
+    /* Wide tables scroll inside the panel rather than widening the page.
+       `hidden` would clip the last columns instead. */
+    overflow-x: auto;
+}
+
+.section-page .section-table table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.section-page .section-table th,
+.section-page .section-table td {
+    text-align: left;
+    padding: var(--space-2) 15px;
+    border-bottom: 1px solid var(--color-border-faint);
+    font-size: var(--text-base);
+}
+
+.section-page .section-table th {
+    padding: 15px;
+    font-weight: var(--weight-semibold);
+    color: var(--color-text);
+    background: var(--color-bg-subtle);
+}
+
+.section-page .section-table tbody tr {
+    transition: background-color var(--motion-fast) var(--ease-standard);
+}
+
+.section-page .section-table tbody tr:hover {
+    background: var(--color-item-hover);
+}
+
+.section-page .section-table tbody tr:last-child td {
+    border-bottom: 0;
+}
+
+.section-page .section-table .col-center {
+    text-align: center;
+}
+
+.section-page .section-pager {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-3);
+    margin-top: var(--space-4);
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    font-variant-numeric: tabular-nums;
+}
+
+/* Phones: the header row goes away and each row becomes a card. Cells whose
+   value is ambiguous without its column header carry `data-label`. */
+@media (width <= 48rem) {
+    .section-page .section-table--cards {
+        background: transparent;
+        box-shadow: none;
+        border-radius: 0;
+        overflow: visible;
+    }
+
+    .section-page .section-table--cards table,
+    .section-page .section-table--cards tbody {
+        display: block;
+    }
+
+    .section-page .section-table--cards thead {
+        display: none;
+    }
+
+    .section-page .section-table--cards tbody tr {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        align-items: center;
+        gap: var(--space-2) var(--space-3);
+        padding: var(--space-3);
+        margin-bottom: var(--space-2);
+        background: var(--color-bg-surface);
+        border-radius: var(--radius-xl);
+        box-shadow: 0 1px 3px var(--color-shadow-xs);
+    }
+
+    .section-page .section-table--cards tbody td {
+        grid-column: 1;
+    }
+
+    .section-page .section-table--cards tbody td:last-child {
+        justify-self: end;
+    }
+
+    /* Identity left, actions right, the rest in reading order. Each typed
+       table names its own areas; a cell whose value is ambiguous without
+       its header carries `data-label`. */
+    .section-page .section-table--users tbody tr {
+        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-areas:
+            'who actions'
+            'role status'
+            'auth auth'
+            'quota last';
+    }
+
+    .section-page .section-table--users tbody td:nth-child(1) {
+        grid-area: who;
+        min-width: 0;
+    }
+
+    .section-page .section-table--users tbody td:nth-child(2) {
+        grid-area: role;
+    }
+
+    .section-page .section-table--users tbody td:nth-child(3) {
+        grid-area: auth;
+    }
+
+    .section-page .section-table--users tbody td:nth-child(4) {
+        grid-area: status;
+        justify-self: end;
+    }
+
+    .section-page .section-table--users tbody td:nth-child(5) {
+        grid-area: quota;
+    }
+
+    .section-page .section-table--users tbody td:nth-child(6) {
+        grid-area: last;
+        justify-self: end;
+    }
+
+    .section-page .section-table--users tbody td:nth-child(7) {
+        grid-area: actions;
+        place-self: start end;
+    }
+
+    .section-page .section-table--sessions tbody tr {
+        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-areas:
+            'who actions'
+            'origin status'
+            'created created'
+            'expires expires'
+            'ip ip'
+            'agent agent'
+            'bound bound';
+    }
+
+    .section-page .section-table--sessions tbody td:nth-child(1) {
+        grid-area: who;
+        min-width: 0;
+    }
+
+    .section-page .section-table--sessions tbody td:nth-child(2) {
+        grid-area: origin;
+    }
+
+    .section-page .section-table--sessions tbody td:nth-child(3) {
+        grid-area: created;
+    }
+
+    .section-page .section-table--sessions tbody td:nth-child(4) {
+        grid-area: expires;
+    }
+
+    .section-page .section-table--sessions tbody td:nth-child(5) {
+        grid-area: ip;
+    }
+
+    .section-page .section-table--sessions tbody td:nth-child(6) {
+        grid-area: agent;
+    }
+
+    .section-page .section-table--sessions tbody td:nth-child(7) {
+        grid-area: bound;
+    }
+
+    .section-page .section-table--sessions tbody td:nth-child(8) {
+        grid-area: status;
+        justify-self: end;
+    }
+
+    .section-page .section-table--sessions tbody td:nth-child(9) {
+        grid-area: actions;
+        place-self: start end;
+    }
+
+    .section-page .section-table--drives tbody tr {
+        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-areas:
+            'who actions'
+            'kind owners'
+            'usage created';
+    }
+
+    .section-page .section-table--drives tbody td:nth-child(1) {
+        grid-area: who;
+        min-width: 0;
+    }
+
+    .section-page .section-table--drives tbody td:nth-child(2) {
+        grid-area: kind;
+    }
+
+    .section-page .section-table--drives tbody td:nth-child(3) {
+        grid-area: owners;
+        justify-self: end;
+    }
+
+    .section-page .section-table--drives tbody td:nth-child(4) {
+        grid-area: usage;
+    }
+
+    .section-page .section-table--drives tbody td:nth-child(5) {
+        grid-area: created;
+        justify-self: end;
+    }
+
+    .section-page .section-table--drives tbody td:nth-child(6) {
+        grid-area: actions;
+        place-self: start end;
+    }
+
+    .section-page .section-table--cards tbody tr:last-child {
+        margin-bottom: 0;
+    }
+
+    .section-page .section-table--cards tbody td {
+        padding: 0;
+        border: 0;
+    }
+
+    .section-page .section-table--cards tbody td[data-label]::before {
+        content: attr(data-label) ' ';
+        color: var(--color-text-muted);
+        font-size: var(--text-xs);
+    }
+
+    /* 32px is a mouse target; a thumb needs more, and the card has room. */
+    .section-page .section-table--cards .btn-action {
+        width: 2.5rem;
+        height: 2.5rem;
+    }
+}
+
+/* ── Chip ──────────────────────────────────────────────────── */
+
+.section-page .section-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    padding: 0 var(--space-2);
+    border-radius: var(--radius-full);
+    background: var(--color-bg-muted);
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-semibold);
+    line-height: 1.7;
+    letter-spacing: var(--tracking-wide);
+    text-transform: uppercase;
+    white-space: nowrap;
+    vertical-align: middle;
+}
+
+.section-page .section-chip--success,
+.section-page .section-chip--active,
+.section-page .section-chip--opaque {
+    background: var(--color-success-bg);
+    color: var(--color-success-text);
+}
+
+.section-page .section-chip--info,
+.section-page .section-chip--admin,
+.section-page .section-chip--oidc,
+.section-page .section-chip--opaque-registered {
+    background: var(--color-info-bg);
+    color: var(--color-info-text);
+}
+
+.section-page .section-chip--warning,
+.section-page .section-chip--owner,
+.section-page .section-chip--external,
+.section-page .section-chip--mail,
+.section-page .section-chip--env {
+    background: var(--color-warning-bg);
+    color: var(--color-warning-text);
+}
+
+.section-page .section-chip--inactive,
+.section-page .section-chip--user,
+.section-page .section-chip--password,
+.section-page .section-chip--local,
+.section-page .section-chip--origin {
+    background: var(--color-bg-muted);
+    color: var(--color-text-muted);
+}
+
+.section-page .section-chip--self {
+    background: var(--color-warning-bg);
+    color: var(--color-warning-text);
+    margin-left: var(--space-1);
+}
+
+/* ── Result line ───────────────────────────────────────────── */
+
+.section-page .section-result {
+    margin: var(--space-2) 0 0;
+    font-size: var(--text-sm);
+}
+
+.section-page .section-result--ok {
+    color: var(--color-success-text);
+}
+
+.section-page .section-result--error {
+    color: var(--color-error-text);
+}
+
+.section-page .section-result--warn {
+    color: var(--color-warning-text);
+}
+
+/* Row-action modifiers on top of the global `.btn-action`. */
+.section-page .btn-action--delete {
+    color: var(--color-danger-alt);
+}
+
+.section-page .btn-action--delete:hover {
+    color: var(--color-danger-alt);
+    background: var(--color-danger-light-bg);
+}
+
+.section-page .btn-action--success {
+    color: var(--color-success-text);
+}
+
+.section-page .btn-action--placeholder {
+    visibility: hidden;
+    pointer-events: none;
+}
+
+/* ── Form controls ─────────────────────────────────────────── */
+
+.section-page input[type='text'],
+.section-page input[type='email'],
+.section-page input[type='password'],
+.section-page input[type='number'],
+.section-page input[type='datetime-local'],
+.section-page select,
+.section-page textarea {
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    background: var(--color-bg-input);
+    color: var(--color-text);
+    font: inherit;
+    font-size: var(--text-base);
+}
+
+.section-page input[type='text']:focus-visible,
+.section-page input[type='email']:focus-visible,
+.section-page input[type='password']:focus-visible,
+.section-page input[type='number']:focus-visible,
+.section-page input[type='datetime-local']:focus-visible,
+.section-page select:focus-visible,
+.section-page textarea:focus-visible {
+    outline: 2px solid var(--color-focus-ring);
+    outline-offset: 1px;
+}
+
+.section-page input[type='checkbox'] {
+    accent-color: var(--color-accent);
+}
+
+.section-page .section-form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+}
+
+/* A 1200px-wide text field is unreadable. The card stays full width; its
+   form does not. Modal forms keep the dialog's own width. */
+.section-page .section-card .section-form {
+    max-width: 40rem;
+}
+
+.section-page .section-form > label {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    font-size: var(--text-sm);
+    color: var(--color-text-secondary);
+}
+
+.section-page .section-check {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--text-base);
+    color: var(--color-text);
+    cursor: pointer;
+}
+
+.section-page .section-form > label.section-check {
+    flex-direction: row;
+    align-items: center;
+    gap: var(--space-2);
+}
+
+.section-page .section-form > .btn {
+    align-self: flex-start;
+    min-width: 8rem;
+}
+
+.section-page .section-form > .btn.btn-block {
+    align-self: stretch;
+}
+
+.section-page .btn-sm {
+    padding: var(--space-2) var(--space-4);
+    font-size: var(--text-sm);
+}
+
+.section-page .section-mono {
+    font-family: var(--font-mono);
+}
+
+.section-page .section-truncate {
+    max-width: 28ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* Route- and child-component-scoped styles cannot reach across Svelte
+   component boundaries; both admin panels use `.muted` for secondary copy. */
+.section-page .muted {
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+}
+
+/*
+ * Shared by the sectioned pages and by `SessionsTable`, which renders in
+ * both of them. These lived in the admin page's scoped `<style>` until the
+ * sessions table became a component: a scoped rule cannot reach a child
+ * component's markup, and the admin users tab still uses them, so copying
+ * into the component would have created exactly the second definition this
+ * stylesheet exists to avoid.
+ */
+.user-vignette-cell {
+	display: flex;
+	align-items: center;
+	gap: var(--space-2);
+	flex-wrap: wrap;
+}
+.presence-dot {
+	display: inline-block;
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	margin-right: var(--space-1);
+	vertical-align: middle;
+	box-sizing: border-box;
+}
+.presence-dot--online {
+	background: var(--color-success-alt);
+}
+.presence-dot--idle {
+	background: transparent;
+	border: 1px solid var(--color-border);
+}
+
+/*
+ * A card's commit row. The eye runs down the fields and finds the action at
+ * the trailing edge, where one is looked for, while the card's prose stays
+ * left-anchored. The app-password list had this rule locally and the other
+ * profile forms did not, which is the inconsistency it now fixes.
+ *
+ * `flex-end`, not `right`: it follows the writing direction, so the Arabic
+ * and Farsi locales get the action on the left without a second rule.
+ */
+.section-page .section-card__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--space-2);
+}

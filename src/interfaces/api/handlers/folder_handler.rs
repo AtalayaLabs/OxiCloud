@@ -14,6 +14,9 @@ use crate::application::dtos::folder_dto::{
 };
 use crate::application::dtos::grant_dto::{ResourceContentDto, ResourceTypeDto};
 use crate::application::dtos::timestamp_helpers::epoch_to_datetime;
+use crate::application::dtos::upload_preflight_dto::{
+    UploadPreflightRequest, UploadPreflightResponse,
+};
 use crate::application::ports::external_mount_ports::MountEntry;
 use crate::application::ports::folder_ports::FolderUseCase;
 use crate::application::ports::trash_ports::TrashUseCase;
@@ -26,7 +29,9 @@ use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::external_mount_id::{
     NodeId, encode_child_id, virtual_file_etag, virtual_folder_etag,
 };
-use crate::interfaces::api::etag::{if_none_match_matches, not_modified, with_cache_headers};
+use crate::interfaces::api::etag::{
+    if_none_match_matches, mix_row_state, not_modified, with_cache_headers,
+};
 use crate::interfaces::errors::AppError;
 use crate::interfaces::middleware::auth::{AuthUser, CallerSubjects};
 
@@ -409,6 +414,24 @@ impl FolderHandler {
             }
         }
     }
+
+    /// Batch pre-upload comparison (`POST /api/folders/{id}/upload-preflight`).
+    pub(super) async fn upload_preflight_impl(
+        State(state): State<Arc<GlobalAppState>>,
+        auth_user: AuthUser,
+        Path(id): Path<String>,
+        Json(request): Json<UploadPreflightRequest>,
+    ) -> impl IntoResponse {
+        match state
+            .applications
+            .folder_service_concrete
+            .upload_preflight_with_perms(&id, auth_user.id, request)
+            .await
+        {
+            Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            Err(err) => AppError::from(err).into_response(),
+        }
+    }
 }
 
 // ── Route handlers (free functions) ──────────────────────────────────────────
@@ -434,7 +457,6 @@ impl FolderHandler {
         (status = 201, description = "Folder created", body = FolderDto),
         (status = 400, description = "Invalid request", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "folders"
 )]
 pub async fn create_folder(
@@ -446,6 +468,27 @@ pub async fn create_folder(
 }
 
 #[utoipa::path(
+    post,
+    path = "/api/folders/{id}/upload-preflight",
+    params(("id" = String, Path, description = "Destination folder ID")),
+    request_body = UploadPreflightRequest,
+    responses(
+        (status = 200, description = "Subtree comparison result (existing folders, existing files with content hashes, and kind mismatches)", body = UploadPreflightResponse),
+        (status = 400, description = "Invalid relative path or path limit exceeded", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 404, description = "Folder not found or caller lacks Create permission", body = crate::interfaces::errors::ApiErrorBody),
+    ),
+    tag = "folders"
+)]
+pub async fn upload_preflight(
+    state: State<Arc<GlobalAppState>>,
+    auth_user: AuthUser,
+    path: Path<String>,
+    json: Json<UploadPreflightRequest>,
+) -> impl IntoResponse {
+    FolderHandler::upload_preflight_impl(state, auth_user, path, json).await
+}
+
+#[utoipa::path(
     get,
     path = "/api/folders/{id}",
     params(("id" = String, Path, description = "Folder ID")),
@@ -453,7 +496,6 @@ pub async fn create_folder(
         (status = 200, description = "Folder", body = FolderDto),
         (status = 404, description = "Folder not found", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "folders"
 )]
 pub async fn get_folder(
@@ -476,7 +518,6 @@ pub async fn get_folder(
         (status = 403, description = "`include_grants=true` and the caller lacks Share on the leaf", body = crate::interfaces::errors::ApiErrorBody),
         (status = 404, description = "Folder not found or caller lacks Read (anti-enum)", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "folders"
 )]
 pub async fn get_folder_ancestors(
@@ -494,7 +535,6 @@ pub async fn get_folder_ancestors(
     responses(
         (status = 200, description = "List of root folders", body = Vec<FolderDto>),
     ),
-    security(("bearerAuth" = [])),
     tag = "folders"
 )]
 pub async fn list_root_folders(
@@ -513,7 +553,6 @@ pub async fn list_root_folders(
         (status = 200, description = "Renamed folder", body = FolderDto),
         (status = 404, description = "Folder not found", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "folders"
 )]
 pub async fn rename_folder(
@@ -534,7 +573,6 @@ pub async fn rename_folder(
         (status = 200, description = "Moved folder", body = FolderDto),
         (status = 404, description = "Folder or destination not found", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "folders"
 )]
 pub async fn move_folder(
@@ -554,7 +592,6 @@ pub async fn move_folder(
         (status = 204, description = "Folder deleted"),
         (status = 404, description = "Folder not found", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "folders"
 )]
 pub async fn delete_folder_with_trash(
@@ -574,7 +611,6 @@ pub async fn delete_folder_with_trash(
         (status = 404, description = "Folder not found", body = crate::interfaces::errors::ApiErrorBody),
         (status = 501, description = "ZIP service not available", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "folders"
 )]
 pub async fn download_folder_zip(
@@ -603,7 +639,6 @@ pub async fn download_folder_zip(
          body = crate::application::dtos::cursor::CursorListResponse<crate::application::dtos::folder_dto::FolderResourceItemDto>),
         (status = 404, description = "Folder not found or access denied", body = crate::interfaces::errors::ApiErrorBody),
     ),
-    security(("bearerAuth" = [])),
     tag = "folders"
 )]
 pub async fn list_folder_resources(
@@ -775,6 +810,15 @@ pub async fn list_folder_resources(
             // thread headers through and keep returning 200 without
             // an ETag — follow-up to extend the engine over external
             // mounts.
+            //
+            // The per-row favourite / shared flags join the freshness
+            // signal: both are painted on the row and neither moves
+            // `modified_at`, so a timestamp-only identity answers the load
+            // after a star with a 304 and the pre-star body.
+            let fresh_signal = mix_row_state(
+                fresh_signal,
+                body.items.iter().map(|i| i.resource.favorite_shared()),
+            );
             let etag = body.weak_etag(cursor_input.as_deref(), limit, fresh_signal);
             if if_none_match_matches(&headers, &etag) {
                 return not_modified(&etag).into_response();

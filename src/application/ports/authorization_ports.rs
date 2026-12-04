@@ -57,6 +57,52 @@ impl AuthzDenialVisibility {
     }
 }
 
+/// Drop a user's cached `UserFlags` entry.
+///
+/// A narrow port rather than handing a whole `AuthApplicationService`
+/// to every service that revokes something: the only capability needed
+/// is "forget what you cached about this user", and a service that can
+/// do that should not thereby gain the ability to mint sessions.
+///
+/// Needed because revocation is only immediate if the per-request read
+/// stops seeing the stale row. Without it a revoked session keeps
+/// working until the cache TTL rolls — correct eventually, which is not
+/// what an operator revoking a device means.
+///
+/// Implemented by `AuthApplicationService`, which owns the cache.
+#[async_trait::async_trait]
+pub trait UserFlagsInvalidatorPort: Send + Sync {
+    async fn invalidate_user_flags(&self, user_id: Uuid);
+}
+
+/// Shared live-principal guard for system-administration services.
+/// Reuses the authentication service's cached, image-free flags and propagates
+/// lookup errors. Keeping the orchestration here prevents per-service drift.
+pub trait AdminCallerPort: Send + Sync {
+    fn admin_caller_flags(
+        &self,
+        id: Uuid,
+    ) -> impl std::future::Future<
+        Output = Result<crate::domain::entities::user::UserFlags, DomainError>,
+    > + Send;
+
+    fn require_admin_caller<A: AuthorizationEngine>(
+        &self,
+        authorization: &A,
+        caller_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<(), DomainError>> + Send {
+        async move {
+            let flags = self.admin_caller_flags(caller_id).await?;
+            authorization.require_system_admin(
+                Subject::User(caller_id),
+                flags.role,
+                flags.is_external,
+                flags.active,
+            )
+        }
+    }
+}
+
 pub trait AuthorizationEngine: Send + Sync + 'static {
     /// Require the authenticated principal to hold the deployment-wide admin
     /// role.  System administration has no resource UUID, so it cannot be
@@ -447,27 +493,28 @@ pub trait AuthorizationEngine: Send + Sync + 'static {
     async fn clear_role(&self, subject: Subject, resource: Resource) -> Result<(), DomainError>;
 }
 
+/// Test doubles for the authorization port, shared by every unit test
+/// that needs an engine without a database.
 #[cfg(test)]
-mod require_any_tests {
+pub(crate) mod test_support {
     use super::*;
-    use crate::domain::errors::ErrorKind;
     use std::sync::Mutex;
 
     /// Engine stub that grants a fixed set of subjects and records the order
     /// `check` was called in, so short-circuiting is observable.
-    struct FakeEngine {
+    pub(crate) struct FakeEngine {
         allowed: Vec<Subject>,
         seen: Mutex<Vec<Subject>>,
     }
 
     impl FakeEngine {
-        fn granting(allowed: Vec<Subject>) -> Self {
+        pub(crate) fn granting(allowed: Vec<Subject>) -> Self {
             Self {
                 allowed,
                 seen: Mutex::new(Vec::new()),
             }
         }
-        fn checked(&self) -> Vec<Subject> {
+        pub(crate) fn checked(&self) -> Vec<Subject> {
             self.seen.lock().unwrap().clone()
         }
     }
@@ -547,6 +594,13 @@ mod require_any_tests {
             unimplemented!()
         }
     }
+}
+
+#[cfg(test)]
+mod require_any_tests {
+    use super::test_support::FakeEngine;
+    use super::*;
+    use crate::domain::errors::ErrorKind;
 
     fn file() -> Resource {
         Resource::File(Uuid::new_v4())

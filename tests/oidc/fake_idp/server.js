@@ -51,6 +51,22 @@ const TEST_USER_FAMILY_NAME = 'Test';
 // (a URL or data URI). We use a stable HTTP URL so a simple equality
 // check works in the Hurl assertion.
 const TEST_USER_PICTURE = 'https://example.com/oidc-test-user.png';
+// The second fixture: an identity this OP knows but has no picture for.
+// OxiCloud treats a missing `picture` claim as "the IdP does not manage
+// this avatar", so the user owns it and may set their own — and a later
+// sign-in must not wipe what they set. Reached with
+// `POST /control/set-sub {"sub": "sub-user-without-picture"}`.
+//
+// It needs its OWN email and username, not just its own sub. A new
+// subject presenting the FIRST user's email does not JIT-provision at
+// all: it lands in the auto-link path, which either refuses
+// (`AutoLinkRefused`) or rebinds the existing account's subject —
+// neither of which is a second user. The first version of this fixture
+// shared the email and the suite failed with no `oidc_code`, because
+// the callback had redirected to an error instead.
+const TEST_USER_SUB_NO_PICTURE = 'sub-user-without-picture';
+const TEST_USER_NO_PICTURE_EMAIL = 'oidc-no-picture@example.com';
+const TEST_USER_NO_PICTURE_USERNAME = 'oidcnopicture';
 // Group claim — paired with OXICLOUD_OIDC_ADMIN_GROUPS=admin-users in
 // server-with-oidc.env. The JIT path intersects this list against the
 // configured admin groups; a non-empty intersection escalates the new
@@ -95,6 +111,68 @@ let emailOverride = null;
 // new sub gets bound). Reset by POSTing an empty/null body.
 let subOverride = null;
 
+// The `sid` claim of the most recently issued id_token, so the Hurl
+// suite can target OxiCloud's per-session BCL branch
+// (`revoke_sessions_by_oidc_sid`) with a sid that actually MATCHES a
+// session. Without it only the sub-only revoke-all branch was reachable,
+// and the branch real IdPs normally use had no positive coverage.
+//
+// Captured off the wire rather than out of the library: the sid is
+// minted inside node-oidc-provider and OxiCloud deliberately never
+// echoes it back (`dto_never_leaks_oidc_sid` pins that the session DTO
+// must not carry it, not even a prefix), so neither side can be asked.
+// But an id_token is a plain JWT by specification, so reading the claim
+// from the token endpoint's own response depends only on the OIDC wire
+// format — not on an oidc-provider internal that a minor bump could
+// move.
+//
+// Read via `GET /control/last-sid`, which the test calls right after the
+// login whose session it wants to name. Order matters: a later login
+// overwrites this, which is exactly what lets the suite capture Bob's
+// FIRST session sid and then establish a second one that must survive.
+let lastIssuedSid = null;
+
+/// Wrap `res` so the token endpoint's response body can be inspected on
+/// its way out, recording the id_token's `sid`. Transparent: every chunk
+/// is passed straight through, and a body that is not JSON or carries no
+/// id_token is ignored rather than treated as an error — the token
+/// endpoint also serves refresh and client-credentials responses.
+function captureSid(res) {
+  const chunks = [];
+  const origWrite = res.write.bind(res);
+  const origEnd = res.end.bind(res);
+  const collect = (chunk) => {
+    // `end()` accepts a callback as its first argument, so only
+    // buffer-ables are collected.
+    if (typeof chunk === 'string' || Buffer.isBuffer(chunk)) {
+      chunks.push(Buffer.from(chunk));
+    }
+  };
+  res.write = (chunk, ...rest) => {
+    collect(chunk);
+    return origWrite(chunk, ...rest);
+  };
+  res.end = (chunk, ...rest) => {
+    collect(chunk);
+    try {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (parsed.id_token) {
+        const claims = JSON.parse(
+          Buffer.from(parsed.id_token.split('.')[1], 'base64url').toString('utf8'),
+        );
+        if (claims.sid) {
+          lastIssuedSid = claims.sid;
+          // eslint-disable-next-line no-console
+          console.log(`[fake-idp] recorded id_token sid=${claims.sid} sub=${claims.sub}`);
+        }
+      }
+    } catch {
+      // Not a JSON token response, or no id_token in it. Nothing to record.
+    }
+    return origEnd(chunk, ...rest);
+  };
+}
+
 // Pre-generate the signing keypair. oidc-provider v9 accepts private
 // JWKs via configuration.jwks and exports the public halves at
 // /jwks.json; keeping our own reference to the private key means we
@@ -119,6 +197,8 @@ const configuration = {
       // tests/oidc/run-manual-sso-only.sh (SSO-only auto-redirect check).
       redirect_uris: [
         'http://localhost:8087/api/auth/oidc/callback',
+        // 127.0.0.1: second origin for tests/oidc/multi_origin.hurl (#117).
+        'http://127.0.0.1:8087/api/auth/oidc/callback',
         'http://localhost:8090/api/auth/oidc/callback',
       ],
       grant_types: ['authorization_code'],
@@ -141,6 +221,7 @@ const configuration = {
       // registered so both runners can drive the flow.
       post_logout_redirect_uris: [
         'http://localhost:8087/login',
+        'http://127.0.0.1:8087/login',
         'http://localhost:8090/login',
       ],
     },
@@ -181,15 +262,31 @@ const configuration = {
       // filters by the consented scope before issuing — values not in
       // a granted scope are dropped from the ID token / userinfo.
       async claims() {
+        // Which of the two fixtures is signing in. Everything that must
+        // be unique per account keys off this.
+        const noPicture = currentSub === TEST_USER_SUB_NO_PICTURE;
         return {
           sub: currentSub,
-          email: emailOverride ?? TEST_USER_EMAIL,
+          email:
+            emailOverride ??
+            (noPicture ? TEST_USER_NO_PICTURE_EMAIL : TEST_USER_EMAIL),
           email_verified: emailVerifiedState,
           name: TEST_USER_NAME,
           given_name: TEST_USER_GIVEN_NAME,
           family_name: TEST_USER_FAMILY_NAME,
-          preferred_username: TEST_USER_USERNAME,
-          picture: TEST_USER_PICTURE,
+          preferred_username: noPicture
+            ? TEST_USER_NO_PICTURE_USERNAME
+            : TEST_USER_USERNAME,
+          // Two fixtures, not a mutable flag: this OP sends a picture for
+          // every sub EXCEPT `TEST_USER_SUB_NO_PICTURE`. Swapping sub via
+          // `POST /control/set-sub` is how a test becomes the other user,
+          // and each is JIT-provisioned as its own OxiCloud account — so
+          // the two cases cannot interfere, and neither depends on the
+          // order the tests run in.
+          //
+          // The claim is omitted ENTIRELY for that sub: `picture: ""` is
+          // still a claim, and OxiCloud's rule turns on it being absent.
+          ...(noPicture ? {} : { picture: TEST_USER_PICTURE }),
           groups: TEST_USER_GROUPS,
         };
       },
@@ -268,6 +365,15 @@ async function handleControl(req, res) {
     res.statusCode = 200;
     res.setHeader('content-type', 'application/json');
     return res.end(JSON.stringify({ email_verified: false }));
+  }
+  // The `sid` of the most recently issued id_token — the handle the test
+  // needs to aim BCL at ONE session. Returns `null` before any login, so
+  // a test that forgets to establish a session first gets an obvious
+  // null rather than a stale sid from an earlier flow.
+  if (req.method === 'GET' && url.pathname === '/control/last-sid') {
+    res.statusCode = 200;
+    res.setHeader('content-type', 'application/json');
+    return res.end(JSON.stringify({ sid: lastIssuedSid }));
   }
   // Swap the IdP-returned sub (accountId) to test the OIDC-linking
   // scenarios that need a fresh, not-yet-known identity: self-service
@@ -434,6 +540,13 @@ const server = http.createServer(async (req, res) => {
 
     if (autoMatch) {
       return await handleAuto(req, res);
+    }
+
+    // Record the id_token `sid` on the way out of the token endpoint so
+    // the suite can name one session for per-session BCL. Wrapping here
+    // rather than inside `oidcHandler` keeps the provider untouched.
+    if (req.method === 'POST' && url.pathname === '/token') {
+      captureSid(res);
     }
 
     return oidcHandler(req, res);

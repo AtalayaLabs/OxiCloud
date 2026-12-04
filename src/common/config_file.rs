@@ -48,6 +48,8 @@ pub const SECTIONS: &[&str] = &[
 pub const KNOWN: &[(&str, &str)] = &[
     // ── [server] ─────────────────────────────────────────────────────────
     ("server", "OXICLOUD_BASE_PATH"),
+    ("server", "OXICLOUD_THEMES_PATH"),
+    ("server", "OXICLOUD_FORCE_DEFAULT_THEME"),
     ("server", "OXICLOUD_BASE_URL"),
     ("server", "OXICLOUD_DEFAULT_LOCALE"),
     ("server", "OXICLOUD_MAX_BLOCKING_THREADS"),
@@ -93,6 +95,10 @@ pub const KNOWN: &[(&str, &str)] = &[
     // ── [auth] ─────────────────────────────────────────────────────────
     ("auth", "OXICLOUD_ACCESS_TOKEN_EXPIRY_SECS"),
     ("auth", "OXICLOUD_ALLOW_EXTERNAL_USERS"),
+    ("auth", "OXICLOUD_APP_PASSWORD_CLEANUP_GRACE_DAYS"),
+    ("auth", "OXICLOUD_APP_PASSWORD_CLEANUP_INTERVAL_HOURS"),
+    ("auth", "OXICLOUD_APP_PASSWORD_IDLE_EXPIRY_DAYS"),
+    ("auth", "OXICLOUD_APP_PASSWORD_UNUSED_EXPIRY_DAYS"),
     ("auth", "OXICLOUD_AUTHZ_ENGINE"),
     ("auth", "OXICLOUD_AUTH_METHODS"),
     ("auth", "OXICLOUD_AUTH_MIN_PASSWORD_LENGTH"),
@@ -138,11 +144,14 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("auth", "OXICLOUD_RATE_LIMIT_LOGIN_WINDOW_SECS"),
     ("auth", "OXICLOUD_RATE_LIMIT_REFRESH_MAX"),
     ("auth", "OXICLOUD_RATE_LIMIT_REFRESH_WINDOW_SECS"),
+    ("auth", "OXICLOUD_RATE_LIMIT_AUTH_FAILURE_MAX"),
+    ("auth", "OXICLOUD_RATE_LIMIT_AUTH_FAILURE_WINDOW_SECS"),
     ("auth", "OXICLOUD_RATE_LIMIT_REGISTER_MAX"),
     ("auth", "OXICLOUD_RATE_LIMIT_REGISTER_WINDOW_SECS"),
     ("auth", "OXICLOUD_RATE_LIMIT_USER_PROFILE_MAX"),
     ("auth", "OXICLOUD_RATE_LIMIT_USER_PROFILE_WINDOW_SECS"),
     ("auth", "OXICLOUD_REFRESH_TOKEN_EXPIRY_SECS"),
+    ("auth", "OXICLOUD_REFRESH_TOKEN_GRACE_SECS"),
     ("auth", "OXICLOUD_REGISTRATION_ALLOWED_EMAIL_DOMAINS"),
     ("auth", "OXICLOUD_REQUIRE_VERIFIED_EMAIL"),
     ("auth", "OXICLOUD_SHARE_SESSION_EXPIRY_SECS"),
@@ -182,6 +191,12 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("storage", "OXICLOUD_STORAGE_RETRY_MAX_BACKOFF_MS"),
     ("storage", "OXICLOUD_STORAGE_RETRY_MAX_RETRIES"),
     ("storage", "OXICLOUD_STORAGE_USAGE_RECONCILE_SECS"),
+    ("storage", "OXICLOUD_SYNC_LOG_MAX_ROWS_PER_COLLECTION"),
+    ("storage", "OXICLOUD_SYNC_LOG_RETENTION_DAYS"),
+    (
+        "storage",
+        "OXICLOUD_SYNC_LOG_RETENTION_SWEEP_INTERVAL_HOURS",
+    ),
     // ── [features] ─────────────────────────────────────────────────────────
     ("features", "OXICLOUD_CONTENT_INDEX_DIR"),
     ("features", "OXICLOUD_CONTENT_INDEX_FLUSH_MS"),

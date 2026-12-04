@@ -1,7 +1,6 @@
 use crate::domain::entities::user::{FederationKind, User, UserRole};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use smol_str::SmolStr;
 use std::sync::Arc;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -59,6 +58,19 @@ impl UserRoleDto {
             UserRoleDto::Owner => "owner",
             UserRoleDto::Admin => "admin",
             UserRoleDto::User => "user",
+        }
+    }
+}
+
+impl From<UserRoleDto> for UserRole {
+    /// The DTO carries exactly the three roles a row may hold, so this is
+    /// total — no `Anonymous` case to consider, which is the same reason
+    /// `UserRole::from_stored` refuses `"anonymous"`.
+    fn from(d: UserRoleDto) -> Self {
+        match d {
+            UserRoleDto::Owner => UserRole::Owner,
+            UserRoleDto::Admin => UserRole::Admin,
+            UserRoleDto::User => UserRole::User,
         }
     }
 }
@@ -614,29 +626,79 @@ pub struct UpgradeToInternalDto {
 ///
 /// Built once per authenticated request in the auth middlewares.
 /// `username`/`email` are `Arc<str>` (refcount-bump clones from the cached
-/// `TokenClaims` / Basic-auth cache — JSON shape unchanged) and `role` is an
-/// inline `SmolStr` ("admin"/"user" fit the 23-byte inline buffer, so the
-/// per-request live-role render allocates nothing).
+/// `TokenClaims` / Basic-auth cache — JSON shape unchanged) and `caller` is
+/// a `Copy` enum one byte wide, so the per-request build allocates nothing.
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-pub struct CurrentUser {
+pub struct CurrentCaller {
     pub id: Uuid,
     #[schema(value_type = String)]
     pub username: Arc<str>,
     #[schema(value_type = String)]
     pub email: Arc<str>,
-    #[schema(value_type = String)]
-    pub role: SmolStr,
-    /// DPoP session-binding thumbprint threaded from the JWT's
-    /// RFC 9449 §5 `cnf.jkt` claim. `None` for unbound sessions
-    /// (app passwords, NC clients, pre-DPoP). The DPoP middleware
-    /// reads it to enforce "bound → proof required" from an
-    /// already-validated token — no session-row lookup on the
-    /// hot path (see `docs/plan/dpop.md` Gate 9).
+    /// WHO this caller is — one value, replacing the `role` +
+    /// `is_external` pair. The pair could express three states that cannot
+    /// exist, one of which the schema already forbids; see [`CallerKind`].
+    ///
+    /// There is no "public" value because a caller with no credential has
+    /// no `CurrentCaller` at all, so the absence of this extension IS
+    /// "public".
+    ///
+    /// `#[serde(skip)]` like the fields below. Safe to drop from the wire
+    /// shape: `CurrentCaller` is in no OpenAPI path and is serialized
+    /// nowhere — its `Serialize` / `ToSchema` derives are vestigial.
+    #[serde(skip)]
+    pub kind: crate::domain::entities::user::CallerKind,
+
     #[serde(skip)]
     pub dpop_jkt: Option<String>,
+
+    /// What the credential said about itself: the JWT `sid` and `iat`.
+    ///
+    /// Here rather than only in request extensions because a `Gate` is
+    /// handed `&CurrentCaller` and nothing else (`docs/plan/scope-gates.md`
+    /// — `require(gate, caller: &CurrentCaller)`), so `Gate::Elevated`
+    /// cannot reach extensions to find the session it must check
+    /// `auth.sessions.elevated_at` on. Carrying the pair on the caller is
+    /// the single channel both a gate and a handler can read.
+    ///
+    /// The whole [`PresentedToken`] rather than a bare `sid`: both claims
+    /// come from the same credential, `resolve_live_role` needs them
+    /// together, and a second encoding of the same fact is how the two
+    /// drift apart.
+    ///
+    /// `PresentedToken::default()` for a credential that is not a JWT —
+    /// an app password over Basic auth, a NextCloud login-v2 session —
+    /// which carries neither claim. That default is a declared blind spot,
+    /// not a clean bill of health.
+    ///
+    /// `#[serde(skip)]` for the same reason as `dpop_jkt`: this type is a
+    /// serialized DTO with an OpenAPI schema, and internal request state
+    /// must not change the wire shape.
+    #[serde(skip)]
+    pub token: crate::domain::entities::presented_token::PresentedToken,
+    /// The credential's frozen scope set — what this caller may reach on
+    /// the SCOPE axis, independent of who they are.
+    ///
+    /// Four sources, and they do not share a mechanism, which is why this
+    /// field exists rather than each check deriving it:
+    ///
+    /// * a Bearer or cookie JWT → the `scope` claim, or EVERY scope when
+    ///   the claim is absent (§ Rollout: tokens predating the claim must
+    ///   keep working, and a session's ceiling is everything anyway);
+    /// * Basic auth with an app password → the `auth.app_passwords.scopes`
+    ///   row, which has no claim to carry;
+    /// * a public-share ring → [`ScopeSet::ring`], exactly `files:ro`;
+    /// * a device-flow token → the `scope` claim, narrowed at mint.
+    ///
+    /// No `Default`, deliberately: an empty set fails closed, so a
+    /// construction site that forgot to think about scopes would refuse
+    /// everything rather than compile. Making it a required field turns
+    /// that into a compile error at the site instead.
+    #[schema(value_type = String)]
+    pub scopes: crate::application::ports::scope_ports::ScopeSet,
 }
 
-impl CurrentUser {
+impl CurrentCaller {
     /// Typed view of the `role` string.
     ///
     /// An unrecognised value resolves to `Anonymous` — the *least*
@@ -646,8 +708,7 @@ impl CurrentUser {
     /// real user. Here it becomes the principal that can reach almost
     /// nothing.
     pub fn role_enum(&self) -> crate::domain::entities::user::UserRole {
-        crate::domain::entities::user::UserRole::from_session(&self.role)
-            .unwrap_or(crate::domain::entities::user::UserRole::Anonymous)
+        self.kind.role()
     }
 
     /// True for a principal with no `auth.users` row behind it — today,
@@ -925,4 +986,89 @@ mod wire_shape_tests {
         let json = serde_json::to_value(&dto).unwrap();
         assert_eq!(json["last_login_at"], serde_json::Value::Null);
     }
+}
+
+/// What a pending flow is, for a caller mid-login.
+///
+/// `kind` is a stable wire name the SPA keys a CLOSED destination map on —
+/// deliberately not a URL, so nothing in this response can aim a browser.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PendingFlowDto {
+    /// e.g. `"nextcloud_pairing"`.
+    pub kind: String,
+    /// Seconds before the flow expires. Shown to the user, because the
+    /// email path can easily outlive it and an expired flow cannot be
+    /// recovered in the browser.
+    pub expires_in_secs: u64,
+}
+
+/// One drive a pairing may be scoped to.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PendingFlowDriveDto {
+    pub id: String,
+    pub name: String,
+    /// The user's own home drive. Pre-selected, and listed first.
+    pub is_home: bool,
+}
+
+/// What the grant step needs to render.
+///
+/// Authenticated: the drives are the caller's, so this cannot be the public
+/// `pending-flow` lookup.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PendingFlowOptionsDto {
+    /// Drives the caller may scope the credential to, home first.
+    pub drives: Vec<PendingFlowDriveDto>,
+    /// Scopes to PRESELECT, derived from the client's user agent captured
+    /// on the backchannel at initiate. A client we do not recognise gets
+    /// the full app-password ceiling, never a narrower guess.
+    pub suggested_scopes: String,
+    /// The recognised client name, when the agent was recognisable — shown
+    /// so the user can tell whether this is the client they just started.
+    pub client_name: Option<String>,
+    /// Raw user agent the client sent, for the case the name is `None`.
+    pub client_user_agent: Option<String>,
+    /// `false` when this browser is NOT the one that opened the login URL.
+    ///
+    /// **The grant then requires an explicit confirmation.** In Login Flow
+    /// v2 whoever holds the token can be granted, so a link sent to an
+    /// already-signed-in victim would otherwise be a one-click credential
+    /// handover. A lost cookie produces the same answer, which is why this
+    /// gates a confirmation rather than a refusal.
+    pub browser_matches: bool,
+    /// Seconds before the flow expires.
+    pub expires_in_secs: u64,
+}
+
+/// Complete a pending pairing.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PendingFlowGrantDto {
+    /// Drive to scope the credential to. Omit for the only drive.
+    pub drive_id: Option<String>,
+    /// Scopes the user confirmed. Narrowed by the app-password ceiling, so
+    /// this cannot grant more than a pairing may hold.
+    pub scopes: Option<String>,
+    /// Set when `browser_matches` was false and the user confirmed anyway.
+    ///
+    /// Required in that case: the server refuses otherwise, so a crafted
+    /// link cannot complete a pairing without the user having been told
+    /// the request came from somewhere else.
+    #[serde(default)]
+    pub confirmed_other_browser: bool,
+}
+
+/// Outcome of completing a pairing.
+///
+/// Carries no secret: the client receives the app password through its own
+/// poll, server to server. Putting it here too would duplicate a
+/// show-once value into a response the browser keeps in memory, for a
+/// client that never reads it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PendingFlowGrantedDto {
+    /// Basic-auth username the client will use — composite (`user~drive`)
+    /// when a drive was chosen.
+    pub login_name: String,
+    /// Scopes actually granted, after the ceiling applied. Echoed because
+    /// a narrowed request must not leave the UI claiming the wider set.
+    pub scopes: String,
 }

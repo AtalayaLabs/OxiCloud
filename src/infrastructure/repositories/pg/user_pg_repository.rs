@@ -9,7 +9,27 @@ use crate::domain::entities::user::{User, UserFlags, UserRole};
 use crate::domain::repositories::user_repository::{
     StorageStats, UserRepository, UserRepositoryError, UserRepositoryResult,
 };
+use crate::infrastructure::repositories::pg::pg_error;
 use crate::infrastructure::repositories::pg::transaction_utils::with_transaction;
+
+/// How far back `get_user_flags` carries revoked session ids.
+///
+/// A session revoked longer ago than this cannot have a live access
+/// token, so remembering its id would only grow a cache entry that sits
+/// on every authenticated request. The window must therefore be at
+/// least the access-token lifetime — were it shorter, a revoked
+/// session's token would start being ACCEPTED again the moment its id
+/// aged out of the set, which is worse than never having had the check.
+///
+/// 24 h against a 1 h default leaves a wide margin, and the set stays
+/// tiny in practice: it holds only the sessions ONE user revoked in the
+/// last day, which is normally none. `AuthConfig::validate` warns if the
+/// configured access-token lifetime ever approaches this.
+///
+/// A constant rather than a parameter because `UserPgRepository` is
+/// constructed in eleven places, most of which have nothing to do with
+/// authentication and no business knowing a token lifetime.
+const REVOKED_SID_WINDOW_SECS: i64 = 86_400;
 
 // Implement From<sqlx::Error> for UserRepositoryError to allow automatic conversions
 impl From<sqlx::Error> for UserRepositoryError {
@@ -17,6 +37,34 @@ impl From<sqlx::Error> for UserRepositoryError {
         UserPgRepository::map_sqlx_error(err)
     }
 }
+
+/// WHERE clause shared by `search_users` and `search_usernames` — the two
+/// halves of the sharee autocomplete, one returning rows and one just the
+/// usernames.
+///
+/// It matches on everything a person is known by: username, e-mail, given
+/// name, family name, and the two names joined, so "ada lovelace" finds a row
+/// that stores them in separate columns. `$1` is the caller's `%pattern%` and
+/// `$3` is the include-externals flag.
+///
+/// Extracted because the predicate used to be written out twice, with the
+/// second copy carrying a comment promising it was "the same predicate" —
+/// the arrangement that let the username-only path drift. It was also the
+/// reason a lookup by first name found nobody: the old predicate read
+/// username and e-mail alone, and the share dialog's own client-side filter
+/// matched names but never the username, so neither surface covered all four.
+///
+/// `coalesce` because `username`, `given_name` and `family_name` are all
+/// nullable; a NULL would make the comparison NULL rather than false, which
+/// is harmless inside this OR but obscures what the clause is asserting.
+const USER_SEARCH_PREDICATE: &str = "(
+                      coalesce(username, '')    ILIKE $1
+                   OR email                     ILIKE $1
+                   OR coalesce(given_name, '')  ILIKE $1
+                   OR coalesce(family_name, '') ILIKE $1
+                   OR trim(coalesce(given_name, '') || ' ' || coalesce(family_name, '')) ILIKE $1
+                  )
+              AND ($3 OR is_external = FALSE)";
 
 pub struct UserPgRepository {
     pool: Arc<PgPool>,
@@ -64,6 +112,16 @@ impl UserPgRepository {
 
     // Helper method to map SQL errors to domain errors
     pub fn map_sqlx_error(err: sqlx::Error) -> UserRepositoryError {
+        // Transience is asked FIRST, because the arms below are about
+        // what the database said and this one is about whether it said
+        // anything. A pool timeout or a dropped connection used to land
+        // in the catch-all and become an opaque 500, which left callers
+        // that have to act on the answer — the auth gates reading
+        // `get_user_flags` — unable to tell "no such user" from "no
+        // reply". See `pg_error::is_transient`.
+        if pg_error::is_transient(&err) {
+            return UserRepositoryError::Transient(format!("Database unavailable: {}", err));
+        }
         match err {
             sqlx::Error::RowNotFound => UserRepositoryError::NotFound("User not found".to_string()),
             sqlx::Error::Database(db_err) => {
@@ -89,15 +147,27 @@ impl UserPgRepository {
     pub async fn get_user_flags(&self, id: Uuid) -> UserRepositoryResult<UserFlags> {
         let row = sqlx::query(
             r#"
-            SELECT role::text as role_text,
-                   is_external,
-                   active,
-                   force_password_change_at_next_login
-              FROM auth.users
-             WHERE id = $1
+            SELECT u.role::text as role_text,
+                   u.is_external,
+                   u.active,
+                   u.force_password_change_at_next_login,
+                   u.sessions_valid_from,
+                   COALESCE(
+                       ARRAY(
+                           SELECT s.id
+                             FROM auth.sessions s
+                            WHERE s.user_id = u.id
+                              AND s.revoked
+                              AND s.revoked_at > NOW() - make_interval(secs => $2::double precision)
+                       ),
+                       '{}'
+                   ) AS revoked_session_ids
+              FROM auth.users u
+             WHERE u.id = $1
             "#,
         )
         .bind(id)
+        .bind(REVOKED_SID_WINDOW_SECS as f64)
         .fetch_one(&*self.pool)
         .await
         .map_err(Self::map_sqlx_error)?;
@@ -109,6 +179,8 @@ impl UserPgRepository {
             is_external: row.get("is_external"),
             active: row.get("active"),
             force_password_change: row.get("force_password_change_at_next_login"),
+            sessions_valid_from: row.get("sessions_valid_from"),
+            revoked_session_ids: row.get::<Vec<Uuid>, _>("revoked_session_ids").into(),
         })
     }
 
@@ -173,6 +245,32 @@ impl UserPgRepository {
     /// Deliberately does NOT gate on the current value — flipping FALSE
     /// to FALSE is a no-op at the row level. That keeps the caller from
     /// needing a read-modify-write.
+    /// Stamp the revocation cutoff: every token already issued to this
+    /// user stops being accepted, now, rather than at its next refresh.
+    ///
+    /// `NOW()` comes from the DATABASE clock, not the app's. The value is
+    /// compared against a JWT `iat` minted from the app clock, so the two
+    /// must not drift apart — and the DB clock is the one every node
+    /// agrees on. Taking it from the app would let a node whose clock
+    /// runs fast revoke tokens a peer is still minting.
+    ///
+    /// Callers must invalidate the user's `UserFlags` cache entry
+    /// afterwards, or the cutoff is not observed until the TTL rolls.
+    pub async fn set_sessions_valid_from_now(&self, id: Uuid) -> UserRepositoryResult<()> {
+        sqlx::query(
+            r#"
+            UPDATE auth.users
+               SET sessions_valid_from = NOW()
+             WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .execute(&*self.pool)
+        .await
+        .map_err(Self::map_sqlx_error)?;
+        Ok(())
+    }
+
     pub async fn clear_force_password_change(&self, id: Uuid) -> UserRepositoryResult<()> {
         sqlx::query(
             r#"
@@ -222,7 +320,7 @@ impl UserPgRepository {
         sqlx::query(
             r#"
             UPDATE auth.users
-            SET image = $2, updated_at = NOW()
+            SET image = $2, image_source = 'user', updated_at = NOW()
             WHERE id = $1
             "#,
         )
@@ -306,12 +404,33 @@ impl UserRepository for UserPgRepository {
                             storage_quota_bytes, storage_used_bytes,
                             created_at, updated_at, last_login_at, active,
                             federation_kind, federation_issuer, federation_subject,
-                            image, is_external,
+                            image, image_source, is_external,
                             given_name, family_name, email_verified_at,
                             preferred_locale, notify_on_share, ui_preferences
                         ) VALUES (
                             $1, $2, $3, $4, $5::auth.userrole, $6, $7, $8, $9, $10, $11,
-                            $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22
+                            $12, $13, $14, $15,
+                            -- Provenance, derived rather than bound: at
+                            -- CREATION a federated user's avatar can only
+                            -- have come from the IdP's `picture` claim,
+                            -- because nothing else has had a chance to set
+                            -- one yet. That is the one moment it IS
+                            -- derivable — later it is not, which is why the
+                            -- column exists.
+                            --
+                            -- Without this, a JIT-provisioned OIDC user
+                            -- took the column's 'user' default and so
+                            -- reported `can_edit_image: true` while the IdP
+                            -- was supplying the picture. Only the
+                            -- repeat-login sync stamped it, so the bug
+                            -- showed on the FIRST login and fixed itself on
+                            -- the second.
+                            CASE
+                                WHEN $15::text IS NOT NULL AND $13::text IS NOT NULL
+                                    THEN 'idp'
+                                ELSE 'user'
+                            END,
+                            $16, $17, $18, $19, $20, $21, $22
                         )
                         RETURNING *
                         "#,
@@ -439,7 +558,8 @@ impl UserRepository for UserPgRepository {
                      WHERE s.user_id = auth.users.id
                        AND s.revoked = FALSE
                        AND s.last_seen_at > NOW() - make_interval(secs => $2)
-                )                                 AS is_online
+                )                                 AS is_online,
+                (image_source = 'idp')            AS image_from_idp
             FROM auth.users
             WHERE id = $1
             "#,
@@ -483,6 +603,7 @@ impl UserRepository for UserPgRepository {
             opaque_registered: row.get("opaque_registered"),
             opaque_migrated: row.get("opaque_migrated"),
             is_online: row.get("is_online"),
+            image_from_idp: row.get("image_from_idp"),
         };
         Ok((user, flags))
     }
@@ -959,7 +1080,8 @@ impl UserRepository for UserPgRepository {
                      WHERE s.user_id = auth.users.id
                        AND s.revoked = FALSE
                        AND s.last_seen_at > NOW() - make_interval(secs => $4)
-                )                                 AS is_online
+                )                                 AS is_online,
+                (image_source = 'idp')            AS image_from_idp
             FROM auth.users
             WHERE ($3 OR is_external = FALSE)
             ORDER BY created_at DESC, id DESC
@@ -1012,6 +1134,7 @@ impl UserRepository for UserPgRepository {
                     opaque_registered: row.get("opaque_registered"),
                     opaque_migrated: row.get("opaque_migrated"),
                     is_online: row.get("is_online"),
+                    image_from_idp: row.get("image_from_idp"),
                 };
                 Ok((user, flags))
             })
@@ -1025,7 +1148,7 @@ impl UserRepository for UserPgRepository {
         include_external: bool,
     ) -> UserRepositoryResult<Vec<User>> {
         let pattern = format!("%{}%", query);
-        let rows = sqlx::query(
+        let rows = sqlx::query(&format!(
             r#"
             SELECT
                 id, username, email, password_hash, role::text as role_text,
@@ -1035,12 +1158,11 @@ impl UserRepository for UserPgRepository {
                 given_name, family_name, email_verified_at, preferred_locale, notify_on_share,
                 ui_preferences
             FROM auth.users
-            WHERE (username ILIKE $1 OR email ILIKE $1)
-              AND ($3 OR is_external = FALSE)
+            WHERE {USER_SEARCH_PREDICATE}
             ORDER BY username
             LIMIT $2
-            "#,
-        )
+            "#
+        ))
         .bind(&pattern)
         .bind(limit)
         .bind(include_external)
@@ -1541,20 +1663,20 @@ impl UserStoragePort for UserPgRepository {
         limit: i64,
         include_external: bool,
     ) -> Result<Vec<Option<String>>, DomainError> {
-        // Same predicate / order / limit as `search_users`, username-only
-        // projection — the sharee autocomplete path reads nothing else, and
-        // the wide row drags the avatar `image` per matched user.
+        // Same predicate / order / limit as `search_users` — literally, via
+        // `USER_SEARCH_PREDICATE` — with a username-only projection: the
+        // sharee autocomplete path reads nothing else, and the wide row drags
+        // the avatar `image` per matched user.
         let pattern = format!("%{}%", query);
-        let rows = sqlx::query(
+        let rows = sqlx::query(&format!(
             r#"
             SELECT username
             FROM auth.users
-            WHERE (username ILIKE $1 OR email ILIKE $1)
-              AND ($3 OR is_external = FALSE)
+            WHERE {USER_SEARCH_PREDICATE}
             ORDER BY username
             LIMIT $2
-            "#,
-        )
+            "#
+        ))
         .bind(&pattern)
         .bind(limit)
         .bind(include_external)
@@ -1588,25 +1710,73 @@ impl UserStoragePort for UserPgRepository {
         user_id: Uuid,
         image: Option<&str>,
     ) -> Result<(), DomainError> {
-        // `IS DISTINCT FROM` guard (the `update_storage_usage` pattern): the
-        // common repeat-login case — same IdP avatar, already verified —
-        // writes nothing at all (no dead tuple, no WAL).
-        sqlx::query(
-            r#"
-            UPDATE auth.users
-            SET image = $2,
-                email_verified_at = COALESCE(email_verified_at, NOW()),
-                updated_at = NOW()
-            WHERE id = $1
-              AND (image IS DISTINCT FROM $2 OR email_verified_at IS NULL)
-            "#,
-        )
-        .bind(user_id)
-        .bind(image)
-        .execute(&*self.pool)
-        .await
-        .map_err(Self::map_sqlx_error)
-        .map_err(DomainError::from)?;
+        // Three rules, one statement each. They were one statement with two
+        // nested `CASE`s, which hid a real bug: `email_verified_at IS NULL`
+        // alone satisfied the WHERE, so a first-time-verified user with a
+        // USER-owned avatar took the clearing branch and was only saved by
+        // the CASE's ordering. Split, each statement states one rule and
+        // cannot be satisfied by the other's condition.
+        //
+        // Each keeps its own guard, so the common repeat-login case — same
+        // picture, already verified — still writes nothing at all: no dead
+        // tuple, no WAL (the `update_storage_usage` pattern).
+
+        match image {
+            // The IdP sent a picture, so the IdP owns the avatar: store it
+            // and mark it theirs, overwriting whatever was there. The IdP is
+            // the source of truth whenever it speaks.
+            Some(picture) => {
+                sqlx::query(
+                    r#"
+                    UPDATE auth.users
+                    SET image = $2, image_source = 'idp', updated_at = NOW()
+                    WHERE id = $1
+                      AND (image IS DISTINCT FROM $2 OR image_source <> 'idp')
+                    "#,
+                )
+                .bind(user_id)
+                .bind(picture)
+                .execute(&*self.pool)
+                .await
+                .map_err(Self::map_sqlx_error)
+                .map_err(DomainError::from)?;
+            }
+            // The IdP sent no picture. Hand the avatar over rather than
+            // clearing it: whatever is there is what the user has been
+            // looking at, and blanking it would be a silent loss where
+            // "you can change this now" is the actual change. Only the
+            // OWNERSHIP moves, so `image` is deliberately not in the SET.
+            //
+            // The guard is what protects a user-set avatar: a row already
+            // at 'user' does not match, so repeated sign-ins with no claim
+            // write nothing and never touch it.
+            None => {
+                sqlx::query(
+                    r#"
+                    UPDATE auth.users
+                    SET image_source = 'user', updated_at = NOW()
+                    WHERE id = $1 AND image_source = 'idp'
+                    "#,
+                )
+                .bind(user_id)
+                .execute(&*self.pool)
+                .await
+                .map_err(Self::map_sqlx_error)
+                .map_err(DomainError::from)?;
+            }
+        }
+
+        // Retroactive email verification, its own concern and idempotent.
+        // The OIDC callback already enforced `email_verified == true`
+        // upstream, so any user reaching here is verified by the IdP's
+        // word; this only stamps the column for accounts that predate it.
+        //
+        // `mark_email_verified` already IS this statement, guard included —
+        // splitting the combined UPDATE revealed that the avatar sync had
+        // been carrying a second copy of it as a `COALESCE`. One method,
+        // called from here.
+        self.mark_email_verified(user_id).await?;
+
         Ok(())
     }
 
@@ -1818,7 +1988,64 @@ impl UserStoragePort for UserPgRepository {
     }
 }
 
-#[cfg(integration_tests)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::errors::ErrorKind;
+
+    /// Pins the whole chain in one place — `sqlx::Error` →
+    /// `UserRepositoryError` → `DomainError` → retryable — because a
+    /// break anywhere along it has the same symptom: an auth gate that
+    /// cannot tell "no such user" from "no reply", and so has to guess.
+    ///
+    /// `PoolTimedOut` stands in for the family. The SQLSTATE members
+    /// (`08006`, `57014`, …) are pinned in `pg_error`'s own tests, which
+    /// can exercise the codes without fabricating a driver error.
+    #[test]
+    fn a_pool_timeout_classifies_as_transient_end_to_end() {
+        let mapped = UserPgRepository::map_sqlx_error(sqlx::Error::PoolTimedOut);
+        assert!(
+            matches!(mapped, UserRepositoryError::Transient(_)),
+            "a pool timeout must not land in the catch-all DatabaseError arm, got {mapped:?}",
+        );
+
+        let domain = DomainError::from(mapped);
+        assert_eq!(domain.kind, ErrorKind::TransientBackend);
+        assert!(
+            domain.is_transient(),
+            "the gate and the retry decorator both read is_transient()",
+        );
+    }
+
+    /// Transience is asked BEFORE the arms that read what the database
+    /// said, and that order is the load-bearing part: `RowNotFound` is
+    /// the one error an auth gate may act on, so it must keep reaching
+    /// its own arm rather than being swept up as "unavailable".
+    #[test]
+    fn row_not_found_still_reaches_its_own_arm() {
+        let mapped = UserPgRepository::map_sqlx_error(sqlx::Error::RowNotFound);
+        assert!(
+            matches!(mapped, UserRepositoryError::NotFound(_)),
+            "RowNotFound must stay a definitive answer, got {mapped:?}",
+        );
+        assert_eq!(DomainError::from(mapped).kind, ErrorKind::NotFound);
+    }
+
+    /// The conservative direction, at this layer too: a closed pool is
+    /// shutdown, not a blip. Classifying it transient would make a
+    /// graceful shutdown look like an outage worth retrying through.
+    #[test]
+    fn pool_closed_is_a_permanent_database_error() {
+        let mapped = UserPgRepository::map_sqlx_error(sqlx::Error::PoolClosed);
+        assert!(
+            matches!(mapped, UserRepositoryError::DatabaseError(_)),
+            "shutdown is not a blip, got {mapped:?}",
+        );
+        assert!(!DomainError::from(mapped).is_transient());
+    }
+}
+
+#[cfg(feature = "integration_tests")]
 #[allow(dead_code)]
 mod integration_tests {
     use super::*;

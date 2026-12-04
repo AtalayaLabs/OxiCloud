@@ -3,6 +3,7 @@ use crate::domain::entities::app_password::AppPassword;
 use crate::domain::entities::device_code::DeviceCode;
 use crate::domain::entities::session::Session;
 use crate::domain::entities::user::User;
+use chrono::{DateTime, Utc};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -27,7 +28,7 @@ pub trait PasswordHasherPort: Send + Sync + 'static {
 
 /// Claims contained in a JWT token
 ///
-/// `username` / `email` are `Arc<str>` so the per-request `CurrentUser`
+/// `username` / `email` are `Arc<str>` so the per-request `CurrentCaller`
 /// build clones them with a refcount bump instead of copying the strings —
 /// the validation cache already hands the whole struct out behind an `Arc`,
 /// but the two display fields still had to be deep-cloned out of it on
@@ -70,6 +71,25 @@ pub struct TokenClaims {
     /// harmless — the missing sid just means no stamp fires, and
     /// the token still authenticates normally).
     pub sid: Option<Uuid>,
+    /// The credential's frozen scope set, wire-form
+    /// (`oxicloud:files:rw,…`), or `None`.
+    ///
+    /// **`None` means EVERY scope**, which is the one place in this axis
+    /// where absence is permissive — and it is deliberate, following the
+    /// `sid` precedent directly above. Every token minted before this
+    /// claim existed lacks it, and reading that as "no scopes" would 401
+    /// every session in flight on the deploy that introduced it.
+    ///
+    /// It is also the common case by design: an interactive session's
+    /// ceiling IS every scope, so a browser token carries nothing here
+    /// and the claim stays absent for the overwhelming majority of
+    /// requests. Only a credential that is genuinely narrowed pays for
+    /// the string.
+    ///
+    /// Frozen at MINT — § Freezing at mint. A credential narrowed after
+    /// its token was issued keeps the wider set until the token expires,
+    /// which is the same trade `role` already makes.
+    pub scope: Option<String>,
 }
 
 /// Port for JWT token operations.
@@ -85,11 +105,17 @@ pub trait TokenServicePort: Send + Sync + 'static {
     /// `session.dpop_jkt()` from the Session being minted; unbound
     /// sessions (app passwords, NC clients, pre-DPoP) pass `None`
     /// and get a plain token the middleware exempts from DPoP.
+    /// `scope` — the credential's frozen scope set in wire form, or
+    /// `None` for every scope. Sessions pass `None`: their ceiling is
+    /// everything, so the claim stays absent and a browser token carries
+    /// no scope string. The device flow passes its stored, already
+    /// narrowed set.
     fn generate_access_token(
         &self,
         user: &User,
         session_id: Option<Uuid>,
         dpop_jkt: Option<&str>,
+        scope: Option<&str>,
     ) -> Result<String, DomainError>;
 
     /// Validate a token and extract its claims.
@@ -422,6 +448,7 @@ pub trait OidcServicePort: Send + Sync + 'static {
         state: &str,
         nonce: &str,
         pkce_challenge: &str,
+        redirect_uri: &str,
     ) -> Result<String, DomainError>;
 
     /// Exchange an authorization code for tokens, providing PKCE code_verifier.
@@ -429,6 +456,7 @@ pub trait OidcServicePort: Send + Sync + 'static {
         &self,
         code: &str,
         pkce_verifier: &str,
+        redirect_uri: &str,
     ) -> Result<OidcTokenSet, DomainError>;
 
     /// Validate an ID token and extract claims.
@@ -495,6 +523,24 @@ pub trait SessionStoragePort: Send + Sync + 'static {
         &self,
         refresh_token: &str,
     ) -> Result<Session, DomainError>;
+
+    /// The row a rotation inserted immediately after `after` within
+    /// `family_id` — i.e. the session that SUPERSEDED the one created at
+    /// `after`. `None` when nothing in the family is newer.
+    ///
+    /// Exists for the refresh grace (`docs/plan/refresh-token-grace.md`):
+    /// when a revoked parent token is replayed, this is what distinguishes
+    /// "my rotation's response never reached me" from "someone is replaying a
+    /// stolen token". No supersession columns are needed to answer it because
+    /// `rotate_session` is the only path that inserts into an EXISTING family
+    /// — every other `Session::new` callsite mints a fresh `Uuid::new_v4()`
+    /// family — so "the next row in this family" IS "the child of this
+    /// rotation", and at most one such row can exist per parent.
+    async fn find_family_successor(
+        &self,
+        family_id: Uuid,
+        after: DateTime<Utc>,
+    ) -> Result<Option<Session>, DomainError>;
 
     /// Revokes a specific session
     async fn revoke_session(&self, session_id: Uuid) -> Result<(), DomainError>;
@@ -600,25 +646,163 @@ pub trait AppPasswordStoragePort: Send + Sync + 'static {
 
     /// Get all active app passwords for a user ID (for Basic auth verification).
     /// This includes the password hash for verification.
-    async fn get_active_by_user_id(&self, user_id: Uuid) -> Result<Vec<AppPassword>, DomainError>;
+    ///
+    /// Applies `policy` — see [`IdlePolicy`].
+    async fn get_active_by_user_id(
+        &self,
+        user_id: Uuid,
+        policy: IdlePolicy,
+    ) -> Result<Vec<AppPassword>, DomainError>;
 
-    /// Update the `last_used_at` timestamp after a successful authentication.
-    async fn touch_last_used(&self, id: Uuid) -> Result<(), DomainError>;
+    /// Record a successful authentication: `last_used_at`, and the source
+    /// address and user agent it came from.
+    ///
+    /// Called from the UNCACHED Basic-auth path only, so it runs at most
+    /// once per auth-cache TTL per credential and needs no throttling of
+    /// its own. That also makes `ip`/`ua` a SAMPLE rather than a log — two
+    /// addresses inside one window leave one unrecorded.
+    ///
+    /// `ip` must come from `trusted_proxy::client_ip`, never the raw socket:
+    /// behind a reverse proxy the socket is the proxy, and an untrusted
+    /// `X-Forwarded-For` must not be believed.
+    async fn touch_last_used(
+        &self,
+        id: Uuid,
+        ip: Option<&str>,
+        ua: Option<&str>,
+    ) -> Result<(), DomainError>;
 
     /// Get active app passwords for a user filtered by token prefix (first 8 chars).
     /// More efficient than `get_active_by_user_id` when the password prefix is known.
+    ///
+    /// Applies `policy` — see [`IdlePolicy`]. A credential that has gone
+    /// quiet is REFUSED here, not merely collected later by the janitor.
     async fn get_active_by_user_prefix(
+        &self,
+        user_id: Uuid,
+        prefix: &str,
+        policy: IdlePolicy,
+    ) -> Result<Vec<AppPassword>, DomainError>;
+
+    /// Every credential a user holds with this prefix, with NO filtering.
+    ///
+    /// Deliberately not [`Self::get_active_by_user_prefix`]: that one is the
+    /// authentication lookup and hides disabled, expired and idle rows.
+    /// Lifecycle operations must see exactly what authentication refuses —
+    /// otherwise a credential that went quiet could not be revoked, deleted
+    /// or rotated, which is the opposite of what a user asking to remove a
+    /// stale client wants.
+    async fn get_by_user_prefix_any(
         &self,
         user_id: Uuid,
         prefix: &str,
     ) -> Result<Vec<AppPassword>, DomainError>;
 
+    /// Set the enabled flag, scoped to the owning user. `false` when no row
+    /// matched, so the caller can 404 rather than claim success.
+    async fn set_active(&self, id: Uuid, user_id: Uuid, active: bool) -> Result<bool, DomainError>;
+
+    /// Replace the scope string, scoped to the owning user.
+    ///
+    /// The caller MUST have passed the value through
+    /// `CredentialKind::AppPassword::effective` first — the ceiling applies
+    /// on an edit exactly as it does at mint — and MUST invalidate the
+    /// Basic-auth cache afterwards, which caches the scope set.
+    async fn update_scopes(
+        &self,
+        id: Uuid,
+        user_id: Uuid,
+        scopes: &str,
+    ) -> Result<bool, DomainError>;
+
+    /// Replace the secret: a new hash and prefix, clearing the last-used
+    /// trail that described the OLD secret.
+    ///
+    /// Hash and prefix are rewritten TOGETHER and that is not stylistic:
+    /// verification looks candidates up by prefix and only then checks the
+    /// hash, so a hash written without its prefix is simply unreachable.
+    async fn rotate_secret(
+        &self,
+        id: Uuid,
+        user_id: Uuid,
+        password_hash: &str,
+        prefix: &str,
+    ) -> Result<bool, DomainError>;
+
+    /// Set or clear the explicit deadline, scoped to the owning user.
+    async fn set_expires_at(
+        &self,
+        id: Uuid,
+        user_id: Uuid,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, DomainError>;
+
     /// Deactivate (soft-delete) an app password, scoped to the owning user.
     async fn revoke(&self, id: Uuid, user_id: Uuid) -> Result<(), DomainError>;
+
+    /// Deactivate EVERY active app password for a user. Returns how many
+    /// were revoked by this call.
+    ///
+    /// Used when the account password changes: a password change is the
+    /// response to a leak, and a credential derived from the old one must
+    /// not outlive it. Zero is a normal result, not an error — most users
+    /// hold no app passwords.
+    async fn revoke_all_by_user(&self, user_id: Uuid) -> Result<u64, DomainError>;
 
     /// Delete an app password owned by a specific user. Returns true if found and deleted.
     async fn delete_by_user_and_id(&self, id: Uuid, user_id: Uuid) -> Result<bool, DomainError>;
 
-    /// Hard-delete expired/revoked app passwords (cleanup).
-    async fn delete_expired(&self) -> Result<u64, DomainError>;
+    /// Hard-delete credentials that are provably dead. Returns the count
+    /// per reason.
+    ///
+    /// **Neither rule may mention `active`.** That is why the previous
+    /// `delete_expired` — `WHERE (active = FALSE) OR expired` — was removed
+    /// rather than wired up: a disabled credential is a user's deliberate
+    /// pause, and collecting it would discard something they meant to keep.
+    /// A disabled row leaves only when it also goes quiet or was never used.
+    ///
+    /// `grace_days` is the gap between being REFUSED and being REMOVED, so
+    /// a user can see why a client stopped and re-enable or rotate rather
+    /// than finding the row gone. It does not apply to the never-used rule:
+    /// a credential that never authenticated has no client to inconvenience,
+    /// which is why that window is short in the first place.
+    async fn delete_dead(
+        &self,
+        policy: IdlePolicy,
+        grace_days: i32,
+    ) -> Result<DeadSweep, DomainError>;
+}
+
+/// How long a credential may stay quiet before it is refused.
+///
+/// Two windows rather than one, because the cases differ: a pairing
+/// abandoned mid-flow should go quickly, while a laptop that went silent
+/// deserves longer. Expressed in days and evaluated by PostgreSQL against
+/// `NOW()`, so the comparison never mixes the app clock with the DB clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdlePolicy {
+    /// A credential that HAS been used, counted from `last_used_at`.
+    pub idle_days: i32,
+    /// A credential never used, counted from `created_at`.
+    pub unused_days: i32,
+}
+
+/// What one janitor sweep removed, split by why.
+///
+/// Separate counters because a single total cannot answer the question an
+/// operator actually has — whether credentials are being abandoned at
+/// pairing time or dying of old age.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeadSweep {
+    /// Quiet past the applicable window.
+    pub expired: u64,
+    /// Never used, past the unused window.
+    pub never_used: u64,
+}
+
+impl DeadSweep {
+    /// Total rows removed.
+    pub const fn total(self) -> u64 {
+        self.expired + self.never_used
+    }
 }

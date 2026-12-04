@@ -2,6 +2,7 @@
 	// Route-scoped auth styles (this page uses the .auth-* classes).
 	import '$lib/styles/ported/auth.css';
 	import { errorMessage } from '$lib/utils/errors';
+	import { accessLabel, parseScopes, scopeAreaDef } from '$lib/utils/scopeAreas';
 	import { page } from '$app/state';
 	import { onMount } from 'svelte';
 	import { deviceVerifyAction, deviceVerifyInfo } from '$lib/api/generated/openapi/sdk.gen';
@@ -50,6 +51,11 @@
 	let code = $state(page.url.searchParams.get('code') ?? '');
 	let step = $state<Step>('code');
 	let info = $state<DeviceVerifyInfoDto | null>(null);
+	// Parsed for DISPLAY, which is why an unrecognised token is skipped
+	// rather than failing the whole string: showing the areas we do
+	// understand beats showing nothing, since nothing looks identical
+	// to holding nothing. The server fails closed instead.
+	const deviceScopes = $derived(parseScopes(info?.scopes));
 	let errorText = $state('');
 	let busy = $state(false);
 
@@ -182,7 +188,29 @@
 				<dt>{t('device.client', 'Application')}</dt>
 				<dd>{info?.client_name || t('device.unknown', 'Unknown')}</dd>
 				<dt>{t('device.scopes', 'Access')}</dt>
-				<dd>{info?.scopes || 'all'}</dd>
+				<dd>
+					<!--
+						Was `{info?.scopes || 'all'}` — a raw machine string, and
+						the `|| 'all'` was a FALSEHOOD on the one screen whose job
+						is to say truthfully what is being granted: an empty scope
+						set means the credential reaches nothing, and this told the
+						user they were approving everything.
+
+						`all` was never a scope. It was the unparseable legacy
+						value that resolved to an empty set and refused everything,
+						which is why the generated union has no such member and
+						writing it here is now a type error.
+					-->
+					{#if deviceScopes.length > 0}
+						<ul class="device__scopes">
+							{#each deviceScopes as scope (scope.area)}
+								<li>{scopeAreaDef(scope.area).label()} — {accessLabel(scope.access)}</li>
+							{/each}
+						</ul>
+					{:else}
+						{t('device.scopes_none', 'Nothing — this request grants no access.')}
+					{/if}
+				</dd>
 			</dl>
 			<div class="device__actions">
 				<button

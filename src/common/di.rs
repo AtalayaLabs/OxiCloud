@@ -30,7 +30,7 @@ use crate::application::services::{
     AppFileUseCaseFactory, FileManagementService, FileRetrievalService, FileUploadService,
 };
 use crate::common::config::AppConfig;
-use crate::common::errors::DomainError;
+use crate::common::errors::{DomainError, ErrorKind};
 use crate::common::locale::LocaleRegistry;
 use crate::infrastructure::repositories::pg::SharePgRepository;
 use crate::infrastructure::repositories::pg::{
@@ -96,6 +96,24 @@ pub struct AppServiceFactory {
     /// and the `Accept-Language` extractor. See
     /// [`crate::common::locale::LocaleRegistry`] for the discovery rules.
     locale_registry: Arc<LocaleRegistry>,
+}
+
+/// What an `AppState` is being built FOR.
+///
+/// `generate-openapi` builds the REAL service graph, because the shape of
+/// the router depends on it — feature flags and which optional services
+/// exist decide which sub-routers are mounted, and therefore which
+/// operations have declarations. The graph cannot be faked. But its
+/// construction-time DATABASE READS can be skipped, and in CI they must
+/// be: there is no Postgres there.
+pub enum Bootstrap {
+    /// Serving requests. Every construction-time read happens and a
+    /// failure is fatal — a server that cannot reach its database at boot
+    /// should say so loudly rather than start degraded.
+    Serving,
+    /// Generating the OpenAPI spec. Construction-time reads are skipped
+    /// and their defaults used. `main` never passes this.
+    SpecOnly,
 }
 
 impl AppServiceFactory {
@@ -639,6 +657,13 @@ impl AppServiceFactory {
         );
 
         Ok(CoreServices {
+            auth_failure_backoff: Arc::new(
+                crate::interfaces::middleware::rate_limit::AuthFailureBackoff::new(
+                    self.config.auth.rate_limit.auth_failure_max_requests,
+                    self.config.auth.rate_limit.auth_failure_window_secs,
+                    100_000,
+                ),
+            ),
             path_service,
             file_content_cache,
             thumbnail_service,
@@ -716,6 +741,12 @@ impl AppServiceFactory {
             tracing::info!("Recent changes feed is disabled (enable_recent_changes = false)");
             None
         };
+        // Sync-collection change log — RFC 6578 incremental WebDAV sync.
+        let folder_sync_change_repository = Arc::new(
+            crate::infrastructure::repositories::pg::FolderSyncChangePgRepository::new(
+                db_pool.clone(),
+            ),
+        );
 
         tracing::info!(
             "Repository services initialized with 100% blob storage model (PG metadata + BlobHandler blobs)"
@@ -730,6 +761,7 @@ impl AppServiceFactory {
             i18n_repository,
             trash_repository,
             recent_changes_repository,
+            folder_sync_change_repository,
         }
     }
 
@@ -934,6 +966,19 @@ impl AppServiceFactory {
             None
         };
 
+        let webdav_sync_collection_service = Arc::new(
+            crate::application::services::webdav_sync_collection_service::WebdavSyncCollectionService::new(
+                repos.folder_sync_change_repository.clone(),
+                crate::application::services::webdav_sync_collection_service::PgWebdavMembers::new(
+                    repos.folder_repository.clone(),
+                    repos.file_read_repository.clone(),
+                    folder_service.clone(),
+                    file_retrieval_service.clone(),
+                ),
+                authz.clone(),
+            ),
+        );
+
         tracing::info!("Application services initialized");
 
         ApplicationServices {
@@ -955,6 +1000,7 @@ impl AppServiceFactory {
             recent_service: None,    // Configured later with create_recent_service
             audio_metadata_service: core.audio_metadata_service.clone(),
             media_metadata_service: core.media_metadata_service.clone(),
+            webdav_sync_collection_service,
         }
     }
 
@@ -1449,6 +1495,47 @@ impl AppServiceFactory {
         tracing::info!("Tree-ETag flush service initialized");
     }
 
+    /// Registers the RFC 6578 `sync-collection` change-log retention sweep
+    /// with the periodic-job scheduler (requires database). Always on
+    /// (WebDAV isn't an optional feature in this server, so its sync-log
+    /// housekeeping isn't either). Uses its own repository instance bound
+    /// to `maintenance_pool` so the periodic DELETE never competes with
+    /// request-path queries on the primary pool.
+    async fn start_sync_log_retention_job(
+        &self,
+        maintenance_pool: &Arc<PgPool>,
+        core: &CoreServices,
+    ) {
+        let folder_change_log = Arc::new(
+            crate::infrastructure::repositories::pg::FolderSyncChangePgRepository::new(
+                maintenance_pool.clone(),
+            ),
+        );
+        let calendar_change_log = Arc::new(
+            crate::infrastructure::repositories::pg::CalendarSyncChangePgRepository::new(
+                maintenance_pool.clone(),
+            ),
+        );
+        let contact_change_log = Arc::new(
+            crate::infrastructure::repositories::pg::ContactSyncChangePgRepository::new(
+                maintenance_pool.clone(),
+            ),
+        );
+        Arc::new(
+            crate::infrastructure::services::sync_log_retention_service::SyncLogRetentionService::new(
+                folder_change_log,
+                calendar_change_log,
+                contact_change_log,
+                self.config.storage.sync_log_retention_days,
+                self.config.storage.sync_log_retention_sweep_interval_hours,
+                self.config.storage.sync_log_max_rows_per_collection,
+            ),
+        )
+        .register(&core.job_registry)
+        .await;
+        tracing::info!("Sync-log retention service registered");
+    }
+
     /// Start the primary-pool saturation watchdog (Finding #3). Logs a WARN as
     /// the user-facing pool approaches exhaustion — the early signal for raising
     /// `max_connections` or chasing a slow query before tail latency cliffs.
@@ -1546,6 +1633,7 @@ impl AppServiceFactory {
     pub async fn build_app_state(
         &self,
         db_pools: Option<DbPools>,
+        bootstrap: Bootstrap,
     ) -> Result<AppState, DomainError> {
         // Hoisted so ONE atomic is shared between `AppState` (read by
         // `/api/config` and the register gate) and `AuthApplicationService`
@@ -1868,6 +1956,11 @@ impl AppServiceFactory {
                 // Same registry instance GC reaps from — see
                 // BlobHandler::reference_registry.
                 core.blob_handler.reference_registry(),
+                // Job registry, for the `blob_orphan_stalled` grace: the
+                // threshold is derived from the live GC cadence, so it
+                // must be read after `set_schedule` has applied
+                // OXICLOUD_JOBS_SCHEDULED. Held weakly — see the field doc.
+                &core.job_registry,
             ),
         )
         .register_recoverable_job(&core.job_registry, &job_store_provider_dyn)
@@ -2184,6 +2277,11 @@ impl AppServiceFactory {
         let grant_cleanup_service: Option<
             Arc<crate::infrastructure::services::grant_cleanup_service::GrantCleanupService>,
         >;
+        let app_password_cleanup_service: Option<
+            Arc<
+                crate::infrastructure::services::app_password_cleanup_service::AppPasswordCleanupService,
+            >,
+        >;
         // Auth services are now always constructed (feat/remove-useless-auth-flag).
         // Kept as Option because downstream code still unwraps / matches,
         // but the inner `None` initialiser is unreachable now that the
@@ -2243,6 +2341,8 @@ impl AppServiceFactory {
             let _ = self
                 .create_session_cleanup_service(&maintenance_pool, &core)
                 .await;
+            self.start_sync_log_retention_job(&maintenance_pool, &core)
+                .await;
 
             self.start_db_pool_monitor(&pool);
 
@@ -2267,6 +2367,36 @@ impl AppServiceFactory {
                     "Grant-cleanup daemon disabled by OXICLOUD_GRANT_CLEANUP_ENABLED=false"
                 );
                 None
+            };
+
+            // App-password janitor. No feature gate, deliberately:
+            // credential hygiene is not optional, and the job only
+            // DELETES rows — with app passwords unused the table is empty
+            // and a sweep is a no-op. An operator who wants it effectively
+            // inert widens the windows, which keeps that decision visible
+            // in configuration rather than hidden behind a boolean.
+            //
+            // Maintenance pool, like the other sweepers: a bulk DELETE
+            // must not compete with user-facing queries for connections.
+            app_password_cleanup_service = {
+                let svc = Arc::new(
+                    crate::infrastructure::services::app_password_cleanup_service::AppPasswordCleanupService::new(
+                        Arc::new(
+                            crate::infrastructure::repositories::pg::AppPasswordPgRepository::new(
+                                maintenance_pool.clone(),
+                            ),
+                        ),
+                        core.config.features.app_password_lifecycle.idle_policy(),
+                        core.config.features.app_password_lifecycle.cleanup_grace_days,
+                        core.config
+                            .features
+                            .app_password_lifecycle
+                            .cleanup_interval_hours,
+                    ),
+                )
+                .register(&core.job_registry)
+                .await;
+                Some(svc)
             };
 
             // User-lifecycle dispatcher. Hook order is registration order;
@@ -2566,6 +2696,13 @@ impl AppServiceFactory {
                 hasher,
                 user_repo,
                 self.config.base_url(),
+                // Every Basic-auth request IS a login, so this door owes
+                // the same account checks as the session-minting ones.
+                self.config.auth.require_verified_email,
+                // Idle expiry is enforced in the Basic-auth queries, so
+                // this setting decides which credentials still work — not
+                // just which rows the janitor eventually removes.
+                self.config.features.app_password_lifecycle.idle_policy(),
             ));
             tracing::info!("App Password service initialized (shared)");
             Some(svc)
@@ -2639,6 +2776,36 @@ impl AppServiceFactory {
             None
         };
 
+        // Hand the tracker to the auth service too. The refresh grace asks
+        // "did the client ever USE the session this rotation minted?", and
+        // the `last_seen_at` COLUMN trails activity by up to one flush —
+        // without the in-memory half, a child used a second ago reads as
+        // never-used and the grace degrades from "closes on client progress"
+        // to "closes on a 60s timer" (`docs/plan/refresh-token-grace.md`).
+        // Attached here rather than passed to the factory because the
+        // tracker only exists once auth does, which is after that call.
+        if let (Some(tracker), Some(auth)) = (last_seen_tracker.as_ref(), auth_services.as_ref()) {
+            auth.auth_application_service
+                .attach_last_seen_tracker(tracker.clone());
+        }
+
+        // Same late-attachment reason as the tracker above: app passwords
+        // are built after auth, so this cannot go through the builder.
+        //
+        // What it enables: a password change now DISABLES every app
+        // password the user holds. They were surviving it entirely, so
+        // someone changing their password because it leaked kept every
+        // credential working — including any an attacker minted with the
+        // stolen password.
+        //
+        // Disable rather than delete, so labels, scopes, expiry and device
+        // history survive and the user re-enables what they recognise
+        // instead of re-creating and re-scoping each client.
+        if let (Some(app_pw), Some(auth)) = (shared_app_pw_svc.as_ref(), auth_services.as_ref()) {
+            auth.auth_application_service
+                .set_app_passwords(app_pw.clone());
+        }
+
         // Session-liveness Prometheus poller — three COUNT(*) reads
         // every 30 s, publishing `oxicloud_sessions_active`,
         // `_active_users`, `_total_non_revoked`. Only spawned when
@@ -2654,8 +2821,47 @@ impl AppServiceFactory {
             );
         }
 
+        let theme_loader = Arc::new(crate::infrastructure::services::theme_loader::ThemeLoader {
+            config: self.config.themes.clone(),
+        });
+        let startup_loader = theme_loader.clone();
+        let catalogue = tokio::task::spawn_blocking(move || {
+            use crate::application::ports::theme_ports::ThemeCatalogueLoader;
+            startup_loader.load()
+        })
+        .await
+        .map_err(|e| DomainError::internal_error("Theme", e.to_string()))??;
+        // The one construction-time read that is FATAL, and so the one
+        // thing standing between `generate-openapi` and a database. It
+        // asks which theme is active, which cannot change the shape of the
+        // API — so `SpecOnly` resolves to the default instead of reading.
+        let settings_repo_for_theme = Arc::new(
+            crate::infrastructure::repositories::pg::SettingsPgRepository::new(pool.clone()),
+        );
+        let theme = match bootstrap {
+            Bootstrap::Serving => {
+                crate::application::services::theme_service::ThemeService::new(
+                    settings_repo_for_theme,
+                    catalogue,
+                )
+                .await?
+            }
+            Bootstrap::SpecOnly => {
+                crate::application::services::theme_service::ThemeService::without_stored_selection(
+                    settings_repo_for_theme,
+                    catalogue,
+                )?
+            }
+        };
+        let theme_service = Arc::new(
+            theme
+                .with_loader(theme_loader)
+                .with_forced_default(self.config.themes.force_default),
+        );
+
         // 9. Assemble final AppState
         let mut app_state = AppState {
+            theme_service,
             core,
             repositories: repos,
             applications: apps,
@@ -2688,11 +2894,14 @@ impl AppServiceFactory {
             people_service,
             storage_usage_service,
             grant_cleanup_service,
+            app_password_cleanup_service,
             last_seen_tracker,
             calendar_service: None,
             calendar_use_case: None,
+            caldav_sync_collection_service: None,
             addressbook_use_case: None,
             contact_use_case: None,
+            carddav_sync_collection_service: None,
             music_service: None,
             wopi_token_service: None,
             wopi_lock_service: None,
@@ -3248,6 +3457,16 @@ impl AppServiceFactory {
                         && !eff.client_id.is_empty()
                         && !eff.client_secret.is_empty() =>
                 {
+                    // #117: refuse to start on an unparseable redirect list. A
+                    // bad entry would otherwise fall back to the primary at
+                    // request time and hide the misconfiguration — fail loud.
+                    if let Err(msg) = eff.redirects() {
+                        return Err(DomainError::new(
+                            ErrorKind::InternalError,
+                            "OIDC",
+                            format!("Invalid OXICLOUD_OIDC_REDIRECT_URI: {msg}"),
+                        ));
+                    }
                     let oidc_svc = Arc::new(
                         crate::infrastructure::services::oidc_service::OidcService::new(
                             eff.clone(),
@@ -3348,7 +3567,23 @@ impl AppServiceFactory {
             .await;
 
             // 9b-2. Log whether system needs first-time admin setup
-            if !admin_svc.is_system_initialized().await {
+            let initialized = app_state.is_system_initialized().await.unwrap_or_else(|e| {
+                tracing::error!("setup status probe failed: {e}");
+                // Fail closed: a read error is not proof that no admin exists.
+                true
+            });
+            let password_allowed = app_state
+                .auth_service
+                .as_ref()
+                .is_some_and(|a| a.auth_application_service.is_password_login_allowed());
+            if !initialized && !password_allowed {
+                tracing::warn!(
+                    "SYSTEM NOT INITIALIZED — password login is off, so /api/setup is closed. \
+                     Bootstrap the first admin by signing in via OIDC with a group listed in \
+                     OXICLOUD_OIDC_ADMIN_GROUPS, or run `oxicloud user promote-to-owner` \
+                     for an existing user."
+                );
+            } else if !initialized {
                 tracing::warn!("╔══════════════════════════════════════════════════════════╗");
                 tracing::warn!("║  SYSTEM NOT INITIALIZED — first admin setup required     ║");
                 tracing::warn!("║                                                          ║");
@@ -3376,6 +3611,16 @@ impl AppServiceFactory {
                     user_repo,
                     session_repo,
                     base_url,
+                    // Approving a device code mints a session, so this
+                    // door owes the same account checks as the password
+                    // and OPAQUE ones.
+                    self.config.auth.require_verified_email,
+                    // Revoking a device revokes its session, and that is
+                    // only immediate if the cached flags are dropped —
+                    // otherwise the device keeps working until the TTL
+                    // rolls. The narrow port, not the whole auth
+                    // service: this one revokes, it does not mint.
+                    auth_svc.auth_application_service.clone(),
                 ));
                 app_state.device_auth_service = Some(device_auth_svc);
                 tracing::info!("Device Authorization Grant (RFC 8628) service initialized");
@@ -3436,13 +3681,29 @@ impl AppServiceFactory {
                     todo_repo,
                 )
             );
+            let calendar_sync_change_repo = Arc::new(
+                crate::infrastructure::repositories::pg::CalendarSyncChangePgRepository::new(
+                    pool.clone(),
+                ),
+            );
             let calendar_service = Arc::new(
                 crate::application::services::calendar_service::CalendarService::new(
-                    calendar_storage,
+                    calendar_storage.clone(),
                     authorization.clone(),
                 ),
             );
             app_state.calendar_use_case = Some(calendar_service as Arc<CalendarService>);
+
+            // RFC 6578 sync-collection — dedicated service (mirrors
+            // CarddavSyncCollectionService below), fixing the previous
+            // inconsistency of CalendarService owning this inline.
+            app_state.caldav_sync_collection_service = Some(Arc::new(
+                crate::application::services::caldav_sync_collection_service::CaldavSyncCollectionService::new(
+                    calendar_sync_change_repo,
+                    calendar_storage,
+                    authorization.clone(),
+                ),
+            ));
 
             // CardDAV
             let address_book_repo: Arc<AddressBookPgRepository> = Arc::new(
@@ -3459,7 +3720,7 @@ impl AppServiceFactory {
             let contact_storage = Arc::new(
                 crate::infrastructure::adapters::contact_storage_adapter::ContactStorageAdapter::new(
                     address_book_repo,
-                    contact_repo,
+                    contact_repo.clone(),
                     group_repo,
                 ),
             );
@@ -3467,6 +3728,22 @@ impl AppServiceFactory {
                 Arc::new(ContactService::new(contact_storage, authorization.clone()));
             app_state.addressbook_use_case = Some(contact_service.clone());
             app_state.contact_use_case = Some(contact_service);
+
+            // RFC 6578 sync-collection — dedicated service (mirrors
+            // WebdavSyncCollectionService), holding its own change-log repo
+            // plus the raw contact repo for resolving Created/Updated rows.
+            let contact_sync_change_repo = Arc::new(
+                crate::infrastructure::repositories::pg::ContactSyncChangePgRepository::new(
+                    pool.clone(),
+                ),
+            );
+            app_state.carddav_sync_collection_service = Some(Arc::new(
+                crate::application::services::carddav_sync_collection_service::CarddavSyncCollectionService::new(
+                    contact_sync_change_repo,
+                    contact_repo.clone(),
+                    authorization.clone(),
+                ),
+            ));
 
             tracing::info!("CalDAV and CardDAV services initialized with PostgreSQL repositories");
         }
@@ -3953,6 +4230,12 @@ impl AppServiceFactory {
 /// Container for core services
 #[derive(Clone)]
 pub struct CoreServices {
+    /// Backs off any DAV client failing auth in a loop — `/webdav`,
+    /// `/caldav`, `/carddav` and `/remote.php/dav` alike. On `core`
+    /// rather than beside the NextCloud services because the behaviour is
+    /// a property of Basic-auth DAV, not of one protocol, and native DAV
+    /// must stay protected when NextCloud is turned off.
+    pub auth_failure_backoff: Arc<crate::interfaces::middleware::rate_limit::AuthFailureBackoff>,
     pub path_service: Arc<PathService>,
     pub file_content_cache: Arc<FileContentCache>,
     pub thumbnail_service: Arc<ThumbnailService>,
@@ -4041,6 +4324,9 @@ pub struct RepositoryServices {
     /// so the handler's `None` arm is unreachable belt-and-braces rather than
     /// the gate itself.
     pub recent_changes_repository: Option<Arc<RecentChangesPgRepository>>,
+    /// RFC 6578 `sync-collection` change log for WebDAV files/folders.
+    pub folder_sync_change_repository:
+        Arc<crate::infrastructure::repositories::pg::FolderSyncChangePgRepository>,
 }
 
 /// Container for application services
@@ -4067,6 +4353,11 @@ pub struct ApplicationServices {
     pub recent_service: Option<Arc<RecentService>>,
     pub audio_metadata_service: Option<Arc<AudioMetadataService>>,
     pub media_metadata_service: Arc<MediaMetadataService>,
+    /// RFC 6578 `sync-collection` REPORT — real incremental sync for
+    /// WebDAV files/folders (plain WebDAV + NextCloud surfaces).
+    pub webdav_sync_collection_service: Arc<
+        crate::application::services::webdav_sync_collection_service::WebdavSyncCollectionService,
+    >,
 }
 
 /// Container for authentication services
@@ -4090,6 +4381,7 @@ pub struct NextcloudServices {
 /// Global application state for dependency injection
 #[derive(Clone)]
 pub struct AppState {
+    pub theme_service: Arc<crate::application::services::theme_service::ThemeService<crate::infrastructure::repositories::pg::SettingsPgRepository>>,
     pub core: CoreServices,
     pub repositories: RepositoryServices,
     pub applications: ApplicationServices,
@@ -4202,6 +4494,21 @@ pub struct AppState {
     pub grant_cleanup_service: Option<
         Arc<crate::infrastructure::services::grant_cleanup_service::GrantCleanupService>,
     >,
+    /// App-password janitor, registered on its configured cadence
+    /// (daily by default). Exposed on `AppState` for the same reason
+    /// as `grant_cleanup_service`: the admin trigger endpoint invokes
+    /// `sweep(Some(0))` for the `?force=true` grace-override path, which
+    /// is also how an integration test reaches a credential without
+    /// waiting the grace out.
+    ///
+    /// Always `Some`: unlike the grant purge there is no enable switch,
+    /// because the job only deletes rows and an empty table makes it a
+    /// no-op. Widening the windows is how an operator makes it inert.
+    pub app_password_cleanup_service: Option<
+        Arc<
+            crate::infrastructure::services::app_password_cleanup_service::AppPasswordCleanupService,
+        >,
+    >,
     /// Per-session liveness tracker — the auth middleware calls
     /// `stamp(session_id)` after every successful token validation,
     /// and a background loop flushes the DashMap to `auth.sessions.
@@ -4214,8 +4521,20 @@ pub struct AppState {
     >,
     pub calendar_service: Option<Arc<CalendarService>>,
     pub calendar_use_case: Option<Arc<CalendarService>>,
+    /// RFC 6578 `sync-collection` REPORT — real incremental sync for
+    /// CalDAV events. Separate service (mirrors
+    /// `carddav_sync_collection_service`) rather than folded into
+    /// `CalendarService` — see `CaldavSyncCollectionService`'s doc comment.
+    pub caldav_sync_collection_service:
+        Option<Arc<crate::application::services::caldav_sync_collection_service::CaldavSyncCollectionService>>,
     pub addressbook_use_case: Option<Arc<ContactService>>,
     pub contact_use_case: Option<Arc<ContactService>>,
+    /// RFC 6578 `sync-collection` REPORT — real incremental sync for
+    /// CardDAV contacts. Separate service (mirrors
+    /// `webdav_sync_collection_service`) rather than folded into
+    /// `ContactService` — see `CarddavSyncCollectionService`'s doc comment.
+    pub carddav_sync_collection_service:
+        Option<Arc<crate::application::services::carddav_sync_collection_service::CarddavSyncCollectionService>>,
     pub music_service: Option<Arc<MusicService>>,
     pub wopi_token_service:
         Option<Arc<crate::application::services::wopi_token_service::WopiTokenService>>,
@@ -4437,6 +4756,26 @@ pub struct AppState {
 // All AppState construction is done via struct literal in build_app_state().
 
 impl AppState {
+    /// True once a first admin exists. The flag is set by `/api/setup`; an
+    /// admin or owner bootstrapped another way (OIDC admin group, CLI) counts
+    /// too and pins the flag, so removing every admin later can't reopen
+    /// `/api/setup` (#112).
+    pub async fn is_system_initialized(&self) -> Result<bool, DomainError> {
+        if let Some(admin_svc) = &self.admin_settings_service
+            && admin_svc.is_system_initialized().await
+        {
+            return Ok(true);
+        }
+        let has_admin = match &self.auth_service {
+            Some(auth) => auth.auth_application_service.count_admin_users().await? > 0,
+            None => false,
+        };
+        if has_admin && let Some(admin_svc) = &self.admin_settings_service {
+            admin_svc.try_claim_initialization(Uuid::nil()).await?;
+        }
+        Ok(has_admin)
+    }
+
     /// Drive-aware RFC 4331 quota resolution — shared by the native and
     /// NextCloud-compatible WebDAV PROPFIND handlers so both surfaces
     /// report the same numbers for the same drive.

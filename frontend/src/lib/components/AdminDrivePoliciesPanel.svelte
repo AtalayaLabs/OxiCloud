@@ -611,7 +611,7 @@
 		)}
 	</p>
 
-	<div class="admin-card dp__card" data-testid="admin-policy-defaults-table">
+	<div class="section-card dp__card" data-testid="admin-policy-defaults-table">
 		<table class="dp__table">
 			<thead>
 				<tr>
@@ -696,7 +696,7 @@
 
 		{#each KINDS as kind (kind)}
 			{#if states[kind].error}
-				<p class="admin-result admin-result--error">{states[kind].error}</p>
+				<p class="section-result section-result--error">{states[kind].error}</p>
 			{/if}
 			<p
 				class="dp__savestate"
@@ -720,7 +720,7 @@
 		{/each}
 	</div>
 
-	<div class="admin-card" bind:this={driftCardEl}>
+	<div class="section-card" bind:this={driftCardEl}>
 		<h2>
 			{t(
 				'admin.drive_policies.drift_title',
@@ -736,7 +736,7 @@
 		</p>
 
 		{#if driftError}
-			<p class="admin-result admin-result--error">{driftError}</p>
+			<p class="section-result section-result--error">{driftError}</p>
 		{:else if drift === null}
 			<p class="muted">{t('common.loading', 'Loading…')}</p>
 		{:else if drift.length === 0}
@@ -755,7 +755,7 @@
 		{/if}
 	</div>
 
-	<div class="admin-card">
+	<div class="section-card">
 		<h2>{t('admin.drive_policies.reports', 'Compliance')}</h2>
 		<p class="muted">
 			{t(
@@ -782,7 +782,7 @@
 		</div>
 
 		{#if findingsError}
-			<p class="admin-result admin-result--error">{findingsError}</p>
+			<p class="section-result section-result--error">{findingsError}</p>
 		{:else if findings === null}
 			<p class="muted">{t('common.loading', 'Loading…')}</p>
 		{:else}
@@ -808,7 +808,7 @@
 					)}
 				</p>
 			{:else if lastScanScope !== 'all'}
-				<p class="admin-result admin-result--warn">
+				<p class="section-result section-result--warn">
 					{t(
 						'admin.drive_policies.shares_partial',
 						{ name: driveLabel(lastScanScope) },
@@ -847,10 +847,10 @@
 						<details class="dp__drive" open={sharesByDrive.length === 1}>
 							<summary class="dp__drive-summary">
 								{#if driveKindLabel(group.driveId)}
-									<span class="admin-chip">{driveKindLabel(group.driveId)}</span>
+									<span class="section-chip">{driveKindLabel(group.driveId)}</span>
 								{/if}
 								<span class="dp__drive-name">{driveLabel(group.driveId)}</span>
-								<span class="admin-chip">{group.items.length}</span>
+								<span class="section-chip">{group.items.length}</span>
 								<!-- A trailing action rather than the row itself: the
 								     summary's job is to expand, so editing gets its own
 								     target. `preventDefault` stops the click toggling too. -->
@@ -908,7 +908,7 @@
 	</div>
 
 	{#if policyDriveError}
-		<p class="admin-result admin-result--error">{policyDriveError}</p>
+		<p class="section-result section-result--error">{policyDriveError}</p>
 	{/if}
 
 	<!--
@@ -961,7 +961,7 @@
 />
 
 <style>
-	/* The panel's sections are `.admin-card` (global). Lay them out here;
+	/* The panel's sections are `.section-card` (global). Lay them out here;
 	   the shared stylesheet owns the surface, radius and shadow. */
 	.dp {
 		display: flex;

@@ -93,7 +93,9 @@
     "toggle": "ナビゲーションメニューを切り替えます",
     "account": "アカウント",
     "section_library": "ライブラリ",
-    "section_sharing": "共有"
+    "section_sharing": "共有",
+    "calendars": "カレンダー",
+    "profile_sections": "プロフィールのセクション"
   },
   "photos": {
     "empty_state": "写真はまだありません",
@@ -399,6 +401,10 @@
     "add": "追加",
     "adding": "追加中…",
     "clear_selection": "別の相手を選ぶ",
+    "already_via": "{{source}} 経由で既にアクセス権があります",
+    "add_someone_else": "他の相手を追加…",
+    "add_n": "{{n}} 件を追加",
+    "remove_pick": "リストから削除",
     "preview": "プレビュー",
     "the_drive": "ドライブ",
     "none_direct": "このアイテム自体には公開リンクはありません。",
@@ -611,7 +617,36 @@
     "new_text_file_binary_ext_title": "非テキスト拡張子",
     "new_text_file_binary_ext_message": "「{{name}}」はテキストファイルではないようです。エディターはテキストとして開きます — 通常、バイナリ形式はこれで壊れます。それでも続行しますか?",
     "confirm_delete_permanent": "「{{name}}」を完全に削除しますか?この操作は取り消せません。",
-    "confirm_batch_delete_permanent": "{{n}} 件のアイテムを完全に削除しますか?この操作は取り消せません。"
+    "confirm_batch_delete_permanent": "{{n}} 件のアイテムを完全に削除しますか?この操作は取り消せません。",
+    "comparing_n": "{{done}}/{{total}} ファイルを比較中…",
+    "upload_up_to_date": "すべて最新です — 同一の {{n}} ファイルはスキップされました",
+    "uploaded_with_skipped": "{{ok}} 件アップロード · {{skipped}} 件の変更なしをスキップ",
+    "upload_conflict": {
+      "title": "アップロードの競合 ({{n}})",
+      "intro": "このフォルダーには異なる内容の同名項目がすでに存在します。",
+      "summary_new": "新規 {{n}}",
+      "summary_identical": "変更なし {{n}}（自動スキップ）",
+      "summary_conflicts": "競合 {{n}}",
+      "skip_all": "すべてスキップ",
+      "replace_if_newer": "新しい場合のみ置換",
+      "replace_all": "すべて置換",
+      "keep_both_all": "両方保持",
+      "action_skip": "スキップ",
+      "action_replace": "置換",
+      "action_keep_both": "両方保持",
+      "badge_local_newer": "ローカルが新しい",
+      "badge_remote_newer": "サーバーが新しい",
+      "badge_same_mtime": "同じ更新日時",
+      "badge_readonly": "読み取り専用",
+      "badge_kind_mismatch": "フォルダー/ファイルの競合",
+      "local_label": "この端末: {{size}} · {{date}}",
+      "local_label_nodate": "この端末: {{size}}",
+      "remote_label": "サーバー: {{size}} · {{date}}",
+      "kind_mismatch_hint": "サーバー上に異なる種別の項目が存在するため「{{path}}」を上書きできません。スキップまたは両方保持を選択してください。",
+      "keep_both_hint": "別名で保存（例: {{name}}）",
+      "confirm_continue": "続行（{{n}} 件アップロード）",
+      "confirm_skip_all": "すべての競合をスキップ"
+    }
   },
   "dialogs": {
     "rename_folder": "フォルダ名を変更",
@@ -684,7 +719,8 @@
     "not_found": "このアイテムは存在しません。",
     "conflict": "その名前のアイテムは既に存在します。",
     "transient_backend": "ストレージが一時的に利用できません。再試行してください。",
-    "network": "サーバーに接続できませんでした。接続を確認して、もう一度お試しください。"
+    "network": "サーバーに接続できませんでした。接続を確認して、もう一度お試しください。",
+    "precondition_failed": "このファイルは他のユーザーによって変更されました。更新してからもう一度お試しください。"
   },
   "breadcrumb": {
     "home": "ホーム",
@@ -962,7 +998,6 @@
     "inactive": "非アクティブ",
     "you_badge": "(あなた)",
     "local": "ローカル",
-    "never": "未ログイン",
     "just_now": "たった今",
     "minutes_ago": "{{n}}分前",
     "hours_ago": "{{n}}時間前",
@@ -1119,7 +1154,6 @@
     "storage": "ストレージ",
     "storage_endpoint": "エンドポイントURL",
     "storage_tab": "ストレージ",
-    "time_min_ago": "{{n}}分前",
     "title": "管理者",
     "user": "ユーザー",
     "username": "ユーザー名",
@@ -1329,9 +1363,6 @@
     "storage_size": "保存済み",
     "storage_test": "テスト",
     "storage_backend_audit": "バックエンドの一貫性",
-    "time_day_ago": "{{n}} 日前",
-    "time_hour_ago": "{{n}} 時間前",
-    "time_just_now": "ちょうど今",
     "unchanged": "最新の状態を保つには空白のままにしてください",
     "running": "実行中…",
     "maintenance": "メンテナンス",
@@ -1462,7 +1493,6 @@
       "empty": "現在のフィルターに一致するセッションはありません。",
       "revoke_self_confirm": "⚠️  これはあなたの現在のセッションです。取り消すと直ちにサインアウトされ、再度サインインが必要になります。続行しますか？",
       "revoke_confirm": "このセッションを取り消しますか？ そのブラウザからの次のリクエストは 401 になります。",
-      "revoke_lag_notice": "セッションを取り消すと、リフレッシュ経路は直ちに切断されますが、ブラウザにすでに存在する JWT は次のリフレッシュ試行まで最大 {{secs}} 秒間有効なままです。",
       "origin": {
         "password": "パスワード",
         "opaque": "OPAQUE",
@@ -1474,7 +1504,8 @@
       "online": "オンライン",
       "idle": "アイドル",
       "presence_online_tooltip": "オンライン — 最終アクセス {{ago}}",
-      "presence_idle_tooltip": "アイドル — 最終アクセス {{ago}}"
+      "presence_idle_tooltip": "アイドル — 最終アクセス {{ago}}",
+      "ip_roamed_hint": "作成時とは異なるアドレスから最後に使用されました。移動するクライアントでは通常のことですが、長期間のセッションでは確認する価値があります。"
     },
     "storage_backend_audit_triggered": "backend_consistency が `{{name}}` に対して開始されました — バックグラウンドタスクタブで確認してください。",
     "drive_policies": {
@@ -1617,7 +1648,20 @@
     "backend_stored": "保存済み",
     "backend_dedup_ratio": "重複排除比",
     "backend_referenced": "参照済み",
-    "backend_referenced_hint": "blob 参照の合計 (サイズ × ref_count)。サムネイル、派生アセット、GC 待ちの blob がまだ参照を保持しているため、ドライブの合計を超えることがあります。"
+    "backend_referenced_hint": "blob 参照の合計 (サイズ × ref_count)。サムネイル、派生アセット、GC 待ちの blob がまだ参照を保持しているため、ドライブの合計を超えることがあります。",
+    "appearance": {
+      "title": "外観",
+      "description": "このインスタンスのすべてのユーザーに適用する外観を選択します。ライト、ダーク、システムの各モードは個人設定のままです。",
+      "active": "有効なテーマ: {{theme}}",
+      "unavailable": "保存されたテーマ「{{theme}}」は利用できません。内蔵の既定テーマを使用しています。",
+      "theme": "全体のテーマ",
+      "saved": "保存しました。次回ページを完全に読み込んだときにテーマが適用されます。",
+      "invalid": "一部のインストール済みテーマが除外されました。詳細はサーバーログを確認してください。",
+      "refresh": "更新",
+      "refreshed": "テーマファイルを再読み込みしました。CSS の変更を適用するにはページを再読み込みしてください。",
+      "recovery": "復旧のため、運用者が内蔵テーマを強制的に有効にしています。保存された選択は保持されます。"
+    },
+    "oidc_callbacks": "コールバック URL"
   },
   "profile": {
     "page_title": "プロフィール",
@@ -1724,7 +1768,40 @@
     "sso_disconnect_confirm_message": "これ以降は、パスワードまたは不透明な資格情報を使用してのみサインインできます。",
     "sso_disconnect_confirm_button": "切断する",
     "sso_unlinked_success": "シングル サインオンが切断されました。",
-    "sso_unlink_no_alt_auth": "最初にパスワードを設定してください。そうしないとロックアウトされてしまいます。"
+    "sso_unlink_no_alt_auth": "最初にパスワードを設定してください。そうしないとロックアウトされてしまいます。",
+    "add": "追加",
+    "app_pw_created_title": "今すぐこのパスワードをコピーしてください",
+    "app_pw_label": "ラベル",
+    "app_pw_label_required": "パスワードにラベルを付けてください。",
+    "app_pw_new_title": "新しいアプリパスワード",
+    "app_pw_saved_it": "保存しました",
+    "app_pw_scopes": "このパスワードが許可するアクセス",
+    "col_access": "アクセス",
+    "copy": "コピー",
+    "delete_title": "削除",
+    "disable": "無効にする",
+    "disabled": "無効",
+    "enable": "有効にする",
+    "expired": "期限切れ",
+    "origin_client": "クライアント",
+    "scopes_edit": "スコープ",
+    "scopes_edit_title": "このアプリパスワードのアクセス範囲",
+    "scopes_none": "なし",
+    "section_account": "アカウント",
+    "section_authentication": "認証",
+    "section_sessions": "セッション",
+    "section_app_passwords": "アプリパスワード",
+    "sessions": {
+      "intro": "アカウントにサインインしているすべてのブラウザー。見覚えのないものは失効させてください。",
+      "include_revoked": "失効済みを表示",
+      "include_revoked_hint": "失効または期限切れのセッションも一覧に表示します。",
+      "revoke_title": "このセッションを失効させますか？",
+      "revoke_body": "そのブラウザーは次のリクエストでサインアウトされます。実行中の処理は停止します。",
+      "revoke_current_title": "このブラウザーからサインアウトしますか？",
+      "revoke_current_body": "これは現在使用中のセッションです。失効させるとすぐにサインアウトされ、再度サインインが必要になります。",
+      "revoked": "セッションを失効させました。",
+      "revoked_current": "このブラウザーからサインアウトしました。"
+    }
   },
   "upload": {
     "uploading": "アップロード中...",
@@ -1975,7 +2052,8 @@
     "not_found": "コードが見つからないか、有効期限が切れています。確認してもう一度お試しください。",
     "scopes": "アクセス",
     "title": "デバイスの検証",
-    "unauthorized": "デバイスを認証するにはログインする必要があります。まずログインしてください。"
+    "unauthorized": "デバイスを認証するにはログインする必要があります。まずログインしてください。",
+    "scopes_none": "なし — この要求はアクセスを許可しません。"
   },
   "expiryBucket": {
     "expired": "期限切れ",
@@ -2002,7 +2080,26 @@
     "grant_title": "アクセスを許可する",
     "invalid_token": "無効なセッショントークンです。",
     "success_body": "これでアプリケーションに戻ることができます。アプリケーションは接続されています。",
-    "success_title": "アクセスが許可されました"
+    "success_title": "アクセスが許可されました",
+    "change_access": "変更",
+    "choose_drive": "どのドライブですか？",
+    "confirm_other_browser": "この要求は別の端末またはブラウザーで開始されました。開始したのは自分です。",
+    "continue_to_app": "OxiCloud に進む",
+    "flow_expired": "この要求は期限切れです。Nextcloud クライアントからやり直してください。",
+    "grant_btn": "アクセスを許可",
+    "grant_expired_inline": "この要求は期限切れです。クライアントからやり直してください。",
+    "grant_expires_in": "有効期限まで",
+    "grant_failed": "要求を完了できませんでした。",
+    "grant_subtitle_client": "接続中",
+    "home": "個人用",
+    "other_browser": "この要求は別の場所で開始されました。自分で開始した場合のみ続行してください。",
+    "scopes_restriction": "スコープの制限",
+    "scopes_restriction_help": "このクライアントはここに挙げた領域にのみアクセスできます。",
+    "sign_out_here": "このブラウザーからサインアウト",
+    "unknown_client": "クライアント",
+    "deny_btn": "拒否",
+    "refused_body": "要求を拒否しました。何も接続されておらず、この要求はもう使用できません。",
+    "needs_username": "このアカウントにはユーザー名がないため、クライアントはサインインできません。プロフィールでユーザー名を追加してから、もう一度お試しください。"
   },
   "search": {
     "size_label": "サイズ",
@@ -2201,5 +2298,42 @@
       "body": "しばらくしてからもう一度お試しください。"
     },
     "go_home": "ホームに戻る"
+  },
+  "scopes": {
+    "access_none": "アクセスなし",
+    "access_ro": "読み取りのみ",
+    "access_rw": "読み取りと書き込み",
+    "account": "あなたのプロフィール",
+    "account_help": "お名前、メールアドレス、各種設定。",
+    "admin": "管理",
+    "admin_help": "サーバー管理。アプリパスワードや端末には決して許可されません。",
+    "calendar": "カレンダー",
+    "calendar_help": "CalDAV 経由のカレンダー、イベント、タスク。",
+    "contacts": "連絡先",
+    "contacts_help": "CardDAV 経由のアドレス帳と連絡先。",
+    "faces": "写真の人物",
+    "faces_help": "写真の中で認識された人物とその名前。",
+    "files": "ファイル",
+    "files_help": "ファイルとフォルダー。写真と音楽も含みます — いずれも同じファイルを別の形で見たものです。",
+    "none_available": "この種類の資格情報に利用できる領域はありません。",
+    "not_granted": "許可されていません",
+    "security": "資格情報",
+    "security_help": "資格情報の作成と失効。アプリパスワードには決して許可されないため、別の資格情報を作ることはできません。",
+    "sharing": "共有",
+    "sharing_help": "共有と、アクセス権を持つ相手。ファイルの共有相手を見るには読み取りだけで足ります。"
+  },
+  "login": {
+    "flow_nextcloud_pairing": "Nextcloud クライアントの接続を完了するにはサインインしてください。",
+    "flow_expired": "要求は期限切れです — クライアントからやり直してください。",
+    "continue_as_this_account": "続行",
+    "use_another_account": "別のアカウントを使用",
+    "signed_in_as": "次のアカウントでサインインしています"
+  },
+  "time": {
+    "never": "未ログイン",
+    "just_now": "ちょうど今",
+    "min_ago": "{{n}}分前",
+    "hour_ago": "{{n}} 時間前",
+    "day_ago": "{{n}} 日前"
   }
 }

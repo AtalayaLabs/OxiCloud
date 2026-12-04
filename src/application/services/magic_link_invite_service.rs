@@ -486,10 +486,14 @@ impl MagicLinkInviteService {
     /// or not the user exists / is eligible — the token row is just
     /// not created in those branches, so nothing is leaked by the
     /// presence or absence of the cookie.
+    /// `pending_flow` is a continuation to resume after redemption — a
+    /// NextCloud pairing today. Stored on the token row, never put in the
+    /// emailed URL: see `MagicLinkToken::pending_flow`.
     pub async fn send_login_link(
         &self,
         raw_email: &str,
         request_challenge: &str,
+        pending_flow: Option<&str>,
     ) -> Result<(), DomainError> {
         let normalised = match normalize_email(raw_email) {
             Ok(n) => n,
@@ -579,7 +583,8 @@ impl MagicLinkInviteService {
             chrono::Duration::minutes(self.magic_link_cfg.login_ttl_minutes as i64),
             None,
             Some(request_challenge.to_string()),
-        );
+        )
+        .with_pending_flow(pending_flow.map(str::to_string));
         self.magic_link_repo.create(&token).await?;
 
         let link = format!(

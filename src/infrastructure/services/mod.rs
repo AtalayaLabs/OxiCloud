@@ -1,3 +1,4 @@
+pub mod app_password_cleanup_service;
 pub mod audio_metadata_service;
 pub mod azure_blob_backend;
 pub mod backend_cache_cleanup_service;
@@ -79,6 +80,7 @@ pub mod share_ring;
 pub mod share_unlock_cookie;
 pub mod smtp_email_sender;
 pub mod swappable_blob_backend;
+pub mod sync_log_retention_service;
 pub mod thumb_attached_import_service;
 pub mod thumb_derived_import_service;
 pub mod thumbnail_service;
@@ -94,3 +96,7 @@ pub mod webdav_lock_service;
 pub mod webhook_notification_sink;
 pub mod wopi_discovery_service;
 pub mod zip_service;
+
+pub mod theme_loader;
+
+pub mod theme_assets;

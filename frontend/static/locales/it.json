@@ -93,7 +93,9 @@
     "toggle": "Attiva/disattiva il menu di navigazione",
     "account": "Account",
     "section_library": "Libreria",
-    "section_sharing": "Condivisione"
+    "section_sharing": "Condivisione",
+    "calendars": "Calendari",
+    "profile_sections": "Sezioni del profilo"
   },
   "photos": {
     "empty_state": "Nessuna foto ancora",
@@ -399,6 +401,10 @@
     "add": "Aggiungi",
     "adding": "Aggiunta…",
     "clear_selection": "Scegli un’altra persona",
+    "already_via": "ha già accesso tramite {{source}}",
+    "add_someone_else": "Aggiungi un’altra persona…",
+    "add_n": "Aggiungi {{n}}",
+    "remove_pick": "Rimuovi dall’elenco",
     "preview": "Anteprima",
     "the_drive": "l'unità",
     "none_direct": "Nessun link pubblico su questo elemento stesso.",
@@ -611,7 +617,36 @@
     "new_text_file_binary_ext_title": "Estensione non testuale",
     "new_text_file_binary_ext_message": "«{{name}}» non sembra un file di testo. L'editor lo aprirà come testo — di solito questo danneggia i formati binari. Continuare comunque?",
     "confirm_delete_permanent": "Eliminare definitivamente «{{name}}»? Questa azione non può essere annullata.",
-    "confirm_batch_delete_permanent": "Eliminare definitivamente {{n}} elementi? Questa azione non può essere annullata."
+    "confirm_batch_delete_permanent": "Eliminare definitivamente {{n}} elementi? Questa azione non può essere annullata.",
+    "comparing_n": "Confronto {{done}}/{{total}} file…",
+    "upload_up_to_date": "Tutto è già aggiornato — {{n}} file identico/i ignorato/i",
+    "uploaded_with_skipped": "{{ok}} caricato/i · {{skipped}} invariato/i ignorato/i",
+    "upload_conflict": {
+      "title": "Conflitti di caricamento ({{n}})",
+      "intro": "Alcuni elementi esistono già in questa cartella con contenuto diverso.",
+      "summary_new": "{{n}} nuovo/i",
+      "summary_identical": "{{n}} invariato/i (ignorati)",
+      "summary_conflicts": "{{n}} conflitto/i",
+      "skip_all": "Ignora tutto",
+      "replace_if_newer": "Sostituisci se più recente",
+      "replace_all": "Sostituisci tutto",
+      "keep_both_all": "Mantieni entrambi",
+      "action_skip": "Ignora",
+      "action_replace": "Sostituisci",
+      "action_keep_both": "Mantieni entrambi",
+      "badge_local_newer": "Locale più recente",
+      "badge_remote_newer": "Server più recente",
+      "badge_same_mtime": "Stessa data di modifica",
+      "badge_readonly": "Sola lettura",
+      "badge_kind_mismatch": "Conflitto cartella/file",
+      "local_label": "Questo dispositivo: {{size}} · {{date}}",
+      "local_label_nodate": "Questo dispositivo: {{size}}",
+      "remote_label": "Server: {{size}} · {{date}}",
+      "kind_mismatch_hint": "Impossibile sovrascrivere \"{{path}}\" perché sul server è presente un tipo di elemento diverso. Scegli Ignora o Mantieni entrambi.",
+      "keep_both_hint": "Salvato come es. {{name}}",
+      "confirm_continue": "Continua ({{n}} da caricare)",
+      "confirm_skip_all": "Ignora tutti i conflitti"
+    }
   },
   "dialogs": {
     "rename_folder": "Rinomina cartella",
@@ -684,7 +719,8 @@
     "not_found": "Questo elemento non esiste più.",
     "conflict": "Esiste già un elemento con quel nome.",
     "transient_backend": "Lo storage è temporaneamente non disponibile. Riprova.",
-    "network": "Impossibile raggiungere il server. Controlla la connessione e riprova."
+    "network": "Impossibile raggiungere il server. Controlla la connessione e riprova.",
+    "precondition_failed": "Questo file è stato modificato da qualcun altro. Aggiorna e riprova."
   },
   "breadcrumb": {
     "home": "Home",
@@ -962,7 +998,6 @@
     "inactive": "Inattivo",
     "you_badge": "(tu)",
     "local": "Locale",
-    "never": "Mai",
     "just_now": "Proprio adesso",
     "minutes_ago": "{{n}}min fa",
     "hours_ago": "{{n}}h fa",
@@ -1119,7 +1154,6 @@
     "storage": "Archiviazione",
     "storage_endpoint": "URL endpoint",
     "storage_tab": "Archiviazione",
-    "time_min_ago": "{{n}} min fa",
     "title": "Admin",
     "user": "Utente",
     "username": "Nome utente",
@@ -1329,9 +1363,6 @@
     "storage_size": "Memorizzato",
     "storage_test": "Prova",
     "storage_backend_audit": "Coerenza del back-end",
-    "time_day_ago": "{{n}} giorni fa",
-    "time_hour_ago": "{{n}} h fa",
-    "time_just_now": "proprio adesso",
     "unchanged": "Lascia vuoto per rimanere aggiornato",
     "running": "Corsa…",
     "maintenance": "Manutenzione",
@@ -1462,7 +1493,6 @@
       "empty": "Nessuna sessione corrisponde al filtro attuale.",
       "revoke_self_confirm": "⚠️  Questa è la TUA sessione corrente. Revocarla ti disconnetterà immediatamente e dovrai accedere di nuovo. Continuare?",
       "revoke_confirm": "Revocare questa sessione? La prossima richiesta da quel browser risponderà 401.",
-      "revoke_lag_notice": "Revocare una sessione interrompe immediatamente il suo percorso di aggiornamento, ma qualsiasi JWT già presente nel browser rimane valido fino a {{secs}} secondi, fino al prossimo tentativo di aggiornamento.",
       "origin": {
         "password": "Password",
         "opaque": "OPAQUE",
@@ -1474,7 +1504,8 @@
       "online": "online",
       "idle": "inattivo",
       "presence_online_tooltip": "Online — ultima volta {{ago}}",
-      "presence_idle_tooltip": "Inattivo — ultima volta {{ago}}"
+      "presence_idle_tooltip": "Inattivo — ultima volta {{ago}}",
+      "ip_roamed_hint": "Ultimo utilizzo da un indirizzo diverso da quello di creazione. Normale per un client in mobilità; da verificare su una sessione di lunga durata."
     },
     "storage_backend_audit_triggered": "backend_consistency attivato per `{{name}}` — seguilo nella scheda Attività in background.",
     "drive_policies": {
@@ -1617,7 +1648,20 @@
     "backend_stored": "Memorizzato",
     "backend_dedup_ratio": "Rapporto di deduplicazione",
     "backend_referenced": "Riferito",
-    "backend_referenced_hint": "Somma dei riferimenti ai blob (dimensione × ref_count). Può superare il totale del disco perché miniature, asset derivati e blob in attesa di garbage collection mantengono ancora riferimenti."
+    "backend_referenced_hint": "Somma dei riferimenti ai blob (dimensione × ref_count). Può superare il totale del disco perché miniature, asset derivati e blob in attesa di garbage collection mantengono ancora riferimenti.",
+    "appearance": {
+      "title": "Aspetto",
+      "description": "Scegli l’aspetto per tutti gli utenti di questa istanza. Le modalità chiara, scura e di sistema rimangono preferenze individuali.",
+      "active": "Tema attivo: {{theme}}",
+      "unavailable": "Il tema salvato «{{theme}}» non è disponibile. Viene utilizzato il tema predefinito integrato.",
+      "theme": "Tema globale",
+      "saved": "Salvato. Il tema verrà applicato al prossimo caricamento completo della pagina.",
+      "invalid": "Alcuni temi installati sono stati esclusi. Consulta i log del server per i dettagli.",
+      "refresh": "Aggiorna",
+      "refreshed": "File dei temi ricaricati. Ricarica la pagina per applicare le modifiche CSS.",
+      "recovery": "L’operatore ha imposto il tema integrato per il ripristino. La selezione salvata viene conservata."
+    },
+    "oidc_callbacks": "URL di callback"
   },
   "profile": {
     "page_title": "Profilo",
@@ -1724,7 +1768,40 @@
     "sso_disconnect_confirm_message": "Successivamente potrai accedere solo con la tua password o le credenziali OPAQUE.",
     "sso_disconnect_confirm_button": "Disconnetti",
     "sso_unlinked_success": "Single Sign-On disconnesso.",
-    "sso_unlink_no_alt_auth": "Imposta prima una password, altrimenti verrai bloccato."
+    "sso_unlink_no_alt_auth": "Imposta prima una password, altrimenti verrai bloccato.",
+    "add": "Aggiungi",
+    "app_pw_created_title": "Copia subito questa password",
+    "app_pw_label": "Etichetta",
+    "app_pw_label_required": "Assegna un'etichetta alla password.",
+    "app_pw_new_title": "Nuova password applicazione",
+    "app_pw_saved_it": "L'ho salvata",
+    "app_pw_scopes": "Accesso concesso da questa password",
+    "col_access": "Accesso",
+    "copy": "Copia",
+    "delete_title": "Elimina",
+    "disable": "Disattiva",
+    "disabled": "Disattivata",
+    "enable": "Attiva",
+    "expired": "Scaduta",
+    "origin_client": "client",
+    "scopes_edit": "Ambiti",
+    "scopes_edit_title": "Accesso per questa password applicazione",
+    "scopes_none": "Nessuno",
+    "section_account": "Account",
+    "section_authentication": "Autenticazione",
+    "section_sessions": "Sessioni",
+    "section_app_passwords": "Password per app",
+    "sessions": {
+      "intro": "Tutti i browser collegati al tuo account. Revoca ciò che non riconosci.",
+      "include_revoked": "Mostra revocate",
+      "include_revoked_hint": "Elenca anche le sessioni revocate o scadute.",
+      "revoke_title": "Revocare questa sessione?",
+      "revoke_body": "Quel browser verrà disconnesso alla richiesta successiva. Tutto ciò che stava facendo si interrompe.",
+      "revoke_current_title": "Disconnettere questo browser?",
+      "revoke_current_body": "È la sessione che stai usando adesso. Revocandola verrai disconnesso subito e dovrai accedere di nuovo.",
+      "revoked": "Sessione revocata.",
+      "revoked_current": "Disconnesso da questo browser."
+    }
   },
   "upload": {
     "uploading": "Caricamento in corso...",
@@ -1975,7 +2052,8 @@
     "not_found": "Codice non trovato o scaduto. Per favore controlla e riprova.",
     "scopes": "Accesso",
     "title": "Verifica del dispositivo",
-    "unauthorized": "Devi essere loggato per autorizzare un dispositivo. Effettua prima l'accesso."
+    "unauthorized": "Devi essere loggato per autorizzare un dispositivo. Effettua prima l'accesso.",
+    "scopes_none": "Nessuno — questa richiesta non concede alcun accesso."
   },
   "expiryBucket": {
     "expired": "Scaduto",
@@ -2002,7 +2080,26 @@
     "grant_title": "Concedi l'accesso",
     "invalid_token": "Token di sessione non valido.",
     "success_body": "Ora puoi tornare alla tua applicazione: è connessa.",
-    "success_title": "Accesso concesso"
+    "success_title": "Accesso concesso",
+    "change_access": "Modifica",
+    "choose_drive": "Quale unità?",
+    "confirm_other_browser": "Questa richiesta è stata avviata da un altro dispositivo o browser. Sono stato io.",
+    "continue_to_app": "Continua su OxiCloud",
+    "flow_expired": "Questa richiesta è scaduta. Riprova dal tuo client Nextcloud.",
+    "grant_btn": "Concedi accesso",
+    "grant_expired_inline": "Questa richiesta è scaduta. Riprova dal tuo client.",
+    "grant_expires_in": "Scade tra",
+    "grant_failed": "Impossibile completare la richiesta.",
+    "grant_subtitle_client": "Connessione di",
+    "home": "Personale",
+    "other_browser": "Questa richiesta è stata avviata altrove. Continua solo se è stata tua.",
+    "scopes_restriction": "Restrizione degli ambiti",
+    "scopes_restriction_help": "Questo client potrà accedere solo alle aree elencate qui.",
+    "sign_out_here": "Esci da questo browser",
+    "unknown_client": "Un client",
+    "deny_btn": "Rifiuta",
+    "refused_body": "Richiesta rifiutata. Non è stato connesso nulla e questa richiesta non è più utilizzabile.",
+    "needs_username": "Questo account non ha un nome utente, quindi un client non può accedere con esso. Aggiungi un nome utente nel tuo profilo e riprova."
   },
   "search": {
     "size_label": "Dimensione",
@@ -2201,5 +2298,42 @@
       "body": "Riprova tra un istante."
     },
     "go_home": "Torna alla home"
+  },
+  "scopes": {
+    "access_none": "Nessun accesso",
+    "access_ro": "Sola lettura",
+    "access_rw": "Lettura e scrittura",
+    "account": "Il tuo profilo",
+    "account_help": "Il tuo nome, indirizzo email e preferenze.",
+    "admin": "Amministrazione",
+    "admin_help": "Amministrazione del server. Mai concessa a una password applicazione o a un dispositivo.",
+    "calendar": "Calendari",
+    "calendar_help": "Calendari, eventi e attività tramite CalDAV.",
+    "contacts": "Contatti",
+    "contacts_help": "Rubriche e contatti tramite CardDAV.",
+    "faces": "Persone nelle foto",
+    "faces_help": "Persone riconosciute e i loro nomi nelle tue foto.",
+    "files": "File",
+    "files_help": "File e cartelle, comprese foto e musica: sono viste sugli stessi file.",
+    "none_available": "Nessuna area disponibile per questo tipo di credenziale.",
+    "not_granted": "Non concesso",
+    "security": "Credenziali",
+    "security_help": "Creazione e revoca di credenziali. Mai concessa a una password applicazione, così da non poterne creare un'altra.",
+    "sharing": "Condivisione",
+    "sharing_help": "Condivisioni e chi ha accesso. La sola lettura basta per vedere con chi è condiviso un file."
+  },
+  "login": {
+    "flow_nextcloud_pairing": "Accedi per completare la connessione del tuo client Nextcloud.",
+    "flow_expired": "La richiesta è scaduta — riprova dal tuo client.",
+    "continue_as_this_account": "Continua",
+    "use_another_account": "Usa un altro account",
+    "signed_in_as": "Hai effettuato l'accesso come"
+  },
+  "time": {
+    "never": "Mai",
+    "just_now": "proprio adesso",
+    "min_ago": "{{n}} min fa",
+    "hour_ago": "{{n}} h fa",
+    "day_ago": "{{n}} giorni fa"
   }
 }

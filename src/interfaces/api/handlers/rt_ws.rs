@@ -52,7 +52,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::domain::entities::user::UserRole;
+use crate::domain::entities::user::{CallerKind, UserRole};
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -197,6 +197,8 @@ pub async fn rt_ws_handler(
         }
     };
     let caller_id = auth.caller_id;
+    let presented = auth.token;
+    let scopes = auth.scopes;
     // If the caller reached us via the ticket path, echo the exact
     // subprotocol they sent back on the 101 response — RFC 6455 §4.2.2
     // requires this or the client fails the connection.
@@ -204,13 +206,45 @@ pub async fn rt_ws_handler(
         Some(sub) => ws.protocols([sub]),
         None => ws,
     };
-    ws.on_upgrade(move |socket| handle_session(socket, caller_id, state))
+    ws.on_upgrade(move |socket| handle_session(socket, caller_id, presented, scopes, state))
 }
 
 /// Successful upgrade credentials — the resolved caller and (when the
+/// Who is on the other end of this socket, for the life of the session.
+///
+/// `caller_id`, `kind` and `scopes` were three parameters threaded
+/// through every frame handler in lockstep — they answer one question
+/// between them ("who is calling, and what may they reach"), and the
+/// third pushed `handle_subscribe` past clippy's argument limit, which
+/// was the lint noticing a real smell.
+///
+/// `Copy`: a `Uuid`, a one-byte enum and two bitmasks.
+#[derive(Clone, Copy)]
+struct SessionCaller {
+    id: Uuid,
+    kind: CallerKind,
+    /// Frozen at upgrade, like the token: a scope narrowed afterwards
+    /// takes effect when the credential's token expires, the same trade
+    /// the REST side makes.
+    scopes: crate::application::ports::scope_ports::ScopeSet,
+}
+
 /// ticket path was used) the subprotocol to echo on the 101 response.
+use crate::domain::entities::presented_token::PresentedToken;
+
 struct UpgradeAuth {
     caller_id: Uuid,
+    /// What the credential may reach on the SCOPE axis. Both upgrade
+    /// paths supply it: the bearer path reads the `scope` claim off the
+    /// JWT it just validated, the ticket path carries the issuing
+    /// session's set. Absent on a pre-claim token means EVERY scope, as
+    /// everywhere else.
+    scopes: crate::application::ports::scope_ports::ScopeSet,
+    /// What the credential says about itself, so `handle_session` can
+    /// apply the revocation checks. Both upgrade paths can supply it:
+    /// the bearer path validates the JWT right here, and the ticket path
+    /// carries it from the issuing request.
+    token: PresentedToken,
     accepted_subprotocol: Option<String>,
 }
 
@@ -231,11 +265,17 @@ async fn authenticate_upgrade(
         let Ok(ticket_uuid) = Uuid::parse_str(ticket_str) else {
             return Err("bad_ticket_uuid");
         };
-        let Some(caller_id) = state.rt_ticket_store.redeem(ticket_uuid) else {
+        // The ticket carries the claims of the session that asked for it,
+        // recorded at issue time by `POST /api/rt/ticket` — which runs
+        // under the full middleware and therefore knows them, whereas this
+        // upgrade does not.
+        let Some((caller_id, token, scopes)) = state.rt_ticket_store.redeem(ticket_uuid) else {
             return Err("ticket_invalid");
         };
         return Ok(UpgradeAuth {
             caller_id,
+            token,
+            scopes,
             accepted_subprotocol: Some(ticket_sub),
         });
     }
@@ -263,6 +303,18 @@ async fn authenticate_upgrade(
         }
         return Ok(UpgradeAuth {
             caller_id: claims.sub_id,
+            // Straight off the claim this path just validated. A token
+            // minted before the claim existed carries none, which
+            // `from_credential` resolves to EVERY scope — the same
+            // grandfathering the REST middleware applies.
+            scopes: crate::application::ports::scope_ports::ScopeSet::from_credential(
+                claims.scope.as_deref(),
+            ),
+            // This path validated the JWT a few lines up, so the claims are
+            // in hand — they were simply being discarded.
+            token: crate::domain::entities::presented_token::PresentedToken::from_claims(
+                claims.iat, claims.sid,
+            ),
             accepted_subprotocol: None,
         });
     }
@@ -367,7 +419,17 @@ impl Drop for SessionCountGuard {
     }
 }
 
-async fn handle_session(mut socket: WebSocket, caller_id: Uuid, state: Arc<AppState>) {
+async fn handle_session(
+    mut socket: WebSocket,
+    caller_id: Uuid,
+    presented: PresentedToken,
+    // The credential's scope set, bounding every subscribe and every
+    // collab frame for the life of this connection. Frozen at upgrade,
+    // like the token: a scope narrowed afterwards takes effect when the
+    // credential's token expires, the same trade the REST side makes.
+    scopes: crate::application::ports::scope_ports::ScopeSet,
+    state: Arc<AppState>,
+) {
     // Live-session counter — incremented here, decremented on ANY
     // exit path via the `Drop` guard below (clean close, error,
     // panic unwind, task abort). Feeds the admin dashboard's
@@ -390,16 +452,32 @@ async fn handle_session(mut socket: WebSocket, caller_id: Uuid, state: Arc<AppSt
     // account is revoked, treat as non-admin — fail-closed for
     // admin gates. Passing "user" as the claim role is fail-open
     // for `resolve_live_role`'s non-admin fallback path.
-    let caller_role: String = match state.auth_service.as_ref() {
+    // `mut` because the keepalive tick refreshes it: a demotion used to
+    // be invisible to an open socket, which kept admin-topic access for
+    // the life of the connection.
+    let mut kind: CallerKind = match state.auth_service.as_ref() {
         Some(auth) => {
             match crate::interfaces::middleware::user::resolve_live_role(
                 auth.auth_application_service.as_ref(),
                 caller_id,
                 "user",
+                // Both revocation forms now apply AT UPGRADE, on both
+                // paths. The bearer path validated the JWT and had the
+                // claims all along; the ticket path carries them from the
+                // issuing request, which runs under the full middleware
+                // and knows the session this upgrade cannot see.
+                //
+                // Still NOT closed: an ALREADY-OPEN socket is never
+                // re-checked — this runs once. A revoke refuses new
+                // upgrades and leaves live sockets until they drop.
+                // Closing that needs a periodic re-check or an eviction
+                // signal, not more claims. See
+                // `docs/plan/authn-pipeline.md` § Revocation.
+                presented,
             )
             .await
             {
-                crate::interfaces::middleware::user::LiveRole::Active(role) => role.to_string(),
+                crate::interfaces::middleware::user::LiveRole::Active(live) => live,
                 crate::interfaces::middleware::user::LiveRole::Revoked => {
                     // Account revoked between ticket-issue and now.
                     // Terminate the session immediately — dropping
@@ -417,9 +495,32 @@ async fn handle_session(mut socket: WebSocket, caller_id: Uuid, state: Arc<AppSt
                     drop(socket);
                     return;
                 }
+                // The role is unknown, and this socket is already
+                // upgraded — there is no status code left to send, so the
+                // honest options are "close" or "continue with a role we
+                // did not verify". Closing wins: the client's reconnect
+                // path exists and will retry, whereas continuing would
+                // hand an unverified role to the admin-topic gate for the
+                // life of the connection.
+                crate::interfaces::middleware::user::LiveRole::Indeterminate { retryable } => {
+                    tracing::warn!(
+                        target: "audit",
+                        event = "message_bus.session_rejected",
+                        reason = "live_role_indeterminate",
+                        retryable,
+                        caller_id = %caller_id,
+                        "👮🏻‍♂️ WS session closed — could not verify account state; client should reconnect",
+                    );
+                    drop(socket);
+                    return;
+                }
             }
         }
-        None => "user".to_string(),
+        // Auth disabled globally. The old code said `"user"`, a string that
+        // asserted a role nobody had verified; `Internal(User)` says the
+        // same thing in the type, and the surrounding branch only runs when
+        // there is no auth service to ask.
+        None => CallerKind::Internal(UserRole::User),
     };
 
     // Outbound queue — every path that produces a client-bound frame
@@ -441,7 +542,13 @@ async fn handle_session(mut socket: WebSocket, caller_id: Uuid, state: Arc<AppSt
     // `SessionOut::EvictFolders` signals instead of pushing an
     // `rt.event` notification the client can see — client-visible
     // effect is the `rt.revoked` per evicted sub.
-    install_subscription(Topic::UserAuthz(caller_id), &mut subs, &out_tx, &state);
+    install_subscription(
+        Topic::UserAuthz(caller_id),
+        caller_id,
+        &mut subs,
+        &out_tx,
+        &state,
+    );
 
     // Auto-subscribe to the caller's private notifications topic —
     // same identity-scoped invariant as `:authz`. Events on this
@@ -452,6 +559,7 @@ async fn handle_session(mut socket: WebSocket, caller_id: Uuid, state: Arc<AppSt
     // on the next `GET /api/notifications`.
     install_subscription(
         Topic::UserNotifications(caller_id),
+        caller_id,
         &mut subs,
         &out_tx,
         &state,
@@ -575,6 +683,59 @@ async fn handle_session(mut socket: WebSocket, caller_id: Uuid, state: Arc<AppSt
             }
 
             _ = keepalive.tick() => {
+                // Re-check the account on the SAME timer as the ping.
+                //
+                // `resolve_live_role` otherwise runs once, at connect, so a
+                // revoke refused new upgrades and left live sockets running
+                // until the client happened to drop. Piggybacking costs no
+                // new per-connection interval, and the 30 s default already
+                // matches `USER_FLAGS_CACHE_TTL` — so a tick is a cache hit
+                // in the common case and adds no misses the TTL was not
+                // already causing.
+                //
+                // The role is REFRESHED, not just checked: a demotion was
+                // invisible to an open socket, which kept admin-topic access
+                // for the life of the connection.
+                if let Some(auth) = state.auth_service.as_ref() {
+                    match crate::interfaces::middleware::user::resolve_live_role(
+                        auth.auth_application_service.as_ref(),
+                        caller_id,
+                        // `claim_role` is only consulted for the anonymous
+                        // short-circuit. A visitor keeps its `CallerKind` across
+                        // ticks without a flags read, which is what this
+                        // passes through; anything else takes the live read.
+                        kind.role().as_str(),
+                        presented,
+                    )
+                    .await
+                    {
+                        crate::interfaces::middleware::user::LiveRole::Active(live) => {
+                            // Refresh on the keepalive tick: a demotion was
+                            // invisible to an open socket before.
+                            kind = live;
+                        }
+                        crate::interfaces::middleware::user::LiveRole::Revoked => {
+                            tracing::info!(
+                                target: "audit",
+                                event = "message_bus.session_rejected",
+                                reason = "revoked_while_open",
+                                caller_id = %caller_id,
+                                "👮🏻‍♂️ WS session closed — account or session revoked after the socket opened",
+                            );
+                            break;
+                        }
+                        // Could not evaluate. The socket STAYS: dropping every
+                        // open connection on a database blip is a worse
+                        // outcome than a bounded delay in noticing a
+                        // revocation, and the next tick retries in 30 s. Same
+                        // reasoning as answering 503 rather than 403 on the
+                        // HTTP path — we do not act on an answer we do not
+                        // have.
+                        crate::interfaces::middleware::user::LiveRole::Indeterminate {
+                            ..
+                        } => {}
+                    }
+                }
                 // RFC 6455 Ping control frame. 0-byte payload is
                 // spec-legal and the smallest wire footprint. Client
                 // auto-Pongs; nothing to observe here on that.
@@ -587,7 +748,11 @@ async fn handle_session(mut socket: WebSocket, caller_id: Uuid, state: Arc<AppSt
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
                         if let Some(reply) =
-                            handle_text_frame(&txt, caller_id, &caller_role, &state, &mut subs, &out_tx).await
+                            // Built HERE, not snapshotted at session open: `kind` is
+                            // re-resolved live (the demotion check above
+                            // reassigns it), so a bundle captured once would
+                            // serve a stale role for the rest of the session.
+                            handle_text_frame(&txt, SessionCaller { id: caller_id, kind, scopes }, &state, &mut subs, &out_tx).await
                             && socket.send(Message::Text(reply.into())).await.is_err() {
                                 break;
                             }
@@ -634,6 +799,50 @@ async fn handle_session(mut socket: WebSocket, caller_id: Uuid, state: Arc<AppSt
                         // router.
                         let reply_kind = frame.kind;
                         let reply_file_id = frame.file_id;
+
+                        // ── SCOPE, per FRAME KIND ───────────────────
+                        //
+                        // `:ro` subscribes, `:rw` publishes. Kind
+                        // `0x01` is a Yjs update — the only frame a
+                        // client sends that MUTATES the document — so
+                        // it needs `files:rw`. Awareness (`0x02`) and
+                        // sync-step (`0x03`) carry presence and
+                        // handshake state and change no bytes, so a
+                        // read-only credential keeps working.
+                        //
+                        // So a `files:ro` caller opens the document,
+                        // watches every change arrive and publishes
+                        // presence, and is refused only when it tries
+                        // to type. The grant axis already splits here
+                        // (`Permission::Update` on `0x01`); this is the
+                        // credential dimension of the same question,
+                        // and it is checked FIRST because it is two
+                        // mask comparisons against a DB read.
+                        if let crate::application::ports::scope_ports::ScopeReq::Areas(
+                            required,
+                        ) = Topic::collab_frame_scope(reply_kind)
+                            && !scopes.satisfies(required)
+                        {
+                            tracing::info!(
+                                target: "audit",
+                                event = "message_bus.frame_denied",
+                                reason = "scope_not_granted",
+                                frame_kind = reply_kind,
+                                file_id = %reply_file_id,
+                                granted = %scopes.to_wire(),
+                                caller_id = %caller_id,
+                                "👮🏻‍♂️ collab frame refused on the scope axis \
+                                 — the credential may read this document \
+                                 but not write it",
+                            );
+                            // Dropped silently, as the Yjs protocol has
+                            // no error frame: the client's update simply
+                            // does not land, which is what a read-only
+                            // editor session looks like anyway. The ack
+                            // already told it `can_write: false`.
+                            continue;
+                        }
+
                         match collab.handle_binary_frame(caller_id, frame).await {
                             Ok(None) => {
                                 // UPDATE + AWARENESS have no per-socket
@@ -785,8 +994,7 @@ async fn handle_session(mut socket: WebSocket, caller_id: Uuid, state: Arc<AppSt
 /// dispatch already enqueued via `out_tx`).
 async fn handle_text_frame(
     text: &str,
-    caller_id: Uuid,
-    caller_role: &str,
+    caller: SessionCaller,
     state: &Arc<AppState>,
     subs: &mut HashMap<String, Sub>,
     out_tx: &mpsc::Sender<SessionOut>,
@@ -816,12 +1024,13 @@ async fn handle_text_frame(
     };
 
     match method.as_str() {
-        "rt.subscribe" => Some(
-            handle_subscribe(id, req.params, caller_id, caller_role, state, subs, out_tx).await,
-        ),
+        "rt.subscribe" => Some(handle_subscribe(id, req.params, caller, state, subs, out_tx).await),
         "rt.unsubscribe" => Some(handle_unsubscribe(id, req.params, subs)),
         "rt.ping" => Some(success_response(id, serde_json::json!({ "pong": true }))),
-        "rt.collab_flush" => Some(handle_collab_flush(id, req.params, caller_id, state).await),
+        "rt.collab_flush" => Some(handle_collab_flush(id, req.params, caller.id, state).await),
+        "rt.collab_capabilities" => {
+            Some(handle_collab_capabilities(id, req.params, caller.id, state).await)
+        }
         _ => Some(error_response(
             id,
             error_code::METHOD_NOT_FOUND,
@@ -859,6 +1068,90 @@ async fn handle_text_frame(
 /// `0x03`/`0x01` frame), we still honour it — the actor seeds from
 /// the blob, sees no writes, and short-circuits with `flushed:
 /// false`. Cheap; keeps the API's contract simple.
+/// `rt.collab_capabilities { file_id }` → `{ can_write }`.
+///
+/// The authoritative answer to "may I edit this file", asked per editor
+/// mount instead of inferred from a subscribe ack.
+///
+/// The ack route could not stay the only source. A subscribe ack is produced
+/// ONCE per topic per shared worker and replayed verbatim to every later
+/// subscriber (`worker-core.ts`), so a second tab — or the same tab after a
+/// grant changed — was told what the FIRST subscriber was allowed to do.
+/// Opening a file in a private window and being told "read-only" with no
+/// error anywhere is what that looked like in practice. A method the caller
+/// invokes for itself cannot be cached by anyone, so the answer is always
+/// about the caller asking.
+///
+/// Read is required to ask at all: the capability of a file you cannot see
+/// is not information to hand out. The denial collapses to `NO_READ` — the
+/// same code `rt.subscribe` returns for "no Read" and "no such file", so
+/// this method cannot be used to probe existence either.
+async fn handle_collab_capabilities(
+    id: Value,
+    params: Value,
+    caller_id: Uuid,
+    state: &Arc<AppState>,
+) -> String {
+    let file_id_str = match params.get("file_id").and_then(Value::as_str) {
+        Some(s) => s,
+        None => {
+            return error_response(
+                id,
+                error_code::INVALID_PARAMS,
+                "invalid_params",
+                Some(serde_json::json!({ "missing": "file_id" })),
+            );
+        }
+    };
+    let file_id = match Uuid::parse_str(file_id_str) {
+        Ok(u) => u,
+        Err(_) => {
+            return error_response(
+                id,
+                error_code::INVALID_PARAMS,
+                "invalid_params",
+                Some(serde_json::json!({ "invalid": "file_id" })),
+            );
+        }
+    };
+
+    // `require` for the Read gate — this one IS enforcement, so a denial
+    // belongs in the audit stream.
+    if state
+        .authorization
+        .require(
+            Subject::User(caller_id),
+            Permission::Read,
+            Resource::File(file_id),
+        )
+        .await
+        .is_err()
+    {
+        return error_response(
+            id,
+            error_code::NO_READ,
+            "no_read",
+            Some(serde_json::json!({ "file_id": file_id_str })),
+        );
+    }
+
+    // `check` for the capability itself, exactly as the subscribe ack does:
+    // a Viewer answering `false` is a normal outcome, not a denial, and
+    // auditing it per editor mount would bury real denials. Infra failure
+    // collapses to `false` — fail-closed, matching the FE's own default.
+    let can_write = state
+        .authorization
+        .check(
+            Subject::User(caller_id),
+            Permission::Update,
+            Resource::File(file_id),
+        )
+        .await
+        .unwrap_or(false);
+
+    success_response(id, serde_json::json!({ "can_write": can_write }))
+}
+
 async fn handle_collab_flush(
     id: Value,
     params: Value,
@@ -948,8 +1241,7 @@ async fn handle_collab_flush(
 async fn handle_subscribe(
     id: Value,
     params: Value,
-    caller_id: Uuid,
-    caller_role: &str,
+    caller: SessionCaller,
     state: &Arc<AppState>,
     subs: &mut HashMap<String, Sub>,
     out_tx: &mpsc::Sender<SessionOut>,
@@ -969,7 +1261,7 @@ async fn handle_subscribe(
 
     // Guard against runaway subscribers pinning server memory.
     if subs.len() >= MAX_SUBSCRIPTIONS_PER_CONNECTION && !subs.contains_key(&topic_str) {
-        audit_denied(caller_id, &topic_str, "sub_limit");
+        audit_denied(caller.id, &topic_str, DenialAxis::Request, "sub_limit");
         return error_response(
             id,
             error_code::SUB_LIMIT,
@@ -993,7 +1285,7 @@ async fn handle_subscribe(
             // wire — the caller cannot distinguish "unknown shape" from
             // "shape known but resource doesn't exist" without hinting
             // an enumeration oracle.
-            audit_denied(caller_id, &topic_str, "unknown_topic");
+            audit_denied(caller.id, &topic_str, DenialAxis::Request, "unknown_topic");
             return error_response(
                 id,
                 error_code::TOPIC_FORBIDDEN,
@@ -1002,6 +1294,58 @@ async fn handle_subscribe(
             );
         }
     };
+
+    // ── SCOPE, before the grant dispatch ────────────────────────────
+    //
+    // Cheapest axis first: a field comparison against two bitmasks, no
+    // I/O, where the grant dispatch below may hit the authorization
+    // engine. A credential that may not reach the AREA at all should not
+    // cost a resource lookup to refuse.
+    //
+    // Collapses to `topic_forbidden`, the same code an unknown topic and
+    // a failed grant return. That is deliberate: distinguishing "your
+    // credential lacks the area" from "no such resource" on the wire
+    // would hand a caller an enumeration oracle, and the whole topic
+    // vocabulary already answers refusals with one shape. The audit line
+    // carries the truth.
+    if let crate::application::ports::scope_ports::ScopeReq::Areas(required) =
+        topic.required_scope()
+        && !caller.scopes.satisfies(required)
+    {
+        // ONE line, not two: an earlier draft called `audit_denied` and
+        // then emitted a richer line beside it, so every scope refusal
+        // logged twice and a reader had to know they were the same event.
+        if let Some((area, access)) = caller.scopes.first_unmet(required) {
+            tracing::info!(
+                target: "audit",
+                event = "message_bus.subscribe_denied",
+                axis = DenialAxis::Scope.as_str(),
+                reason = "scope_not_granted",
+                topic = %topic_str,
+                required_area = area.name(),
+                required_access = access.as_str(),
+                granted = %caller.scopes.to_wire(),
+                caller_id = %caller.id,
+                "👮🏻‍♂️ subscribe refused on the scope axis",
+            );
+        } else {
+            // `satisfies` said no but `first_unmet` found nothing —
+            // unreachable unless the two disagree. Log the refusal
+            // anyway rather than drop it silently.
+            audit_denied(
+                caller.id,
+                &topic_str,
+                DenialAxis::Scope,
+                "scope_not_granted",
+            );
+        }
+        return error_response(
+            id,
+            error_code::TOPIC_FORBIDDEN,
+            "topic_forbidden",
+            Some(serde_json::json!({ "topic": topic_str })),
+        );
+    }
 
     // For a `Topic::Collab` subscribe ack, we surface the caller's
     // Update capability alongside the Read gate below — the FE gates
@@ -1019,13 +1363,13 @@ async fn handle_subscribe(
             };
             if state
                 .authorization
-                .require(Subject::User(caller_id), Permission::Read, domain_resource)
+                .require(Subject::User(caller.id), Permission::Read, domain_resource)
                 .await
                 .is_err()
             {
                 // Anti-enum: "no such resource" and "no read" collapse
                 // to the same wire code. Audit records the truth.
-                audit_denied(caller_id, &topic_str, "no_read");
+                audit_denied(caller.id, &topic_str, DenialAxis::Grant, "no_read");
                 return error_response(
                     id,
                     error_code::NO_READ,
@@ -1055,7 +1399,7 @@ async fn handle_subscribe(
                 let can_write = state
                     .authorization
                     .check(
-                        Subject::User(caller_id),
+                        Subject::User(caller.id),
                         Permission::Update,
                         Resource::File(file_uuid),
                     )
@@ -1065,8 +1409,13 @@ async fn handle_subscribe(
             }
         }
         AuthzCheck::IdentityMatch { user_id } => {
-            if user_id != caller_id {
-                audit_denied(caller_id, &topic_str, "identity_mismatch");
+            if user_id != caller.id {
+                audit_denied(
+                    caller.id,
+                    &topic_str,
+                    DenialAxis::Grant,
+                    "identity_mismatch",
+                );
                 return error_response(
                     id,
                     error_code::TOPIC_FORBIDDEN,
@@ -1080,8 +1429,8 @@ async fn handle_subscribe(
             // was snapshotted at session start (see `handle_session`),
             // so no per-subscribe DB hit. A demotion mid-session
             // takes effect on the caller's next reconnect.
-            if !UserRole::str_at_least(caller_role, UserRole::Admin) {
-                audit_denied(caller_id, &topic_str, "role_denied");
+            if !caller.kind.role().at_least(UserRole::Admin) {
+                audit_denied(caller.id, &topic_str, DenialAxis::Gate, "role_denied");
                 return error_response(
                     id,
                     error_code::TOPIC_FORBIDDEN,
@@ -1102,7 +1451,7 @@ async fn handle_subscribe(
     // AuthZ passed — install the subscription and spawn a reader task
     // that forwards bus events to the outbound channel as `rt.event`
     // notifications.
-    install_subscription(topic, subs, out_tx, state);
+    install_subscription(topic, caller.id, subs, out_tx, state);
 
     // Collab subscribes carry an extra `capabilities` object so the FE
     // can render read-only affordances without a second round trip.
@@ -1158,6 +1507,12 @@ fn handle_unsubscribe(id: Value, params: Value, subs: &mut HashMap<String, Sub>)
 ///   visible `rt.event` notification and pushed as `SessionOut::Frame`.
 fn install_subscription(
     topic: Topic,
+    // Threaded through to the collab forwarder so its attach runs as the
+    // real subscriber. It used to attach as `Uuid::nil()` — a magic value
+    // standing in for "skip authz", which is the pattern `AdmittedCaller`
+    // replaced on the session path. A sentinel cannot be audited, cannot
+    // be denied, and reads as a real user id to anything downstream.
+    caller_id: Uuid,
     subs: &mut HashMap<String, Sub>,
     out_tx: &mpsc::Sender<SessionOut>,
     state: &Arc<AppState>,
@@ -1175,7 +1530,7 @@ fn install_subscription(
     // decision, not a runtime one; the operator sees it in the
     // `collab.service_enabled` audit line (or its absence).
     if let Topic::Collab(file_id) = topic {
-        let reader = spawn_collab_forwarder(file_id, out_tx.clone(), state);
+        let reader = spawn_collab_forwarder(file_id, caller_id, out_tx.clone(), state);
         subs.insert(topic_wire, Sub { reader });
         return;
     }
@@ -1258,6 +1613,7 @@ fn install_subscription(
 /// subscribe ack'd but delivered nothing.
 fn spawn_collab_forwarder(
     file_id: Uuid,
+    caller_id: Uuid,
     out_tx: mpsc::Sender<SessionOut>,
     state: &Arc<AppState>,
 ) -> JoinHandle<()> {
@@ -1280,7 +1636,10 @@ fn spawn_collab_forwarder(
         // subscribe was already ack'd so the client sees a healthy
         // topic that just never delivers — the same shape as the
         // "feature off" case, and the audit line explains which.
-        let session = match collab.attach_file(Uuid::nil(), file_id).await {
+        // The REAL subscriber, not a sentinel. `handle_subscribe` has
+        // already checked Read on this resource, so the gate inside
+        // `attach_file` passes — the point is that it is now asked.
+        let session = match collab.attach_file(caller_id, file_id).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(
@@ -1459,6 +1818,45 @@ fn revoked_notification(topic_wire: &str, reason: &str) -> String {
 /// numeric wire code (`error_code::NO_EDIT = -32007`) is documented
 /// on the constant itself; the notification keeps a string reason for
 /// consistency with the rest of `rt.*` — clients that need to map to
+/// WHICH axis refused, as a field beside `reason`.
+///
+/// Prompted by a real confusion: `reason="no_read"` on a subscribe
+/// denial reads as though a read SCOPE were missing, when it means the
+/// caller holds no read GRANT on the resource. One line could not say
+/// which of the three axes answered, so an operator had to know the
+/// vocabulary to tell a credential problem from a permission problem —
+/// and those have completely different fixes (re-mint the credential
+/// versus grant access).
+///
+/// An enum rather than a string at each call site, so a typo is a
+/// compile error and the set stays enumerable.
+#[derive(Clone, Copy)]
+enum DenialAxis {
+    /// Scope — what the CREDENTIAL may reach. Fix: re-mint it wider.
+    Scope,
+    /// Grant — what this caller may do to THIS resource. Fix: grant
+    /// access. Covers the identity-match class too: "you are not that
+    /// user" is a statement about the resource's owner.
+    Grant,
+    /// Gate — what KIND of caller may reach the surface at all (role).
+    /// Fix: a different account.
+    Gate,
+    /// Not an axis: the request never resolved to a topic, or the
+    /// session hit its subscription ceiling.
+    Request,
+}
+
+impl DenialAxis {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scope => "scope",
+            Self::Grant => "grant",
+            Self::Gate => "gate",
+            Self::Request => "request",
+        }
+    }
+}
+
 /// codes can do so client-side, but the wire remains readable.
 fn write_denied_notification(file_id: Uuid, reason: &'static str) -> String {
     serde_json::to_string(&RpcNotification {
@@ -1476,10 +1874,11 @@ fn write_denied_notification(file_id: Uuid, reason: &'static str) -> String {
 // Audit
 // ════════════════════════════════════════════════════════════════════════════
 
-fn audit_denied(caller_id: Uuid, topic: &str, reason: &'static str) {
+fn audit_denied(caller_id: Uuid, topic: &str, axis: DenialAxis, reason: &'static str) {
     tracing::info!(
         target: "audit",
         event = "message_bus.subscribe_denied",
+        axis = axis.as_str(),
         reason = reason,
         caller_id = %caller_id,
         topic = %topic,
@@ -1512,7 +1911,7 @@ mod tests {
     /// The WS upgrade is registered OUTSIDE the protected router — a browser
     /// cannot set `Authorization` on `new WebSocket()`, so it self-
     /// authenticates and neither `auth_middleware` nor
-    /// `anonymous_allowlist_layer` ever sees it. Closing
+    /// the visitor declarations ever s it. Closing
     /// `POST /api/rt/ticket` to anonymous sessions therefore does NOT close
     /// this door; this check is the door.
     ///

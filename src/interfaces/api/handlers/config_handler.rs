@@ -32,6 +32,7 @@ use std::sync::Arc;
 use axum::{Json, extract::State};
 use serde::Serialize;
 
+use crate::application::dtos::scope_dto::CredentialScopesDto;
 use crate::common::di::AppState;
 
 /// Server-configuration DTO. Additive over time — clients ignore
@@ -135,6 +136,17 @@ pub struct AuthDto {
 
     /// OIDC / SSO federation. See [`OidcAuthDto`].
     pub oidc: OidcAuthDto,
+
+    /// What a non-interactive credential may be granted here.
+    ///
+    /// Published so a scope picker cannot offer what the mint will drop:
+    /// the mint and every edit intersect the request with the credential
+    /// kind's ceiling, so an area offered above it would be silently
+    /// removed and the user told they granted something they did not.
+    ///
+    /// Derived from the live ceilings rather than restated, so this list
+    /// and the enforced one cannot disagree. See [`CredentialScopesDto`].
+    pub credential_scopes: CredentialScopesDto,
 }
 
 /// Public-registration block within [`AuthDto`]. Reflects the
@@ -297,14 +309,10 @@ pub struct FeaturesDto {
     /// See `FeaturesConfig::enable_carddav`.
     pub carddav: bool,
     /// Calendars browse surface — `/api/calendars` plus the SPA's
-    /// `/calendars` page.
-    ///
-    /// **PLACEHOLDER**: advertised before anything consumes it, so the
-    /// wire field and SDK type exist when
-    /// <https://github.com/AtalayaLabs/OxiCloud/pull/853> lands. Reads
-    /// `true` by default; a client gating on it today simply always
-    /// shows the feature. Separate from `caldav` for the same reason
-    /// `contacts` is separate from `carddav`.
+    /// `/calendars` page, whose nav entry is hidden when this is false.
+    /// Deliberately separate from `caldav`: that is the sync protocol,
+    /// this is the browse UI, and a deployment may want either without
+    /// the other. See `FeaturesConfig::enable_calendars`.
     pub calendars: bool,
     /// Contacts browse surface — `/api/contacts` plus the SPA's
     /// `/contacts` page, whose nav entry is hidden when this is false.
@@ -344,6 +352,8 @@ pub struct FeaturesDto {
     responses(
         (status = 200, description = "Public server configuration", body = ServerConfigDto),
     ),
+    // Public — read by the SPA before login to learn which auth methods
+    // and features this deployment enables (see the doc comment above).
 )]
 pub async fn get_config(State(state): State<Arc<AppState>>) -> Json<ServerConfigDto> {
     let f = &state.core.config.features;
@@ -365,27 +375,17 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> Json<ServerConfig
     let allowed = &state.core.config.auth.allowed_auth_methods;
     let password_login_enabled = allowed.contains(&crate::common::config::AuthMethod::Password);
     let magic_link_login_enabled = allowed.contains(&crate::common::config::AuthMethod::MagicLink);
-    let oidc_method_enabled = allowed.contains(&crate::common::config::AuthMethod::Oidc);
+    // Live provider state, not the boot allowlist: OIDC switched on in the
+    // admin panel is served, so it must be offered too (#251).
+    let oidc_method_enabled = auth_app.as_ref().is_some_and(|a| a.oidc_enabled());
 
-    // First-run initialization probe — ported from the retired
-    // `/api/auth/status` handler. The DB flag is the authoritative
-    // source; the `admin_count > 0` fallback covers legacy
-    // deployments where the flag wasn't backfilled but at least
-    // one admin exists. The FE login page gates the setup wizard
-    // on this: `false` → render the setup form, `true` → render
-    // the login form. Defaults to `true` on service-missing so a
-    // misconfigured instance doesn't trap users in setup mode.
-    let initialized = {
-        let db_initialized = match state.admin_settings_service.as_ref() {
-            Some(admin_svc) => admin_svc.is_system_initialized().await,
-            None => false,
-        };
-        let admin_count = match auth_app.as_ref() {
-            Some(auth) => auth.count_admin_users().await.unwrap_or(0),
-            None => 0,
-        };
-        db_initialized || admin_count > 0
-    };
+    // First-run initialization probe; the FE login page gates the setup
+    // wizard on it. Same rule `/api/setup` enforces.
+    let initialized = state.is_system_initialized().await.unwrap_or_else(|e| {
+        tracing::error!("setup status probe failed: {e}");
+        // Fail closed: a read error is not proof that no admin exists.
+        true
+    });
     let require_verified_email = auth_app
         .as_ref()
         .map(|a| a.require_verified_email())
@@ -405,12 +405,6 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> Json<ServerConfig
     // Cache-only lookup to keep this unauthenticated endpoint from
     // becoming a DoS amplifier against the IdP.
     //
-    // Gated on `oidc_method_enabled` (direct AUTH_METHODS check) — not
-    // on `auth_app.oidc_enabled()`. The boot panic in main.rs ensures
-    // both agree: if `oidc` is in AUTH_METHODS, an effective OIDC
-    // provider exists (env or admin-DB-reloaded). The gate here is
-    // the operator-visible intent; `auth_app.oidc_config()` is the
-    // runtime access to populate the fields.
     let oidc_providers: Vec<OidcProviderDto> =
         if oidc_method_enabled && let Some(auth_app) = auth_app.as_ref() {
             let config = auth_app.oidc_config();
@@ -481,6 +475,10 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> Json<ServerConfig
                 auto_redirect: auto_redirect_to_oidc,
                 providers: oidc_providers,
             },
+            // Read from the live ceilings, not restated here: a second
+            // copy of this list would be the drift the type exists to
+            // prevent.
+            credential_scopes: CredentialScopesDto::from_ceilings(),
         },
     })
 }

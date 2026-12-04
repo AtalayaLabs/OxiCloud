@@ -11,14 +11,15 @@ use crate::application::ports::user_lifecycle::{DeletionMode, LogoutReason};
 use crate::application::services::user_lifecycle_service::UserLifecycleService;
 use crate::common::config::{AuthMethod, AuthPolicy, DefaultQuotas, OidcConfig};
 use crate::common::errors::{DomainError, ErrorKind};
+use crate::domain::entities::admitted_caller::AdmittedCaller;
 use crate::domain::entities::magic_link_token::{MagicLinkResourceKind, MagicLinkStatus};
 use crate::domain::entities::session::Session;
 use crate::domain::entities::user::{User, UserFlags, UserRole};
 use crate::domain::repositories::magic_link_token_repository::MagicLinkTokenRepository;
-use crate::domain::services::authorization::Subject;
 use crate::infrastructure::repositories::pg::SessionPgRepository;
 use crate::infrastructure::repositories::pg::UserPgRepository;
 use crate::infrastructure::services::jwt_service::JwtTokenService;
+use crate::infrastructure::services::last_seen_tracker::LastSeenTracker;
 use crate::infrastructure::services::oidc_service::OidcService;
 use crate::infrastructure::services::password_hasher::Argon2PasswordHasher;
 use moka::sync::Cache;
@@ -487,19 +488,142 @@ mod classify_email_verification_tests {
     }
 }
 
+/// The per-login account checks every door shares.
+///
+/// These are pinned at the free functions rather than through `admit`
+/// because that is where the rules live and it needs no service, no
+/// config and no database — the lowest layer that would fail.
+#[cfg(test)]
+mod account_admission_tests {
+    use super::{check_account_admission, check_email_verified, check_user_is_active};
+    use crate::domain::entities::user::{User, UserRole};
+
+    fn user(role: UserRole) -> User {
+        User::new(
+            "someone@example.com".to_string(),
+            Some("someone".to_string()),
+            Some("hash".to_string()),
+            None,
+            None,
+            None,
+            role,
+            0,
+            false,
+        )
+        .expect("fixture user")
+    }
+
+    #[test]
+    fn an_active_user_passes() {
+        assert!(check_user_is_active(&user(UserRole::User), "test").is_ok());
+    }
+
+    #[test]
+    fn a_deactivated_user_is_refused() {
+        let mut u = user(UserRole::User);
+        u.deactivate();
+        assert!(check_user_is_active(&u, "test").is_err());
+    }
+
+    /// The default: without `OXICLOUD_REQUIRE_VERIFIED_EMAIL` an
+    /// unverified address is no obstacle, which is why switching every
+    /// door onto these checks locks nobody out of an existing install.
+    #[test]
+    fn an_unverified_email_passes_when_the_policy_is_off() {
+        let u = user(UserRole::User);
+        assert!(!u.is_email_verified(), "fixture should start unverified");
+        assert!(check_email_verified(&u, false, "test").is_ok());
+    }
+
+    #[test]
+    fn an_unverified_email_is_refused_when_the_policy_is_on() {
+        assert!(check_email_verified(&user(UserRole::User), true, "test").is_err());
+    }
+
+    #[test]
+    fn a_verified_email_passes_when_the_policy_is_on() {
+        let mut u = user(UserRole::User);
+        u.mark_email_verified();
+        assert!(check_email_verified(&u, true, "test").is_ok());
+    }
+
+    /// The carve-out, pinned because it is the kind of exemption a
+    /// later "tighten everything" change deletes without realising: the
+    /// rule is enforced AT LOGIN, so the exempt account is the one that
+    /// could otherwise never log in to fix its own address.
+    #[test]
+    fn the_owner_is_exempt_from_the_email_requirement() {
+        let u = user(UserRole::Owner);
+        assert!(!u.is_email_verified());
+        assert!(
+            check_email_verified(&u, true, "test").is_ok(),
+            "the Owner must not be locked out by an unverified address",
+        );
+    }
+
+    /// The other half, and the one that is easy to get wrong: the
+    /// exemption is NOT `at_least(Admin)`.
+    ///
+    /// One unlockable account is all the instance needs to recover, and
+    /// there is exactly one Owner. Admins are plural and replaceable, so
+    /// exempting every one of them widens the hole for no extra
+    /// recovery. Written as a test because `at_least(Admin)` is the
+    /// natural thing to reach for and reads as correct.
+    #[test]
+    fn admins_are_not_exempt() {
+        let u = user(UserRole::Admin);
+        assert!(!u.is_email_verified());
+        assert!(
+            check_email_verified(&u, true, "test").is_err(),
+            "an admin with an unverified address must be refused — the \
+             exemption is Owner-only, not at_least(Admin)",
+        );
+    }
+
+    /// Order matters for the audit trail, not the outcome: a caller who
+    /// is both deactivated and unverified must be recorded as
+    /// `account_deactivated`, the more fundamental reason, rather than
+    /// sending an operator looking at the mail flow.
+    #[test]
+    fn the_active_check_runs_before_the_email_check() {
+        let mut u = user(UserRole::User);
+        u.deactivate();
+        let err = check_account_admission(&u, true, "test").expect_err("must refuse");
+        assert_eq!(
+            err.kind,
+            crate::common::errors::ErrorKind::AccountDeactivated,
+            "expected the deactivation reason, got {err:?}",
+        );
+    }
+
+    #[test]
+    fn a_healthy_account_passes_both() {
+        let mut u = user(UserRole::User);
+        u.mark_email_verified();
+        assert!(check_account_admission(&u, true, "test").is_ok());
+    }
+}
+
 /// Result of a successful OIDC callback. The handler layer inspects this to
 /// decide whether to redirect to the regular frontend or complete a Nextcloud
 /// Login Flow v2 session.
 pub enum OidcCallbackResult {
     /// Regular web login — contains a one-time exchange code for the frontend.
-    WebLogin { exchange_code: String },
-    /// Nextcloud Login Flow v2 — the user authenticated via OIDC but the flow
-    /// was initiated from the Nextcloud login page. The handler must create an
-    /// app password and complete the NC login flow.
-    NextcloudLogin {
-        nc_flow_token: String,
-        user_id: Uuid,
-        username: String,
+    ///
+    /// `pending_flow` carries a continuation the login started with: a job
+    /// that needed a signed-in user, which the SPA resumes once it has
+    /// exchanged the code. A NextCloud pairing is the only kind today.
+    ///
+    /// **A pairing is this variant, not a separate one.** It used to return
+    /// early with its own arm, BEFORE the session was issued — so an SSO
+    /// pairing never established a browser session, and the server minted
+    /// the credential itself on a GET with nothing to confirm. Falling
+    /// through means the browser arrives at the grant step signed in, where
+    /// the POST, the scope consent and the browser binding apply to SSO
+    /// exactly as they do to a password login.
+    WebLogin {
+        exchange_code: String,
+        pending_flow: Option<String>,
     },
     /// Self-service link flow completed — the OIDC identity was
     /// attached to the already-authenticated user. Handler redirects
@@ -590,6 +714,11 @@ pub struct MagicLinkRedemption {
     pub auth: AuthResponseDto,
     pub resource_kind: Option<MagicLinkResourceKind>,
     pub resource_id: Option<Uuid>,
+    /// A pending flow to resume, carried on the token row since send time.
+    ///
+    /// Mutually exclusive with `resource_*` at the schema level, so the
+    /// redirect never has to choose between two destinations.
+    pub pending_flow: Option<String>,
 }
 
 /// Why an OIDC flow was initiated — dispatched on at callback time.
@@ -620,6 +749,9 @@ struct PendingOidcFlow {
     /// Defaults to `Login` for every existing flow-mint call site;
     /// self-service linking sets `Link { user_id }`.
     intent: FlowIntent,
+    /// `redirect_uri` sent on `/authorize`; the token request must repeat it
+    /// (RFC 6749 §4.1.3), so it is fixed per flow, not per config (#117).
+    redirect_uri: String,
 }
 
 /// Tracks a pending one-time token exchange after successful OIDC callback
@@ -645,6 +777,20 @@ pub struct AuthApplicationService {
     /// per-user folder provisioning that AuthApplicationService used to do
     /// inline pre-PR 3.
     user_lifecycle: Option<Arc<UserLifecycleService>>,
+    /// App-password service, for cutting credentials off when the account
+    /// password changes.
+    ///
+    /// Behind an `RwLock` for the same reason `oidc` is: DI builds auth
+    /// services BEFORE app passwords, so this has to be wired after
+    /// construction rather than through the builder. `None` when the
+    /// feature is absent — a deployment without app passwords has no
+    /// credentials to cut. Set via [`Self::set_app_passwords`].
+    ///
+    /// The lock is read only on a password change, which is rare, so it
+    /// is nowhere near a hot path.
+    app_passwords: std::sync::RwLock<
+        Option<Arc<crate::application::services::app_password_service::AppPasswordService>>,
+    >,
     /// Path to the storage directory, used for disk-space–aware quota calculation
     storage_path: PathBuf,
     /// Quota stamped on new accounts, per role. See [`Self::capped_quota`].
@@ -698,6 +844,31 @@ pub struct AuthApplicationService {
     /// `GET /api/config` so the SPA gates submit on the same value.
     /// Default 8 when the DI builder isn't called (test builds).
     min_password_length: u8,
+    /// Seconds a rotated-away refresh token stays acceptable while its
+    /// replacement is unused — mirrors `AuthConfig::refresh_token_grace_secs`.
+    /// See [`Self::with_refresh_token_grace_secs`] and
+    /// `docs/plan/refresh-token-grace.md`.
+    ///
+    /// **0 when the DI builder isn't called**, i.e. strict
+    /// replay-detection-on-first-replay. A forgotten wiring therefore loses
+    /// the grace rather than loosening detection, and the API pin in
+    /// `tests/api/auth_refresh_grace.hurl` is what catches that it was
+    /// forgotten.
+    refresh_token_grace_secs: i64,
+    /// The in-memory half of "has this session served a request?" — see
+    /// [`LastSeenTracker::seen_since_flush`]. The grace needs it because the
+    /// `last_seen_at` column trails real activity by up to one flush
+    /// interval, and a child used one second ago must not read as untouched.
+    ///
+    /// Unset in test builds and when auth is disabled; the grace then falls
+    /// back to the column alone, which is conservative in the wrong
+    /// direction (more grace, not less) and is why the clock cap is not
+    /// optional.
+    ///
+    /// A `OnceLock` rather than a constructor argument because DI builds the
+    /// tracker AFTER this service (it only exists when auth does), the same
+    /// ordering problem `reload_oidc` solves with interior mutability.
+    last_seen_tracker: OnceLock<Arc<LastSeenTracker>>,
     /// Additive auth-policy switches (mirrors `AuthConfig::auth_policies`).
     /// Consulted by handlers / providers-info endpoint to compose the
     /// login-page UX hints (e.g. `AutoRedirectIfStandaloneOidc`) without
@@ -761,6 +932,131 @@ pub struct AuthApplicationService {
 /// long a role / external / active change can take to be observed by the
 /// per-request guards when it bypasses the eager invalidation paths.
 const USER_FLAGS_CACHE_TTL: Duration = Duration::from_secs(30);
+pub fn check_user_is_active(user: &User, origin: &'static str) -> Result<(), DomainError> {
+    if user.is_active() {
+        return Ok(());
+    }
+    tracing::info!(
+        target: "audit",
+        event = "auth.login_rejected",
+        reason = "account_deactivated",
+        origin = origin,
+        user_id = %user.id(),
+        username = %user.display_for_audit(),
+        "🔐 login rejected: account deactivated for '{}' (via {})",
+        user.display_for_audit(),
+        origin,
+    );
+    Err(DomainError::new(
+        ErrorKind::AccountDeactivated,
+        "Auth",
+        "Account deactivated",
+    ))
+}
+
+/// The verified-email requirement, when `OXICLOUD_REQUIRE_VERIFIED_EMAIL`
+/// is on.
+///
+/// **Only the Owner is exempt, not admins.** The exemption exists so
+/// the instance cannot lock itself out: the rule is enforced at login, so
+/// someone whose own address is unverified would have no way left to log
+/// in and fix it. One unlockable account is all that takes, and there is
+/// exactly one Owner.
+///
+/// Admins are plural and replaceable, so a standing exemption for every
+/// one of them widens the hole for no extra recovery: an admin with an
+/// unverified address verifies it like anybody else, and the Owner can
+/// always reach them. Admin-created accounts are stamped verified at
+/// creation ("admin fiat counts"), so the admins this refuses are the
+/// ones promoted from a self-registered account — exactly the case where
+/// an unverified address is worth questioning.
+pub fn check_email_verified(
+    user: &User,
+    require_verified_email: bool,
+    origin: &'static str,
+) -> Result<(), DomainError> {
+    if !require_verified_email || user.role() == UserRole::Owner || user.is_email_verified() {
+        return Ok(());
+    }
+    tracing::info!(
+        target: "audit",
+        event = "auth.login_rejected",
+        reason = "email_not_verified",
+        origin = origin,
+        user_id = %user.id(),
+        username = %user.display_for_audit(),
+        "🔐 login rejected: email not verified for '{}' (via {})",
+        user.display_for_audit(),
+        origin,
+    );
+    Err(DomainError::new(
+        ErrorKind::AccessDenied,
+        "Auth",
+        "Email not verified",
+    ))
+}
+
+/// Both per-login account checks, in the order a login door should ask
+/// them.
+///
+/// **A new account rule goes HERE, and only here.** Every one of the
+/// nine doors calls this function by this name — there is deliberately
+/// no per-service wrapper or convenience alias to add it to by mistake,
+/// because a rule added to a wrapper reaches only the doors that use the
+/// wrapper, which is how the scattered checks this replaced came about.
+/// [`AuthApplicationService::admit`] is the one caller that does
+/// anything extra, and what it adds is the [`AdmittedCaller`] token, not
+/// a rule.
+///
+/// Order is part of the contract: `active` is asked first, so a caller
+/// who is both deactivated and unverified is audited as
+/// `account_deactivated` — the more fundamental reason — rather than
+/// sending an operator to look at the mail flow.
+pub fn check_account_admission(
+    user: &User,
+    require_verified_email: bool,
+    origin: &'static str,
+) -> Result<(), DomainError> {
+    check_user_is_active(user, origin)?;
+    check_email_verified(user, require_verified_email, origin)
+}
+
+/// [`check_account_admission`] plus the proof that it passed.
+///
+/// The ONLY way to obtain an [`AdmittedCaller`], and therefore the only
+/// way to reach `Session::new` — which is how a login door that forgets
+/// the account checks becomes a compile error instead of a bypass.
+///
+/// A separate function from `check_account_admission` rather than a
+/// synonym for it: that one answers "may this account have a session"
+/// and is what the doors which mint NO session call (an app-password
+/// request, the NextCloud login flow). This one answers the same
+/// question and hands back the capability, for the doors that do. Same
+/// rule, one implementation — **a new account rule goes in
+/// `check_account_admission`**, never here.
+pub fn admit(
+    user: User,
+    require_verified_email: bool,
+    origin: &'static str,
+) -> Result<AdmittedCaller, DomainError> {
+    check_account_admission(&user, require_verified_email, origin)?;
+    Ok(AdmittedCaller::new(user, origin))
+}
+
+#[async_trait::async_trait]
+impl crate::application::ports::authorization_ports::UserFlagsInvalidatorPort
+    for AuthApplicationService
+{
+    async fn invalidate_user_flags(&self, user_id: Uuid) {
+        self.user_flags_cache.invalidate(&user_id).await;
+    }
+}
+
+impl crate::application::ports::authorization_ports::AdminCallerPort for AuthApplicationService {
+    async fn admin_caller_flags(&self, id: Uuid) -> Result<UserFlags, DomainError> {
+        self.get_user_flags(id).await
+    }
+}
 
 impl AuthApplicationService {
     pub fn new(
@@ -776,6 +1072,7 @@ impl AuthApplicationService {
             password_hasher,
             token_service,
             user_lifecycle: None,
+            app_passwords: std::sync::RwLock::new(None),
             storage_path,
             default_quotas: DefaultQuotas::default(),
             cap_quotas_to_disk: true,
@@ -809,6 +1106,8 @@ impl AuthApplicationService {
                 .build(),
             allowed_auth_methods: vec![AuthMethod::Password, AuthMethod::MagicLink],
             min_password_length: 8,
+            refresh_token_grace_secs: 0,
+            last_seen_tracker: OnceLock::new(),
             auth_policies: Vec::new(),
             require_verified_email: false,
             registration_allowed_domains: Vec::new(),
@@ -855,6 +1154,26 @@ impl AuthApplicationService {
     /// Called by the DI factory. If left uncalled (test builds),
     /// defaults are permissive: both self-service methods enabled,
     /// no policies, verified-email not required.
+    /// Wire the refresh grace window (`OXICLOUD_REFRESH_TOKEN_GRACE_SECS`).
+    ///
+    /// Uncalled leaves it at 0 — strict, today's behaviour — so a DI wiring
+    /// mistake costs the grace rather than loosening replay detection.
+    pub fn with_refresh_token_grace_secs(mut self, secs: i64) -> Self {
+        self.refresh_token_grace_secs = secs.max(0);
+        self
+    }
+
+    /// Share the `last_seen_at` write-behind buffer, so the grace can tell a
+    /// child that was used one second ago from one that was never used at
+    /// all. Without it the grace reads only the column, which trails by up
+    /// to a flush interval — see the field docs.
+    ///
+    /// `&self` because DI constructs the tracker after this service; the
+    /// second call is ignored (the tracker is process-wide and built once).
+    pub fn attach_last_seen_tracker(&self, tracker: Arc<LastSeenTracker>) {
+        let _ = self.last_seen_tracker.set(tracker);
+    }
+
     pub fn with_auth_policy(
         mut self,
         allowed_methods: Vec<AuthMethod>,
@@ -1138,6 +1457,82 @@ impl AuthApplicationService {
         self
     }
 
+    /// Wire the app-password service, so a password change can cut
+    /// credentials derived from the old one.
+    ///
+    /// Takes `&self` rather than being a builder because DI constructs
+    /// auth services first and app passwords second — see the field.
+    pub fn set_app_passwords(
+        &self,
+        app_passwords: Arc<crate::application::services::app_password_service::AppPasswordService>,
+    ) {
+        if let Ok(mut slot) = self.app_passwords.write() {
+            *slot = Some(app_passwords);
+        }
+    }
+
+    /// Disable every app password the user holds, after their account
+    /// password changed.
+    ///
+    /// **Disable, not delete.** An `UPDATE` of `active` keeps each
+    /// credential's label, scopes, expiry and device history, so the user
+    /// re-enables the clients they still want instead of re-creating and
+    /// re-scoping them. The merged credential list now shows device and
+    /// prefix per row, which is what makes that audit possible: a user who
+    /// changed their password because it leaked can see which credentials
+    /// existed and decide, rather than being handed a blank list.
+    ///
+    /// Worth stating plainly: **re-enabling restores the SAME secret.** So
+    /// this is a containment step, not a guarantee — if an app password
+    /// itself leaked, the response is rotate or delete, and the UI says so.
+    /// What this does guarantee is that no credential derived from the old
+    /// account password keeps working unattended.
+    ///
+    /// Never fails the password change. The password is already written by
+    /// the time this runs, so returning an error here would report failure
+    /// for an operation that succeeded, and the user would not know their
+    /// new password works. A failure is logged to the audit channel, which
+    /// is the signal an operator can act on.
+    async fn disable_app_passwords_after_password_change(
+        &self,
+        user_id: Uuid,
+        reason: &'static str,
+    ) {
+        // Clone the Arc out of the lock rather than awaiting while
+        // holding it: a std `RwLock` guard is not `Send`, so holding one
+        // across an await would not compile — and even if it did, it
+        // would block every other reader for the duration of a DB write.
+        let Some(app_passwords) = self.app_passwords.read().ok().and_then(|slot| slot.clone())
+        else {
+            return;
+        };
+
+        match app_passwords.revoke_all_for_user(user_id).await {
+            Ok(count) => {
+                if count > 0 {
+                    tracing::info!(
+                        target: "audit",
+                        event = "app_password.disabled_on_password_change",
+                        reason = reason,
+                        user_id = %user_id,
+                        count = count,
+                        "👮🏻‍♂️ Disabled {count} app password(s) after a password change",
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::error!(
+                    target: "audit",
+                    event = "app_password.disable_on_password_change_failed",
+                    reason = reason,
+                    user_id = %user_id,
+                    error = %e,
+                    "App passwords may still be live after a password change",
+                );
+            }
+        }
+    }
+
     /// Configures the OIDC service
     pub fn with_oidc(self, oidc_service: Arc<OidcService>, oidc_config: OidcConfig) -> Self {
         {
@@ -1303,6 +1698,27 @@ impl AuthApplicationService {
         ))))
     }
 
+    /// Setup mints a password account; without password login it could
+    /// never sign in. SSO-only installs bootstrap the admin via
+    /// OXICLOUD_OIDC_ADMIN_GROUPS or the CLI instead (#112).
+    pub fn ensure_setup_allowed(&self, username: &str) -> Result<(), DomainError> {
+        if self.is_password_login_allowed() {
+            return Ok(());
+        }
+        tracing::info!(
+            target: "audit",
+            event = "setup.rejected",
+            reason = "password_login_disabled",
+            attempted_username = %username,
+            "👮🏻‍♂️ setup rejected: password login disabled by policy",
+        );
+        Err(DomainError::new(
+            ErrorKind::AccessDenied,
+            "Auth",
+            "Password login is disabled; sign in with SSO to bootstrap the first admin",
+        ))
+    }
+
     /// Create the first user during initial system setup — the server
     /// **owner**.
     ///
@@ -1334,12 +1750,14 @@ impl AuthApplicationService {
         email: String,
         password: String,
     ) -> Result<PublicUserDto, DomainError> {
+        self.ensure_setup_allowed(&username)?;
+
         // Validate username
-        if username.len() < 3 || username.len() > 254 {
+        if username.len() < 2 || username.len() > 254 {
             return Err(DomainError::new(
                 ErrorKind::InvalidInput,
                 "User",
-                "Username must be between 3 and 254 characters".to_string(),
+                "Username must be between 2 and 254 characters".to_string(),
             ));
         }
 
@@ -1417,44 +1835,6 @@ impl AuthApplicationService {
         Ok(PublicUserDto::new(created_user, false))
     }
 
-    /// Centralised deactivated-account gate — called by every path
-    /// that is about to mint a session on behalf of an authenticated
-    /// user (password login, magic-link redemption, OIDC callback).
-    ///
-    /// Fires AFTER the credential has been verified, never before: a
-    /// deactivated account hit with a wrong password still collapses
-    /// to the generic `AccessDenied` + "Invalid credentials" response,
-    /// so the deactivation state is only revealed to callers who have
-    /// already proved possession of the credential. The alternative —
-    /// gating pre-credential — leaks "this account exists AND is
-    /// deactivated" to anyone guessing passwords, which is a weaker
-    /// anti-enum posture.
-    ///
-    /// `origin` labels the login door for the audit record so
-    /// operators can tell which path the deactivated attempt came
-    /// through without having to join against the request-scope span.
-    fn ensure_user_is_active(&self, user: &User, origin: &'static str) -> Result<(), DomainError> {
-        if user.is_active() {
-            return Ok(());
-        }
-        tracing::info!(
-            target: "audit",
-            event = "auth.login_rejected",
-            reason = "account_deactivated",
-            origin = origin,
-            user_id = %user.id(),
-            username = %user.display_for_audit(),
-            "🔐 login rejected: account deactivated for '{}' (via {})",
-            user.display_for_audit(),
-            origin,
-        );
-        Err(DomainError::new(
-            ErrorKind::AccountDeactivated,
-            "Auth",
-            "Account deactivated",
-        ))
-    }
-
     pub async fn login(
         &self,
         dto: LoginDto,
@@ -1510,7 +1890,7 @@ impl AuthApplicationService {
         // the password verify. That leaked "this account exists AND is
         // deactivated" to any password-guesser. The check now fires
         // AFTER a successful credential match via
-        // `ensure_user_is_active` — see below — so a wrong-password
+        // `check_user_is_active` — see its doc — so a wrong-password
         // attempt on a deactivated account still collapses to the
         // generic "Invalid credentials" response.
 
@@ -1623,7 +2003,7 @@ impl AuthApplicationService {
         // of the right password; a wrong-password attempt above still
         // collapses to the generic 401, keeping the deactivation
         // invisible to guessers.
-        self.ensure_user_is_active(&user, "password")?;
+        check_user_is_active(&user, "password")?;
 
         // Phase 4 gate: legacy password login is refused for users who
         // have completed at least one OPAQUE handshake
@@ -1697,25 +2077,13 @@ impl AuthApplicationService {
         // the service returns the distinguished error and the handler
         // orchestrates the side effect. Keeps this method side-effect-
         // free on the audit path.
-        if self.require_verified_email
-            && !user.role().at_least(UserRole::Admin)
-            && !user.is_email_verified()
-        {
-            tracing::info!(
-                target: "audit",
-                event = "auth.login_rejected",
-                reason = "email_not_verified",
-                user_id = %user.id(),
-                username = %user.display_for_audit(),
-                "🔐 login rejected: email not verified for '{}' (password OK)",
-                user.display_for_audit(),
-            );
-            return Err(DomainError::new(
-                ErrorKind::AccessDenied,
-                "Auth",
-                "Email not verified",
-            ));
-        }
+        // The account checks now live in `admit`, which every door runs.
+        // The active check above stays where it is — it must fire after
+        // the password verify for anti-enumeration, and before the
+        // OPAQUE-migrated branch so a deactivated migrated user is told
+        // "deactivated" rather than "use the OPAQUE endpoint". `admit`
+        // re-reads it, which is a pure field read and costs nothing.
+        let admitted = admit(user, self.require_verified_email, "password")?;
 
         // Mint the session — factored so the OPAQUE login handler
         // can reuse the exact same shape after a successful OPAQUE
@@ -1723,7 +2091,7 @@ impl AuthApplicationService {
         // so lifecycle + token + session-family semantics stay in
         // one place.
         self.mint_session_for_authenticated_user(
-            user,
+            admitted,
             dto.dpop_jkt,
             client_ip,
             user_agent,
@@ -1754,17 +2122,35 @@ impl AuthApplicationService {
     /// (after OPAQUE handshake).
     pub async fn mint_session_for_authenticated_user(
         &self,
-        mut user: crate::domain::entities::user::User,
+        admitted: AdmittedCaller,
         dpop_jkt: Option<String>,
         client_ip: Option<String>,
         user_agent: Option<String>,
         origin: crate::domain::entities::session::SessionOrigin,
     ) -> Result<AuthResponseDto, DomainError> {
+        // Takes an `AdmittedCaller`, not a `User`: the account checks
+        // cannot be skipped by a new door, because there is no way to
+        // call this without having run them. OPAQUE `login/ke3` reached
+        // here with a bare `User` and minted sessions for deactivated
+        // accounts; that is now unrepresentable rather than unnoticed.
+        // Read through the accessors rather than destructuring: the
+        // fields are private so that `check_account_admission` stays the
+        // only way to make one of these.
+        let admitted_via = admitted.origin();
+        // Success paths stay out of the audit channel (every login would
+        // flood it); a debug line is enough to answer "which door minted
+        // this session?" when tracing one.
+        tracing::debug!(
+            target: "oxicloud::authz",
+            admitted_via,
+            user_id = %admitted.user_id(),
+            "minting session for an admitted caller",
+        );
         // Lifecycle: dispatch login BEFORE register_login() so hooks
         // observing `last_login_at().is_none()` see "first ever login"
         // correctly. See tip #1 in user_lifecycle.rs.
         if let Some(lc) = &self.user_lifecycle {
-            lc.dispatch_login(&user).await;
+            lc.dispatch_login(admitted.user()).await;
         }
 
         // Update last login (in-memory only — the DTO below carries it).
@@ -1774,6 +2160,19 @@ impl AuthApplicationService {
         // in between. Dropping it removes one transaction + a 17-column
         // rewrite (incl. the up-to-512 KiB avatar) per password login
         // (benches/ROUND12.md §2, 4.45x).
+        // Session FIRST, while the proof can still be borrowed; the user
+        // is taken out of it afterwards for the parts that mutate.
+        let refresh_token = self.token_service.generate_refresh_token();
+        let mut session = Session::new(
+            &admitted,
+            refresh_token.clone(),
+            client_ip,
+            user_agent,
+            self.token_service.refresh_token_expiry_days(),
+            Uuid::new_v4(),
+            origin,
+        );
+        let mut user = admitted.into_user();
         user.register_login();
 
         // Validate DPoP thumbprint FIRST — the same validated value
@@ -1809,16 +2208,6 @@ impl AuthApplicationService {
         // binding is set at INSERT time and immutable thereafter (see
         // `docs/plan/dpop.md` — a mutable bind would let an attacker
         // downgrade a bound session by re-binding to their own key).
-        let refresh_token = self.token_service.generate_refresh_token();
-        let mut session = Session::new(
-            user.id(),
-            refresh_token.clone(),
-            client_ip,
-            user_agent,
-            self.token_service.refresh_token_expiry_days(),
-            Uuid::new_v4(),
-            origin,
-        );
 
         // Generate tokens using the injected token service. The
         // access token carries the `cnf.jkt` binding when present,
@@ -1830,6 +2219,7 @@ impl AuthApplicationService {
             &user,
             Some(session.id()),
             validated_jkt.as_deref(),
+            None,
         )?;
         if let Some(jkt) = validated_jkt {
             // Success-path audit — records the bind so operators can
@@ -1916,7 +2306,15 @@ impl AuthApplicationService {
     ) -> Result<SelfUserDto, DomainError> {
         let (user, flags) =
             UserStoragePort::get_user_with_derived_flags(&*self.user_storage, user_id).await?;
-        let can_edit_image = !user.is_oidc_user();
+        // The IdP owns the avatar only when it actually sends one. A
+        // federated account whose `picture` claim is absent has nothing
+        // the IdP is asserting, so the user may set their own — and the
+        // login sync no longer clears it (`sync_oidc_login_profile`).
+        //
+        // Keyed off the stored provenance, NOT off `image.is_none()`: once
+        // such a user HAS set an avatar the image is present, and an
+        // is-it-null test would then lock them out of changing it again.
+        let can_edit_image = !user.is_oidc_user() || !flags.image_from_idp;
         // Mirrors the endpoint's own guards, in the same order. The
         // conjunction and the domain matcher both live in
         // `registration_policy`, which the register + upgrade handlers
@@ -2177,11 +2575,19 @@ impl AuthApplicationService {
         self.user_storage.mark_email_verified(user.id()).await?;
 
         // Credentials matched (token redemption is the credential here)
-        // — gate the session mint on `is_active` so a magic link minted
-        // before deactivation can't be redeemed afterwards. See
-        // `ensure_user_is_active` for why the check lives after the
+        // — run the full account admission so a magic link minted before
+        // deactivation can't be redeemed afterwards. See
+        // `check_user_is_active` for why the check lives after the
         // credential path, not before.
-        self.ensure_user_is_active(&user, "magic_link")?;
+        //
+        // The email half is vacuous here, since redeeming a link IS
+        // verification and `mark_email_verified` ran just above. It is
+        // still the composed call rather than the single check, so a
+        // rule added later cannot miss this door.
+        // `admit` rather than `check_account_admission`: this door MINTS,
+        // so it needs the proof that `Session::new` now demands.
+        let admitted = admit(user, self.require_verified_email, "magic_link")?;
+        let user = admitted.user();
 
         // Magic-link redemption is a GET redirect — no way to
         // thread `dpop_jkt` into a GET body. Session is minted
@@ -2192,7 +2598,7 @@ impl AuthApplicationService {
         // path above for the rationale.
         let refresh_token = self.token_service.generate_refresh_token();
         let session = Session::new(
-            user.id(),
+            &admitted,
             refresh_token.clone(),
             client_ip,
             user_agent,
@@ -2202,7 +2608,7 @@ impl AuthApplicationService {
         );
         let access_token =
             self.token_service
-                .generate_access_token(&user, Some(session.id()), None)?;
+                .generate_access_token(user, Some(session.id()), None, None)?;
         // Snapshot fields still needed for logging + DTO before
         // `session` and `user` are consumed by the storage call and
         // the DTO builder below.
@@ -2238,6 +2644,7 @@ impl AuthApplicationService {
                 auth,
                 resource_kind: mlt.resource_kind(),
                 resource_id: mlt.resource_id(),
+                pending_flow: mlt.pending_flow().map(str::to_string),
             },
         )))
     }
@@ -2247,7 +2654,7 @@ impl AuthApplicationService {
         &self,
         username: &str,
         password: &str,
-    ) -> Result<crate::application::dtos::user_dto::CurrentUser, DomainError> {
+    ) -> Result<crate::application::dtos::user_dto::CurrentCaller, DomainError> {
         let user = self
             .user_storage
             .get_user_by_username(username)
@@ -2255,14 +2662,6 @@ impl AuthApplicationService {
             .map_err(|_| {
                 DomainError::new(ErrorKind::AccessDenied, "Auth", "Invalid credentials")
             })?;
-
-        if !user.is_active() {
-            return Err(DomainError::new(
-                ErrorKind::AccessDenied,
-                "Auth",
-                "Account deactivated",
-            ));
-        }
 
         let Some(hash) = user.password_hash() else {
             return Err(DomainError::new(
@@ -2281,23 +2680,214 @@ impl AuthApplicationService {
             ));
         }
 
-        Ok(crate::application::dtos::user_dto::CurrentUser {
+        // Account admission, AFTER the password verify. It used to run
+        // before, returning "Account deactivated" to a caller who had
+        // proven nothing — which tells an unauthenticated prober that the
+        // username exists and is deactivated. `check_user_is_active`
+        // documents why that ordering is the weaker anti-enumeration
+        // posture; this door is the one that had it.
+        //
+        // And via the composed call, because the NextCloud Login Flow v2
+        // ends by handing the client an app password: a long-lived
+        // credential, so it owes the same checks as a session mint.
+        check_account_admission(&user, self.require_verified_email, "nextcloud_login_v2")?;
+
+        Ok(crate::application::dtos::user_dto::CurrentCaller {
+            // EVERY scope. This door verified a real PASSWORD, which is
+            // the full credential — narrowing applies to credentials
+            // DERIVED from it (app passwords, device tokens), never to
+            // the password itself. A user who can type their password can
+            // also mint an app password with any scope they like, so
+            // capping here would restrict nothing and break the NC Login
+            // Flow, which runs through this call.
+            scopes: crate::application::ports::scope_ports::ScopeSet::full(),
             id: user.id(),
+            // Straight off the entity this door already loaded and admitted.
+            kind: if user.is_external() {
+                crate::domain::entities::user::CallerKind::External
+            } else {
+                crate::domain::entities::user::CallerKind::Internal(user.role())
+            },
+            // This door mints an app password, not a JWT — no claims to
+            // record.
+            token: crate::domain::entities::presented_token::PresentedToken::default(),
             username: std::sync::Arc::from(user.username().unwrap_or("")),
             email: std::sync::Arc::from(user.email()),
-            role: smol_str::SmolStr::new_static(user.role().as_str()),
-            // `verify_credentials` is only called from paths that
-            // don't need per-session DPoP context (admin/setup
-            // flows); the DPoP middleware never reads CurrentUser
-            // populated by this method. Leaving None is safe.
+            // The one caller is the NextCloud Login Flow v2
+            // (`nextcloud/login_v2_handler.rs`), whose clients hold an
+            // app password and are exempt from DPoP; the middleware
+            // never reads a `CurrentCaller` populated here. Leaving None
+            // is safe.
             dpop_jkt: None,
         })
     }
 
+    /// The DPoP binding of the session this refresh token belongs to, for
+    /// the gate on `POST /api/auth/refresh`
+    /// (`middleware::dpop::require_dpop_on_refresh_layer`).
+    ///
+    /// `Ok(None)` for an unknown token as well as for an unbound session:
+    /// the gate only ever ADDS a proof-of-possession requirement, and what
+    /// an unknown refresh token means is the handler's call, not the
+    /// middleware's. Reading the row twice (here and again in
+    /// [`Self::refresh_token`]) is deliberate — both hit the unique index on
+    /// `refresh_token`, and refresh runs about once an hour per session, so
+    /// the second lookup buys a clean layer boundary very cheaply.
+    pub async fn refresh_session_binding(
+        &self,
+        refresh_token: &str,
+    ) -> Result<Option<String>, DomainError> {
+        match self
+            .session_storage
+            .get_session_by_refresh_token(refresh_token)
+            .await
+        {
+            Ok(session) => Ok(session.dpop_jkt().map(str::to_owned)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Is this replay of a revoked refresh token a LOST ROTATION RESPONSE
+    /// rather than a stolen token? If so, re-deliver the response that was
+    /// lost; otherwise `None` and the caller treats it as theft.
+    ///
+    /// The shape being recognised: `rotate_session` revoked `parent` and
+    /// inserted a child in one transaction, the child's tokens went out in a
+    /// response the client never applied (navigation, tab close, dropped
+    /// connection, or a second tab racing the same rotation), and the client
+    /// retried with the only token it has — the parent.
+    ///
+    /// Four conditions, and every other way a session gets revoked fails at
+    /// least one of them:
+    ///
+    /// * **a successor exists** — logout, admin revoke and
+    ///   `revoke_all_user_sessions` revoke WITHOUT inserting, so there is no
+    ///   child and no grace;
+    /// * **the successor is alive** — a real theft already ran
+    ///   `revoke_session_family`, which revoked the child too;
+    /// * **the successor has never served a request** (`last_seen_at` still
+    ///   at `created_at`) — if the client used the child, it demonstrably
+    ///   received it, so a replay of the parent is not a lost response. This
+    ///   is what makes the window close on client PROGRESS rather than on a
+    ///   clock. Note `last_seen_at` lands in ≤30s batches
+    ///   (`LastSeenTracker`), so a child used seconds ago can still read as
+    ///   unused — in that window this degrades to the clock cap below, which
+    ///   is why the cap exists;
+    /// * **within the cap** — `refresh_token_grace_secs` since the child was
+    ///   created. Bounds the client that receives a child and then goes
+    ///   quiet: without it a user who walked away would leave a replayable
+    ///   parent for the remaining week of the refresh TTL.
+    ///
+    /// A rotation that is itself superseded (the client rotated again) fails
+    /// the second condition, because that later rotation revoked the child.
+    ///
+    /// No row is written: the child's existing refresh token is re-sent with
+    /// a freshly minted access token for the child session. A thief who
+    /// replays the parent inside the window therefore receives exactly the
+    /// token the legitimate client holds — so the next rotation by either
+    /// side revokes it, and the other's replay trips detection as before.
+    async fn try_grace_replay(
+        &self,
+        parent: &Session,
+    ) -> Result<Option<AuthResponseDto>, DomainError> {
+        let grace_secs = self.refresh_token_grace_secs;
+        if grace_secs == 0 {
+            return Ok(None);
+        }
+
+        let Some(child) = self
+            .session_storage
+            .find_family_successor(parent.family_id(), parent.created_at())
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        if child.is_revoked() || child.is_expired() {
+            return Ok(None);
+        }
+        // "Never used" has two halves. The COLUMN trails real activity by up
+        // to one `LastSeenTracker` flush, so a child used a second ago still
+        // reads as untouched there; the tracker's unflushed set is the other
+        // half. Strictly greater on the column because `last_seen_at` starts
+        // AT `created_at` for a fresh row, so equality is "never seen".
+        //
+        // That invariant only holds because `create_session` / `rotate_session`
+        // BIND `last_seen_at` — the column's `DEFAULT NOW()` is the DB clock
+        // while `created_at` is the app clock, and the first version of this
+        // check compared the two: every fresh row read as already-used and the
+        // grace never fired once (caught by `auth_refresh_grace.hurl`).
+        // Sessions created before that fix carry a DB-clock stamp and are
+        // simply never graced — conservative, and self-correcting after one
+        // rotation.
+        let used = child.last_seen_at() > child.created_at()
+            || self
+                .last_seen_tracker
+                .get()
+                .is_some_and(|t| t.seen_since_flush(child.id()));
+        if used {
+            return Ok(None);
+        }
+        if chrono::Utc::now() - child.created_at() > chrono::Duration::seconds(grace_secs) {
+            return Ok(None);
+        }
+
+        // The user has to pass the same gates a normal refresh applies —
+        // a deactivated account must not be re-admitted by a graced
+        // replay. Via the SAME call `refresh_token` makes, not a copy of
+        // its checks: this arm used to hand-roll `is_active` under that
+        // very comment, and so verified one of the two gates it claimed
+        // to mirror.
+        let user = self.user_storage.get_user_by_id(parent.user_id()).await?;
+        check_account_admission(&user, self.require_verified_email, "refresh_grace")?;
+
+        let access_token = self.token_service.generate_access_token(
+            &user,
+            Some(child.id()),
+            child.dpop_jkt(),
+            None,
+        )?;
+        let user_dto = self.build_self_user_dto(user.id(), &child).await?;
+        let force_password_change = self.read_force_password_change(user.id()).await;
+
+        tracing::info!(
+            target: "audit",
+            event = "auth.refresh_graced",
+            reason = "successor_unused",
+            user_id = %user.id(),
+            family_id = %parent.family_id(),
+            parent_session_id = %parent.id(),
+            session_id = %child.id(),
+            grace_secs,
+            "👮🏻‍♂️ re-delivered a rotation whose response was lost instead of \
+             treating the replay as theft",
+        );
+
+        Ok(Some(AuthResponseDto {
+            user: user_dto,
+            access_token,
+            refresh_token: child.refresh_token().to_string(),
+            token_type: "Bearer".to_string(),
+            expires_in: self.token_service.refresh_token_expiry_secs(),
+            force_password_change,
+        }))
+    }
+
+    /// `_client_ip` is accepted and deliberately not stored. A rotated
+    /// session INHERITS `created_ip` from its parent, so that column keeps
+    /// meaning "where this session family was authorised" rather than
+    /// drifting to "where it last refreshed" — see the `Session::new` call
+    /// below. The refresh request's own address is not lost: the ordinary
+    /// per-request stamp records it as `last_seen_ip`, which is exactly what it
+    /// is.
+    ///
+    /// The parameter stays in the signature because callers have it and a
+    /// future use (rate limiting, geo-anomaly alerting) wants it here
+    /// rather than threaded in again.
     pub async fn refresh_token(
         &self,
         dto: RefreshTokenDto,
-        client_ip: Option<String>,
+        _client_ip: Option<String>,
         user_agent: Option<String>,
     ) -> Result<AuthResponseDto, DomainError> {
         // Get valid session
@@ -2308,7 +2898,15 @@ impl AuthApplicationService {
 
         // Reuse detection: a revoked token being replayed indicates the token was
         // stolen after rotation. Invalidate the entire family to protect all devices.
+        //
+        // …unless the replay is the one benign shape that produces it: a
+        // rotation whose RESPONSE never reached the client, so the client
+        // still holds the parent and has never seen the child. See
+        // `try_grace_replay` and `docs/plan/refresh-token-grace.md`.
         if session.is_revoked() {
+            if let Some(graced) = self.try_grace_replay(&session).await? {
+                return Ok(graced);
+            }
             tracing::warn!(
                 user_id = %session.user_id(),
                 family_id = %session.family_id(),
@@ -2342,14 +2940,18 @@ impl AuthApplicationService {
         // Get user
         let user = self.user_storage.get_user_by_id(session.user_id()).await?;
 
-        // Check if user is active
-        if !user.is_active() {
-            return Err(DomainError::new(
-                ErrorKind::AccessDenied,
-                "Auth",
-                "Account deactivated",
-            ));
-        }
+        // Re-run the account checks. A refresh is a re-admission, not a
+        // formality: this used to check `is_active` inline — with a
+        // hand-rolled error, no audit line, and no email check — so a
+        // session established before `OXICLOUD_REQUIRE_VERIFIED_EMAIL`
+        // was turned on could refresh indefinitely and outlive the
+        // requirement. Both kinds render 403, so the wire shape is
+        // unchanged; what is new is the audit line and the email half.
+        // `admit` rather than `check_account_admission`: a refresh MINTS a
+        // new session row, so it needs the proof `Session::new` demands.
+        // A refresh is a re-admission, not a formality.
+        let admitted = admit(user, self.require_verified_email, "refresh")?;
+        let user = admitted.user();
 
         // Rotate the session first so the new row's id is available
         // to the token mint below — the `sid` claim tracks the
@@ -2372,9 +2974,25 @@ impl AuthApplicationService {
         // mode enforces per-session binding.
         let new_refresh_token = self.token_service.generate_refresh_token();
         let mut new_session = Session::new(
-            user.id(),
+            &admitted,
             new_refresh_token.clone(),
-            client_ip,
+            // `created_ip` is INHERITED, not re-captured from this refresh
+            // — the same reasoning the `origin` argument below gives, and
+            // for a sharper reason.
+            //
+            // Re-capturing would make the column mean "IP at the last
+            // rotation", which for a client refreshing hourly is a moving
+            // value, and it would destroy the pair's whole purpose: a
+            // mismatch between `created_ip` and `last_seen_ip` is the
+            // stolen-credential signal, and a thief who refreshes once
+            // would overwrite the honest value with their own. Inheriting
+            // keeps "where this session family was authorised" stable for
+            // the family's life, which is the question an operator reading
+            // the device list is actually asking.
+            //
+            // `client_ip` of the refresh request is not discarded: it is
+            // observed as `last_seen_ip` by the ordinary per-request stamp.
+            session.created_ip().map(str::to_owned),
             user_agent,
             self.token_service.refresh_token_expiry_days(),
             session.family_id(),
@@ -2408,9 +3026,10 @@ impl AuthApplicationService {
         // and `cnf.jkt` inherits from the parent so DPoP proof
         // enforcement (Gate 9) still holds across the rotation.
         let access_token = self.token_service.generate_access_token(
-            &user,
+            user,
             Some(new_session.id()),
             session.dpop_jkt(),
+            None,
         )?;
 
         // Build the SelfUserDto before `new_session` is consumed by
@@ -2487,7 +3106,11 @@ impl AuthApplicationService {
         let id_token_hint = session.oidc_id_token().map(str::to_string);
 
         // Revoke session
+        let logged_out_user = session.user_id();
         self.session_storage.revoke_session(session.id()).await?;
+        // …and drop the cached flags, so the revoked `sid` is in the set
+        // on the very next request rather than within the TTL.
+        self.invalidate_user_flags(logged_out_user).await;
 
         // Lifecycle: notify hooks. One extra DB roundtrip per logout
         // (user load) is acceptable — logout is rare. Failure to load
@@ -2591,13 +3214,36 @@ impl AuthApplicationService {
             ));
         };
 
-        // Dispatch lifecycle hooks per unique affected user. Best-effort;
-        // hook failures don't undo the revocation (which already committed).
         // Deduped because sid-based revocation could theoretically match
         // multiple sessions for the same user if the IdP re-issued sids.
+        //
+        // Hoisted OUT of the `user_lifecycle` branch below, and it must
+        // stay out: the cache drop that follows is what makes the IdP's
+        // revocation take effect, and nesting it under an optional hook
+        // dispatcher would silently condition a security outcome on
+        // whether a deployment configured lifecycle hooks.
+        let unique: std::collections::HashSet<Uuid> = affected_user_ids.iter().copied().collect();
+
+        // The revocation stamped `revoked_at`, so the affected sessions are
+        // in the bounded revoked-sid set and their already-issued access
+        // tokens stop working — but only once a request reads the set.
+        // Without this drop that happens on the `user_flags_cache` TTL, so
+        // the IdP would say "this session is over" and we would keep
+        // honouring it for up to 30 s. Same posture as `change_password`,
+        // which drops the cache for exactly this reason.
+        //
+        // NOT a revocation cutoff. The cutoff is one user-wide `iat`
+        // watermark, so it cannot express "the one session the IdP named"
+        // — and in the `sid` branch that is precisely the scope. The
+        // per-session set covers both branches, which is why neither needs
+        // one.
+        for uid in &unique {
+            self.invalidate_user_flags(*uid).await;
+        }
+
+        // Dispatch lifecycle hooks per unique affected user. Best-effort;
+        // hook failures don't undo the revocation (which already committed).
         if let Some(lc) = &self.user_lifecycle {
-            let unique: std::collections::HashSet<Uuid> =
-                affected_user_ids.iter().copied().collect();
             for uid in unique {
                 if let Ok(user) = self.user_storage.get_user_by_id(uid).await {
                     lc.dispatch_logout(user, LogoutReason::IdpNotification);
@@ -2615,7 +3261,53 @@ impl AuthApplicationService {
             .revoke_all_user_sessions(user_id)
             .await?;
 
+        // …and stop the access tokens those sessions already handed out.
+        // Without this, "sign out everywhere" only stopped RENEWAL: the
+        // revoked row holds the refresh token, while every access token
+        // minted from it stayed valid for the rest of its hour.
+        self.stamp_revocation_cutoff(user_id).await;
+
         Ok(revoked_count)
+    }
+
+    /// Stamp the revocation cutoff and drop the cached flags so it is
+    /// observed on the next request rather than within the cache TTL.
+    ///
+    /// Only for revoke-ALL. The cutoff is a single `iat` watermark, so it
+    /// cannot express "every session except this one" — see
+    /// `change_password`, which keeps the caller's session alive on
+    /// purpose.
+    ///
+    /// Failure is logged, not propagated: the sessions are already
+    /// revoked, so the caller's operation succeeded and the remaining
+    /// exposure is bounded by the access-token TTL. Returning an error
+    /// here would tell the user their logout failed when most of it
+    /// landed.
+    /// Drop a user's cached flags so a just-written revocation is seen on
+    /// their next request instead of within the 30 s TTL.
+    ///
+    /// Needed by the PER-SESSION paths, which write only
+    /// `auth.sessions.revoked_at` and so have no cutoff to stamp. Without
+    /// it, `DELETE /api/admin/sessions/{id}` would still take effect, but
+    /// up to half a minute later — and an operator revoking a session is
+    /// usually responding to something.
+    async fn invalidate_user_flags(&self, user_id: Uuid) {
+        self.user_flags_cache.invalidate(&user_id).await;
+    }
+
+    async fn stamp_revocation_cutoff(&self, user_id: Uuid) {
+        if let Err(e) = self.user_storage.set_sessions_valid_from_now(user_id).await {
+            tracing::error!(
+                target: "audit",
+                event = "auth.revocation_cutoff_failed",
+                reason = "write_failed",
+                user_id = %user_id,
+                error = %e,
+                "👮🏻‍♂️ sessions revoked but the cutoff was not stamped — access tokens stay valid until they expire",
+            );
+            return;
+        }
+        self.user_flags_cache.invalidate(&user_id).await;
     }
 
     /// External → internal account upgrade.
@@ -3048,19 +3740,62 @@ impl AuthApplicationService {
                 self.session_storage
                     .revoke_other_user_sessions(user_id, keep)
                     .await?;
+                // The other devices' sids are now in the revoked set; drop
+                // the cache so their next request reads it. This is what
+                // closes the window the cutoff could not touch here —
+                // their access tokens stop working now, while the
+                // caller's kept session is untouched.
+                self.invalidate_user_flags(user_id).await;
             }
             None => {
                 self.session_storage
                     .revoke_all_user_sessions(user_id)
                     .await?;
+                // Full revocation, so the cutoff applies.
+                self.stamp_revocation_cutoff(user_id).await;
             }
         }
+
+        // NOTE the asymmetry above. The `Some(keep)` branch gets NO
+        // cutoff, and must not: the cutoff is one `iat` watermark for the
+        // whole user, so stamping it would invalidate the kept session's
+        // access token too — and that session is kept precisely so the
+        // SPA can finish the OPAQUE envelope re-registration on the cookie
+        // it already holds. Stamping would 401 `syncOpaqueEnvelope` and
+        // leave the envelope bound to the OLD password, which is the
+        // lockout the comment above describes.
+        //
+        // And the obvious escape hatch does NOT exist, which is worth
+        // writing down because it looks like it should. `/api/auth/refresh`
+        // carries no `auth_middleware`, so one might stamp the cutoff here
+        // and let the SPA's interceptor turn the caller's 401 into a
+        // transparent refresh-and-retry. It cannot: `/api/auth/opaque/` is
+        // on the `AUTH_PRIMITIVES` bypass list in
+        // `frontend/src/lib/api/transport.ts`, where a 401 is deliberately
+        // treated as genuine ("bad credentials") and never retried. So the
+        // envelope sync would hard-fail and stay bound to the OLD
+        // password.
+        //
+        // The cost is therefore real and bounded: in the keep-one case the
+        // OTHER devices' access tokens stay usable until they expire
+        // (default 1 h) even though their sessions can no longer renew.
+        // Closing it needs per-session revocation — a `revoked_at` on
+        // `auth.sessions` plus a bounded revoked-sid set — not a wider
+        // cutoff.
 
         // Lifecycle: PasswordChanged logout — fired once per logical
         // revoke-all call. PR 4 may refine to per-session firing.
         if let Some(lc) = &self.user_lifecycle {
             lc.dispatch_logout(user, LogoutReason::PasswordChanged);
         }
+
+        // Sessions are cut above; app passwords are credentials DERIVED
+        // from the account and were surviving a password change entirely.
+        // Someone changing their password because it leaked would have
+        // kept every app password working — including any an attacker had
+        // minted with the stolen password.
+        self.disable_app_passwords_after_password_change(user_id, "change_password")
+            .await;
 
         Ok(())
     }
@@ -3071,9 +3806,20 @@ impl AuthApplicationService {
         caller_id: Uuid,
         image: Option<String>,
     ) -> Result<(), DomainError> {
-        let user = self.user_storage.get_user_by_id(caller_id).await?;
+        // Same query `/me` uses, so the offer and the enforcement read the
+        // same bit — a UI that shows the edit affordance and a server that
+        // refuses it is the drift this avoids.
+        let (user, flags) =
+            UserStoragePort::get_user_with_derived_flags(&*self.user_storage, caller_id).await?;
 
-        if user.is_oidc_user() {
+        if user.is_oidc_user() && flags.image_from_idp {
+            tracing::info!(
+                target: "audit",
+                event = "user_profile.rejected",
+                reason = "avatar_managed_by_idp",
+                caller_id = %caller_id,
+                "👮🏻‍♂️ avatar change refused: the identity provider supplies this account's picture",
+            );
             return Err(DomainError::new(
                 ErrorKind::AccessDenied,
                 "User",
@@ -3919,29 +4665,18 @@ impl AuthApplicationService {
     /// Deliberately NOT gated by `require_can_modify`: that asks "do you
     /// outrank them?", and the answer here is yes for every valid target,
     /// which is not the question. The question is "are you the owner?".
+    ///
+    /// And that question is answered by the POLICY, declared per verb on
+    /// the route in `admin_handler` as `[role(MinRole::Owner)]`. It used
+    /// to be a hand-rolled `caller.role != UserRole::Owner` here — a GATE
+    /// in the grant layer, where a role check names no resource. One door
+    /// reaches this method (AGENTS.md § Grant vs scope on counting them),
+    /// so one declaration leaves nothing uncovered.
     pub async fn transfer_ownership(
         &self,
         caller_id: Uuid,
         new_owner_id: Uuid,
     ) -> Result<(), DomainError> {
-        let caller = self.get_user_flags(caller_id).await?;
-        if caller.role != UserRole::Owner {
-            tracing::info!(
-                target: "audit",
-                event = "server_owner.transfer_rejected",
-                reason = "caller_not_owner",
-                caller_id = %caller_id,
-                caller_role = %caller.role,
-                target_id = %new_owner_id,
-                "👮🏻‍♂️ ownership transfer refused: caller is not the owner",
-            );
-            return Err(DomainError::new(
-                ErrorKind::AccessDenied,
-                "User",
-                "Only the server owner can transfer ownership.",
-            ));
-        }
-
         if caller_id == new_owner_id {
             return Err(DomainError::new(
                 ErrorKind::InvalidInput,
@@ -4012,13 +4747,12 @@ impl AuthApplicationService {
         authorization: &A,
         caller_id: Uuid,
     ) -> Result<(), DomainError> {
-        let flags = self.get_user_flags(caller_id).await?;
-        authorization.require_system_admin(
-            Subject::User(caller_id),
-            flags.role,
-            flags.is_external,
-            flags.active,
+        crate::application::ports::authorization_ports::AdminCallerPort::require_admin_caller(
+            self,
+            authorization,
+            caller_id,
         )
+        .await
     }
 
     /// Searches internal users only. See [`list_users`] for the rationale.
@@ -4079,6 +4813,25 @@ impl AuthApplicationService {
         offset: i64,
     ) -> Result<Vec<crate::application::dtos::session_dto::SessionSummaryDto>, DomainError> {
         self.require_admin_caller(authorization, caller.id).await?;
+        self.list_sessions_scoped(caller, user_id_filter, include_revoked, limit, offset)
+            .await
+    }
+
+    /// The listing itself, with the scope already decided by the caller.
+    ///
+    /// Shared by the admin surface above and `list_own_sessions` below so
+    /// the two cannot drift: the only difference between them is WHO may
+    /// ask and for whose rows, which is settled before this runs. A second
+    /// copy of the pagination and DTO mapping is how one surface would
+    /// quietly keep rendering a field the other had learned not to.
+    async fn list_sessions_scoped(
+        &self,
+        caller: crate::application::dtos::session_dto::SessionCaller<'_>,
+        user_id_filter: Option<Uuid>,
+        include_revoked: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<crate::application::dtos::session_dto::SessionSummaryDto>, DomainError> {
         let sessions = self
             .session_storage
             .list_sessions_paginated(user_id_filter, include_revoked, limit, offset)
@@ -4089,9 +4842,33 @@ impl AuthApplicationService {
                 crate::application::dtos::session_dto::SessionSummaryDto::from_session(
                     s,
                     caller.dpop_jkt,
+                    caller.session_id,
                 )
             })
             .collect())
+    }
+
+    /// A user's own sessions — the self-service half of
+    /// `/api/admin/sessions`.
+    ///
+    /// Takes no `AuthorizationEngine`, and that is the design rather than
+    /// an omission: the scope is not a grant to check but a filter that
+    /// cannot be widened. The caller's own id IS the filter, so there is
+    /// no resource to name and no way to express "someone else's" —
+    /// deny-by-default by construction, in the spirit of
+    /// `src/AGENTS.md` § Grant vs scope.
+    pub async fn list_own_sessions(
+        &self,
+        caller: crate::application::dtos::session_dto::SessionCaller<'_>,
+        include_revoked: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<crate::application::dtos::session_dto::SessionSummaryDto>, DomainError> {
+        // Read the id before the move — `SessionCaller` is not `Copy`
+        // (it holds a borrowed thumbprint).
+        let own_id = caller.id;
+        self.list_sessions_scoped(caller, Some(own_id), include_revoked, limit, offset)
+            .await
     }
 
     /// Admin-driven session revocation. Sets `revoked = true` — the
@@ -4116,7 +4893,8 @@ impl AuthApplicationService {
             .await
             .ok()
             .map(|s| s.user_id());
-        self.session_storage.revoke_session(session_id).await?;
+        self.revoke_session_and_invalidate(session_id, target_user_id)
+            .await?;
         tracing::info!(
             target: "audit",
             event = "admin.session_revoked",
@@ -4126,6 +4904,88 @@ impl AuthApplicationService {
             "👮🏻‍♂️ Admin revoked session",
         );
         metrics::counter!("oxicloud_admin_session_revoked_total").increment(1);
+        Ok(())
+    }
+
+    /// Revoke the row and drop the owner's cached flags.
+    ///
+    /// Shared by the admin and self-service revokes because the cache drop
+    /// is the half that is easy to omit and invisible when omitted: without
+    /// it the row is revoked but the session keeps answering until the
+    /// `user_flags_cache` TTL rolls over, so a button that reports success
+    /// does nothing for up to 30 s. That was the OIDC backchannel bug
+    /// (`0228c1433`), and one copy of this means a third revoke surface
+    /// cannot reintroduce it.
+    ///
+    /// `target_user_id` is passed in rather than re-read: both callers have
+    /// already resolved it for their audit line, and re-reading a row that
+    /// was just revoked is a second round trip for the same answer.
+    async fn revoke_session_and_invalidate(
+        &self,
+        session_id: Uuid,
+        target_user_id: Option<Uuid>,
+    ) -> Result<(), DomainError> {
+        self.session_storage.revoke_session(session_id).await?;
+        if let Some(uid) = target_user_id {
+            self.invalidate_user_flags(uid).await;
+        }
+        Ok(())
+    }
+
+    /// Revoke one of the caller's OWN sessions — the self-service half of
+    /// `admin_revoke_session_with_perms`.
+    ///
+    /// A session that does not exist and one that belongs to somebody else
+    /// are the SAME answer: `NotFound`. Session ids are unguessable, but
+    /// distinguishing the two would turn this endpoint into an oracle for
+    /// "is this id a live session", so the refusal is uniform and the audit
+    /// line carries the truth — the canonical anti-enumeration shape from
+    /// `src/AGENTS.md`.
+    ///
+    /// Revoking the CURRENT session is allowed, and deliberately so: it is
+    /// a logout that happens to be spelled as a revoke, and refusing it
+    /// would mean a user looking at their session list cannot act on the
+    /// row they most want to act on. The FE flags that row (`is_current`)
+    /// so the choice is informed rather than surprising.
+    pub async fn revoke_own_session(
+        &self,
+        caller: crate::application::dtos::session_dto::SessionCaller<'_>,
+        session_id: Uuid,
+    ) -> Result<(), DomainError> {
+        let owner_id = self
+            .session_storage
+            .get_session_by_id(session_id)
+            .await
+            .ok()
+            .map(|s| s.user_id());
+
+        if owner_id != Some(caller.id) {
+            tracing::info!(
+                target: "audit",
+                event = "session.revocation_rejected",
+                reason = if owner_id.is_none() {
+                    "session_not_found"
+                } else {
+                    "session_belongs_to_another_user"
+                },
+                caller_id = %caller.id,
+                session_id = %session_id,
+                owner_id = owner_id.map(|u| u.to_string()).unwrap_or_default(),
+                "👮🏻‍♂️ self-service session revoke refused",
+            );
+            return Err(DomainError::not_found("Session", session_id.to_string()));
+        }
+
+        self.revoke_session_and_invalidate(session_id, owner_id)
+            .await?;
+        tracing::info!(
+            target: "audit",
+            event = "session.revoked_by_owner",
+            caller_id = %caller.id,
+            session_id = %session_id,
+            "👮🏻‍♂️ user revoked one of their own sessions",
+        );
+        metrics::counter!("oxicloud_own_session_revoked_total").increment(1);
         Ok(())
     }
 
@@ -4416,6 +5276,13 @@ impl AuthApplicationService {
             .revoke_all_user_sessions(user_id)
             .await?;
 
+        // And stamp the cutoff, so "must re-login" is true immediately
+        // rather than once each access token expires. This one matters
+        // most of the three: an admin resetting a password is often
+        // responding to a compromise, and an attacker holding a live
+        // access token kept using it for the rest of the hour.
+        self.stamp_revocation_cutoff(user_id).await;
+
         // Evict the cached UserFlags row so the next authenticated
         // request from this user (on their next session) sees the
         // updated force_password_change value without waiting for
@@ -4424,6 +5291,13 @@ impl AuthApplicationService {
         // — a stale FALSE would keep the API open to the admin's
         // temp-password holder until the TTL rolled over.
         self.user_flags_cache.invalidate(&user_id).await;
+
+        // Same reasoning as `change_password`, and more urgent: an admin
+        // resetting a password is usually responding to a compromise or a
+        // lost account, so credentials derived from the old password must
+        // not keep syncing. The user re-enables what they recognise.
+        self.disable_app_passwords_after_password_change(user_id, "admin_reset_password")
+            .await;
 
         tracing::info!(
             target: "audit",
@@ -4807,9 +5681,71 @@ impl AuthApplicationService {
     // OIDC Methods
     // ========================================================================
 
+    /// Mint state + nonce + PKCE, store the pending flow with the redirect
+    /// entry chosen for `origin`, and build the authorize URL.
+    async fn begin_oidc_flow(
+        &self,
+        oidc: &OidcService,
+        nc_flow_token: Option<String>,
+        intent: FlowIntent,
+        origin: Option<&str>,
+    ) -> Result<(String, String), DomainError> {
+        use rand_core::{OsRng, RngCore};
+        use sha2::{Digest, Sha256};
+        let random_hex = || {
+            let mut b = [0u8; 32];
+            OsRng.fill_bytes(&mut b);
+            b
+        };
+        let state_token = hex::encode(random_hex());
+        let nonce = hex::encode(random_hex());
+        let pkce_verifier = base64_url_encode(&random_hex());
+        let pkce_challenge = base64_url_encode(&Sha256::digest(pkce_verifier.as_bytes()));
+        let redirect_uri = self
+            .oidc_config()
+            .map(|c| c.redirect_for_origin(origin).uri)
+            .ok_or_else(|| {
+                DomainError::new(
+                    ErrorKind::InternalError,
+                    "OIDC",
+                    "OIDC config not available",
+                )
+            })?;
+
+        let authorize_url = oidc
+            .get_authorize_url(&state_token, &nonce, &pkce_challenge, &redirect_uri)
+            .await?;
+        // Stored only once the URL exists (auto-expires after 10 min via moka TTL).
+        self.pending_oidc_flows.insert(
+            state_token.clone(),
+            PendingOidcFlow {
+                pkce_verifier,
+                nonce,
+                nc_flow_token,
+                intent,
+                redirect_uri,
+            },
+        );
+        Ok((state_token, authorize_url))
+    }
+
     /// Prepare the OIDC authorization flow: generates CSRF state, PKCE pair,
     /// nonce, stores them in pending_oidc_flows, and returns the authorize URL.
-    pub async fn prepare_oidc_authorize(&self) -> Result<String, DomainError> {
+    /// Begin an OIDC authorize redirect.
+    ///
+    /// `pending_flow` is a continuation to carry through the IdP round trip,
+    /// stored against the OIDC state so [`oidc_callback`] can hand it back
+    /// to the SPA. A NextCloud pairing is the only kind today.
+    ///
+    /// **It rides in the STATE, not in a redirect parameter**, which is what
+    /// keeps it out of the user's hands: the browser never carries it to the
+    /// IdP and back, so nothing a caller sends can swap one pairing for
+    /// another on the return leg.
+    pub async fn prepare_oidc_authorize(
+        &self,
+        pending_flow: Option<&str>,
+        origin: Option<&str>,
+    ) -> Result<String, DomainError> {
         let oidc = self.oidc_service().ok_or_else(|| {
             DomainError::new(
                 ErrorKind::InternalError,
@@ -4818,41 +5754,13 @@ impl AuthApplicationService {
             )
         })?;
 
-        // Generate CSRF state token
-        use rand_core::{OsRng, RngCore};
-        let mut state_bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut state_bytes);
-        let state_token = hex::encode(state_bytes);
-
-        // Generate nonce for ID token binding
-        let mut nonce_bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = hex::encode(nonce_bytes);
-
-        // Generate PKCE pair (RFC 7636, S256)
-        let mut verifier_bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut verifier_bytes);
-        let pkce_verifier = base64_url_encode(&verifier_bytes);
-        let pkce_challenge = {
-            use sha2::{Digest, Sha256};
-            let hash = Sha256::digest(pkce_verifier.as_bytes());
-            base64_url_encode(&hash)
-        };
-
-        // Store pending flow (auto-expires after 10 min via moka TTL)
-        self.pending_oidc_flows.insert(
-            state_token.clone(),
-            PendingOidcFlow {
-                pkce_verifier,
-                nonce: nonce.clone(),
-                nc_flow_token: None,
-                intent: FlowIntent::Login,
-            },
-        );
-
-        // Build authorization URL with state, nonce, and PKCE challenge
-        let authorize_url = oidc
-            .get_authorize_url(&state_token, &nonce, &pkce_challenge)
+        let (state_token, authorize_url) = self
+            .begin_oidc_flow(
+                &oidc,
+                pending_flow.map(str::to_string),
+                FlowIntent::Login,
+                origin,
+            )
             .await?;
 
         tracing::info!(
@@ -4871,7 +5779,11 @@ impl AuthApplicationService {
     /// The caller MUST have already authenticated the user (this method
     /// takes user_id from the current session context). See
     /// docs/plan/oidc-account-linking.md § UX flow — link.
-    pub async fn prepare_oidc_link(&self, user_id: Uuid) -> Result<String, DomainError> {
+    pub async fn prepare_oidc_link(
+        &self,
+        user_id: Uuid,
+        origin: Option<&str>,
+    ) -> Result<String, DomainError> {
         let oidc = self.oidc_service().ok_or_else(|| {
             DomainError::new(
                 ErrorKind::InternalError,
@@ -4895,37 +5807,8 @@ impl AuthApplicationService {
             ));
         }
 
-        use rand_core::{OsRng, RngCore};
-        use sha2::{Digest, Sha256};
-
-        let mut state_bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut state_bytes);
-        let state_token = hex::encode(state_bytes);
-
-        let mut nonce_bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = hex::encode(nonce_bytes);
-
-        let mut verifier_bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut verifier_bytes);
-        let pkce_verifier = base64_url_encode(&verifier_bytes);
-        let pkce_challenge = {
-            let hash = Sha256::digest(pkce_verifier.as_bytes());
-            base64_url_encode(&hash)
-        };
-
-        self.pending_oidc_flows.insert(
-            state_token.clone(),
-            PendingOidcFlow {
-                pkce_verifier,
-                nonce: nonce.clone(),
-                nc_flow_token: None,
-                intent: FlowIntent::Link { user_id },
-            },
-        );
-
-        let authorize_url = oidc
-            .get_authorize_url(&state_token, &nonce, &pkce_challenge)
+        let (_state_token, authorize_url) = self
+            .begin_oidc_flow(&oidc, None, FlowIntent::Link { user_id }, origin)
             .await?;
 
         tracing::info!(
@@ -5153,65 +6036,6 @@ impl AuthApplicationService {
         Ok(())
     }
 
-    /// Prepare an OIDC authorization flow for a Nextcloud Login Flow v2 session.
-    ///
-    /// Works like [`prepare_oidc_authorize`] but associates the Nextcloud flow
-    /// token with the OIDC state so that [`oidc_callback`] can complete the
-    /// Nextcloud login flow (app-password + poll result) instead of issuing
-    /// internal JWTs.
-    pub async fn prepare_oidc_authorize_for_nextcloud(
-        &self,
-        nc_flow_token: &str,
-    ) -> Result<String, DomainError> {
-        let oidc = self.oidc_service().ok_or_else(|| {
-            DomainError::new(
-                ErrorKind::InternalError,
-                "OIDC",
-                "OIDC service not configured",
-            )
-        })?;
-
-        use rand_core::{OsRng, RngCore};
-        let mut state_bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut state_bytes);
-        let state_token = hex::encode(state_bytes);
-
-        let mut nonce_bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = hex::encode(nonce_bytes);
-
-        let mut verifier_bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut verifier_bytes);
-        let pkce_verifier = base64_url_encode(&verifier_bytes);
-        let pkce_challenge = {
-            use sha2::{Digest, Sha256};
-            let hash = Sha256::digest(pkce_verifier.as_bytes());
-            base64_url_encode(&hash)
-        };
-
-        // Store pending flow (auto-expires after 10 min via moka TTL)
-        self.pending_oidc_flows.insert(
-            state_token.clone(),
-            PendingOidcFlow {
-                pkce_verifier,
-                nonce: nonce.clone(),
-                nc_flow_token: Some(nc_flow_token.to_string()),
-                intent: FlowIntent::Login,
-            },
-        );
-
-        let authorize_url = oidc
-            .get_authorize_url(&state_token, &nonce, &pkce_challenge)
-            .await?;
-
-        tracing::info!(
-            "OIDC authorize flow prepared for Nextcloud Login Flow v2 (state={}...)",
-            &state_token[..8]
-        );
-
-        Ok(authorize_url)
-    }
-
     /// Handle the OIDC callback: validate CSRF state, exchange code with PKCE,
     /// validate ID token nonce, find or create user (JIT provisioning),
     /// issue internal tokens, and return a one-time exchange code.
@@ -5239,7 +6063,14 @@ impl AuthApplicationService {
                         reason = "duplicate_callback",
                         "👮🏻‍♂️ Replayed a recently-completed OIDC login for a duplicate callback (consumed state)",
                     );
-                    return Ok(OidcCallbackResult::WebLogin { exchange_code });
+                    // No continuation on a REPLAY: the state entry that
+                    // held it was consumed by the first callback, and that
+                    // one already carried it. A replay is a duplicate
+                    // request, so the first response is the real one.
+                    return Ok(OidcCallbackResult::WebLogin {
+                        exchange_code,
+                        pending_flow: None,
+                    });
                 }
                 tracing::warn!(
                     target: "audit",
@@ -5254,11 +6085,12 @@ impl AuthApplicationService {
                 ));
             }
         };
-        let (pkce_verifier, nonce, nc_flow_token, intent) = (
+        let (pkce_verifier, nonce, nc_flow_token, intent, redirect_uri) = (
             flow.pkce_verifier,
             flow.nonce,
             flow.nc_flow_token,
             flow.intent,
+            flow.redirect_uri,
         );
 
         // Clone the Arc and config out of the RwLock so we don't hold the lock across await points
@@ -5282,7 +6114,9 @@ impl AuthApplicationService {
         };
 
         // 1. Exchange authorization code for tokens (with PKCE verifier)
-        let token_set = oidc.exchange_code(code, &pkce_verifier).await?;
+        let token_set = oidc
+            .exchange_code(code, &pkce_verifier, &redirect_uri)
+            .await?;
 
         // 2. Validate ID token and extract claims (with nonce verification)
         let claims = oidc
@@ -5481,10 +6315,30 @@ impl AuthApplicationService {
                 // all 17 columns per login, and even a guarded UPDATE
                 // would ship the avatar over the wire just to compare it
                 // (benches/ROUND12.md §3b).
-                let needs_profile_sync = existing_user.email_verified_at().is_none()
-                    || existing_user.image() != claims.picture.as_deref();
+                // Unconditional, because this condition cannot see the one
+                // thing it now has to: `image_source`. A user whose stored
+                // avatar already EQUALS the claim can still have the wrong
+                // provenance — an account created before the column existed,
+                // or by a build that did not stamp it — and this test skipped
+                // the sync for exactly those rows, leaving them permanently
+                // marked user-owned while the IdP supplied the picture.
+                //
+                // Nothing is lost by dropping it: the statements behind
+                // `sync_oidc_login_profile` are each guarded in SQL, so the
+                // repeat-login case still matches no rows and writes nothing
+                // — no dead tuple, no WAL. The decision about whether a write
+                // is needed now lives in ONE place, next to the rule it
+                // implements, instead of being half here and half there.
                 existing_user.register_login();
-                existing_user.set_image(claims.picture.clone());
+                // Only when the IdP sent one, mirroring what the DB does.
+                // An unconditional set wrote `None` into the in-memory
+                // entity while the row kept the user's own avatar, so the
+                // response to THIS login reported no avatar for a user who
+                // has one — a quiet lie that the next `/me` silently
+                // corrected, which is the hardest kind to notice.
+                if claims.picture.is_some() {
+                    existing_user.set_image(claims.picture.clone());
+                }
                 // PR 23: retroactive email verification for OIDC users
                 // who predate the column. The OIDC callback already
                 // enforced `claims.email_verified == true` upstream, so
@@ -5496,11 +6350,9 @@ impl AuthApplicationService {
                 // when either actually changed; `last_login_at` is stamped
                 // by `create_session` at the end of this flow
                 // (benches/ROUND12.md §3).
-                if needs_profile_sync {
-                    self.user_storage
-                        .sync_oidc_login_profile(existing_user.id(), claims.picture.as_deref())
-                        .await?;
-                }
+                self.user_storage
+                    .sync_oidc_login_profile(existing_user.id(), claims.picture.as_deref())
+                    .await?;
                 existing_user
             }
             Err(_) => {
@@ -5657,8 +6509,9 @@ impl AuthApplicationService {
                             .to_ascii_lowercase()
                     };
 
-                    // Ensure minimum length (the padding suffix must also be filtered)
-                    if username.len() < 3 {
+                    // Ensure minimum length (the padding suffix must also be filtered).
+                    // Matches `User::validate_username` and the DB CHECK (2-64 chars).
+                    if username.len() < 2 {
                         let filtered_sub = filter_username_chars(&claims.sub);
                         username = format!("user_{}", &filtered_sub[..filtered_sub.len().min(8)]);
                     }
@@ -5745,19 +6598,17 @@ impl AuthApplicationService {
             }
         };
 
-        // ── Branch: Nextcloud Login Flow v2 vs regular web login ──
-        if let Some(nc_token) = nc_flow_token {
-            // Nextcloud path: return user info so the handler can mint an
-            // app-password and complete the NC login flow.
+        // A pairing no longer branches here. It used to return EARLY — before
+        // the session issuance below — so an SSO pairing never got a browser
+        // session and the server minted the credential itself on a GET, with
+        // no consent and nothing binding it to the browser that asked. Now it
+        // falls through and rides back as a continuation on the normal login,
+        // so SSO reaches the same grant step as every other method.
+        if nc_flow_token.is_some() {
             tracing::info!(
                 user = %user.display_for_audit(),
-                "OIDC login successful for Nextcloud Login Flow v2"
+                "OIDC login successful, carrying a pending flow back to the SPA"
             );
-            return Ok(OidcCallbackResult::NextcloudLogin {
-                nc_flow_token: nc_token,
-                user_id: user.id(),
-                username: user.username().unwrap_or("").to_string(),
-            });
         }
 
         // 6. Issue internal tokens (same as regular login). OIDC
@@ -5767,10 +6618,22 @@ impl AuthApplicationService {
         // redirect to bind it (see Gate 3). Token accordingly ships
         // without `cnf.jkt`. Session constructed first so its id
         // feeds the token's `sid` claim.
+        //
+        // IdP-side credentials are validated by now; this gates the mint
+        // on LOCAL account state. JIT provisioning above creates fresh
+        // users as active, so it is load-bearing for returning federated
+        // users an admin has since deactivated.
+        //
+        // It used to sit AFTER the session was built — harmless, since
+        // nothing was persisted yet, but the proof `Session::new` now
+        // requires cannot be produced later than the thing that needs it.
+        // The type moved the check to where it belonged.
+        let admitted = admit(user, self.require_verified_email, "oidc")?;
+        let user = admitted.user();
         let refresh_token = self.token_service.generate_refresh_token();
 
         let mut session = Session::new(
-            user.id(),
+            &admitted,
             refresh_token.clone(),
             client_ip,
             user_agent,
@@ -5787,17 +6650,11 @@ impl AuthApplicationService {
         if let Some(sid) = claims.sid.as_ref() {
             session = session.with_oidc_sid(sid.clone());
         }
-        // IdP-side credentials validated — gate session mint on local
-        // `is_active`. JIT provisioning above creates fresh users as
-        // active, so the check is only load-bearing for returning
-        // federated users whom an admin has since deactivated. Same
-        // enforcement point as the password + magic-link paths.
-        self.ensure_user_is_active(&user, "oidc")?;
         // Mint AFTER session is fully configured so `sid` claim
         // aligns with the row about to be inserted.
         let access_token =
             self.token_service
-                .generate_access_token(&user, Some(session.id()), None)?;
+                .generate_access_token(user, Some(session.id()), None, None)?;
         // Build the SelfUserDto before `session` is consumed by the
         // storage call — the builder reads `session.dpop_jkt()`
         // (None here since OIDC callbacks land unbound and the SPA
@@ -5831,7 +6688,12 @@ impl AuthApplicationService {
 
         tracing::info!("OIDC login successful, one-time exchange code generated");
 
-        Ok(OidcCallbackResult::WebLogin { exchange_code })
+        Ok(OidcCallbackResult::WebLogin {
+            exchange_code,
+            // Rides back with the login so the SPA can resume it. `None` for
+            // an ordinary sign-in.
+            pending_flow: nc_flow_token,
+        })
     }
 
     /// Exchange a one-time code for the authentication tokens.
@@ -5897,12 +6759,12 @@ fn base64_url_encode(input: &[u8]) -> String {
 // out the substrate.
 //
 // Runs against the real test DB (same `oxicloud_test` guard as the
-// other integration_tests modules). Gated on `all(test, integration_tests)`
-// so the module compiles ONLY during `cargo test --cfg integration_tests`:
+// other integration_tests modules). Gated on `all(test, feature = "integration_tests")`
+// so the module compiles ONLY during `cargo test --features integration_tests`:
 // a plain library build strips it, keeping `#[test]`-only imports from
 // tripping the unused-imports lint. Mirrors the pattern in
 // `folder_service::cascade_hook_integration_tests`.
-#[cfg(all(test, integration_tests))]
+#[cfg(all(test, feature = "integration_tests"))]
 mod phase4_gate_integration_tests {
     use super::*;
     use crate::application::ports::opaque_ports::OpaqueRepositoryPort;

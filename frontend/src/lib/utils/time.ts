@@ -1,3 +1,5 @@
+import { i18n, t } from '$lib/i18n/index.svelte';
+import { dateTimeFormatFor } from '$lib/utils/display';
 /** Time-formatting helpers shared across views. */
 
 /** Options for {@link relativeTimeAgo}. */
@@ -24,12 +26,20 @@ const RELATIVE_UNITS: Array<[Intl.RelativeTimeFormatUnit, number]> = [
  * once per row per render across large lists — so we build it once (browser
  * default locale, matching the previous `undefined` argument) and reuse it.
  */
-let relativeFormatter: Intl.RelativeTimeFormat | undefined;
+const relativeFormatters = new Map<string, Intl.RelativeTimeFormat>();
 function getRelativeFormatter(): Intl.RelativeTimeFormat {
-	if (!relativeFormatter) {
-		relativeFormatter = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+	// Keyed by the APP's language, not cached as a singleton on the
+	// browser's. `undefined` here meant the browser default, so a French
+	// browser rendered "il y a 39 secondes" in an English interface — and
+	// a single cached instance would have kept doing so after a language
+	// switch even once the locale was passed.
+	const locale = i18n.locale;
+	let fmt = relativeFormatters.get(locale);
+	if (!fmt) {
+		fmt = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' });
+		relativeFormatters.set(locale, fmt);
 	}
-	return relativeFormatter;
+	return fmt;
 }
 
 /**
@@ -56,4 +66,55 @@ export function relativeTimeAgo(
 		if (abs >= secs) return rtf.format(Math.round(diffSec / secs), unit);
 	}
 	return rtf.format(diffSec, 'second');
+}
+
+/**
+ * Render an ISO timestamp as a COARSE relative time ("3 min ago"), falling
+ * back to an absolute date beyond a month and to "Never" for a missing
+ * value. Ported from `formatRelativeTime` in the retired
+ * `static/js/core/formatters.js`.
+ *
+ * Distinct from `relativeTimeAgo` above, which uses `Intl.RelativeTimeFormat`
+ * and renders every unit. This one is the admin/session vocabulary: four
+ * buckets and then a date, which keeps a table column narrow and scannable.
+ *
+ * It lived in `routes/admin/[[tab]]/+page.svelte` until the sessions table
+ * moved into its own component and a second caller appeared. Its keys moved
+ * with it, from `admin.*` to a neutral `time.*` section: sessions, app
+ * passwords and anything else with a "last used" column render through here,
+ * and a shared helper reaching into one page's translation namespace is a
+ * dependency pointing the wrong way.
+ */
+export function coarseTimeAgo(dateStr?: string | null): string {
+	if (!dateStr) return t('time.never', 'Never');
+	const then = new Date(dateStr).getTime();
+	if (!Number.isFinite(then)) return t('admin.never', 'Never');
+	const secs = Math.round((Date.now() - then) / 1000);
+	if (secs < 60) return t('time.just_now', 'just now');
+	const mins = Math.round(secs / 60);
+	if (mins < 60) return t('time.min_ago', { n: mins }, '{{n}} min ago');
+	const hours = Math.round(mins / 60);
+	if (hours < 24) return t('time.hour_ago', { n: hours }, '{{n}} h ago');
+	const days = Math.round(hours / 24);
+	if (days < 30) return t('time.day_ago', { n: days }, '{{n}} d ago');
+	// `toLocaleDateString()` constructs a fresh Intl.DateTimeFormat per call;
+	// the no-options cached formatter is the exact equivalent (both default to
+	// numeric year/month/day in the app locale).
+	return dateTimeFormatFor(undefined).format(new Date(dateStr));
+}
+
+/**
+ * "Last used" / "last signed in" rendering: a relative time where an ABSENT
+ * timestamp means it never happened, and an unparseable one is shown as-is
+ * rather than claimed to be "never".
+ *
+ * Two sections had this as an identical local wrapper (the account page's
+ * last-login row and the app-password list's last-used column), which is why
+ * it lives here. It is NOT folded into `relativeTimeAgo`'s defaults: that
+ * function's `empty: ''` and `invalidAsString: false` are a documented
+ * contract pinned by `time.test.ts`, and a caller that wants a blank cell is
+ * as legitimate as one that wants "Never".
+ */
+export function lastSeenAgo(value: string | null | undefined): string {
+	return relativeTimeAgo(value, { empty: t('time.never', 'Never'), invalidAsString: true });
 }

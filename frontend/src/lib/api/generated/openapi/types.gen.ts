@@ -304,6 +304,16 @@ export type AppPasswordListResponseDto = {
 };
 
 /**
+ * How a credential came to exist, on the wire.
+ *
+ * The frontend previously inferred this by matching the label against
+ * `['Nextcloud', 'Nextcloud (OIDC)']`, which misfiled a user who chose
+ * that name and made the label impossible to improve. It is a stored
+ * column now; this is its serialisation.
+ */
+export type AppPasswordOriginDto = 'user' | 'nextcloud' | 'unknown';
+
+/**
  * Response for revoke endpoint.
  */
 export type AppPasswordRevokeResponseDto = {
@@ -312,20 +322,67 @@ export type AppPasswordRevokeResponseDto = {
 };
 
 /**
+ * What state a credential is in, as one total value.
+ *
+ * Replaces the previous `active: bool`, which was DERIVED as
+ * `ap.active && !ap.is_expired()` and so reported an expired-but-enabled
+ * credential as "revoked" — a state the user never chose. Three named
+ * states cannot express that, and cannot express the meaningless
+ * combinations a second boolean would have allowed.
+ */
+export type AppPasswordStatus = 'active' | 'disabled' | 'expired';
+
+/**
  * Summary of an app password (list view — never includes the plain-text password).
  */
 export type AppPasswordSummaryDto = {
-    active: boolean;
     created_at: string;
+    /**
+     * An explicit deadline the user asked for. Normally null: a credential
+     * dies by going quiet, not by a date.
+     */
     expires_at?: string | null;
     id: string;
     label: string;
     last_used_at?: string | null;
     /**
+     * Source address at the last uncached verification.
+     *
+     * A sample rather than a log — written only when the Basic-auth cache
+     * misses, so at most once per TTL per credential. Of limited use for
+     * identifying a device, since everything behind one NAT reports the
+     * same address.
+     */
+    last_used_ip?: string | null;
+    /**
+     * User agent at the last uncached verification.
+     *
+     * **Client-controlled, so untrusted text.** This is the field that
+     * actually distinguishes devices, because NextCloud clients send
+     * recognisable agents.
+     */
+    last_used_ua?: string | null;
+    origin: AppPasswordOriginDto;
+    /**
      * First 8 chars of the token for identification.
+     *
+     * Load-bearing in the UI, not decoration: every credential minted by
+     * a NextCloud pairing used to carry the identical label, so this plus
+     * the device fields are what let a user tell which of several rows is
+     * which before disabling or deleting one.
      */
     prefix: string;
     scopes: string;
+    status: AppPasswordStatus;
+};
+
+export type AppearanceDto = {
+    active_theme_id: string;
+    available_themes: Array<string>;
+    default_theme_id: string;
+    selected_theme_id?: string | null;
+    theme_diagnostics: Array<ThemeDiagnosticDto>;
+    warning?: string | null;
 };
 
 export type AudioMetadataDto = {
@@ -368,6 +425,18 @@ export type AudioMetadataDto = {
  * was retired in favour of this one.
  */
 export type AuthDto = {
+    /**
+     * What a non-interactive credential may be granted here.
+     *
+     * Published so a scope picker cannot offer what the mint will drop:
+     * the mint and every edit intersect the request with the credential
+     * kind's ceiling, so an area offered above it would be silently
+     * removed and the user told they granted something they did not.
+     *
+     * Derived from the live ceilings rather than restated, so this list
+     * and the enforced one cannot disagree. See [`CredentialScopesDto`].
+     */
+    credential_scopes: CredentialScopesDto;
     /**
      * Magic-link login + welcome flows. See [`MagicLinkAuthDto`].
      */
@@ -632,6 +701,55 @@ export type BatchTrashRequest = {
     folder_ids?: Array<string>;
 };
 
+/**
+ * Event projection for the UI. Deliberately drops `ical_data` — the
+ * stored iCalendar blob is the CalDAV read path's payload, not a field
+ * the JSON client needs (and it can run to tens of KB per row).
+ */
+export type CalendarEventResponse = {
+    all_day: boolean;
+    calendar_id: string;
+    created_at: string;
+    description?: string | null;
+    end_time: string;
+    ical_uid: string;
+    id: string;
+    location?: string | null;
+    recurrence_id?: string | null;
+    rrule?: string | null;
+    start_time: string;
+    summary: string;
+    /**
+     * IANA zone from the stored DTSTART, when the event carries one.
+     * The SPA expands recurrence in this zone so wall-clock times do
+     * not drift across DST; absent means the series is UTC.
+     */
+    timezone?: string | null;
+    updated_at: string;
+};
+
+/**
+ * A calendar plus the caller's access level on it.
+ */
+export type CalendarResponse = {
+    /**
+     * `read` | `contribute` | `edit` | `own`. The SPA gates the
+     * rename/delete controls on this.
+     */
+    access: string;
+    color?: string | null;
+    created_at: string;
+    description?: string | null;
+    id: string;
+    /**
+     * True when the caller cannot even add objects (Viewer/Commenter).
+     */
+    is_readonly: boolean;
+    name: string;
+    owner_id: string;
+    updated_at: string;
+};
+
 export type ChangePasswordDto = {
     current_password: string;
     new_password: string;
@@ -711,6 +829,15 @@ export type CompleteUploadResponse = {
     path: string;
     size: number;
 };
+
+/**
+ * How a create/upload endpoint handles a colliding sibling name in the target
+ * folder.
+ *
+ * Default is [`ConflictPolicy::Fail`] (`409 AlreadyExists`, preserving the
+ * existing idempotent-upload semantics for identical content).
+ */
+export type ConflictPolicy = 'fail' | 'rename';
 
 export type ContactDto = {
     address: Array<AddressDto>;
@@ -793,9 +920,17 @@ export type CreateAppPasswordRequestDto = {
      */
     label: string;
     /**
-     * Comma-separated scopes (defaults to all DAV protocols)
+     * Scopes, space- or comma-separated (e.g. `oxicloud:files:rw`).
+     * Omitted means the default set: files, calendar and contacts at
+     * `:rw`, plus `sharing:ro`.
      */
     scopes?: string;
+};
+
+export type CreateCalendarRequest = {
+    color?: string | null;
+    description?: string | null;
+    name: string;
 };
 
 /**
@@ -818,33 +953,39 @@ export type CreateContactRequest = {
 };
 
 /**
- * Request body for the instant-upload endpoint.
+ * Request body for the instant-upload / instant-replace endpoint (`POST /api/files/by-hash`).
+ *
+ * Provide either `(name, folder_id)` to create a new file (`201 Created`) or
+ * `file_id` to replace an existing file's content (`200 OK`).
  */
 export type CreateFileByHashRequest = {
     /**
-     * Target folder ID (the caller needs Create permission on it).
+     * Update mode optional compare-and-swap guard: current expected whole-file
+     * BLAKE3 hash (64 hex chars). Mismatch returns `412 PreconditionFailed`.
      */
-    folder_id: string;
+    expected_hash?: string | null;
+    /**
+     * Update mode: existing file ID whose content is replaced (the caller needs Update permission on it).
+     */
+    file_id?: string | null;
+    /**
+     * Create mode: target folder ID (the caller needs Create permission on it).
+     */
+    folder_id?: string | null;
     /**
      * BLAKE3 hash (64 hex chars) of content the caller already owns.
      */
     hash: string;
     /**
-     * File name to create (path components are stripped).
+     * Create mode: file name to create (path components are stripped).
      */
-    name: string;
+    name?: string | null;
+    /**
+     * Create mode conflict policy (`fail` by default, `rename` to elect `stem (2).ext`).
+     */
+    on_conflict?: ConflictPolicy;
     /**
      * §9 — the browser's `File.lastModified`, epoch **milliseconds**.
-     *
-     * Optional, and absent means "stamp `NOW()`". Same unit and same
-     * trust bounds as the multipart `source_modified_at` field on
-     * `/api/files/upload`; the server rounds half-up and rejects
-     * implausible values with a 400 rather than clamping.
-     *
-     * This endpoint needs its own slot because it is `uploadOneFile`'s
-     * FIRST short-circuit: re-uploading content the caller already owns
-     * never reaches the multipart path, so without this a duplicate
-     * upload silently lost its source mtime even for a small file.
      */
     source_modified_at?: number | null;
 };
@@ -871,6 +1012,11 @@ export type CreateFolderDto = {
      * Name of the folder to create
      */
     name: string;
+    /**
+     * Conflict handling policy when a sibling already exists (`fail` by default,
+     * `rename` to atomically elect `name (2)`, `name (3)`, …).
+     */
+    on_conflict?: ConflictPolicy;
     /**
      * Parent folder ID (None for root level)
      */
@@ -958,6 +1104,24 @@ export type CreateUploadResponseDto = {
     expires_at: number;
     total_chunks: number;
     upload_id: string;
+};
+
+/**
+ * What an app password may be granted on this deployment.
+ *
+ * Published so the picker cannot offer what the mint will drop. Without
+ * it the ceiling would live in a hardcoded frontend constant — which is
+ * the `AUTO_LABELS` mistake in a different file, and it would go stale the
+ * moment a credential kind's ceiling changed.
+ *
+ * Derived from [`CredentialKind::ceiling`] rather than restated, so the
+ * published list and the enforced one cannot disagree.
+ */
+export type CredentialScopesDto = {
+    /**
+     * Areas an app password may hold, weakest first.
+     */
+    app_password: Array<GrantableScopeDto>;
 };
 
 /**
@@ -1648,6 +1812,11 @@ export type DeltaCommitRequest = {
      */
     chunks: Array<DeltaChunkRef>;
     /**
+     * Update mode optional compare-and-swap guard: current expected whole-file
+     * BLAKE3 hash (64 hex chars). Mismatch returns `412 PreconditionFailed`.
+     */
+    expected_hash?: string | null;
+    /**
      * BLAKE3 of the complete file (verified server-side, never trusted).
      */
     file_hash: string;
@@ -1663,6 +1832,10 @@ export type DeltaCommitRequest = {
      * Create mode: file name (basename).
      */
     name?: string | null;
+    /**
+     * Create mode conflict policy (`fail` by default; `rename` to elect `stem (2).ext`).
+     */
+    on_conflict?: ConflictPolicy;
     /**
      * §9 — the browser's `File.lastModified`, epoch **milliseconds**.
      *
@@ -1755,7 +1928,7 @@ export type DeviceAuthorizeRequestDto = {
      */
     client_name?: string;
     /**
-     * Comma-separated scopes (e.g. "webdav,caldav,carddav")
+     * Scopes, space- or comma-separated (e.g. `oxicloud:files:rw`)
      */
     scope?: string;
 };
@@ -1791,15 +1964,60 @@ export type DeviceAuthorizeResponseDto = {
 };
 
 /**
- * DTO for listing authorized devices in the user's profile.
+ * One CONNECTED device, projected from its session row.
+ *
+ * Two fields of the `device_codes`-era shape are gone, and their
+ * absence is the point:
+ *
+ * * `scopes` — recorded on the `device_codes` row, which `poll()`
+ * deletes once the tokens are collected, so a connected device's
+ * approved scopes are not retrievable. They are also not enforced
+ * yet (`scope-gates.md`); the field returns when a session carries a
+ * `ScopeSet` and the value is real.
+ * * `authorized_at` — would duplicate `created_at`, since the session
+ * row IS created at the moment of approval. The device's own earlier
+ * request time lived on the deleted row.
  */
 export type DeviceInfoDto = {
-    authorized_at?: string | null;
     client_name: string;
+    /**
+     * When the device was AUTHORISED — the approval moment.
+     */
     created_at: string;
+    /**
+     * Where the human approved it from. The device never reaches the
+     * approval endpoint, so this is the approver's browser.
+     */
+    created_ip?: string | null;
     expires_at: string;
+    /**
+     * The SESSION id — what `DELETE /api/auth/device/devices/{id}`
+     * takes. Previously a `device_codes` id, which named a row that no
+     * longer existed for any device that had actually connected.
+     */
     id: string;
-    scopes: string;
+    /**
+     * Whether the session is DPoP-bound. Device-flow sessions are
+     * unbound by design (CLI and TV clients have no WebCrypto), so a
+     * `true` here would be surprising and worth surfacing.
+     */
+    is_bound: boolean;
+    /**
+     * Genuine liveness, maintained per request. This is the field that
+     * makes the list answer "is this thing still talking to me?",
+     * which the old one could not.
+     */
+    last_seen_at: string;
+    /**
+     * Where the device is actually being used from, to within the
+     * last-seen flush interval. A mismatch against `created_ip` is
+     * worth an operator's attention.
+     */
+    last_seen_ip?: string | null;
+    /**
+     * `active`, or `expired` for a row past `expires_at` that nobody
+     * revoked. Revoked sessions are not listed at all.
+     */
     status: string;
 };
 
@@ -2103,6 +2321,26 @@ export type DrivePolicies = {
 };
 
 /**
+ * Response from the editor URL API endpoint.
+ */
+export type EditorUrlResponse = {
+    /**
+     * A WOPI access token scoped to this file and this caller's ACTUAL
+     * rights — `resolve_mint_target` derives `can_write` from the
+     * caller's Update permission, not from the requested action.
+     */
+    access_token: string;
+    /**
+     * Seconds until `access_token` expires.
+     */
+    access_token_ttl: number;
+    /**
+     * The host page to load in an iframe, on OUR origin.
+     */
+    editor_url: string;
+};
+
+/**
  * A public link on an ancestor folder (or the drive) that also reaches
  * the requested folder.
  *
@@ -2268,14 +2506,10 @@ export type FeaturesDto = {
     caldav: boolean;
     /**
      * Calendars browse surface — `/api/calendars` plus the SPA's
-     * `/calendars` page.
-     *
-     * **PLACEHOLDER**: advertised before anything consumes it, so the
-     * wire field and SDK type exist when
-     * <https://github.com/AtalayaLabs/OxiCloud/pull/853> lands. Reads
-     * `true` by default; a client gating on it today simply always
-     * shows the feature. Separate from `caldav` for the same reason
-     * `contacts` is separate from `carddav`.
+     * `/calendars` page, whose nav entry is hidden when this is false.
+     * Deliberately separate from `caldav`: that is the sync protocol,
+     * this is the browse UI, and a deployment may want either without
+     * the other. See `FeaturesConfig::enable_calendars`.
      */
     calendars: boolean;
     /**
@@ -2958,6 +3192,31 @@ export type GrantDto = {
      */
     role: RoleDto;
     subject: SubjectDto;
+};
+
+/**
+ * An area a credential kind may be granted, and the most it may hold.
+ */
+export type GrantableScopeDto = {
+    area: ScopeAreaDto;
+    /**
+     * The highest access the ceiling permits for this area.
+     *
+     * A UI offering more than this is not merely optimistic: the mint and
+     * every edit intersect with the ceiling, so the extra would be
+     * silently dropped and the user would be told they granted something
+     * they did not.
+     */
+    max_access: ScopeAccessDto;
+    /**
+     * The fully-qualified token, e.g. `oxicloud:files:rw`.
+     *
+     * Included so a client can build a scope string without reimplementing
+     * the `oxicloud:` prefix rule — the namespace exists so OxiCloud areas
+     * cannot collide with OIDC's reserved names, and a client that guesses
+     * at it gets a value the parser rejects.
+     */
+    token: string;
 };
 
 export type GroupDto = {
@@ -3838,8 +4097,14 @@ export type OidcSettingsDto = {
     auto_provision: boolean;
     /**
      * Auto-generated callback URL the admin must register in their IdP
+     * (the primary entry; `callback_urls` carries the full list).
      */
     callback_url: string;
+    /**
+     * Every callback URL to register in the IdP — one per configured origin
+     * (#117). Single-origin deployments have exactly one, equal to callback_url.
+     */
+    callback_urls: Array<string>;
     client_id: string;
     /**
      * True if a client secret is configured (never reveals the actual value)
@@ -4210,6 +4475,123 @@ export type PausedRunBrief = {
     total?: number | null;
 };
 
+/**
+ * One drive a pairing may be scoped to.
+ */
+export type PendingFlowDriveDto = {
+    id: string;
+    /**
+     * The user's own home drive. Pre-selected, and listed first.
+     */
+    is_home: boolean;
+    name: string;
+};
+
+/**
+ * What a pending flow is, for a caller mid-login.
+ *
+ * `kind` is a stable wire name the SPA keys a CLOSED destination map on —
+ * deliberately not a URL, so nothing in this response can aim a browser.
+ */
+export type PendingFlowDto = {
+    /**
+     * Seconds before the flow expires. Shown to the user, because the
+     * email path can easily outlive it and an expired flow cannot be
+     * recovered in the browser.
+     */
+    expires_in_secs: number;
+    /**
+     * e.g. `"nextcloud_pairing"`.
+     */
+    kind: string;
+};
+
+/**
+ * Complete a pending pairing.
+ */
+export type PendingFlowGrantDto = {
+    /**
+     * Set when `browser_matches` was false and the user confirmed anyway.
+     *
+     * Required in that case: the server refuses otherwise, so a crafted
+     * link cannot complete a pairing without the user having been told
+     * the request came from somewhere else.
+     */
+    confirmed_other_browser?: boolean;
+    /**
+     * Drive to scope the credential to. Omit for the only drive.
+     */
+    drive_id?: string | null;
+    /**
+     * Scopes the user confirmed. Narrowed by the app-password ceiling, so
+     * this cannot grant more than a pairing may hold.
+     */
+    scopes?: string | null;
+};
+
+/**
+ * Outcome of completing a pairing.
+ *
+ * Carries no secret: the client receives the app password through its own
+ * poll, server to server. Putting it here too would duplicate a
+ * show-once value into a response the browser keeps in memory, for a
+ * client that never reads it.
+ */
+export type PendingFlowGrantedDto = {
+    /**
+     * Basic-auth username the client will use — composite (`user~drive`)
+     * when a drive was chosen.
+     */
+    login_name: string;
+    /**
+     * Scopes actually granted, after the ceiling applied. Echoed because
+     * a narrowed request must not leave the UI claiming the wider set.
+     */
+    scopes: string;
+};
+
+/**
+ * What the grant step needs to render.
+ *
+ * Authenticated: the drives are the caller's, so this cannot be the public
+ * `pending-flow` lookup.
+ */
+export type PendingFlowOptionsDto = {
+    /**
+     * `false` when this browser is NOT the one that opened the login URL.
+     *
+     * **The grant then requires an explicit confirmation.** In Login Flow
+     * v2 whoever holds the token can be granted, so a link sent to an
+     * already-signed-in victim would otherwise be a one-click credential
+     * handover. A lost cookie produces the same answer, which is why this
+     * gates a confirmation rather than a refusal.
+     */
+    browser_matches: boolean;
+    /**
+     * The recognised client name, when the agent was recognisable — shown
+     * so the user can tell whether this is the client they just started.
+     */
+    client_name?: string | null;
+    /**
+     * Raw user agent the client sent, for the case the name is `None`.
+     */
+    client_user_agent?: string | null;
+    /**
+     * Drives the caller may scope the credential to, home first.
+     */
+    drives: Array<PendingFlowDriveDto>;
+    /**
+     * Seconds before the flow expires.
+     */
+    expires_in_secs: number;
+    /**
+     * Scopes to PRESELECT, derived from the client's user agent captured
+     * on the backchannel at initiate. A client we do not recognise gets
+     * the full app-password ceiling, never a narrower guess.
+     */
+    suggested_scopes: string;
+};
+
 export type PermissionDto = 'read' | 'create' | 'share' | 'comment' | 'delete' | 'update' | 'manage';
 
 /**
@@ -4445,6 +4827,79 @@ export type PolicyKnobImpactDto = {
      * when their value is the laxer one.
      */
     overrides: number;
+};
+
+/**
+ * Metadata for an existing live file colliding with an incoming upload path.
+ */
+export type PreflightExistingFileDto = {
+    /**
+     * Whether the caller holds `Permission::Update` on this file (false for
+     * e.g. `Contributor` roles or read-only drives).
+     */
+    can_update: boolean;
+    /**
+     * BLAKE3 whole-file content hash (64 hex chars).
+     */
+    content_hash: string;
+    /**
+     * Parent folder ID holding the existing file.
+     */
+    folder_id: string;
+    /**
+     * Existing file ID (used as the target for `Replace` / `PUT /api/files/{id}/content`).
+     */
+    id: string;
+    /**
+     * Content modification timestamp (`content_modified_at`, RFC 3339 UTC).
+     */
+    modified_at: string;
+    /**
+     * Basename of the existing file (NFC-normalized).
+     */
+    name: string;
+    /**
+     * Relative path of the incoming file (NFC-normalized).
+     */
+    relative_path: string;
+    /**
+     * Stored content size in bytes.
+     */
+    size: number;
+};
+
+/**
+ * An existing folder already present under the target directory.
+ */
+export type PreflightExistingFolderDto = {
+    /**
+     * Existing folder ID — reused directly instead of calling `POST /api/folders`.
+     */
+    id: string;
+    /**
+     * Relative path matching the incoming directory prefix (NFC-normalized).
+     */
+    relative_path: string;
+};
+
+/**
+ * A cross-kind collision at an incoming path: either an incoming file wants
+ * the name of an existing folder, or an incoming directory segment wants the
+ * name of an existing file.
+ */
+export type PreflightKindConflictDto = {
+    /**
+     * ID of the existing server item.
+     */
+    existing_id: string;
+    /**
+     * Kind of the existing server item blocking that path (`file` or `folder`).
+     */
+    existing_kind: ItemKind;
+    /**
+     * Relative path where the kind mismatch occurs (NFC-normalized).
+     */
+    relative_path: string;
 };
 
 /**
@@ -4747,6 +5202,29 @@ export type RoleDto = 'viewer' | 'commenter' | 'contributor' | 'editor' | 'owner
 export type RunStatus = 'Running' | 'Paused' | 'CancelRequested' | 'Completed' | 'Failed' | 'Cancelled';
 
 /**
+ * Full replacement payload shared by create and update. The update
+ * path replaces only the VEVENT properties this DTO models, so
+ * "absent" means "cleared" for those; unmodelled properties in the
+ * stored component are preserved.
+ */
+export type SaveEventRequest = {
+    all_day?: boolean;
+    description?: string | null;
+    end_time: string;
+    location?: string | null;
+    rrule?: string | null;
+    start_time: string;
+    summary: string;
+    /**
+     * IANA zone the caller entered the wall-clock time in (for example
+     * `Europe/Paris`). Timed events are stored with a matching
+     * `DTSTART;TZID=…`, so their recurrence keeps the same local time
+     * across DST changes. Absent/`null` keeps the legacy UTC storage.
+     */
+    timezone?: string | null;
+};
+
+/**
  * Request body for saving OIDC settings from the admin panel
  */
 export type SaveOidcSettingsDto = {
@@ -4807,6 +5285,22 @@ export type ScheduledVia = {
      */
     job: string;
 };
+
+/**
+ * How much of an area a credential may use.
+ */
+export type ScopeAccessDto = 'ro' | 'rw';
+
+/**
+ * One of the eight areas a credential's scope can name.
+ *
+ * Mirrors [`Scope`] variant for variant. The duplication is the layer
+ * boundary — `domain`/`ports` stay framework-free, as `UserRole` does —
+ * and [`Self::from`] plus the exhaustive match is what keeps them in step:
+ * adding a `Scope` variant fails to compile here until it is given a wire
+ * name.
+ */
+export type ScopeAreaDto = 'files' | 'calendar' | 'contacts' | 'faces' | 'admin' | 'sharing' | 'account' | 'security';
 
 /**
  *
@@ -5285,6 +5779,10 @@ export type SearchSuggestionsDto = {
  */
 export type SearchTypeFilter = 'all' | 'folder' | 'image' | 'video' | 'audio' | 'document' | 'archive' | 'code' | 'font' | 'unknown';
 
+export type SelectThemeDto = {
+    theme_id: string;
+};
+
 /**
  * Self view — everything the caller may see about themselves.
  * Returned by `/api/auth/me` and by every `AuthResponseDto` path
@@ -5370,6 +5868,16 @@ export type SelfUserDto = {
  */
 export type SendMagicLinkDto = {
     email: string;
+    /**
+     * A pending flow to resume after the link is redeemed.
+     *
+     * Present when the sign-in started from `/login?flow=<token>` — a
+     * NextCloud pairing today. Without it the email path loses the
+     * continuation entirely: the user clicks the link, gets a session,
+     * lands on their files, and the client goes on polling a pairing
+     * nobody will ever complete.
+     */
+    flow?: string | null;
 };
 
 /**
@@ -5441,6 +5949,13 @@ export type SessionOrigin = 'password' | 'opaque' | 'magic_link' | 'oidc' | 'dev
 export type SessionSummaryDto = {
     created_at: string;
     /**
+     * IP the session was CREATED from: the login IP, or for
+     * `origin = device` the approver's browser IP. Inherited across
+     * rotation, so it stays the family's authorisation point rather
+     * than drifting to "where it last refreshed".
+     */
+    created_ip?: string | null;
+    /**
      * First 8 chars of the DPoP thumbprint when bound, `None` otherwise.
      * Enough to distinguish two bindings of the same user across
      * devices at a glance; not enough to leak the full jkt.
@@ -5448,7 +5963,6 @@ export type SessionSummaryDto = {
     dpop_jkt_prefix?: string | null;
     expires_at: string;
     id: string;
-    ip_address?: string | null;
     /**
      * Whether this row is currently usable — `!revoked && expires_at > now()`.
      * Kept server-side so the SPA doesn't drift if the browser clock is off.
@@ -5507,6 +6021,16 @@ export type SessionSummaryDto = {
      */
     last_seen_at: string;
     /**
+     * IP the session was last USED from, to within the last-seen
+     * flush interval. `None` until it serves a request.
+     *
+     * Rendered beside `created_ip` because **the mismatch is the
+     * signal**: a session authorised from one address and now used
+     * from another is the shape of a stolen credential, which neither
+     * column shows alone.
+     */
+    last_seen_ip?: string | null;
+    /**
      * How the session was minted — see [`SessionOrigin`]. Set at
      * INSERT time by the login handler and carried over on refresh
      * (rotation doesn't change how the user first authenticated).
@@ -5515,6 +6039,30 @@ export type SessionSummaryDto = {
     origin: SessionOrigin;
     user_agent?: string | null;
     user_id: string;
+};
+
+/**
+ * Paged envelope for the two session listings.
+ *
+ * ONE type for both `GET /api/admin/sessions` and
+ * `GET /api/auth/sessions`, because they return the same rows: the
+ * services behind them both yield `Vec<SessionSummaryDto>`, which was
+ * already true and invisible — both handlers built the envelope with an
+ * ad-hoc `json!` and both declared `body = Object`, so the generated
+ * TypeScript typed the response `{[key: string]: unknown}` and the
+ * frontend hand-wrote the shape to compensate.
+ *
+ * A hand-written copy of a wire shape is the thing that drifts: it
+ * compiles whatever the server does. Declaring it once means the SDK
+ * carries it and a field added here reaches both callers.
+ */
+export type SessionsPageDto = {
+    /**
+     * Echoed back so a caller can tell a short page from the last one.
+     */
+    limit: number;
+    offset: number;
+    sessions: Array<SessionSummaryDto>;
 };
 
 /**
@@ -5925,6 +6473,11 @@ export type SubjectInputDto = {
 
 export type SubjectTypeDto = 'user' | 'group' | 'token';
 
+export type ThemeDiagnosticDto = {
+    reason: string;
+    theme_id?: string | null;
+};
+
 /**
  * Thumbnail-moka occupancy snapshot. Separate struct from the
  * file-content moka one because the granularity differs: each
@@ -6084,6 +6637,41 @@ export type UnreadCountDto = {
  * Request body for updating an address book.
  */
 export type UpdateAddressBookRequest = {
+    color?: string | null;
+    description?: string | null;
+    name?: string | null;
+};
+
+/**
+ * PATCH /api/auth/app-passwords/{id} — change what a credential may do.
+ *
+ * Every field is optional and only the present ones are applied, so a
+ * client can toggle `enabled` without restating the scopes it does not
+ * want to change. An empty body is a no-op rather than an error.
+ */
+export type UpdateAppPasswordRequestDto = {
+    /**
+     * Turn the credential on or off. Disabling is a deliberate pause and
+     * the janitor never collects a row for being disabled.
+     */
+    enabled?: boolean | null;
+    /**
+     * Set (`Some`) or clear (`Some(None)`) the explicit deadline.
+     *
+     * Double option on purpose: omitting the field leaves the deadline
+     * alone, while sending `null` removes it. One level could not tell
+     * those apart, and "leave it" is the common case.
+     */
+    expires_at?: string | null;
+    /**
+     * Replace the scope string. Narrowed by the app-password ceiling
+     * exactly as at mint, so this cannot widen a credential into `admin`
+     * or `security`, and a request asking for more is reported narrowed.
+     */
+    scopes?: string | null;
+};
+
+export type UpdateCalendarRequest = {
     color?: string | null;
     description?: string | null;
     name?: string | null;
@@ -6362,6 +6950,41 @@ export type UpdateUserRoleDto = {
  */
 export type UpgradeToInternalDto = {
     password?: string | null;
+};
+
+/**
+ * Request body of `POST /api/folders/{id}/upload-preflight`.
+ */
+export type UploadPreflightRequest = {
+    /**
+     * Relative paths of files to upload (e.g. `"report.pdf"`, `"Photos/2026/img.jpg"`).
+     * Leading/trailing slashes, backslashes, `.` / `..` segments and null bytes are rejected.
+     */
+    paths: Array<string>;
+};
+
+/**
+ * Response body of `POST /api/folders/{id}/upload-preflight`.
+ */
+export type UploadPreflightResponse = {
+    /**
+     * Existing live files colliding with incoming file paths.
+     */
+    existing_files: Array<PreflightExistingFileDto>;
+    /**
+     * Existing subfolders matching directory prefixes of `paths`.
+     */
+    existing_folders: Array<PreflightExistingFolderDto>;
+    /**
+     * File↔folder kind mismatches preventing direct creation or overwrite.
+     */
+    kind_conflicts: Array<PreflightKindConflictDto>;
+    /**
+     * `true` for native PostgreSQL folders; `false` for external mounts
+     * (`ext:` / mount root) where subtree preflight is unsupported and the
+     * client falls back gracefully.
+     */
+    supported: boolean;
 };
 
 /**
@@ -8211,6 +8834,94 @@ export type RevokeSessionResponses = {
 
 export type RevokeSessionResponse = RevokeSessionResponses[keyof RevokeSessionResponses];
 
+export type GetAppearanceData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/admin/settings/appearance';
+};
+
+export type GetAppearanceErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Administrator required
+     */
+    403: unknown;
+};
+
+export type GetAppearanceResponses = {
+    200: AppearanceDto;
+};
+
+export type GetAppearanceResponse = GetAppearanceResponses[keyof GetAppearanceResponses];
+
+export type SelectThemeData = {
+    body: SelectThemeDto;
+    path?: never;
+    query?: never;
+    url: '/api/admin/settings/appearance';
+};
+
+export type SelectThemeErrors = {
+    /**
+     * InvalidInput
+     */
+    400: unknown;
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Administrator required
+     */
+    403: unknown;
+    /**
+     * Persistence failed
+     */
+    500: unknown;
+};
+
+export type SelectThemeResponses = {
+    200: AppearanceDto;
+};
+
+export type SelectThemeResponse = SelectThemeResponses[keyof SelectThemeResponses];
+
+export type ReloadThemesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/admin/settings/appearance/reload';
+};
+
+export type ReloadThemesErrors = {
+    /**
+     * Invalid active theme
+     */
+    400: unknown;
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Administrator required
+     */
+    403: unknown;
+    /**
+     * Catalogue reload failed
+     */
+    500: unknown;
+};
+
+export type ReloadThemesResponses = {
+    200: AppearanceDto;
+};
+
+export type ReloadThemesResponse = ReloadThemesResponses[keyof ReloadThemesResponses];
+
 export type GetOidcSettingsData = {
     body?: never;
     path?: never;
@@ -8256,6 +8967,14 @@ export type SaveOidcSettingsErrors = {
      * Admin required
      */
     403: ApiErrorBody;
+    /**
+     * A changed field is pinned by an OXICLOUD_OIDC_* env var
+     */
+    409: ApiErrorBody;
+    /**
+     * Saving failed
+     */
+    500: ApiErrorBody;
 };
 
 export type SaveOidcSettingsError = SaveOidcSettingsErrors[keyof SaveOidcSettingsErrors];
@@ -8264,9 +8983,7 @@ export type SaveOidcSettingsResponses = {
     /**
      * OIDC settings saved
      */
-    200: {
-        [key: string]: unknown;
-    };
+    200: SessionsPageDto;
 };
 
 export type SaveOidcSettingsResponse = SaveOidcSettingsResponses[keyof SaveOidcSettingsResponses];
@@ -9221,7 +9938,7 @@ export type CreateAppPasswordResponses = {
 
 export type CreateAppPasswordResponse = CreateAppPasswordResponses[keyof CreateAppPasswordResponses];
 
-export type RevokeAppPasswordData = {
+export type DeleteAppPasswordData = {
     body?: never;
     path: {
         /**
@@ -9233,7 +9950,83 @@ export type RevokeAppPasswordData = {
     url: '/api/auth/app-passwords/{id}';
 };
 
-export type RevokeAppPasswordErrors = {
+export type DeleteAppPasswordErrors = {
+    /**
+     * `id` is not a valid UUID
+     */
+    400: ApiErrorBody;
+    /**
+     * Caller is not signed in
+     */
+    401: ApiErrorBody;
+    /**
+     * No app password with this id for the caller — including one already deleted
+     */
+    404: ApiErrorBody;
+};
+
+export type DeleteAppPasswordError = DeleteAppPasswordErrors[keyof DeleteAppPasswordErrors];
+
+export type DeleteAppPasswordResponses = {
+    /**
+     * App password deleted — subsequent Basic-Auth with it returns 401
+     */
+    200: AppPasswordRevokeResponseDto;
+};
+
+export type DeleteAppPasswordResponse = DeleteAppPasswordResponses[keyof DeleteAppPasswordResponses];
+
+export type UpdateAppPasswordData = {
+    body: UpdateAppPasswordRequestDto;
+    path: {
+        /**
+         * App-password UUID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/auth/app-passwords/{id}';
+};
+
+export type UpdateAppPasswordErrors = {
+    /**
+     * `id` is not a valid UUID, or a scope is unknown/reserved/malformed
+     */
+    400: ApiErrorBody;
+    /**
+     * Caller is not signed in
+     */
+    401: ApiErrorBody;
+    /**
+     * No app password with this id for the caller
+     */
+    404: ApiErrorBody;
+};
+
+export type UpdateAppPasswordError = UpdateAppPasswordErrors[keyof UpdateAppPasswordErrors];
+
+export type UpdateAppPasswordResponses = {
+    /**
+     * Updated — `scopes` is what was actually granted after the ceiling applied
+     */
+    200: AppPasswordSummaryDto;
+};
+
+export type UpdateAppPasswordResponse = UpdateAppPasswordResponses[keyof UpdateAppPasswordResponses];
+
+export type RotateAppPasswordData = {
+    body?: never;
+    path: {
+        /**
+         * App-password UUID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/auth/app-passwords/{id}/rotate';
+};
+
+export type RotateAppPasswordErrors = {
     /**
      * `id` is not a valid UUID
      */
@@ -9248,16 +10041,16 @@ export type RevokeAppPasswordErrors = {
     404: ApiErrorBody;
 };
 
-export type RevokeAppPasswordError = RevokeAppPasswordErrors[keyof RevokeAppPasswordErrors];
+export type RotateAppPasswordError = RotateAppPasswordErrors[keyof RotateAppPasswordErrors];
 
-export type RevokeAppPasswordResponses = {
+export type RotateAppPasswordResponses = {
     /**
-     * App password revoked — subsequent Basic-Auth with it returns 401
+     * Rotated — `password` is plain-text and shown exactly ONCE
      */
-    200: AppPasswordRevokeResponseDto;
+    200: AppPasswordCreatedResponseDto;
 };
 
-export type RevokeAppPasswordResponse = RevokeAppPasswordResponses[keyof RevokeAppPasswordResponses];
+export type RotateAppPasswordResponse = RotateAppPasswordResponses[keyof RotateAppPasswordResponses];
 
 export type ChangePasswordData = {
     body: ChangePasswordDto;
@@ -9668,7 +10461,12 @@ export type UpdateProfileResponse = UpdateProfileResponses[keyof UpdateProfileRe
 export type OidcAuthorizeData = {
     body?: never;
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * A pending flow to resume after the IdP round trip
+         */
+        flow?: string;
+    };
     url: '/api/auth/oidc/authorize';
 };
 
@@ -10008,6 +10806,140 @@ export type RegisterStartResponses = {
 
 export type RegisterStartResponse = RegisterStartResponses[keyof RegisterStartResponses];
 
+export type DescribePendingFlowData = {
+    body?: never;
+    path: {
+        /**
+         * Pending-flow token from the client
+         */
+        token: string;
+    };
+    query?: never;
+    url: '/api/auth/pending-flow/{token}';
+};
+
+export type DescribePendingFlowErrors = {
+    /**
+     * No such flow, or it expired — start again from the client
+     */
+    404: ApiErrorBody;
+    /**
+     * NextCloud compatibility is disabled
+     */
+    503: ApiErrorBody;
+};
+
+export type DescribePendingFlowError = DescribePendingFlowErrors[keyof DescribePendingFlowErrors];
+
+export type DescribePendingFlowResponses = {
+    /**
+     * The flow's kind and remaining lifetime
+     */
+    200: PendingFlowDto;
+};
+
+export type DescribePendingFlowResponse = DescribePendingFlowResponses[keyof DescribePendingFlowResponses];
+
+export type DenyPendingFlowData = {
+    body?: never;
+    path: {
+        /**
+         * Pending-flow token
+         */
+        token: string;
+    };
+    query?: never;
+    url: '/api/auth/pending-flow/{token}/deny';
+};
+
+export type DenyPendingFlowErrors = {
+    /**
+     * Caller is not signed in
+     */
+    401: ApiErrorBody;
+};
+
+export type DenyPendingFlowError = DenyPendingFlowErrors[keyof DenyPendingFlowErrors];
+
+export type DenyPendingFlowResponses = {
+    /**
+     * Refused; the token can no longer be completed
+     */
+    200: unknown;
+};
+
+export type GrantPendingFlowData = {
+    body: PendingFlowGrantDto;
+    path: {
+        /**
+         * Pending-flow token
+         */
+        token: string;
+    };
+    query?: never;
+    url: '/api/auth/pending-flow/{token}/grant';
+};
+
+export type GrantPendingFlowErrors = {
+    /**
+     * Caller is not signed in
+     */
+    401: ApiErrorBody;
+    /**
+     * No such flow, or it expired
+     */
+    404: ApiErrorBody;
+    /**
+     * Another browser opened this request and it was not confirmed
+     */
+    409: ApiErrorBody;
+};
+
+export type GrantPendingFlowError = GrantPendingFlowErrors[keyof GrantPendingFlowErrors];
+
+export type GrantPendingFlowResponses = {
+    /**
+     * Paired — the client's poll now succeeds
+     */
+    200: PendingFlowGrantedDto;
+};
+
+export type GrantPendingFlowResponse = GrantPendingFlowResponses[keyof GrantPendingFlowResponses];
+
+export type PendingFlowOptionsData = {
+    body?: never;
+    path: {
+        /**
+         * Pending-flow token
+         */
+        token: string;
+    };
+    query?: never;
+    url: '/api/auth/pending-flow/{token}/options';
+};
+
+export type PendingFlowOptionsErrors = {
+    /**
+     * Caller is not signed in
+     */
+    401: ApiErrorBody;
+    /**
+     * No such flow, or it expired
+     */
+    404: ApiErrorBody;
+};
+
+export type PendingFlowOptionsError = PendingFlowOptionsErrors[keyof PendingFlowOptionsErrors];
+
+export type PendingFlowOptionsResponses = {
+    /**
+     * Drives, suggested scopes, and whether this browser opened the flow
+     */
+    200: PendingFlowOptionsDto;
+};
+
+export type PendingFlowOptionsResponse = PendingFlowOptionsResponses[keyof PendingFlowOptionsResponses];
+
 export type RefreshTokenData = {
     /**
      * Optional — omit when using the HttpOnly cookie
@@ -10080,6 +11012,84 @@ export type RegisterResponses = {
 };
 
 export type RegisterResponse = RegisterResponses[keyof RegisterResponses];
+
+export type ListOwnSessionsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Include revoked / expired rows (default false)
+         */
+        include_revoked?: boolean;
+        /**
+         * Max rows to return (default 100, max 500)
+         */
+        limit?: number;
+        /**
+         * Pagination offset
+         */
+        offset?: number;
+    };
+    url: '/api/auth/sessions';
+};
+
+export type ListOwnSessionsErrors = {
+    /**
+     * Not authenticated
+     */
+    401: ApiErrorBody;
+};
+
+export type ListOwnSessionsError = ListOwnSessionsErrors[keyof ListOwnSessionsErrors];
+
+export type ListOwnSessionsResponses = {
+    /**
+     * The caller's sessions
+     */
+    200: SessionsPageDto;
+};
+
+export type ListOwnSessionsResponse = ListOwnSessionsResponses[keyof ListOwnSessionsResponses];
+
+export type RevokeOwnSessionData = {
+    body?: never;
+    path: {
+        /**
+         * Session UUID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/auth/sessions/{id}';
+};
+
+export type RevokeOwnSessionErrors = {
+    /**
+     * Invalid UUID
+     */
+    400: ApiErrorBody;
+    /**
+     * Not authenticated
+     */
+    401: ApiErrorBody;
+    /**
+     * No such session for this caller
+     */
+    404: ApiErrorBody;
+};
+
+export type RevokeOwnSessionError = RevokeOwnSessionErrors[keyof RevokeOwnSessionErrors];
+
+export type RevokeOwnSessionResponses = {
+    /**
+     * Session revoked
+     */
+    200: {
+        [key: string]: unknown;
+    };
+};
+
+export type RevokeOwnSessionResponse = RevokeOwnSessionResponses[keyof RevokeOwnSessionResponses];
 
 export type UpgradeToInternalData = {
     body: UpgradeToInternalDto;
@@ -10707,6 +11717,262 @@ export type TrashBatchResponses = {
 
 export type TrashBatchResponse = TrashBatchResponses[keyof TrashBatchResponses];
 
+export type ListCalendarsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/calendars';
+};
+
+export type ListCalendarsResponses = {
+    /**
+     * List of accessible calendars
+     */
+    200: Array<CalendarResponse>;
+};
+
+export type ListCalendarsResponse = ListCalendarsResponses[keyof ListCalendarsResponses];
+
+export type CreateCalendarData = {
+    body: CreateCalendarRequest;
+    path?: never;
+    query?: never;
+    url: '/api/calendars';
+};
+
+export type CreateCalendarErrors = {
+    /**
+     * Invalid input
+     */
+    400: unknown;
+};
+
+export type CreateCalendarResponses = {
+    /**
+     * Calendar created
+     */
+    201: CalendarResponse;
+};
+
+export type CreateCalendarResponse = CreateCalendarResponses[keyof CreateCalendarResponses];
+
+export type DeleteCalendarData = {
+    body?: never;
+    path: {
+        /**
+         * Calendar UUID
+         */
+        calendar_id: string;
+    };
+    query?: never;
+    url: '/api/calendars/{calendar_id}';
+};
+
+export type DeleteCalendarErrors = {
+    /**
+     * Not the owner
+     */
+    403: unknown;
+    /**
+     * Calendar not found
+     */
+    404: unknown;
+};
+
+export type DeleteCalendarResponses = {
+    /**
+     * Calendar deleted
+     */
+    204: void;
+};
+
+export type DeleteCalendarResponse = DeleteCalendarResponses[keyof DeleteCalendarResponses];
+
+export type UpdateCalendarData = {
+    body: UpdateCalendarRequest;
+    path: {
+        /**
+         * Calendar UUID
+         */
+        calendar_id: string;
+    };
+    query?: never;
+    url: '/api/calendars/{calendar_id}';
+};
+
+export type UpdateCalendarErrors = {
+    /**
+     * Not the owner
+     */
+    403: unknown;
+    /**
+     * Calendar not found
+     */
+    404: unknown;
+};
+
+export type UpdateCalendarResponses = {
+    /**
+     * Calendar updated
+     */
+    200: CalendarResponse;
+};
+
+export type UpdateCalendarResponse = UpdateCalendarResponses[keyof UpdateCalendarResponses];
+
+export type ListEventsData = {
+    body?: never;
+    path: {
+        /**
+         * Calendar UUID
+         */
+        calendar_id: string;
+    };
+    query?: {
+        /**
+         * Window start (RFC 3339)
+         */
+        start?: string;
+        /**
+         * Window end (RFC 3339)
+         */
+        end?: string;
+    };
+    url: '/api/calendars/{calendar_id}/events';
+};
+
+export type ListEventsErrors = {
+    /**
+     * Invalid range
+     */
+    400: unknown;
+    /**
+     * Calendar not found
+     */
+    404: unknown;
+};
+
+export type ListEventsResponses = {
+    /**
+     * Events in range
+     */
+    200: Array<CalendarEventResponse>;
+};
+
+export type ListEventsResponse = ListEventsResponses[keyof ListEventsResponses];
+
+export type CreateEventData = {
+    body: SaveEventRequest;
+    path: {
+        /**
+         * Calendar UUID
+         */
+        calendar_id: string;
+    };
+    query?: never;
+    url: '/api/calendars/{calendar_id}/events';
+};
+
+export type CreateEventErrors = {
+    /**
+     * Invalid input
+     */
+    400: unknown;
+    /**
+     * No create permission
+     */
+    403: unknown;
+    /**
+     * Calendar not found
+     */
+    404: unknown;
+};
+
+export type CreateEventResponses = {
+    /**
+     * Event created
+     */
+    201: CalendarEventResponse;
+};
+
+export type CreateEventResponse = CreateEventResponses[keyof CreateEventResponses];
+
+export type DeleteEventData = {
+    body?: never;
+    path: {
+        /**
+         * Calendar UUID
+         */
+        calendar_id: string;
+        /**
+         * Event UUID
+         */
+        event_id: string;
+    };
+    query?: never;
+    url: '/api/calendars/{calendar_id}/events/{event_id}';
+};
+
+export type DeleteEventErrors = {
+    /**
+     * No delete permission
+     */
+    403: unknown;
+    /**
+     * Event not found
+     */
+    404: unknown;
+};
+
+export type DeleteEventResponses = {
+    /**
+     * Event deleted
+     */
+    204: void;
+};
+
+export type DeleteEventResponse = DeleteEventResponses[keyof DeleteEventResponses];
+
+export type UpdateEventData = {
+    body: SaveEventRequest;
+    path: {
+        /**
+         * Calendar UUID
+         */
+        calendar_id: string;
+        /**
+         * Event UUID
+         */
+        event_id: string;
+    };
+    query?: never;
+    url: '/api/calendars/{calendar_id}/events/{event_id}';
+};
+
+export type UpdateEventErrors = {
+    /**
+     * Invalid input
+     */
+    400: unknown;
+    /**
+     * No update permission
+     */
+    403: unknown;
+    /**
+     * Event not found
+     */
+    404: unknown;
+};
+
+export type UpdateEventResponses = {
+    /**
+     * Event updated
+     */
+    200: CalendarEventResponse;
+};
+
+export type UpdateEventResponse = UpdateEventResponses[keyof UpdateEventResponses];
+
 export type GetConfigData = {
     body?: never;
     path?: never;
@@ -11279,17 +12545,21 @@ export type CreateFileByHashData = {
 
 export type CreateFileByHashErrors = {
     /**
-     * Invalid hash format or empty name
+     * Invalid hash format, empty name, or invalid mode combination
      */
     400: ApiErrorBody;
     /**
-     * No owned blob with this hash (anti-enumeration: same shape as unknown hash)
+     * No owned blob with this hash, or target file/folder inaccessible
      */
     404: ApiErrorBody;
     /**
      * A file with this name already exists in the folder
      */
     409: ApiErrorBody;
+    /**
+     * Concurrent modification: expected_hash no longer matches
+     */
+    412: ApiErrorBody;
     /**
      * Storage quota exceeded
      */
@@ -11299,6 +12569,10 @@ export type CreateFileByHashErrors = {
 export type CreateFileByHashError = CreateFileByHashErrors[keyof CreateFileByHashErrors];
 
 export type CreateFileByHashResponses = {
+    /**
+     * Existing file's content replaced from an already-owned blob — zero bytes transferred
+     */
+    200: FileDto;
     /**
      * File created from an already-owned blob — zero bytes transferred
      */
@@ -11359,6 +12633,10 @@ export type DeltaCommitErrors = {
      * Chunks not claimable — upload them and retry
      */
     409: DeltaStillMissingResponse;
+    /**
+     * Concurrent modification: expected_hash no longer matches
+     */
+    412: ApiErrorBody;
     /**
      * Rate limited
      */
@@ -11532,7 +12810,7 @@ export type ListRecentChangesResponse = ListRecentChangesResponses[keyof ListRec
 
 export type UploadFileWithThumbnailsData = {
     /**
-     * File data + folder_id (required: it determines the file's owner and drive)
+     * File data + folder_id (required: it determines the file's owner and drive), optional source_modified_at (epoch ms) and on_conflict (fail | rename)
      */
     body?: unknown;
     path?: never;
@@ -11545,6 +12823,10 @@ export type UploadFileWithThumbnailsErrors = {
      * Invalid request
      */
     400: ApiErrorBody;
+    /**
+     * A file with this name and different content already exists in the folder
+     */
+    409: ApiErrorBody;
     /**
      * Storage quota exceeded
      */
@@ -11638,6 +12920,51 @@ export type DownloadFileResponses = {
 };
 
 export type DownloadFileResponse = DownloadFileResponses[keyof DownloadFileResponses];
+
+export type ReplaceFileContentData = {
+    /**
+     * Replacement file stream + optional source_modified_at (epoch ms) and optional expected_hash (64 hex BLAKE3 CAS guard, also accepted via If-Match)
+     */
+    body?: unknown;
+    path: {
+        /**
+         * Existing file ID to overwrite
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/files/{id}/content';
+};
+
+export type ReplaceFileContentErrors = {
+    /**
+     * Invalid request or malformed hash/mtime
+     */
+    400: ApiErrorBody;
+    /**
+     * File not found or caller lacks Update permission
+     */
+    404: ApiErrorBody;
+    /**
+     * Concurrent modification: expected_hash / If-Match no longer matches
+     */
+    412: ApiErrorBody;
+    /**
+     * Storage quota exceeded
+     */
+    507: ApiErrorBody;
+};
+
+export type ReplaceFileContentError = ReplaceFileContentErrors[keyof ReplaceFileContentErrors];
+
+export type ReplaceFileContentResponses = {
+    /**
+     * File content replaced (preserves file ID, shares, and favorites)
+     */
+    200: FileDto;
+};
+
+export type ReplaceFileContentResponse = ReplaceFileContentResponses[keyof ReplaceFileContentResponses];
 
 export type DeltaFileManifestData = {
     body?: never;
@@ -12160,6 +13487,40 @@ export type ListFolderResourcesResponses = {
 };
 
 export type ListFolderResourcesResponse = ListFolderResourcesResponses[keyof ListFolderResourcesResponses];
+
+export type UploadPreflightData = {
+    body: UploadPreflightRequest;
+    path: {
+        /**
+         * Destination folder ID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/folders/{id}/upload-preflight';
+};
+
+export type UploadPreflightErrors = {
+    /**
+     * Invalid relative path or path limit exceeded
+     */
+    400: ApiErrorBody;
+    /**
+     * Folder not found or caller lacks Create permission
+     */
+    404: ApiErrorBody;
+};
+
+export type UploadPreflightError = UploadPreflightErrors[keyof UploadPreflightErrors];
+
+export type UploadPreflightResponses = {
+    /**
+     * Subtree comparison result (existing folders, existing files with content hashes, and kind mismatches)
+     */
+    200: UploadPreflightResponse;
+};
+
+export type UploadPreflightResponse2 = UploadPreflightResponses[keyof UploadPreflightResponses];
 
 export type ListOnResourceData = {
     body?: never;
@@ -14173,13 +15534,21 @@ export type SetupAdminData = {
 
 export type SetupAdminErrors = {
     /**
-     * System already initialized
+     * Invalid username, email or password
+     */
+    400: ApiErrorBody;
+    /**
+     * System already initialized, or password login disabled (SSO-only installs bootstrap via OIDC)
      */
     403: ApiErrorBody;
     /**
-     * Auth service not configured
+     * Username or email already exists
      */
-    503: ApiErrorBody;
+    409: ApiErrorBody;
+    /**
+     * Auth service not configured or database error
+     */
+    500: ApiErrorBody;
 };
 
 export type SetupAdminError = SetupAdminErrors[keyof SetupAdminErrors];
@@ -14830,3 +16199,45 @@ export type GetUserProfileResponses = {
 };
 
 export type GetUserProfileResponse = GetUserProfileResponses[keyof GetUserProfileResponses];
+
+export type GetEditorUrlData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * The file to open (UUID)
+         */
+        file_id: string;
+        /**
+         * `edit` (default) or `view`. It is a REQUEST, not a grant: the minted token's write capability comes from the caller's real Update permission.
+         */
+        action?: string;
+    };
+    url: '/api/wopi/editor-url';
+};
+
+export type GetEditorUrlErrors = {
+    /**
+     * Not signed in, or a share visitor — `AuthUser` requires role >= User and `CallerKind::Visitor` reports `Anonymous`, so a ring cannot open an editor. A visitor downloads the file instead.
+     */
+    401: ApiErrorBody;
+    /**
+     * No Read permission on the file
+     */
+    403: ApiErrorBody;
+    /**
+     * No WOPI client is configured for this file's extension
+     */
+    404: ApiErrorBody;
+};
+
+export type GetEditorUrlError = GetEditorUrlErrors[keyof GetEditorUrlErrors];
+
+export type GetEditorUrlResponses = {
+    /**
+     * A host-page URL and a freshly minted WOPI token
+     */
+    200: EditorUrlResponse;
+};
+
+export type GetEditorUrlResponse = GetEditorUrlResponses[keyof GetEditorUrlResponses];

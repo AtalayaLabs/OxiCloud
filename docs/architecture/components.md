@@ -9,6 +9,11 @@ first existed. So: **read this before building any UI, and add to it when you
 build something reusable.** A component that is not listed here will be
 rewritten by the next person.
 
+For *how a surface should behave* — where action buttons sit, where a
+dialog's errors are rendered — see
+[UI Conventions](/architecture/ui-conventions). This file is the inventory;
+that one is the norms.
+
 Two rules follow from that:
 
 - **Reuse beats writing.** If something here is 80% right, extend it with a
@@ -29,6 +34,7 @@ Paths are relative to `frontend/src/lib/`. Components with inline
 | `components/BrandMark.svelte` | Cloud glyph + product name. Shared by the sidebar header and the public-share page. |
 | `components/AppSplash.svelte` | The one "nothing to show yet" screen, full-viewport and centred. Its twin in `app.html` covers the pre-hydration wait. |
 | `components/LoaderMark.svelte` | The brand mark with two dashes orbiting it, for a wait long enough to deserve the logo rather than a bare spinner. |
+| `components/ContentSection.svelte` | The sectioned-page frame: flex-column wrapper + the sticky header (title left, `actions` snippet right). Used by the admin panel and by every My Profile section, which is what keeps the two looking alike. Imports `styles/ported/section.css` itself, so a page cannot render it unstyled. |
 | `components/SkeletonList.svelte` | Row placeholders while a list loads. |
 | `components/EmptyState.svelte` | Icon + title + message for an empty or failed surface. Error icons use `--color-error-text`; `--color-danger-text` is white in both themes and vanished on light. |
 | `components/Banner.svelte` | The only banner component. Read-only notices, ops advisories, degraded-mode warnings. |
@@ -61,6 +67,7 @@ Paths are relative to `frontend/src/lib/`. Components with inline
 | `components/DrivePicker.svelte` | Drive selector, for forms that target one. |
 | `components/ShareDialog.svelte` | Grants, link shares, expiry and permissions for one resource. |
 | `components/DedupSiblingsDialog.svelte` | The delete-UX chooser for a photo whose blob has other visible references. |
+| `components/UploadConflictDialog.svelte` | Pre-upload conflict resolver showing new/identical/conflicting items with Skip, Replace (or Replace if newer), and Keep both controls. |
 | `components/LanguageSelect.svelte` | Locale picker over the 16 bundled locales. |
 | `components/QuotaEditor.svelte` | The storage-cap modal, shared by both admin surfaces that change one. |
 | `components/CommandPalette.svelte` | ⌘K command palette. |
@@ -101,6 +108,8 @@ Paths are relative to `frontend/src/lib/`. Components with inline
 
 | Component | What it is |
 | --- | --- |
+| `components/SessionsTable.svelte` | The signed-in sessions table. TWO callers — the admin panel (`showUser`) and My Profile (no user column) — over the same `SessionsPageDto` rows. Fetching and filtering stay with the caller: presentation is shared, authority is not. |
+| `components/SessionsFilters.svelte` | That table's header controls: the show-revoked toggle, refresh, and the admin-only user filter. Shared for the same reason — the two were a checkbox and a toggle until this made them one control. |
 | `components/AdminJobsPanel.svelte` | The Jobs tab: registered jobs, run history, findings per run. |
 | `components/AdminDrivePoliciesPanel.svelte` | Default Personal and Shared drive policies. |
 | `components/DrivePoliciesModal.svelte` | Policy editor for one drive. |

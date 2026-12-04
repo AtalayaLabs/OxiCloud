@@ -82,7 +82,11 @@ pub struct OidcSettingsDto {
     pub disable_password_login: bool,
     pub provider_name: String,
     /// Auto-generated callback URL the admin must register in their IdP
+    /// (the primary entry; `callback_urls` carries the full list).
     pub callback_url: String,
+    /// Every callback URL to register in the IdP — one per configured origin
+    /// (#117). Single-origin deployments have exactly one, equal to callback_url.
+    pub callback_urls: Vec<String>,
     /// Field names overridden by environment variables (read-only in UI)
     pub env_overrides: Vec<String>,
 }
@@ -211,6 +215,23 @@ pub struct ListUsersQueryDto {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ListSessionsQueryDto {
     pub user_id: Option<String>,
+    pub include_revoked: Option<bool>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+/// Query parameters for a user's OWN sessions listing
+/// (`GET /api/auth/sessions`).
+///
+/// Deliberately NOT a reuse of [`ListSessionsQueryDto`], despite being
+/// that type minus one field. It has no `user_id`, because on this
+/// surface there is nothing a caller could put there: the scope is their
+/// own id and cannot be widened. Sharing the admin type would accept
+/// `?user_id=<someone-else>` on the wire and silently ignore it, which
+/// reads to a caller — and to anyone auditing the endpoint — as though
+/// the parameter did something.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ListOwnSessionsQueryDto {
     pub include_revoked: Option<bool>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,

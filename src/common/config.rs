@@ -210,6 +210,21 @@ pub struct StorageConfig {
     pub parallel_threshold: usize,
     /// Retention days for files in the trash
     pub trash_retention_days: u32,
+    /// Retention days for the RFC 6578 `sync-collection` change log
+    /// (`storage.folder_sync_changes`). A client whose sync-token predates
+    /// this window gets HTTP 507 and must do a fresh initial sync.
+    /// Default 30, matching `trash_retention_days`. Env:
+    /// `OXICLOUD_SYNC_LOG_RETENTION_DAYS`.
+    pub sync_log_retention_days: u32,
+    /// How often the sync-log retention sweep runs, in hours. Default 1.
+    /// Env: `OXICLOUD_SYNC_LOG_RETENTION_SWEEP_INTERVAL_HOURS`.
+    pub sync_log_retention_sweep_interval_hours: u64,
+    /// Row-count cap per collection in the RFC 6578 sync-collection change
+    /// log, independent of `sync_log_retention_days`'s time-based cutoff —
+    /// guards against a single pathologically churny collection ballooning
+    /// the table within the retention window. Default 20_000. Env:
+    /// `OXICLOUD_SYNC_LOG_MAX_ROWS_PER_COLLECTION`.
+    pub sync_log_max_rows_per_collection: u32,
     /// Maximum upload file size in bytes (default: 10 GB).
     /// Applied as a hard limit to WebDAV PUT and streaming uploads.
     pub max_upload_size: usize,
@@ -1368,6 +1383,9 @@ impl Default for StorageConfig {
             chunk_size: 1024 * 1024,               // 1 MB
             parallel_threshold: 100 * 1024 * 1024, // 100 MB
             trash_retention_days: 30,              // 30 days
+            sync_log_retention_days: 30,
+            sync_log_retention_sweep_interval_hours: 1,
+            sync_log_max_rows_per_collection: 20_000,
             max_upload_size: MAX_UPLOAD_SIZE,
             chunk_max_bytes: 100 * 1024 * 1024, // 100 MB — sane upper bound for a single chunked-upload PUT
             direct_put_max_bytes: 1024 * 1024 * 1024, // 1 GiB — pushes larger uploads onto the chunked protocol
@@ -1440,6 +1458,16 @@ pub struct AuthConfig {
     pub jwt_secret: String,
     pub access_token_expiry_secs: i64,
     pub refresh_token_expiry_secs: i64,
+    /// How long a rotated-away refresh token stays acceptable when its
+    /// replacement was never used — the window in which "my rotation's
+    /// response never reached me" is treated as what it is instead of as
+    /// token theft. `0` disables the grace and restores strict
+    /// replay-detection-on-first-replay.
+    ///
+    /// The window ALSO closes early, the moment the replacement session is
+    /// observed serving a request, so this is a cap rather than the whole
+    /// mechanism. See `docs/plan/refresh-token-grace.md`.
+    pub refresh_token_grace_secs: i64,
     /// Lifetime of a public-share (anonymous) session token.
     ///
     /// Separate from `access_token_expiry_secs` because an anonymous
@@ -1742,6 +1770,24 @@ pub struct RateLimitConfig {
     pub register_max_requests: u32,
     /// Registration rate-limit window in seconds (default: 3600)
     pub register_window_secs: u64,
+    /// Max FAILED NextCloud/DAV auth attempts per IP per window
+    /// (default: 30).
+    ///
+    /// Counts failures only, so a healthy client never approaches it: once
+    /// configured, NextCloud clients send Basic credentials preemptively
+    /// and succeed. A client that has LOST its credential — a refused or
+    /// expired pairing — retries its sync loop at around ten requests a
+    /// second indefinitely, because Login Flow v2 gives it no way to learn
+    /// it was refused. Answering 429 with `Retry-After` is the only signal
+    /// that makes it back off.
+    ///
+    /// Generous on purpose. A tight limit borrowed from the login path
+    /// would lock a client out for the whole window after a transient
+    /// blip, and this limiter sits in front of file sync rather than a
+    /// human typing a password.
+    pub auth_failure_max_requests: u32,
+    /// Window for the DAV auth-failure limiter, seconds (default: 60)
+    pub auth_failure_window_secs: u64,
     /// Max token refresh attempts per IP per window (default: 20)
     pub refresh_max_requests: u32,
     /// Refresh rate-limit window in seconds (default: 60)
@@ -1788,6 +1834,8 @@ impl Default for RateLimitConfig {
             register_window_secs: 3600,
             refresh_max_requests: 20,
             refresh_window_secs: 60,
+            auth_failure_max_requests: 30,
+            auth_failure_window_secs: 60,
             lockout_max_failures: 5,
             lockout_duration_secs: 900,
             // Unchanged from the literals these replaced in `di.rs`, so
@@ -1809,6 +1857,12 @@ impl Default for AuthConfig {
             jwt_secret: String::new(),
             access_token_expiry_secs: 3600,    // 1 hour
             refresh_token_expiry_secs: 604800, // 7 days — with rotation, active sessions auto-renew
+            // 60s. On by default: the grace closes as soon as the new token
+            // is used, so replay detection survives, while off-by-default
+            // would ship a known spurious logout (a refresh response lost to
+            // a navigation or a dropped connection) that only operators who
+            // read release notes would fix.
+            refresh_token_grace_secs: 60,
             // 4 hours. No refresh, so this is the whole visit; long enough
             // to browse and download a large shared folder without dying
             // mid-way, short enough to bound the password-change window.
@@ -1908,6 +1962,198 @@ impl Default for OidcConfig {
             provider_name: "SSO".to_string(),
             auto_link_email_match: true,
         }
+    }
+}
+
+/// Path every non-primary redirect entry must end in; the part before it is
+/// that origin's frontend base (#117).
+const OIDC_CALLBACK_PATH: &str = "/api/auth/oidc/callback";
+
+/// One entry of `OXICLOUD_OIDC_REDIRECT_URI` (#117).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcRedirect {
+    /// Exact `redirect_uri` sent to the IdP.
+    pub uri: String,
+    /// `scheme://host[:port]` the entry serves.
+    pub origin: String,
+    /// Where the callback sends the browser afterwards.
+    pub frontend_url: String,
+    pub is_primary: bool,
+}
+
+fn url_origin(url: &url::Url) -> String {
+    url.origin().ascii_serialization()
+}
+
+/// Normalise a request's `scheme` + `host[:port]` to the form of
+/// [`OidcRedirect::origin`] (lower-case host, default port dropped).
+pub fn normalize_origin(scheme: &str, host: &str) -> Option<String> {
+    url::Url::parse(&format!("{scheme}://{host}/"))
+        .ok()
+        .map(|u| url_origin(&u))
+}
+
+impl OidcConfig {
+    /// Parse `redirect_uri` as a comma-separated list. The first entry is the
+    /// primary and keeps `frontend_url`; the others derive theirs from the
+    /// entry. Errors name the bad entry so startup can refuse it.
+    pub fn redirects(&self) -> Result<Vec<OidcRedirect>, String> {
+        let entries: Vec<&str> = self
+            .redirect_uri
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if entries.is_empty() {
+            return Err("OXICLOUD_OIDC_REDIRECT_URI is empty".into());
+        }
+        entries
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| {
+                let url = url::Url::parse(raw)
+                    .map_err(|e| format!("OXICLOUD_OIDC_REDIRECT_URI entry '{raw}': {e}"))?;
+                if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+                    return Err(format!(
+                        "OXICLOUD_OIDC_REDIRECT_URI entry '{raw}' must be an http(s) URL"
+                    ));
+                }
+                let frontend_url = if i == 0 {
+                    self.frontend_url.trim_end_matches('/').to_string()
+                } else {
+                    raw.strip_suffix(OIDC_CALLBACK_PATH)
+                        .ok_or_else(|| {
+                            format!(
+                                "OXICLOUD_OIDC_REDIRECT_URI entry '{raw}' must end in {OIDC_CALLBACK_PATH}"
+                            )
+                        })?
+                        .to_string()
+                };
+                Ok(OidcRedirect {
+                    uri: raw.to_string(),
+                    origin: url_origin(&url),
+                    frontend_url,
+                    is_primary: i == 0,
+                })
+            })
+            .collect()
+    }
+
+    /// Entry whose origin equals `origin`, else the primary. The request
+    /// origin only selects among listed entries, never becomes a URL.
+    pub fn redirect_for_origin(&self, origin: Option<&str>) -> OidcRedirect {
+        let list = self.redirects().unwrap_or_default();
+        origin
+            .and_then(|o| list.iter().find(|r| r.origin == o))
+            .or_else(|| list.first())
+            .cloned()
+            // Unparseable config is refused at startup; keep today's value here.
+            .unwrap_or_else(|| OidcRedirect {
+                uri: self.redirect_uri.clone(),
+                origin: String::new(),
+                frontend_url: self.frontend_url.trim_end_matches('/').to_string(),
+                is_primary: true,
+            })
+    }
+}
+
+#[cfg(test)]
+mod oidc_redirect_tests {
+    use super::*;
+
+    fn cfg(uris: &str) -> OidcConfig {
+        OidcConfig {
+            redirect_uri: uris.into(),
+            frontend_url: "https://cloud.example.com/".into(),
+            ..OidcConfig::default()
+        }
+    }
+
+    const PRIMARY: &str = "https://cloud.example.com/api/auth/oidc/callback";
+    const LAN: &str = "http://192.168.1.10:8086/api/auth/oidc/callback";
+
+    #[test]
+    fn single_entry_is_todays_behaviour() {
+        let r = cfg(PRIMARY).redirects().unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].uri, PRIMARY);
+        assert_eq!(r[0].origin, "https://cloud.example.com");
+        assert_eq!(r[0].frontend_url, "https://cloud.example.com");
+        assert!(r[0].is_primary);
+    }
+
+    #[test]
+    fn two_entries_parse_with_own_frontend_base() {
+        let r = cfg(&format!("{PRIMARY} , {LAN},")).redirects().unwrap();
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[1].uri, LAN);
+        assert_eq!(r[1].origin, "http://192.168.1.10:8086");
+        assert_eq!(r[1].frontend_url, "http://192.168.1.10:8086");
+        assert!(!r[1].is_primary);
+    }
+
+    #[test]
+    fn base_path_stays_in_frontend_base() {
+        let r = cfg(&format!(
+            "{PRIMARY},https://lan.example/oxi/api/auth/oidc/callback"
+        ))
+        .redirects()
+        .unwrap();
+        assert_eq!(r[1].frontend_url, "https://lan.example/oxi");
+    }
+
+    #[test]
+    fn bad_entries_are_refused() {
+        for bad in [
+            "",
+            "not a url",
+            "ftp://cloud.example.com/api/auth/oidc/callback",
+            &format!("{PRIMARY},https://lan.example/wrong/path"),
+            &format!("{PRIMARY},nonsense"),
+        ] {
+            assert!(cfg(bad).redirects().is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn for_origin_matches_exactly_and_port_matters() {
+        let c = cfg(&format!("{PRIMARY},{LAN}"));
+        assert_eq!(
+            c.redirect_for_origin(Some("http://192.168.1.10:8086")).uri,
+            LAN
+        );
+        assert_eq!(
+            c.redirect_for_origin(Some("http://192.168.1.10:9999")).uri,
+            PRIMARY
+        );
+        assert_eq!(
+            c.redirect_for_origin(Some("https://192.168.1.10:8086")).uri,
+            PRIMARY
+        );
+    }
+
+    #[test]
+    fn for_origin_falls_back_to_primary_never_to_request_host() {
+        let c = cfg(&format!("{PRIMARY},{LAN}"));
+        let r = c.redirect_for_origin(Some("https://evil.example"));
+        assert_eq!(r.uri, PRIMARY);
+        assert!(r.is_primary);
+        assert_eq!(c.redirect_for_origin(None).uri, PRIMARY);
+    }
+
+    #[test]
+    fn normalize_origin_matches_entry_form() {
+        assert_eq!(
+            normalize_origin("https", "Cloud.Example.com:443").as_deref(),
+            Some("https://cloud.example.com")
+        );
+        assert_eq!(
+            normalize_origin("http", "192.168.1.10:8086").as_deref(),
+            Some("http://192.168.1.10:8086")
+        );
+        let c = cfg(&format!("{PRIMARY},{LAN}"));
+        let o = normalize_origin("https", "CLOUD.example.com").unwrap();
+        assert!(c.redirect_for_origin(Some(&o)).is_primary);
     }
 }
 
@@ -2438,6 +2684,56 @@ impl MagicLinkConfig {
     }
 }
 
+impl FeaturesConfig {
+    /// Every feature flag ON, for generating the OpenAPI spec.
+    ///
+    /// The spec's policy markers come from the BUILT router, and
+    /// `create_api_routes` branches on these flags — so a feature that is
+    /// off while the spec is generated contributes no declarations, and
+    /// its operations publish the default policy instead of the one the
+    /// server would enforce with the feature on. The operation list is
+    /// unaffected, since that comes from the `#[utoipa::path]` macros at
+    /// compile time, which is what makes it easy to miss: the spec looks
+    /// complete while a marker quietly reads as the default.
+    ///
+    /// Written as an EXHAUSTIVE literal on purpose — **do not add
+    /// `..Default::default()`**. Adding a field to `FeaturesConfig` then
+    /// fails to compile until it is listed here, so a new flag that
+    /// defaults to off cannot silently reintroduce the problem. The
+    /// non-flag fields below are the only ones taken from `Default`,
+    /// because they are retention windows and a prefix, not features.
+    pub fn all_enabled() -> Self {
+        let base = Self::default();
+        Self {
+            enable_file_sharing: true,
+            enable_trash: true,
+            enable_search: true,
+            enable_music: true,
+            enable_photos: true,
+            enable_recent_changes: true,
+            enable_places: true,
+            enable_faces: true,
+            expose_system_users: true,
+            enable_video_thumbnails: true,
+            enable_external_mounts: true,
+            enable_webdav: true,
+            enable_caldav: true,
+            enable_carddav: true,
+            enable_calendars: true,
+            enable_contacts: true,
+            enable_nextcloud: true,
+            enable_message_bus: true,
+            enable_markdown_collab: true,
+            enable_shared_worker_bus: true,
+            webdav_drive_listing_prefix: base.webdav_drive_listing_prefix,
+            grant_cleanup: base.grant_cleanup,
+            app_password_lifecycle: base.app_password_lifecycle,
+            notifications_retention_days: base.notifications_retention_days,
+            file_touches_retention_days: base.file_touches_retention_days,
+        }
+    }
+}
+
 /// Feature configuration (feature flags)
 #[derive(Debug, Clone)]
 pub struct FeaturesConfig {
@@ -2501,25 +2797,11 @@ pub struct FeaturesConfig {
     /// SPA's `/calendars` page. Default: true.
     /// Env: `OXICLOUD_ENABLE_CALENDARS`.
     ///
-    /// **PLACEHOLDER.** Nothing reads this yet: the REST surface and the
-    /// SPA page arrive with
-    /// <https://github.com/AtalayaLabs/OxiCloud/pull/853>. It ships ahead
-    /// of them so the flag, its `/api/config.features.calendars` wire
-    /// field and the generated SDK type are already in place when that
-    /// PR lands — the implementer adds the route gate in `routes.rs` and
-    /// the nav gate in `AppShell.svelte`.
-    ///
-    /// One thing DOES move, though: a `POST /api/calendars` needs the
-    /// per-route `require_internal_user_layer` that the address-book
-    /// and playlist creates carry in `routes.rs`, because
-    /// `CalendarService::create_calendar` has no gate of its own (see
-    /// the TODO(#853) on that method). Externals own no resources —
-    /// today the only caller is CalDAV `MKCALENDAR`, already behind
-    /// that layer, so REST would be the first ungated door.
-    ///
-    /// Same split as [`Self::enable_contacts`] vs
-    /// [`Self::enable_carddav`]: this is the browse UI, `enable_caldav`
-    /// is the sync protocol.
+    /// Distinct from [`Self::enable_caldav`] the same way
+    /// [`Self::enable_contacts`] is distinct from [`Self::enable_carddav`]:
+    /// that flag governs the CalDAV sync protocol a desktop client talks
+    /// to, this one governs the browse UI and its REST backing. An
+    /// operator can turn this off while keeping CalDAV on, or the reverse.
     pub enable_calendars: bool,
     /// Contacts browse surface — the `/api/contacts` REST API and the
     /// SPA's `/contacts` page. Default: true.
@@ -2695,6 +2977,14 @@ pub struct FeaturesConfig {
     /// security-hygiene default, not opt-in.
     pub grant_cleanup: GrantCleanupConfig,
 
+    /// When an app password goes stale, and when it is collected.
+    ///
+    /// Unlike grants, this is NOT only hygiene: the idle window is
+    /// enforced in the Basic-auth queries, so it decides which
+    /// credentials still authenticate. See
+    /// [`AppPasswordLifecycleConfig`].
+    pub app_password_lifecycle: AppPasswordLifecycleConfig,
+
     /// Retention window (in days) for read notification rows —
     /// `notif.notifications` with `read_at IS NOT NULL`. Unread rows
     /// are preserved unconditionally; the `notifications_cleanup`
@@ -2726,6 +3016,57 @@ pub struct FeaturesConfig {
     /// Minimum 1 — 0 would purge every row on every tick, so the service
     /// clamps defensively.
     pub file_touches_retention_days: u32,
+}
+
+/// When an app password goes stale, and when the janitor removes it.
+///
+/// Plan: `docs/plan/app-password-lifecycle.md`.
+#[derive(Debug, Clone)]
+pub struct AppPasswordLifecycleConfig {
+    /// Days a USED credential may stay quiet before it is refused,
+    /// counted from `last_used_at`. Env:
+    /// `OXICLOUD_APP_PASSWORD_IDLE_EXPIRY_DAYS` (default `180`).
+    ///
+    /// This is how app passwords normally die, rather than by a deadline:
+    /// a working client renews itself simply by being used, while the
+    /// credential on a device that was thrown away stops working on its
+    /// own. Enforced in the Basic-auth queries, so a quiet credential is
+    /// REFUSED rather than merely collected later.
+    ///
+    /// **Must exceed the Basic-auth cache TTL**, and boot rejects a value
+    /// that does not: `last_used_at` is written on a cache MISS, so it
+    /// cannot resolve finer than the cache, and a shorter window would
+    /// expire credentials that are in active use.
+    pub idle_expiry_days: u32,
+    /// Days a credential NEVER used may survive, counted from
+    /// `created_at`. Env: `OXICLOUD_APP_PASSWORD_UNUSED_EXPIRY_DAYS`
+    /// (default `15`).
+    ///
+    /// Shorter than [`Self::idle_expiry_days`] on purpose: a credential
+    /// that never once authenticated is a pairing abandoned mid-flow, and
+    /// there is no client to inconvenience by removing it. The janitor
+    /// deletes these without a grace period for the same reason.
+    pub unused_expiry_days: u32,
+    /// Days between being refused and being deleted. Env:
+    /// `OXICLOUD_APP_PASSWORD_CLEANUP_GRACE_DAYS` (default `15`).
+    ///
+    /// The gap exists so a user can see WHY a client stopped working and
+    /// re-enable or rotate, instead of finding the row gone. Does not
+    /// apply to the never-used rule.
+    pub cleanup_grace_days: u32,
+    /// How often the janitor fires, in hours. Env:
+    /// `OXICLOUD_APP_PASSWORD_CLEANUP_INTERVAL_HOURS` (default `24`).
+    pub cleanup_interval_hours: u64,
+}
+
+impl AppPasswordLifecycleConfig {
+    /// The refusal policy these settings describe.
+    pub fn idle_policy(&self) -> crate::application::ports::auth_ports::IdlePolicy {
+        crate::application::ports::auth_ports::IdlePolicy {
+            idle_days: i32::try_from(self.idle_expiry_days).unwrap_or(i32::MAX),
+            unused_days: i32::try_from(self.unused_expiry_days).unwrap_or(i32::MAX),
+        }
+    }
 }
 
 /// Config for the daily expired-grant purge (see
@@ -3172,6 +3513,23 @@ impl Default for GrantCleanupConfig {
     }
 }
 
+impl Default for AppPasswordLifecycleConfig {
+    fn default() -> Self {
+        Self {
+            // Six months of silence. Long enough that a laptop used
+            // occasionally keeps working, short enough that a device
+            // someone disposed of stops being a live credential.
+            idle_expiry_days: 180,
+            // A pairing that never completed. Matches the janitor grace,
+            // so an abandoned pairing and a lapsed credential leave on the
+            // same timescale.
+            unused_expiry_days: 15,
+            cleanup_grace_days: 15,
+            cleanup_interval_hours: 24,
+        }
+    }
+}
+
 impl Default for FeaturesConfig {
     fn default() -> Self {
         Self {
@@ -3189,7 +3547,7 @@ impl Default for FeaturesConfig {
             enable_webdav: true,           // WebDAV protocol surface
             enable_caldav: true,           // CalDAV protocol surface
             enable_carddav: true,          // CardDAV protocol surface
-            enable_calendars: true,        // Calendars browse UI (placeholder, see PR #853)
+            enable_calendars: true,        // Calendars browse UI + /api/calendars
             enable_contacts: true,         // Contacts browse UI + /api/contacts
             enable_nextcloud: false,       // NextCloud compat — opt-in, off by default
             // Back-compat with pre-multi-drive clients — bare `/webdav/`
@@ -3224,6 +3582,7 @@ impl Default for FeaturesConfig {
             // for an operator who needs it.
             enable_shared_worker_bus: true,
             grant_cleanup: GrantCleanupConfig::default(),
+            app_password_lifecycle: AppPasswordLifecycleConfig::default(),
             notifications_retention_days: 30, // 30 days is the plan's default
             file_touches_retention_days: 120, // > the 90-day query maximum
         }
@@ -3429,6 +3788,7 @@ impl Default for PluginConfig {
 /// Global application configuration
 #[derive(Debug, Clone)]
 pub struct AppConfig {
+    pub themes: ThemesConfig,
     /// Storage directory path
     pub storage_path: PathBuf,
     /// Static files directory path
@@ -3681,6 +4041,7 @@ fn non_empty_url(var: Result<String, env::VarError>) -> Option<String> {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            themes: ThemesConfig::default(),
             storage_path: PathBuf::from("./storage"),
             static_path: PathBuf::from("./static"),
             temp_dir: env::temp_dir(),
@@ -3733,7 +4094,14 @@ impl AppConfig {
     }
 
     pub fn from_env() -> Self {
-        let mut config = Self::default();
+        let mut config = Self {
+            themes: ThemesConfig::parse(env::var("OXICLOUD_THEMES_PATH").ok())
+                .and_then(|config| {
+                    config.with_force_default(env::var("OXICLOUD_FORCE_DEFAULT_THEME").ok())
+                })
+                .unwrap_or_else(|error| panic!("Invalid themes configuration: {error}")),
+            ..Self::default()
+        };
 
         // Use environment variables to override default values
         if let Ok(storage_path) = env::var("OXICLOUD_STORAGE_PATH") {
@@ -4103,6 +4471,15 @@ impl AppConfig {
             config.auth.refresh_token_expiry_secs = val;
         }
 
+        // Clamped at 0 rather than rejected: a negative grace is the same
+        // intent as none, and a boot panic over a stray minus sign would be
+        // a worse outcome than the strict behaviour it asks for.
+        if let Ok(grace) = env::var("OXICLOUD_REFRESH_TOKEN_GRACE_SECS").map(|v| v.parse::<i64>())
+            && let Ok(val) = grace
+        {
+            config.auth.refresh_token_grace_secs = val.max(0);
+        }
+
         // Argon2 hashing parameters
         if let Ok(v) = env::var("OXICLOUD_HASH_MEMORY_COST").map(|v| v.parse::<u32>())
             && let Ok(val) = v
@@ -4151,6 +4528,17 @@ impl AppConfig {
             && let Ok(val) = v
         {
             config.auth.rate_limit.refresh_window_secs = val;
+        }
+        if let Ok(v) = env::var("OXICLOUD_RATE_LIMIT_AUTH_FAILURE_MAX").map(|v| v.parse::<u32>())
+            && let Ok(val) = v
+        {
+            config.auth.rate_limit.auth_failure_max_requests = val;
+        }
+        if let Ok(v) =
+            env::var("OXICLOUD_RATE_LIMIT_AUTH_FAILURE_WINDOW_SECS").map(|v| v.parse::<u64>())
+            && let Ok(val) = v
+        {
+            config.auth.rate_limit.auth_failure_window_secs = val;
         }
         if let Ok(v) = env::var("OXICLOUD_RATE_LIMIT_USER_PROFILE_MAX").map(|v| v.parse::<u32>())
             && let Ok(val) = v
@@ -4550,6 +4938,74 @@ impl AppConfig {
             config.features.grant_cleanup.interval_hours = val.max(1);
         }
 
+        // App-password lifecycle. Unlike the grant purge above, the idle
+        // window is ENFORCED at authentication, so these settings decide
+        // which credentials still work — not just which rows survive.
+        // See `AppPasswordLifecycleConfig`.
+        if let Ok(v) = env::var("OXICLOUD_APP_PASSWORD_IDLE_EXPIRY_DAYS").map(|v| v.parse::<u32>())
+            && let Ok(val) = v
+        {
+            config.features.app_password_lifecycle.idle_expiry_days = val;
+        }
+        if let Ok(v) =
+            env::var("OXICLOUD_APP_PASSWORD_UNUSED_EXPIRY_DAYS").map(|v| v.parse::<u32>())
+            && let Ok(val) = v
+        {
+            config.features.app_password_lifecycle.unused_expiry_days = val;
+        }
+        if let Ok(v) =
+            env::var("OXICLOUD_APP_PASSWORD_CLEANUP_GRACE_DAYS").map(|v| v.parse::<u32>())
+            && let Ok(val) = v
+        {
+            config.features.app_password_lifecycle.cleanup_grace_days = val;
+        }
+        if let Ok(v) =
+            env::var("OXICLOUD_APP_PASSWORD_CLEANUP_INTERVAL_HOURS").map(|v| v.parse::<u64>())
+            && let Ok(val) = v
+        {
+            config
+                .features
+                .app_password_lifecycle
+                .cleanup_interval_hours = val.max(1);
+        }
+
+        // Fail fast rather than clamp. `last_used_at` is written on a
+        // Basic-auth cache MISS, so it cannot resolve finer than the cache
+        // TTL — a zero-day window would refuse credentials that are in
+        // active use, locking every DAV client out of the instance. Silently
+        // raising it to 1 would be worse: the operator asked for something
+        // unsatisfiable and would never learn the setting does nothing.
+        {
+            let lifecycle = &config.features.app_password_lifecycle;
+            for (name, days) in [
+                (
+                    "OXICLOUD_APP_PASSWORD_IDLE_EXPIRY_DAYS",
+                    lifecycle.idle_expiry_days,
+                ),
+                (
+                    "OXICLOUD_APP_PASSWORD_UNUSED_EXPIRY_DAYS",
+                    lifecycle.unused_expiry_days,
+                ),
+            ] {
+                if days == 0 {
+                    panic!(
+                        "{name} is 0, which refuses every app password. The window must \
+                         exceed the Basic-auth cache TTL ({}s), since last_used_at is \
+                         only written on a cache miss.",
+                        crate::application::services::app_password_service::BASIC_AUTH_CACHE_TTL_SECS
+                    );
+                }
+            }
+            if lifecycle.unused_expiry_days > lifecycle.idle_expiry_days {
+                tracing::warn!(
+                    unused_days = lifecycle.unused_expiry_days,
+                    idle_days = lifecycle.idle_expiry_days,
+                    "OXICLOUD_APP_PASSWORD_UNUSED_EXPIRY_DAYS exceeds the idle window, so a \
+                     credential that was never used outlives one that was. Probably not intended."
+                );
+            }
+        }
+
         // Native WebDAV drive-picker path segment. Sanitised by
         // stripping leading/trailing slashes so operators can pass
         // `/drives/` or `drives` interchangeably; empty string means
@@ -4764,6 +5220,25 @@ impl AppConfig {
             && let Ok(val) = ms
         {
             config.storage.tree_etag_flush_ms = val;
+        }
+
+        // RFC 6578 sync-collection change-log retention
+        if let Ok(days) = env::var("OXICLOUD_SYNC_LOG_RETENTION_DAYS").map(|v| v.parse::<u32>())
+            && let Ok(val) = days
+        {
+            config.storage.sync_log_retention_days = val;
+        }
+        if let Ok(hours) =
+            env::var("OXICLOUD_SYNC_LOG_RETENTION_SWEEP_INTERVAL_HOURS").map(|v| v.parse::<u64>())
+            && let Ok(val) = hours
+        {
+            config.storage.sync_log_retention_sweep_interval_hours = val;
+        }
+        if let Ok(rows) =
+            env::var("OXICLOUD_SYNC_LOG_MAX_ROWS_PER_COLLECTION").map(|v| v.parse::<u32>())
+            && let Ok(val) = rows
+        {
+            config.storage.sync_log_max_rows_per_collection = val;
         }
 
         // Legacy whole-file blob re-chunk migration (startup background task)
@@ -6519,7 +6994,7 @@ mod tests {
     }
 }
 #[cfg(test)]
-#[cfg(not(integration_tests))]
+#[cfg(not(feature = "integration_tests"))]
 mod db_connection_string_env_fallback_tests {
     //! Precedence tests for the `OXICLOUD_DB_CONNECTION_STRING` /
     //! deprecated `DATABASE_URL` pair.
@@ -6539,19 +7014,20 @@ mod db_connection_string_env_fallback_tests {
     //! tracing capturer); the precedence of the resulting
     //! `connection_string` is the user-visible behaviour.
     //!
-    //! `#[cfg(not(integration_tests))]`: these tests mutate the
+    //! `#[cfg(not(feature = "integration_tests"))]`: these tests mutate the
     //! process-global `DATABASE_URL` env (set / unset) and the
     //! module-local `ENV_GUARD` only serialises mutation within this
     //! module — not against other readers. Under
-    //! `--cfg integration_tests` every integration test calls
+    //! `--features integration_tests` every integration test calls
     //! `integration_test_support::test_db_url()` which reads
     //! `DATABASE_URL` concurrently; a `wipe()` here races those
     //! readers to the `DEFAULT_TEST_DB` fallback (port 5433) and on
     //! CI, where nothing listens on 5433, every integration test's
     //! `.connect()` times out with `PoolTimedOut`. Running these tests
     //! only in the regular (non-integration) build removes the race
-    //! source — step 1 of CI (`cargo test --workspace`) still covers
-    //! them, and no other test in that build reads `DATABASE_URL`.
+    //! source — step 1 of CI's `rust-test` job (every feature except
+    //! `integration_tests`) and `just test` still cover them, and no
+    //! other test in that build reads `DATABASE_URL`.
     use super::AppConfig;
     use std::env;
     use std::sync::Mutex;
@@ -6630,5 +7106,76 @@ mod db_connection_string_env_fallback_tests {
         let cfg = AppConfig::from_env();
         assert_eq!(cfg.database.connection_string, default_cs);
         wipe();
+    }
+}
+
+/// Operator-managed theme files. Presence is retained after TOML-to-env loading.
+#[derive(Debug, Clone)]
+pub struct ThemesConfig {
+    pub force_default: bool,
+    pub path: PathBuf,
+    pub path_explicit: bool,
+}
+impl Default for ThemesConfig {
+    fn default() -> Self {
+        Self {
+            force_default: false,
+            path: PathBuf::from("./resources/themes"),
+            path_explicit: false,
+        }
+    }
+}
+impl ThemesConfig {
+    pub fn with_force_default(mut self, value: Option<String>) -> Result<Self, String> {
+        self.force_default = match value.as_deref() {
+            None | Some("false" | "0") => false,
+            Some("true" | "1") => true,
+            _ => return Err("OXICLOUD_FORCE_DEFAULT_THEME must be true or false".into()),
+        };
+        Ok(self)
+    }
+
+    pub fn parse(path: Option<String>) -> Result<Self, String> {
+        let mut config = Self::default();
+        if let Some(path) = path {
+            if path.trim().is_empty() {
+                return Err("OXICLOUD_THEMES_PATH must not be empty".into());
+            }
+            config.path = PathBuf::from(path);
+            config.path_explicit = true;
+        }
+        Ok(config)
+    }
+}
+#[cfg(test)]
+mod themes_config_tests {
+    use super::*;
+    #[test]
+    fn explicit_path_survives_parsing() {
+        let default = ThemesConfig::parse(None).unwrap();
+        assert!(!default.path_explicit);
+        // Regression pin: themes live directly under resources/themes.
+        assert_eq!(default.path, PathBuf::from("./resources/themes"));
+        assert!(
+            default
+                .clone()
+                .with_force_default(Some("true".into()))
+                .unwrap()
+                .force_default
+        );
+        assert!(
+            default
+                .clone()
+                .with_force_default(Some("maybe".into()))
+                .is_err()
+        );
+        for path in ["./resources/themes", "/srv/themes"] {
+            assert!(
+                ThemesConfig::parse(Some(path.into()))
+                    .unwrap()
+                    .path_explicit
+            );
+        }
+        assert!(ThemesConfig::parse(Some("".into())).is_err());
     }
 }

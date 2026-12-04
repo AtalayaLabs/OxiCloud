@@ -4,12 +4,13 @@ pub mod app_password_handler;
 pub mod auth_handler;
 pub mod batch_handler;
 pub mod caldav_handler;
+pub mod calendar_handler;
 pub mod caller_flags;
 pub mod carddav_handler;
 pub mod chunked_upload_handler;
 pub mod config_handler;
 pub mod contacts_handler;
-mod dav_paths;
+pub(crate) mod dav_paths;
 pub mod dedup_handler;
 pub mod delta_upload_handler;
 pub mod device_auth_handler;
@@ -33,6 +34,7 @@ pub mod search_handler;
 pub mod server_status_handler;
 pub mod share_handler;
 pub mod subject_group_handler;
+pub(crate) mod sync_collection;
 pub mod trash_handler;
 pub mod users_handler;
 pub mod webdav_handler;
@@ -40,3 +42,5 @@ pub mod wopi_handler;
 
 /// Tipo de resultado para controladores de API
 pub type ApiResult<T> = Result<T, (axum::http::StatusCode, String)>;
+
+pub mod admin_appearance_handler;

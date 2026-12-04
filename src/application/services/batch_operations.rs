@@ -1119,6 +1119,7 @@ impl BatchOperationService {
                 let dto = crate::application::dtos::folder_dto::CreateFolderDto {
                     name: name.clone(),
                     parent_id: parent_id.clone(),
+                    on_conflict: Default::default(),
                 };
                 let create_result = folder_service.create_folder_with_perms(dto, user_id).await;
                 let id = format!("{}:{}", name, parent_id.unwrap_or_default());
@@ -1223,7 +1224,7 @@ impl BatchOperationService {
 // threading the new arguments — out of scope for the subject-groups test
 // work, but tracked here so the next maintainer notices.
 // `cfg(any())` is always-false; re-enable by switching back to
-// `cfg(integration_tests)` after the constructor migration is fixed.
+// `cfg(feature = "integration_tests")` after the constructor migration is fixed.
 #[cfg(any())]
 mod tests {
     #[allow(unused_imports)]

@@ -331,15 +331,41 @@ pub async fn handle_revoke_apppassword(
         None => return StatusCode::UNAUTHORIZED.into_response(),
     };
 
-    if let Err(e) = nextcloud
+    // Three ways this used to report success it had not earned: the
+    // prefix-resolution failure returned `Ok(())`, a no-match loop fell
+    // through to `Ok(())`, and this handler swallowed any error and
+    // returned `ocs_ok(200)` regardless. A logout that revoked nothing told
+    // the client its token was dead while the token kept working — the
+    // dangerous direction for a logout, and the rule it breaks is that
+    // skipped work must never report success.
+    //
+    // The `tracing::warn!` that stood here was not an audit line either: no
+    // `event`, no `reason`, so it was invisible to a security review. The
+    // service now emits `app_password.deleted` / `reason =
+    // "client_logout"` on success and `app_password.delete_missed` when it
+    // matched nothing.
+    match nextcloud
         .app_passwords
-        .revoke_by_password(user.id, &app_password)
+        .delete_by_password(user.id, &app_password)
         .await
     {
-        tracing::warn!("Failed to revoke app password for {}: {}", user.id, e);
+        Ok(true) => Json(ocs_ok(200, json!({}))).into_response(),
+        // Authenticated, but the presented secret matches no credential
+        // this user holds. 404 rather than 200: the client asked us to
+        // remove something that is not there.
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::error!(
+                target: "audit",
+                event = "app_password.delete_failed",
+                reason = "storage_error",
+                caller_id = %user.id,
+                error = %e,
+                "App-password deletion failed during client logout",
+            );
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
-
-    Json(ocs_ok(200, json!({}))).into_response()
 }
 
 pub async fn handle_notifications_list() -> Response {
@@ -702,7 +728,7 @@ fn capabilities_payload(
 }
 
 /// Bench-only public wrapper (feature = "bench") over the private payload
-/// builder so `examples/bench_capabilities_static.rs` can A/B the
+/// builder so `benches/bench_capabilities_static.rs` can A/B the
 /// rebuild-per-poll flow against the memoized bytes.
 #[cfg(feature = "bench")]
 pub fn capabilities_payload_for_bench(

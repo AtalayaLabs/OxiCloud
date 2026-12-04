@@ -22,15 +22,16 @@ use axum::{
     response::Response,
 };
 use bytes::{Buf, Bytes};
-use percent_encoding::percent_decode_str;
 use quick_xml::Writer;
 use std::fmt::Write;
 use std::sync::Arc;
+use uuid::Uuid;
 
 use crate::application::adapters::caldav_adapter::{
     CalDavAdapter, CalDavReportType, CalendarObjectRow, bundle_to_calendar_body,
     extract_object_chunk, extract_vtimezone_chunks, group_objects_by_uid, vtimezone_tzid,
 };
+use crate::application::adapters::sync_collection_xml;
 use crate::application::adapters::uid_from_multiget_href;
 use crate::application::adapters::webdav_adapter::{PropFindRequest, PropFindType};
 use crate::application::dtos::calendar_dto::{
@@ -39,6 +40,7 @@ use crate::application::dtos::calendar_dto::{
 use crate::application::ports::calendar_ports::{
     AccessibleCalendar, CalendarObject, CalendarUseCase,
 };
+use crate::application::services::caldav_sync_collection_service::CaldavSyncCollectionService;
 use crate::application::services::calendar_service::CalendarService;
 use crate::common::di::AppState;
 use crate::interfaces::errors::AppError;
@@ -140,6 +142,10 @@ where
 /// `target` decides which stored kinds stream (#754): events, tasks,
 /// or both (events first, then tasks — multistatus member order is
 /// not significant).
+///
+/// `sync_token` is `Some` only for an initial (token-less)
+/// sync-collection: the full snapshot streams like a no-range
+/// calendar-query, then the RFC 6578 `<D:sync-token>` closes it.
 fn build_streaming_report_response(
     calendar_service: Arc<CalendarService>,
     calendar_id: String,
@@ -147,6 +153,7 @@ fn build_streaming_report_response(
     base_href: String,
     user_id: uuid::Uuid,
     target: CompTarget,
+    sync_token: Option<String>,
 ) -> Response<Body> {
     let stream = async_stream::try_stream! {
         let mut buf = Vec::with_capacity(256);
@@ -206,9 +213,13 @@ fn build_streaming_report_response(
             }
         }
 
-        let mut buf = Vec::with_capacity(32);
+        let mut buf = Vec::with_capacity(128);
         {
             let mut w = Writer::new(&mut buf);
+            if let Some(token) = sync_token.as_deref() {
+                sync_collection_xml::write_sync_token(&mut w, "D:", token)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
             CalDavAdapter::write_caldav_multistatus_end(&mut w)
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
         }
@@ -465,7 +476,7 @@ async fn handle_caldav_methods(
     req: Request<Body>,
 ) -> Result<Response<Body>, AppError> {
     let uri = req.uri().clone();
-    let path = extract_caldav_path(uri.path());
+    let path = extract_caldav_path(uri.path())?;
     reject_path_traversal(&path)?;
     handle_caldav_methods_inner(state, req, path).await
 }
@@ -493,8 +504,12 @@ async fn handle_caldav_methods_inner(
     }
 }
 
-/// Extract the CalDAV path from the full URI path, percent-decoding the result.
-fn extract_caldav_path(uri_path: &str) -> String {
+/// Extract the CalDAV path from the full URI path, percent-decoding each
+/// segment so that names with special characters match stored values.
+///
+/// Security: rejects paths where any segment decodes to contain `/` or `\`, which
+/// would violate storage constraints (issue #315).
+fn extract_caldav_path(uri_path: &str) -> Result<String, AppError> {
     let encoded = if let Some(pos) = uri_path.find("/caldav/") {
         let after = &uri_path[pos + 8..];
         after.trim_end_matches('/')
@@ -503,7 +518,8 @@ fn extract_caldav_path(uri_path: &str) -> String {
     } else {
         uri_path.trim_start_matches('/').trim_end_matches('/')
     };
-    percent_decode_str(encoded).decode_utf8_lossy().into_owned()
+    crate::interfaces::api::handlers::dav_paths::decode_and_validate_path(encoded)
+        .map_err(|_| AppError::bad_request("Invalid or unsafe path in URL"))
 }
 
 /// Reject paths that contain path-traversal segments (`.` or `..`).
@@ -566,6 +582,21 @@ fn get_calendar_service(state: &AppState) -> Result<&Arc<CalendarService>, AppEr
             "NotImplemented",
         )
     })
+}
+
+fn get_caldav_sync_collection_service(
+    state: &AppState,
+) -> Result<&Arc<CaldavSyncCollectionService>, AppError> {
+    state
+        .caldav_sync_collection_service
+        .as_ref()
+        .ok_or_else(|| {
+            AppError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "CalDAV sync-collection service is not configured",
+                "NotImplemented",
+            )
+        })
 }
 
 // ─── OPTIONS ─────────────────────────────────────────────────────────
@@ -868,12 +899,16 @@ async fn handle_propfind(
                     std::slice::from_ref(event),
                     &report_type,
                     base_href,
+                    &[],
+                    None,
                 ),
                 CalendarObject::Todo(todo) => CalDavAdapter::generate_calendar_events_response(
                     &mut response_body,
                     std::slice::from_ref(todo),
                     &report_type,
                     base_href,
+                    &[],
+                    None,
                 ),
             };
             xml.map_err(|e| AppError::internal_error(format!("Failed to generate XML: {}", e)))?;
@@ -904,6 +939,9 @@ async fn handle_report(
 
     let report = CalDavAdapter::parse_report(body_bytes.reader())
         .map_err(|e| AppError::bad_request(format!("Failed to parse REPORT: {}", e)))?;
+    if let CalDavReportType::SyncCollection { sync_level, .. } = &report {
+        super::sync_collection::check_sync_level(sync_level.as_deref())?;
+    }
 
     let effective_path = strip_username_prefix(path);
     let calendar_id = effective_path.split('/').next().unwrap_or(effective_path);
@@ -912,11 +950,13 @@ async fn handle_report(
         return Err(AppError::bad_request("Calendar ID required in path"));
     }
 
-    // Whole-calendar shapes (no-range calendar-query, sync-collection)
-    // stream: header + one chunk per hydrated UID page + footer, instead
-    // of materialising every DTO AND the full multistatus in RAM with
-    // TTFB = complete generation. Bounded shapes (time-range query,
-    // multiget) keep the buffered path.
+    // Whole-calendar shapes (no-range calendar-query, initial
+    // sync-collection) stream: header + one chunk per hydrated UID page +
+    // footer, instead of materialising every DTO AND the full multistatus
+    // in RAM with TTFB = complete generation. Bounded shapes (time-range
+    // query, multiget) and an incremental sync-collection — whose delta is
+    // bounded by the change log, not by the calendar — keep the buffered
+    // path below.
     let target = match &report {
         CalDavReportType::CalendarQuery { comp, .. } => comp_target(comp.as_deref()),
         // Multiget addresses objects by href and sync-collection covers
@@ -924,18 +964,38 @@ async fn handle_report(
         _ => CompTarget::All,
     };
 
-    if matches!(
+    let initial_sync = matches!(
         &report,
-        CalDavReportType::CalendarQuery {
-            time_range: None,
-            ..
-        } | CalDavReportType::SyncCollection { .. }
-    ) {
+        CalDavReportType::SyncCollection { sync_token, .. } if sync_token.is_empty()
+    );
+    if initial_sync
+        || matches!(
+            &report,
+            CalDavReportType::CalendarQuery {
+                time_range: None,
+                ..
+            }
+        )
+    {
         // Surface not-found / authz before committing to a 207 stream.
         calendar_service
             .get_calendar(calendar_id, user.id)
             .await
             .map_err(AppError::from)?;
+        // Minted BEFORE the snapshot is read: a change landing mid-stream
+        // is then re-sent on the next delta instead of being lost.
+        let sync_token = if initial_sync {
+            let calendar_uuid = Uuid::parse_str(calendar_id)
+                .map_err(|_| AppError::bad_request("Invalid calendar ID"))?;
+            Some(
+                get_caldav_sync_collection_service(&state)?
+                    .mint_initial_token(calendar_uuid, user.id)
+                    .await?
+                    .to_string(),
+            )
+        } else {
+            None
+        };
         let base_href = super::dav_paths::collection_href("caldav", &request_path, calendar_id);
         return Ok(build_streaming_report_response(
             calendar_service.clone(),
@@ -944,11 +1004,15 @@ async fn handle_report(
             base_href,
             user.id,
             target,
+            sync_token,
         ));
     }
 
+    let base_href = &super::dav_paths::collection_href("caldav", &request_path, calendar_id);
     let mut events: Vec<CalendarEventDto> = Vec::new();
     let mut todos: Vec<CalendarTodoDto> = Vec::new();
+    let mut deleted_hrefs: Vec<String> = Vec::new();
+    let mut sync_token: Option<String> = None;
     match &report {
         CalDavReportType::CalendarQuery { time_range, .. } => {
             if let Some((start, end)) = time_range {
@@ -988,12 +1052,29 @@ async fn handle_report(
                 .await
                 .map_err(AppError::from)?;
         }
-        CalDavReportType::SyncCollection { .. } => {
-            unreachable!("sync-collection streams above")
+        CalDavReportType::SyncCollection {
+            sync_token: raw, ..
+        } => {
+            let calendar_uuid = Uuid::parse_str(calendar_id)
+                .map_err(|_| AppError::bad_request("Invalid calendar ID"))?;
+            let token = super::sync_collection::parse_sync_token(raw, calendar_uuid, user.id)?;
+            let delta = get_caldav_sync_collection_service(&state)?
+                .list_changes_with_perms(calendar_uuid, Some(token), user.id)
+                .await?;
+
+            // Already hydrated per UID bundle, events AND tasks — see
+            // `CaldavSyncCollectionService::list_changes_with_perms`.
+            events = delta.events;
+            todos = delta.todos;
+            deleted_hrefs = delta
+                .deleted_uids
+                .iter()
+                .map(|uid| format!("{}{}.ics", base_href, uid))
+                .collect();
+            sync_token = Some(delta.new_token.to_string());
         }
     };
 
-    let base_href = &super::dav_paths::collection_href("caldav", &request_path, calendar_id);
     // One multistatus carrying both kinds: events first, then tasks.
     // `write_report_page` over an empty slice emits nothing, so the
     // kinds not targeted above cost no bytes.
@@ -1006,6 +1087,14 @@ async fn handle_report(
             .map_err(|e| AppError::internal_error(format!("Failed to generate XML: {}", e)))?;
         CalDavAdapter::write_report_page(&mut xml_writer, &todos, &report, base_href)
             .map_err(|e| AppError::internal_error(format!("Failed to generate XML: {}", e)))?;
+        for href in &deleted_hrefs {
+            sync_collection_xml::write_deleted_response(&mut xml_writer, "D:", href)
+                .map_err(|e| AppError::internal_error(format!("Failed to generate XML: {}", e)))?;
+        }
+        if let Some(token) = sync_token.as_deref() {
+            sync_collection_xml::write_sync_token(&mut xml_writer, "D:", token)
+                .map_err(|e| AppError::internal_error(format!("Failed to generate XML: {}", e)))?;
+        }
         CalDavAdapter::write_caldav_multistatus_end(&mut xml_writer)
             .map_err(|e| AppError::internal_error(format!("Failed to generate XML: {}", e)))?;
     }
