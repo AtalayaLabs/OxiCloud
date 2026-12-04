@@ -320,26 +320,26 @@
 											<span class="muted">{t('profile.scopes_none', 'Nothing')}</span>
 										{/if}
 									</td>
-									<td>{formatDate(p.created_at)}</td>
+									<td class="section-cell--top">{formatDate(p.created_at)}</td>
 									<!--
 											Three lines — when, as what, from where — in one cell,
 											because all three are written by the SAME touch. Separate
 											columns implied they were independent measurements; they
 											are one sample taken on an auth-cache miss, not a history.
 										-->
-									<td>
+									<td class="section-cell--top">
 										{#if p.last_used_at}
 											<span>{lastSeenAgo(p.last_used_at)}</span>
+											{#if p.last_used_ip}
+												<small class="section-cell__sub">{p.last_used_ip}</small>
+											{/if}
 											{#if deviceLabel(p.last_used_ua)}
 												<!-- `title` carries the full agent; the line shows the
 													     recognisable short form. Client-controlled text,
 													     escaped by Svelte on interpolation. -->
-												<small class="pw-table__sub" title={p.last_used_ua ?? ''}>
+												<small class="section-cell__sub" title={p.last_used_ua ?? ''}>
 													{deviceLabel(p.last_used_ua)}
 												</small>
-											{/if}
-											{#if p.last_used_ip}
-												<small class="pw-table__sub">{p.last_used_ip}</small>
 											{/if}
 										{:else}
 											<span class="muted">{t('profile.never', 'Never')}</span>
@@ -569,12 +569,6 @@
 		display: flex;
 		align-items: baseline;
 		gap: 0.3rem;
-	}
-
-	.pw-table__sub {
-		display: block;
-		color: var(--text-secondary);
-		font-size: 0.75rem;
 	}
 
 	/* The dialog's label field. The row's old `input` rule went with the

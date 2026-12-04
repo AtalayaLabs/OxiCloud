@@ -152,3 +152,44 @@ it('deletes an existing app password on the second click', async () => {
 	await fireEvent.click(revoke);
 	await waitFor(() => expect(profile.deleteAppPassword).toHaveBeenCalledWith('ap1'));
 });
+
+// The stacked-cell grammar: WHEN, then WHERE, then WHAT, shared with the
+// sessions tables (docs/architecture/ui-conventions.md). Order is
+// load-bearing rather than cosmetic — both time cells are top-aligned so
+// their lines register across, which only puts the addresses on one row
+// while the address is the second line in each.
+//
+// Unlike a session, every fact here IS a last-used fact: `last_used_ua` is
+// re-sampled per use, where a session's agent is stamped once at creation
+// and therefore lives in its Created cell. Same grammar, different cell —
+// by necessity, not inconsistency.
+it('orders the last-used cell when, where, what', async () => {
+	m(profile.listAppPasswords).mockResolvedValue([
+		{
+			id: 'ap1',
+			label: 'tok',
+			created_at: '2026-11-01T10:00:00Z',
+			last_used_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+			last_used_ip: '203.0.113.9',
+			last_used_ua: 'Mozilla/5.0 (Macintosh) Chrome/140',
+			active: true,
+			status: 'active'
+		}
+	]);
+
+	render(ProfilePage);
+	await screen.findByText('tok');
+
+	const cells = [...document.querySelectorAll('tbody td')];
+	const lastUsed = cells.find((td) => td.textContent?.includes('203.0.113.9'));
+	const lines = [...(lastUsed?.querySelectorAll('span, small') ?? [])].map((el) =>
+		el.textContent?.trim()
+	);
+	// "5 minutes ago" — this list formats with `lastSeenAgo`
+	// (Intl.RelativeTimeFormat), while the sessions tables use
+	// `coarseTimeAgo` ("5 min ago"). Same grammar, different wording; see
+	// the note in ui-conventions.
+	expect(lines[0]).toMatch(/ago/);
+	expect(lines[1]).toBe('203.0.113.9');
+	expect(lines[2]).toContain('Chrome');
+});

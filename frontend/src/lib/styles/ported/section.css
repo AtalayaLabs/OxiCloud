@@ -655,3 +655,30 @@
     justify-content: flex-end;
     gap: var(--space-2);
 }
+
+/*
+ * Stacked fact cells, shared by the sessions tables and the app-password
+ * list. Both answer the same three questions about a moment — WHEN, then
+ * WHERE, then WHAT — and both were doing it with their own local copy of
+ * these two rules, in a different order, until the grammar was made
+ * explicit. See docs/architecture/ui-conventions.md § Stacked fact cells.
+ */
+
+/* A secondary line under a cell's primary value: an address, a device. */
+.section-page .section-cell__sub {
+    display: block;
+    color: var(--text-secondary);
+    font-size: 0.75rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* Time columns are read ACROSS, not down. Top-aligning them registers line
+   against line — when above when, where above where — so two addresses in
+   adjacent cells sit on one row and can be compared. Only the time cells:
+   a one-line value floated to the top of a three-line row reads as
+   misaligned rather than as a column. */
+.section-page .section-cell--top {
+    vertical-align: top;
+}

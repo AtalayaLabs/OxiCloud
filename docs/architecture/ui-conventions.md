@@ -95,6 +95,51 @@ Toasts remain correct for a result the user is *not* waiting in front of — a
 background job finishing, a row saved from a list — and for a success that
 needs no acknowledgement.
 
+### Stacked fact cells answer when, where, what — in that order
+
+**A table cell that stacks several facts about one moment orders them
+WHEN, then WHERE, then WHAT**, with the secondary lines as
+`.section-cell__sub`. Time columns additionally carry
+`.section-cell--top`, both from `lib/styles/ported/section.css`.
+
+```svelte
+<td class="section-cell--top" data-label={t('admin.sessions.col_created', 'Created')}>
+	<span>{shortDateTime.format(new Date(s.created_at))}</span>
+	<small class="section-cell__sub section-mono">{s.created_ip}</small>
+	<small class="section-cell__sub" title={s.user_agent}>{shortUserAgent(s.user_agent)}</small>
+</td>
+```
+
+**The order is load-bearing, not taste.** Top-aligning the time columns
+registers line against line — when above when, where above where — so two
+addresses in adjacent cells land on one row and can be compared at a
+glance. That is the whole point in the sessions table, where
+created-from versus last-used-from is a credential-theft signal. Swap the
+address with the device and the comparison stops lining up.
+
+Only the time cells are top-aligned. A one-line value floated to the top of
+a three-line row reads as misaligned rather than as a column.
+
+**Put a fact in the cell for the moment it was OBSERVED, not the cell where
+it reads nicely.** A session's `user_agent` is stamped once at creation —
+`last_seen_tracker` re-observes only `last_seen_at` and `last_seen_ip` — so
+it belongs under Created, and a Last Used cell showing it would assert a
+freshness the column does not have. An app password's `last_used_ua` IS
+re-sampled per use, so there it belongs under Last Used. Same grammar,
+different cell, for a reason that is about the data rather than the layout.
+
+Pinned on both surfaces, because the tidy-up that breaks it looks like
+making the two consistent: `SessionsTable.test.ts` asserts the agent is
+absent from Last Used and that the address is the second line;
+`app-passwords/page.test.ts` asserts the order in its own cell.
+
+**Known divergence:** the sessions tables render relative time with
+`coarseTimeAgo` ("5 min ago", four buckets then a date — it keeps a column
+narrow) and the app-password list with `lastSeenAgo`
+(`Intl.RelativeTimeFormat`, "5 minutes ago"). The grammar is shared; the
+wording is not. Worth unifying, but it changes one surface's copy either
+way, so it is a decision rather than a cleanup.
+
 ## Adding a norm
 
 Add one when two surfaces disagree and you have to pick, or when a reviewer

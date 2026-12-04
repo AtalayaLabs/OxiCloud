@@ -105,7 +105,7 @@
 							{t(`admin.sessions.origin.${s.origin}`, s.origin)}
 						</span>
 					</td>
-					<!-- Created: when, with what, from where. Every fact in this cell
+					<!-- Created: when, from where, with what. Every fact in this cell
 					     was observed at the same moment, which is the whole reason the
 					     agent lives HERE and not under Last Used.
 					     `user_agent` is stamped once, at session creation:
@@ -115,18 +115,22 @@
 					     freshness the column does not have — true of the
 					     app-password list's `last_used_ua`, which IS re-sampled per
 					     use, and not of this. -->
-					<td data-area="created" data-label={t('admin.sessions.col_created', 'Created')}>
+					<td
+						data-area="created"
+						class="section-cell--top"
+						data-label={t('admin.sessions.col_created', 'Created')}
+					>
 						<span>{shortDateTime.format(new Date(s.created_at))}</span>
+						{#if s.created_ip}
+							<small class="section-cell__sub section-mono">{s.created_ip}</small>
+						{/if}
 						{#if shortUserAgent(s.user_agent)}
 							<!-- `title` carries the full agent; the line shows the
 							     recognisable short form. Client-controlled text, escaped
 							     by Svelte on interpolation. -->
-							<small class="session-sub" title={s.user_agent ?? ''}>
+							<small class="section-cell__sub" title={s.user_agent ?? ''}>
 								{shortUserAgent(s.user_agent)}
 							</small>
-						{/if}
-						{#if s.created_ip}
-							<small class="session-sub section-mono">{s.created_ip}</small>
 						{/if}
 					</td>
 					<!-- Last used: when, and from where — the two facts the tracker
@@ -134,7 +138,11 @@
 					     app-password list's last-used cell, which is the shape this
 					     replaced a separate IP and User-agent column with.
 					     The agent is deliberately NOT here: see the Created cell. -->
-					<td data-area="lastused" data-label={t('profile.col_last_used', 'Last Used')}>
+					<td
+						data-area="lastused"
+						class="section-cell--top"
+						data-label={t('profile.col_last_used', 'Last Used')}
+					>
 						{#if s.last_seen_at}
 							<span>{coarseTimeAgo(s.last_seen_at)}</span>
 						{:else}
@@ -151,7 +159,7 @@
 							     case does not look like an alert. -->
 							{#if s.last_seen_ip !== s.created_ip}
 								<small
-									class="session-sub section-mono session-ip-roamed"
+									class="section-cell__sub section-mono session-ip-roamed"
 									title={t(
 										'admin.sessions.ip_roamed_hint',
 										'Last used from a different address than it was created from. Normal for a roaming device; worth a look otherwise.'
@@ -159,7 +167,7 @@
 									data-testid={`${testIdPrefix}-ip-roamed-${s.id}`}>{s.last_seen_ip}</small
 								>
 							{:else}
-								<small class="session-sub section-mono">{s.last_seen_ip}</small>
+								<small class="section-cell__sub section-mono">{s.last_seen_ip}</small>
 							{/if}
 						{/if}
 					</td>
@@ -183,7 +191,7 @@
 							<span class="muted">{t('admin.sessions.unbound', 'unbound')}</span>
 						{/if}
 					</td>
-					<td data-area="status" class="col-center">
+					<td data-area="status" class="col-center section-cell--top">
 						{#if s.is_revoked}
 							<span class="section-chip section-chip--inactive">
 								{t('admin.sessions.revoked', 'revoked')}
@@ -225,14 +233,22 @@
 							</span>
 						{/if}
 						{#if s.is_current}
-							<span
-								class="section-chip section-chip--self"
-								title={t(
-									'admin.sessions.current_tooltip',
-									"This is the session you're using right now — revoking it will log you out."
-								)}
-							>
-								{t('admin.you_badge', 'you')}
+							<!-- Its own line, below the state. Inline, it pushed the dot and
+							     the state chip off-centre on the one row that has it, so
+							     "● active" sat at a different place than in every other
+							     row — and that first line is what a reader scans down.
+							     Stacked, the state registers across rows and "you" hangs
+							     underneath, where nothing is opposite it. -->
+							<span class="session-self-line">
+								<span
+									class="section-chip section-chip--self"
+									title={t(
+										'admin.sessions.current_tooltip',
+										"This is the session you're using right now — revoking it will log you out."
+									)}
+								>
+									{t('admin.you_badge', 'you')}
+								</span>
 							</span>
 						{/if}
 					</td>
@@ -274,16 +290,13 @@
 	   one. Warning-coloured rather than danger: a roaming phone trips this
 	   constantly and legitimately, so it is a "look at this", not a
 	   "something is wrong". */
-	/* The sub-lines under a cell's primary value — agent, addresses. Same
-	   shape as the app-password list's `pw-table__sub`, which is the cell
-	   this one was asked to mirror. */
-	.session-sub {
+	/* The "you" badge, on the line under the state chip. A wrapper rather
+	   than `display: block` on the chip itself: the chip's inline-flex
+	   padding is what gives it its pill shape, and blocking it would stretch
+	   it to the cell's width. */
+	.session-self-line {
 		display: block;
-		color: var(--text-secondary);
-		font-size: 0.75rem;
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
+		margin-top: var(--space-1);
 	}
 
 	/* Warning-coloured rather than danger: a roaming phone trips this

@@ -142,9 +142,20 @@ it('puts the agent and the created-from address in the Created cell', () => {
 	});
 
 	const cell = document.querySelector('td[data-area="created"]');
-	// When, with what, from where — all three from session creation.
+	// When, from where, with what — all three from session creation.
 	expect(cell?.textContent).toContain('Chrome');
 	expect(cell?.textContent).toContain('10.0.0.1');
+
+	// ORDER is load-bearing, not cosmetic: both time cells are top-aligned so
+	// their lines register against each other, which puts the created-from and
+	// last-used-from addresses side by side on one row. That only works while
+	// the address is the SECOND line in each — swap it with the agent and the
+	// comparison the roam tint points at stops lining up.
+	const lines = [...(cell?.querySelectorAll('span, small') ?? [])].map((el) =>
+		el.textContent?.trim()
+	);
+	expect(lines[1]).toBe('10.0.0.1');
+	expect(lines[2]).toContain('Chrome');
 });
 
 it('leaves Last Used with only what the tracker re-observes', () => {
@@ -191,4 +202,21 @@ it('labels every cell with its card-mode area, in both shapes', () => {
 
 	render(SessionsTable, { props: { rows: [row()], showUser: true, onRevoke: vi.fn() } });
 	expect(areas()[0]).toBe('who');
+});
+
+// The state chip must stay on the cell's FIRST line, with "you" beneath it:
+// that first line is what a reader scans down the column, and inline the
+// badge pushed the dot and chip off-centre on the one row that has it.
+it('keeps the state on the first line and "you" under it', () => {
+	render(SessionsTable, { props: { rows: [row({ is_current: true })], onRevoke: vi.fn() } });
+
+	const cell = document.querySelector('td[data-area="status"]');
+	// The badge is wrapped in its own block, not sitting inline beside the
+	// state chip.
+	const self = cell?.querySelector('.session-self-line');
+	expect(self).toBeTruthy();
+	expect(self?.textContent?.trim()).toBe('you');
+	// …and the state chip is NOT inside that wrapper, i.e. it stays above.
+	expect(self?.querySelector('.section-chip--active')).toBeNull();
+	expect(cell?.querySelector('.section-chip--active')).toBeTruthy();
 });
