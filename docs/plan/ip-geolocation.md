@@ -272,14 +272,79 @@ whole reason this is a local lookup rather than an API.
 
 | surface | IP field | new field |
 |---|---|---|
-| profile → sessions, Created cell | `created_ip` | `created_country` |
-| profile → sessions, Last Used cell | `last_seen_ip` | `last_seen_country` |
-| profile → app passwords, Last Used | `last_used_ip` | `last_used_country` |
-| admin → users | **neither exists** — see below | `last_login_ip`, `last_login_country` |
+| profile → sessions, Created cell | `created_ip` | becomes `IpGeoLocDto` |
+| profile → sessions, Last Used cell | `last_seen_ip` | becomes `IpGeoLocDto` |
+| profile → app passwords, Last Used | `last_used_ip` | becomes `IpGeoLocDto` |
+| admin → users | **neither exists** — see below | new `last_login_ip`, already an `IpGeoLocDto` |
 | admin → sessions | — | nothing: it renders `SessionsTable`, so it inherits both |
 
 That last row is the payoff from sharing the component: the admin sessions
 view needs no work at all.
+
+### The address field BECOMES the object
+
+Ed's shape, and it is the right one:
+
+```json
+"created_ip": { "ip": "10.0.0.1", "country": "FR" }
+```
+
+Not a sibling field (`created_country`) and not a sibling object
+(`created_geoloc`) — the existing `created_ip` changes from a string to an
+`IpGeoLocDto`. One field, one concept: the address, and what we know about
+it.
+
+```rust
+/// An address and what resolving it yielded. Absent when no address was
+/// recorded; `country` absent when the lookup had no answer or the feature
+/// is off — the two are deliberately indistinguishable, because neither is
+/// a fact about the address.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct IpGeoLocDto {
+    pub ip: String,
+    /// ISO 3166-1 alpha-2, uppercase.
+    pub country: Option<String>,
+}
+```
+
+**It makes an impossible state unrepresentable, which the sibling shapes do
+not.** With two optional fields, `created_country: "FR"` beside
+`created_ip: null` is a thing the type permits and nothing forbids — a
+country for an address we never recorded. Nested, the country cannot exist
+without its address. That is worth more than the tidiness, and it is the
+argument that settles it:
+
+| | `created_ip` null | `created_ip` present |
+|---|---|---|
+| sibling fields | `created_country` may still be set — nonsense, representable | fine |
+| nested | field absent; nothing to contradict | `country` present or not |
+
+**The wire break costs nothing here, which is why it can be taken at all.**
+`created_ip` is a string today, and changing a published field's type is
+normally a decision rather than a refactor. Not in this case: **Ed confirms
+there is no external API consumer — only our own app reads this**, so the
+whole blast radius is in this repository, and grouping later would be the
+one genuinely breaking move in the design. Taking it now, while every
+caller is ours and we are already touching these surfaces, is strictly
+cheaper than taking it later:
+
+| | references |
+|---|---|
+| `tests/api/auth_session_ip_columns.hurl` | 16 — its whole subject is `created_ip` vs `last_seen_ip` |
+| `tests/api/device_auth_flow.hurl` | 2 |
+| `SessionsTable.svelte` | 7 |
+| `profile/app-passwords/+page.svelte` | 2 |
+| `lib/api/types.ts` | 1 |
+
+The generated SDK turns the type change into a **compile error** rather
+than a runtime surprise, so every one of those callsites announces itself.
+The spec's field type does move, so `just gen-openapi` will show it — worth
+a line in the commit, but not a contract negotiation.
+
+The three fields that change: `SessionSummaryDto.created_ip`,
+`SessionSummaryDto.last_seen_ip`, `AppPasswordSummaryDto.last_used_ip`.
+`FullUserDto.last_login_ip` is new, so it is born in the right shape and
+breaks nothing.
 
 **ISO 3166-1 alpha-2 on the wire, two characters, nothing else.** The client
 turns `FR` into a localised name with `Intl.DisplayNames`:
@@ -322,8 +387,8 @@ places render the same pair, and consistency by convention lasts until the
 sixth.
 
 ```svelte
-<IPGeoLoc ip={s.created_ip} country={s.created_country} />
-<IPGeoLoc ip={s.last_seen_ip} country={s.last_seen_country} tone="warn" />
+<IPGeoLoc value={s.created_ip} />
+<IPGeoLoc value={s.last_seen_ip} tone="warn" />
 ```
 
 It owns the whole shape, including the cases that otherwise get decided
