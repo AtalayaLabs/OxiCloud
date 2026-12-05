@@ -3798,6 +3798,15 @@ pub struct AppConfig {
     /// works identically — nothing in the reader is vendor-specific. See
     /// `docs/plan/ip-geolocation.md`.
     pub geoip_database_path: Option<PathBuf>,
+    /// How old the loaded database may be before the admin panel advises an
+    /// update, in days. `0` silences the advisory.
+    ///
+    /// Configurable because **we do not control the vendor's release
+    /// cadence.** 35 days suits DB-IP's monthly publication; GeoLite2 has a
+    /// different rhythm, and a vendor is free to slow down. A fixed
+    /// threshold would then fire forever with nothing an operator can do,
+    /// which is how a banner earns a permanent dismissal.
+    pub geoip_stale_after_days: u32,
     /// Storage directory path
     pub storage_path: PathBuf,
     /// Static files directory path
@@ -4053,6 +4062,7 @@ impl Default for AppConfig {
             themes: ThemesConfig::default(),
             // Off unless an operator points us at a database.
             geoip_database_path: None,
+            geoip_stale_after_days: 35,
             storage_path: PathBuf::from("./storage"),
             static_path: PathBuf::from("./static"),
             temp_dir: env::temp_dir(),
@@ -4110,6 +4120,13 @@ impl AppConfig {
             // NOT tolerated — the service refuses to open it and boot fails,
             // because an operator who configured a path and silently got no
             // countries cannot tell that from "no match for this address".
+            // 0 disables the advisory; anything unparseable falls back to the
+            // default rather than silencing it, since a typo must not quietly
+            // turn off a warning.
+            geoip_stale_after_days: env::var("OXICLOUD_GEOIP_STALE_AFTER_DAYS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(35),
             geoip_database_path: env::var("OXICLOUD_GEOIP_DATABASE_PATH")
                 .ok()
                 .map(|v| v.trim().to_string())

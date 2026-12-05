@@ -1698,12 +1698,21 @@ pub async fn get_dashboard_stats(
         // Stale geo database. Asks the service for the loaded file's own
         // build date, so this says nothing when the feature is off.
         geoip_database_stale: state.ip_geolocation.as_ref().is_some_and(|g| {
-            const STALE_AFTER_DAYS: i64 = 35;
+            // Operator-configurable, because the VENDOR's release cadence is
+            // not ours to assume: 35 days suits DB-IP's monthly publication,
+            // GeoLite2 differs, and a vendor is free to slow down. A fixed
+            // threshold would then fire forever with nothing an operator
+            // could do about it, which is how a banner earns a permanent
+            // dismissal. `0` silences it outright.
+            let stale_after_days = i64::from(state.core.config.geoip_stale_after_days);
+            if stale_after_days == 0 {
+                return false;
+            }
             let built = g.build_epoch() as i64;
             // A zero or future epoch is not evidence of staleness — a
             // database that lies about its build date should not produce
             // a banner the operator cannot act on.
-            built > 0 && chrono::Utc::now().timestamp() - built > STALE_AFTER_DAYS * 24 * 60 * 60
+            built > 0 && chrono::Utc::now().timestamp() - built > stale_after_days * 24 * 60 * 60
         }),
         // No notification sink configured — see
         // [`compute_notification_sink_missing`] for the rule.

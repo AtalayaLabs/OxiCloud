@@ -1768,7 +1768,7 @@
     "last_seen": "Last connection",
     "last_seen_login_fallback": "Showing the last sign-in: it is more recent than the last observed request.",
     "geoip_database_stale_title": "Update the IP geolocation database",
-    "geoip_database_stale_body": "The loaded database was built over a month ago, so at least one monthly release has been missed. Countries shown beside session addresses may be out of date.",
+    "geoip_database_stale_body": "The loaded database is older than this server's freshness window, so the countries shown beside session addresses may be out of date.",
     "geoip_database_stale_howto": "Run `oxicloud geoip update` — it verifies the download before swapping it in, keeps the previous file as .old, and the running server picks it up within minutes with no restart."
   },
   "profile": {

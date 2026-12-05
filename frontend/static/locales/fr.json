@@ -1667,7 +1667,7 @@
     "last_seen": "Dernière connexion",
     "last_seen_login_fallback": "Affichage de la dernière authentification : elle est plus récente que la dernière requête observée.",
     "geoip_database_stale_title": "Mettre à jour la base de géolocalisation IP",
-    "geoip_database_stale_body": "La base chargée a été construite il y a plus d’un mois : au moins une publication mensuelle a été manquée. Les pays affichés à côté des adresses de session peuvent être obsolètes.",
+    "geoip_database_stale_body": "La base chargée est plus ancienne que la fenêtre de fraîcheur de ce serveur : les pays affichés à côté des adresses de session peuvent être obsolètes.",
     "geoip_database_stale_howto": "Lancez `oxicloud geoip update` : la commande vérifie le téléchargement avant de le mettre en place, conserve le fichier précédent en .old, et le serveur en cours d’exécution le prend en compte en quelques minutes sans redémarrage."
   },
   "profile": {
