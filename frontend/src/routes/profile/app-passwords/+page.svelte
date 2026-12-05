@@ -336,7 +336,7 @@
 					{#if p.last_used_at}
 						<span>{lastSeenAgo(p.last_used_at)}</span>
 						{#if p.last_used_ip}
-							<small class="section-cell__sub">{p.last_used_ip}</small>
+							<small class="section-cell__sub">{p.last_used_ip.ip}</small>
 						{/if}
 						{#if deviceLabel(p.last_used_ua)}
 							<!-- `title` carries the full agent; the line shows the

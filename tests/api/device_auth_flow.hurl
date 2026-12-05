@@ -233,7 +233,9 @@ device_id_b: jsonpath "$[?(@.client_name=='hurl-device-flow-B')].id"
 [Asserts]
 jsonpath "$[?(@.client_name=='hurl-device-flow-B')].status" == "active"
 jsonpath "$[?(@.client_name=='hurl-device-flow-B')].last_seen_at" exists
-jsonpath "$[?(@.client_name=='hurl-device-flow-B')].created_ip" exists
+# `.ip` — `created_ip` is an object (`{ ip, country? }`) since the
+# geolocation work.
+jsonpath "$[?(@.client_name=='hurl-device-flow-B')].created_ip.ip" exists
 jsonpath "$[?(@.client_name=='hurl-device-flow-B')].is_bound" == false
 # Chain A collected its tokens, so its `device_codes` row is gone
 # — and it is STILL listed, because its session is not. That row's

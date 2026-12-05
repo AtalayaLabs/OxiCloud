@@ -376,7 +376,9 @@ impl AppPasswordService {
             scopes: ap.scopes,
             created_at: ap.created_at.to_rfc3339(),
             last_used_at: ap.last_used_at.map(|dt| dt.to_rfc3339()),
-            last_used_ip: ap.last_used_ip,
+            last_used_ip: ap
+                .last_used_ip
+                .map(crate::application::dtos::ip_geoloc_dto::IpGeoLocDto::unresolved),
             last_used_ua: ap.last_used_ua,
             expires_at: ap.expires_at.map(|dt| dt.to_rfc3339()),
             status,

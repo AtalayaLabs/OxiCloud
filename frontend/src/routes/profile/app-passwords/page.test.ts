@@ -170,7 +170,7 @@ it('orders the last-used cell when, where, what', async () => {
 			label: 'tok',
 			created_at: '2026-11-01T10:00:00Z',
 			last_used_at: new Date(Date.now() - 5 * 60_000).toISOString(),
-			last_used_ip: '203.0.113.9',
+			last_used_ip: { ip: '203.0.113.9' },
 			last_used_ua: 'Mozilla/5.0 (Macintosh) Chrome/140',
 			active: true,
 			status: 'active'

@@ -91,7 +91,7 @@
 {#snippet createdCell(s: SessionSummary)}
 	<span>{shortDateTime.format(new Date(s.created_at))}</span>
 	{#if s.created_ip}
-		<small class="section-cell__sub section-mono">{s.created_ip}</small>
+		<small class="section-cell__sub section-mono">{s.created_ip.ip}</small>
 	{/if}
 	{#if shortUserAgent(s.user_agent)}
 		<!-- `title` carries the full agent; the line shows the recognisable
@@ -122,17 +122,19 @@
 		     top-aligned, so the comparison is there to be made rather than
 		     encoded in an arrow. Equal addresses stay quiet so the common case
 		     does not look like an alert. -->
-		{#if s.last_seen_ip !== s.created_ip}
+		<!-- Compare the ADDRESSES, not the values: both are now objects, and
+		     `!==` on two of those is always true, which would tint every row. -->
+		{#if s.last_seen_ip.ip !== s.created_ip?.ip}
 			<small
 				class="section-cell__sub section-mono session-ip-roamed"
 				title={t(
 					'admin.sessions.ip_roamed_hint',
 					'Last used from a different address than it was created from. Normal for a roaming device; worth a look otherwise.'
 				)}
-				data-testid={`${testIdPrefix}-ip-roamed-${s.id}`}>{s.last_seen_ip}</small
+				data-testid={`${testIdPrefix}-ip-roamed-${s.id}`}>{s.last_seen_ip.ip}</small
 			>
 		{:else}
-			<small class="section-cell__sub section-mono">{s.last_seen_ip}</small>
+			<small class="section-cell__sub section-mono">{s.last_seen_ip.ip}</small>
 		{/if}
 	{/if}
 {/snippet}

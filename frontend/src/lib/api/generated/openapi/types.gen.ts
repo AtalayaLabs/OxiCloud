@@ -345,15 +345,7 @@ export type AppPasswordSummaryDto = {
     id: string;
     label: string;
     last_used_at?: string | null;
-    /**
-     * Source address at the last uncached verification.
-     *
-     * A sample rather than a log — written only when the Basic-auth cache
-     * misses, so at most once per TTL per credential. Of limited use for
-     * identifying a device, since everything behind one NAT reports the
-     * same address.
-     */
-    last_used_ip?: string | null;
+    last_used_ip?: null | IpGeoLocDto;
     /**
      * User agent at the last uncached verification.
      *
@@ -3467,6 +3459,42 @@ export type HolderHeader = {
 export type IncomingGrantOrderBy = 'granted_at' | 'granted_by' | 'name' | 'type';
 
 /**
+ * An address, and what the geolocation database says about it.
+ *
+ * **This replaced a bare `String` on three wire fields** —
+ * `SessionSummaryDto::created_ip`, `SessionSummaryDto::last_seen_ip` and
+ * `AppPasswordSummaryDto::last_used_ip` — rather than sitting beside them as
+ * a `*_country` sibling. The reason is that siblings permit a state that
+ * cannot exist: `created_country: "FR"` with `created_ip: null` is a country
+ * for an address we never recorded, representable by the type and forbidden
+ * by nothing. Nested, a country cannot exist without its address.
+ *
+ * Grouping an existing field is the one breaking change in the geolocation
+ * design, so it was taken while every consumer was still ours. See
+ * `docs/plan/ip-geolocation.md`.
+ *
+ * `country` is `None` whenever the lookup produced nothing, and that
+ * deliberately covers two cases at once: the feature is off (no database
+ * configured) or the database has no entry for this address. Neither is a
+ * fact about the address, so neither is worth distinguishing on the wire —
+ * and a client that cannot tell them apart cannot accidentally present a
+ * miss as "unknown country".
+ */
+export type IpGeoLocDto = {
+    /**
+     * ISO 3166-1 alpha-2, uppercase. The client renders a localised name
+     * with `Intl.DisplayNames`, so no country NAME crosses the wire — which
+     * is also why the database's own ten languages go unused: `Intl` covers
+     * all sixteen of ours.
+     */
+    country?: string | null;
+    /**
+     * The address itself, as observed.
+     */
+    ip: string;
+};
+
+/**
  * What a favorite points at. The server emits exactly these two values
  * today; the dedicated enum (rather than the 6-value `ResourceTypeDto`)
  * matches reality — favorites hold a file or a folder, nothing else —
@@ -5948,13 +5976,7 @@ export type SessionOrigin = 'password' | 'opaque' | 'magic_link' | 'oidc' | 'dev
  */
 export type SessionSummaryDto = {
     created_at: string;
-    /**
-     * IP the session was CREATED from: the login IP, or for
-     * `origin = device` the approver's browser IP. Inherited across
-     * rotation, so it stays the family's authorisation point rather
-     * than drifting to "where it last refreshed".
-     */
-    created_ip?: string | null;
+    created_ip?: null | IpGeoLocDto;
     /**
      * First 8 chars of the DPoP thumbprint when bound, `None` otherwise.
      * Enough to distinguish two bindings of the same user across
@@ -6020,16 +6042,7 @@ export type SessionSummaryDto = {
      * "last seen X ago" column off this field.
      */
     last_seen_at: string;
-    /**
-     * IP the session was last USED from, to within the last-seen
-     * flush interval. `None` until it serves a request.
-     *
-     * Rendered beside `created_ip` because **the mismatch is the
-     * signal**: a session authorised from one address and now used
-     * from another is the shape of a stolen credential, which neither
-     * column shows alone.
-     */
-    last_seen_ip?: string | null;
+    last_seen_ip?: null | IpGeoLocDto;
     /**
      * How the session was minted — see [`SessionOrigin`]. Set at
      * INSERT time by the login handler and carried over on refresh

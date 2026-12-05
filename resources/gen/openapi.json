@@ -18517,11 +18517,15 @@
             ]
           },
           "last_used_ip": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Source address at the last uncached verification.\n\nA sample rather than a log — written only when the Basic-auth cache\nmisses, so at most once per TTL per credential. Of limited use for\nidentifying a device, since everything behind one NAT reports the\nsame address."
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IpGeoLocDto",
+                "description": "Source address at the last uncached verification.\n\nA sample rather than a log — written only when the Basic-auth cache\nmisses, so at most once per TTL per credential. Of limited use for\nidentifying a device, since everything behind one NAT reports the\nsame address."
+              }
+            ]
           },
           "last_used_ua": {
             "type": [
@@ -22597,6 +22601,26 @@
           "type"
         ]
       },
+      "IpGeoLocDto": {
+        "type": "object",
+        "description": "An address, and what the geolocation database says about it.\n\n**This replaced a bare `String` on three wire fields** —\n`SessionSummaryDto::created_ip`, `SessionSummaryDto::last_seen_ip` and\n`AppPasswordSummaryDto::last_used_ip` — rather than sitting beside them as\na `*_country` sibling. The reason is that siblings permit a state that\ncannot exist: `created_country: \"FR\"` with `created_ip: null` is a country\nfor an address we never recorded, representable by the type and forbidden\nby nothing. Nested, a country cannot exist without its address.\n\nGrouping an existing field is the one breaking change in the geolocation\ndesign, so it was taken while every consumer was still ours. See\n`docs/plan/ip-geolocation.md`.\n\n`country` is `None` whenever the lookup produced nothing, and that\ndeliberately covers two cases at once: the feature is off (no database\nconfigured) or the database has no entry for this address. Neither is a\nfact about the address, so neither is worth distinguishing on the wire —\nand a client that cannot tell them apart cannot accidentally present a\nmiss as \"unknown country\".",
+        "required": [
+          "ip"
+        ],
+        "properties": {
+          "country": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "ISO 3166-1 alpha-2, uppercase. The client renders a localised name\nwith `Intl.DisplayNames`, so no country NAME crosses the wire — which\nis also why the database's own ten languages go unused: `Intl` covers\nall sixteen of ours."
+          },
+          "ip": {
+            "type": "string",
+            "description": "The address itself, as observed."
+          }
+        }
+      },
       "ItemKind": {
         "type": "string",
         "description": "What a favorite points at. The server emits exactly these two values\ntoday; the dedicated enum (rather than the 6-value `ResourceTypeDto`)\nmatches reality — favorites hold a file or a folder, nothing else —\nso clients don't have to carry impossible branches for drives,\ncalendars, address books or playlists. If a future product decision\npermits favoriting one of those, add the variant here and the TS SDK\nsurfaces it on regen.",
@@ -25788,11 +25812,15 @@
             "format": "date-time"
           },
           "created_ip": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "IP the session was CREATED from: the login IP, or for\n`origin = device` the approver's browser IP. Inherited across\nrotation, so it stays the family's authorisation point rather\nthan drifting to \"where it last refreshed\"."
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IpGeoLocDto",
+                "description": "IP the session was CREATED from: the login IP, or for\n`origin = device` the approver's browser IP. Inherited across\nrotation, so it stays the family's authorisation point rather\nthan drifting to \"where it last refreshed\".\n\nAn `IpGeoLocDto` rather than a bare string since the geolocation\nwork: the address and what it resolves to are one value, so a\ncountry without its address is not representable."
+              }
+            ]
           },
           "dpop_jkt_prefix": {
             "type": [
@@ -25835,11 +25863,15 @@
             "description": "Wall-clock time this session was last observed serving an\nauthenticated request. Moved forward per request by the\nin-process [`LastSeenTracker`](crate::infrastructure::services::last_seen_tracker)\nvia a batched UPDATE every 30 s — so this value trails the\ntrue \"last seen\" by at most one flush interval on a running\nserver. On DB read it always converges after a graceful\nshutdown flush. Distinct from `created_at`: that only moves\non session rotation (silent refresh), so its resolution is\ncapped at the access-token TTL. The admin table renders a\n\"last seen X ago\" column off this field."
           },
           "last_seen_ip": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "IP the session was last USED from, to within the last-seen\nflush interval. `None` until it serves a request.\n\nRendered beside `created_ip` because **the mismatch is the\nsignal**: a session authorised from one address and now used\nfrom another is the shape of a stolen credential, which neither\ncolumn shows alone."
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IpGeoLocDto",
+                "description": "IP the session was last USED from, to within the last-seen\nflush interval. `None` until it serves a request.\n\nRendered beside `created_ip` because **the mismatch is the\nsignal**: a session authorised from one address and now used\nfrom another is the shape of a stolen credential, which neither\ncolumn shows alone."
+              }
+            ]
           },
           "origin": {
             "$ref": "#/components/schemas/SessionOrigin",

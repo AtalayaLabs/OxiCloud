@@ -15,8 +15,8 @@ function row(over: Partial<SessionSummary> = {}): SessionSummary {
 		user_id: 'user-1',
 		created_at: '2026-11-01T10:00:00Z',
 		expires_at: '2026-12-01T10:00:00Z',
-		created_ip: '10.0.0.1',
-		last_seen_ip: '10.0.0.1',
+		created_ip: { ip: '10.0.0.1' },
+		last_seen_ip: { ip: '10.0.0.1' },
 		last_seen_at: '2026-11-30T09:59:00Z',
 		user_agent: 'Mozilla/5.0 (Macintosh) Chrome/140',
 		origin: 'password',
@@ -102,13 +102,13 @@ it('offers no revoke on an already-revoked session', () => {
 // roaming phone that always matched would train everyone to ignore it.
 it('shows the used-from address only when it differs from the created-from one', () => {
 	const { unmount } = render(SessionsTable, {
-		props: { rows: [row({ last_seen_ip: '10.0.0.1' })], onRevoke: vi.fn() }
+		props: { rows: [row({ last_seen_ip: { ip: '10.0.0.1' } })], onRevoke: vi.fn() }
 	});
 	expect(screen.queryByTestId('sessions-ip-roamed-sess-1')).toBeNull();
 	unmount();
 
 	render(SessionsTable, {
-		props: { rows: [row({ last_seen_ip: '203.0.113.9' })], onRevoke: vi.fn() }
+		props: { rows: [row({ last_seen_ip: { ip: '203.0.113.9' } })], onRevoke: vi.fn() }
 	});
 	expect(screen.getByTestId('sessions-ip-roamed-sess-1').textContent).toContain('203.0.113.9');
 });
@@ -136,7 +136,9 @@ it('merges IP and user agent into one Last Used column', () => {
 it('puts the agent and the created-from address in the Created cell', () => {
 	render(SessionsTable, {
 		props: {
-			rows: [row({ created_ip: '10.0.0.1', user_agent: 'Mozilla/5.0 (Macintosh) Chrome/140' })],
+			rows: [
+				row({ created_ip: { ip: '10.0.0.1' }, user_agent: 'Mozilla/5.0 (Macintosh) Chrome/140' })
+			],
 			onRevoke: vi.fn()
 		}
 	});
@@ -164,7 +166,7 @@ it('leaves Last Used with only what the tracker re-observes', () => {
 			rows: [
 				row({
 					last_seen_at: new Date(Date.now() - 5 * 60_000).toISOString(),
-					last_seen_ip: '203.0.113.9',
+					last_seen_ip: { ip: '203.0.113.9' },
 					user_agent: 'Mozilla/5.0 (Macintosh) Chrome/140'
 				})
 			],

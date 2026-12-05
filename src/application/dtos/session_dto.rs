@@ -14,6 +14,7 @@
 //! separate batch fetch (extra round-trip). Frontend cross-references
 //! `user_id` against its cached user list.
 
+use crate::application::dtos::ip_geoloc_dto::IpGeoLocDto;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -126,7 +127,11 @@ pub struct SessionSummaryDto {
     /// `origin = device` the approver's browser IP. Inherited across
     /// rotation, so it stays the family's authorisation point rather
     /// than drifting to "where it last refreshed".
-    pub created_ip: Option<String>,
+    ///
+    /// An `IpGeoLocDto` rather than a bare string since the geolocation
+    /// work: the address and what it resolves to are one value, so a
+    /// country without its address is not representable.
+    pub created_ip: Option<IpGeoLocDto>,
     /// IP the session was last USED from, to within the last-seen
     /// flush interval. `None` until it serves a request.
     ///
@@ -134,7 +139,7 @@ pub struct SessionSummaryDto {
     /// signal**: a session authorised from one address and now used
     /// from another is the shape of a stolen credential, which neither
     /// column shows alone.
-    pub last_seen_ip: Option<String>,
+    pub last_seen_ip: Option<IpGeoLocDto>,
     pub user_agent: Option<String>,
     /// `true` iff the session is DPoP-bound. Rendered as a lock icon
     /// in the admin table. Complements the auth-badges surface.
@@ -242,8 +247,8 @@ impl SessionSummaryDto {
             created_at: s.created_at(),
             expires_at: s.expires_at(),
             last_seen_at: s.last_seen_at(),
-            created_ip: s.created_ip().map(str::to_owned),
-            last_seen_ip: s.last_seen_ip().map(str::to_owned),
+            created_ip: s.created_ip().map(IpGeoLocDto::unresolved),
+            last_seen_ip: s.last_seen_ip().map(IpGeoLocDto::unresolved),
             user_agent: s.user_agent().map(str::to_owned),
             is_bound: jkt.is_some(),
             dpop_jkt_prefix,
@@ -366,6 +371,31 @@ mod tests {
 
         let dto = SessionSummaryDto::from_session(s, Some("bound-key"), None);
         assert!(dto.is_current, "thumbprint match must still flag the row");
+    }
+
+    #[test]
+    fn address_fields_are_objects_with_the_country_absent_until_resolved() {
+        // The wire shape the geolocation work introduced: `created_ip` and
+        // `last_seen_ip` are `{ ip, country? }` rather than bare strings, so a
+        // country cannot exist without the address it belongs to.
+        //
+        // `country` is SKIPPED, not null, while nothing resolves it — which is
+        // what makes enabling the feature additive for a client rather than a
+        // change of shape. A regression that emitted `"country": null` would
+        // still be valid JSON and still deserialise, so only an assertion on
+        // the serialised text catches it.
+        let dto = SessionSummaryDto::from(base(false, None));
+        let json = serde_json::to_string(&dto).unwrap();
+
+        assert!(
+            json.contains(r#""created_ip":{"ip":"192.0.2.1"}"#),
+            "created_ip must be an object carrying `ip`, with no country key \
+             while unresolved: {json}"
+        );
+        assert!(
+            !json.contains("\"country\""),
+            "an unresolved lookup must omit `country` entirely, not emit null: {json}"
+        );
     }
 
     #[test]
@@ -600,8 +630,8 @@ mod wire_shape_tests {
             created_at: epoch_to_datetime(1_700_000_000),
             expires_at: epoch_to_datetime(1_700_086_400),
             last_seen_at: epoch_to_datetime(1_700_000_300),
-            created_ip: Some("192.0.2.1".to_string()),
-            last_seen_ip: Some("192.0.2.9".to_string()),
+            created_ip: Some(IpGeoLocDto::unresolved("192.0.2.1")),
+            last_seen_ip: Some(IpGeoLocDto::unresolved("192.0.2.9")),
             user_agent: Some("Mozilla/5.0".to_string()),
             is_bound: false,
             dpop_jkt_prefix: None,

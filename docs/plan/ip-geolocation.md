@@ -154,11 +154,10 @@ breaks the link.
 **Verify the TYPE, not just a lookup.** A sample lookup does not catch the
 realistic mistake, because a City database answers a country query
 perfectly well — so downloading the wrong variant would pass. MMDB metadata
-carries `database_type` (`DBIP-Country-Lite`, `GeoLite2-Country`, …) and
-`build_epoch`; check the type contains `Country`, and refuse to replace a
-file with an OLDER build than the one in place. The lookup is still worth
-doing for a known public address, since it catches a structurally valid file
-with no data in it.
+carries `database_type` and `build_epoch`. **Do not gate on the type's
+value** — log it, and refuse to replace a file with an OLDER build than the
+one in place. What the check should actually require is that a known
+routable address resolves to an ISO code; see below.
 
 **Use a published checksum when the source has one.** Per Ed. MaxMind
 publishes a `.sha256` beside each download (NetBird fetches exactly that);
@@ -174,7 +173,7 @@ not interchangeable:
 |---|---|
 | gzip's own CRC32 + length trailer | **an unterminated download** — a truncated `.mmdb.gz` cannot decompress cleanly, so this one is already covered even with no published checksum |
 | published checksum | a *well-formed but wrong* body: a proxy's error page served as 200, a captive-portal interception, a corrupted-in-transit file that still gunzips |
-| `maxminddb` open + `database_type` | the wrong VARIANT — a City file where a Country one was asked for, which every layer above happily passes |
+| `maxminddb` open + a known-address lookup | a structurally valid file with no usable country data. NOT the vendor or the variant — see *Nothing may be provider-specific* |
 | `build_epoch` not older than the file in place | a mirror that served last month's file, or a rollback dressed as an update |
 
 So the checksum is not what protects against a half-finished download —
@@ -289,6 +288,41 @@ So the work is an **attributions section in `AboutDialog.svelte`** that
 lists what we actually use, with db-ip as one entry. Adding it for db-ip
 alone would leave the existing obligations unmet while demonstrating we
 know how to meet them.
+
+## Nothing in the reader may be provider-specific
+
+Per Ed, and it corrects an earlier draft of this plan that said to verify
+`database_type == "DBIP-Country-Lite"`. That would have rejected every
+MaxMind file on a feature whose whole premise is that the operator supplies
+the database.
+
+Three rules follow:
+
+- **Read through the GeoIP2 shape, not a vendor's.** DB-IP Lite and
+  MaxMind's GeoLite2-Country both publish `{ continent: { code, … },
+  country: { iso_code, … } }`, which is what the `maxminddb` crate's
+  `geoip2::Country` models. Taking `country.iso_code` works for both, and
+  the crate's `Option` fields absorb the fields DB-IP omits.
+- **Never gate on `database_type`.** It is `DBIP-Country-Lite` here,
+  `GeoLite2-Country` or `GeoIP2-Country` elsewhere, and whatever a future
+  vendor chooses. Log it so an operator can see which file is live; branch
+  on nothing.
+- **A City database is not an error.** `DBIP-City-Lite` and
+  `GeoLite2-City` answer a country query perfectly well — they just cost
+  more disk. An operator who already maintains a City file for something
+  else should be able to point us at it. The earlier draft treated "wrong
+  variant" as a failure to detect; it is not a failure at all.
+
+What replaces all of that is one check that cannot be vendor-specific:
+**a known routable address must resolve to a two-letter code.** It proves
+the file is readable, that its data section is populated, and that we can
+get a country out of it — which is the only property the feature needs.
+
+`oxicloud geoip update` stays DB-IP-specific by nature, since it is the
+DB-IP downloader: it knows that vendor's URL pattern and month-stamped
+filename. The READER must know none of it, so an operator running MaxMind's
+own `geoipupdate` on their own schedule is a first-class path rather than a
+tolerated one.
 
 ## Present it as a hint, never a fact
 
@@ -491,7 +525,7 @@ The repository that shipped it as country-level was right.
 
 | | |
 |---|---|
-| `database_type` | **`DBIP-Country-Lite`** — the exact string to verify |
+| `database_type` | `DBIP-Country-Lite` — recorded for the log line, **never gated on** |
 | `build_epoch` | `1796092673` = **2026-12-01T02:37:53Z** |
 | `ip_version` | **6** — one tree serves IPv4 (as `::ffff:/96`) and IPv6; no second database to ship |
 | `record_size` / `node_count` | 24 / 1,393,730 (711,243 records per the page) |
@@ -514,6 +548,46 @@ ja, pt-BR, ru, zh-CN, fa, ko). We still do not use them:
 work, and keeps names off the wire entirely. Ten of sixteen would be the
 worse deal.
 
+### Which address to test with — measured, not assumed
+
+Looked up in the December file directly:
+
+| address | resolves to |
+|---|---|
+| `8.8.8.8` Google DNS | `US` |
+| `1.1.1.1` Cloudflare DNS | **`AU`** — anycast, APNIC-registered |
+| `9.9.9.9` Quad9 | `US` |
+| `192.0.32.8` iana.org / ICANN | `US` |
+| `199.7.83.42` l.root-servers.net | `US` |
+| `2001:4860:4860::8888` Google DNS v6 | **`CA`** — while its v4 sibling is `US` |
+| `192.0.2.1`, `198.51.100.7` (RFC 5737) | **nothing** |
+| `10.0.0.1` (RFC 1918) | **nothing** |
+
+**IANA's documentation ranges resolve to nothing**, which makes them the
+right fixture for the NEGATIVE case and useless for the positive one. IANA's
+own hosting (`192.0.32.8`) does resolve — the two are easy to conflate.
+
+**So no test asserts a specific country.** Anycast makes that unstable in
+two directions at once: Cloudflare's resolver is `AU` rather than the `US`
+most people would guess, and Google's v6 resolver is `CA` while its v4 is
+`US`. On top of that the operator chooses the file, so DB-IP and MaxMind
+need not agree. Assert the SHAPE instead:
+
+- a routable public address yields `^[A-Z]{2}$`;
+- a documentation or private address yields nothing at all.
+
+Both hold across monthly releases and across vendors.
+
+**The existing unit fixtures already use `192.0.2.x` / `198.51.100.x`**,
+which is convenient rather than accidental: they resolve to nothing, so
+"feature on, database has no answer" is deterministically testable, and
+`country` being absent in those tests stays correct once the resolver
+lands.
+
+**`geoip update`'s own check** should require that at least one of a small
+set of known-routable addresses resolves — enough to prove the data section
+is populated, without pinning a country that a later release may revise.
+
 ### Checksums: published, but only as HTML
 
 The page shows MD5 and SHA1 per format, and **they cover the UNCOMPRESSED
@@ -532,7 +606,8 @@ fetch rather than trusting a status code.
 **So: no scraping, and an optional operator-supplied hash.**
 
 - the default path verifies without it — `Content-Length` against bytes
-  received, gzip's CRC, the MMDB parse, `database_type`, `build_epoch`;
+  received, gzip's CRC, the MMDB parse, a known-address lookup,
+  `build_epoch`;
 - `oxicloud geoip update --sha1 <hex>` (or `--md5`) lets an operator paste
   the value from the page when they want that assurance, and fails closed
   when it does not match.

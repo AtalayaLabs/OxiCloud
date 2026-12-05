@@ -1,5 +1,6 @@
 //! DTOs for App Password (application-specific passwords for DAV clients).
 
+use crate::application::dtos::ip_geoloc_dto::IpGeoLocDto;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -143,7 +144,7 @@ pub struct AppPasswordSummaryDto {
     /// misses, so at most once per TTL per credential. Of limited use for
     /// identifying a device, since everything behind one NAT reports the
     /// same address.
-    pub last_used_ip: Option<String>,
+    pub last_used_ip: Option<IpGeoLocDto>,
     /// User agent at the last uncached verification.
     ///
     /// **Client-controlled, so untrusted text.** This is the field that

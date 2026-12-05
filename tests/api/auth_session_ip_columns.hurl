@@ -1,5 +1,10 @@
 # =============================================================
 # OxiCloud — created_ip vs last_seen_ip
+#
+# Both fields are OBJECTS since the geolocation work — `{ ip, country? }`
+# — so the assertions reach through `.ip`. The address is still the whole
+# subject of this file; `country` is absent until a database is configured,
+# which is why nothing here asserts it.
 # =============================================================
 # A session records two addresses, named to mirror the
 # timestamps they pair with:
@@ -94,7 +99,7 @@ Authorization: Bearer {{admin_token}}
 HTTP 200
 [Asserts]
 jsonpath "$.sessions" count == 1
-jsonpath "$.sessions[0].created_ip" == "198.51.100.7"
+jsonpath "$.sessions[0].created_ip.ip" == "198.51.100.7"
 jsonpath "$.sessions[0].last_seen_ip" == null
 
 
@@ -138,8 +143,8 @@ retry-interval: 1000ms
 HTTP 200
 [Asserts]
 jsonpath "$.sessions" count == 1
-jsonpath "$.sessions[0].last_seen_ip" == "203.0.113.9"
-jsonpath "$.sessions[0].created_ip" == "198.51.100.7"
+jsonpath "$.sessions[0].last_seen_ip.ip" == "203.0.113.9"
+jsonpath "$.sessions[0].created_ip.ip" == "198.51.100.7"
 
 
 # ─────────────────────────────────────────────────────────────
