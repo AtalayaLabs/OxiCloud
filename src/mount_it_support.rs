@@ -6,46 +6,40 @@
 //! returns a pool — so the DB-backed tests are self-contained and need only
 //! docker, not the external `spawn-db.sh` compose harness.
 //!
-//! ## On podman, testcontainers needs a DOCKER-compatible socket
+//! ## On podman: `just podman-docker-socket`
 //!
-//! `testcontainers` talks to a Docker daemon through bollard, which knows
-//! `unix://` and `tcp://` and nothing else. Under podman it finds no socket
-//! and every test here fails at `fresh_db()`, while the rest of the
-//! `integration_tests` suite passes — because the rest uses the compose DB
-//! on 5433 and these do not. So the failure looks like a bug in external
-//! mounts rather than a missing daemon, which is why this is written down.
-//!
-//! **The trap:** `podman machine inspect` reports a
-//! `ConnectionInfo.PodmanSocket.Path` under `$TMPDIR`, but a machine
-//! connected over SSH — check `podman system connection list`, which shows
-//! `ssh://core@127.0.0.1:…` — never creates that file. Pointing
-//! `DOCKER_HOST` at it yields "No such file or directory" while the machine
-//! is plainly running.
-//!
-//! Either give macOS a real `/var/run/docker.sock` once:
+//! `testcontainers` talks to a DOCKER daemon through bollard, which knows
+//! `unix://` and `tcp://` and nothing else — podman's own SSH connection is
+//! neither. Under podman every test here fails at `fresh_db()` while the
+//! rest of the `integration_tests` suite passes, because the rest uses the
+//! compose DB on 5433 and these do not. So the failure reads as a bug in
+//! external mounts rather than a missing daemon.
 //!
 //! ```sh
-//! sudo podman-mac-helper install
-//! podman machine stop && podman machine start
-//! unset DOCKER_HOST          # bollard finds the default socket by itself
+//! just podman-docker-socket
+//! export DOCKER_HOST="unix://$HOME/.podman-docker.sock"
 //! ```
 //!
-//! or forward the machine's own socket per shell, with no sudo:
+//! Re-run it after a reboot or `podman machine start`: the forward dies with
+//! the machine and the SSH port changes each time (observed 65441 → 62004).
+//! The recipe is idempotent — it probes the existing socket and rebuilds
+//! only if the API does not answer.
 //!
-//! ```sh
-//! eval "$(podman system connection list --format '{{.URI}}' | head -1 |
-//!   sed -E 's#ssh://([^@]+)@([^:]+):([0-9]+)(/.*)#ssh -fN -p \3 -i '"$HOME"'/.local/share/containers/podman/machine/machine -L /tmp/podman.sock:\4 \1@\2#')"
-//! export DOCKER_HOST=unix:///tmp/podman.sock
-//! ```
+//! **Two paths that look right and are not.** `podman machine inspect`
+//! reports a `ConnectionInfo.PodmanSocket.Path` under `$TMPDIR` that an
+//! SSH-connected machine never creates. And `podman-mac-helper`, even when
+//! installed, leaves `/var/run/docker.sock` pointing through
+//! `~/.local/share/containers/podman/machine/podman.sock` to that same
+//! `$TMPDIR` path — a chain that ends inside `/var/folders`, which macOS
+//! scopes per session and garbage-collects. It therefore works right after
+//! a machine start and dangles later, which is exactly how it was found:
+//! one restart fixed it, the next did not. The recipe puts the socket under
+//! `$HOME` instead, where nothing cleans it.
 //!
 //! If a run then fails naming `ryuk` or the reaper, add
-//! `export TESTCONTAINERS_RYUK_DISABLED=true`. Ryuk is a container
-//! testcontainers starts to clean up after itself; it bind-mounts the
-//! socket and talks back through it, which is the part that commonly fails
-//! under rootless podman. Via the mac-helper shim it may work, so try
-//! without it first — this is reported behaviour, not something measured
-//! here, and the variable costs only the automatic cleanup of leftover
-//! containers.
+//! `export TESTCONTAINERS_RYUK_DISABLED=true` — that part is reported
+//! behaviour rather than measured here, and the variable costs only the
+//! automatic cleanup of leftover containers.
 
 use std::sync::Arc;
 
