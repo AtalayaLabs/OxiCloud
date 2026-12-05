@@ -42,10 +42,34 @@ pub last_seen_ip: Option<IpGeoLocDto>,
 ```
 
 The spec then carries a plain `$ref` and the TS SDK says `IpGeoLocDto`
-rather than `null | IpGeoLocDto`. The trade is that the field is **absent**
-rather than `null` when there is no value — a wire change, so weigh it per
-field rather than sweeping. There are 27 unions left, every one a field
-predating this rule, and converting each is a breaking change.
+rather than `null | IpGeoLocDto`.
+
+**The rule, concretely:**
+
+1. **A new RESPONSE field uses the direct form.** The ceiling in
+   `generate-openapi.rs` enforces it: today's 27 are allowed, 28 fails.
+2. **Do not sweep the existing 27.** Each conversion changes the wire from
+   `null` to absent, so it is a breaking change per field — 27 breaks for
+   tidiness is a worse trade than one break for a feature.
+3. **Convert opportunistically.** When a DTO is already changing for another
+   reason, convert its union in the same commit: the break rides an existing
+   break and costs a client nothing extra. That is how the five address
+   fields were done.
+4. **A REQUEST field keeps its union.** `AdminCreateUserDto.role` is the
+   case: serde accepts an explicit `null` from a client, so the union is
+   ACCURATE, and `skip_serializing_if` is meaningless on a field we
+   deserialise. Lower the ceiling past this one and the spec would start
+   lying.
+
+**The best candidates, when their time comes**, are the eight that mean
+"this facet does not apply" — `JobSummary.paused_run`, `.startup`,
+`.scheduled_via`, `HeaderPayload.migration` / `.rotation` / `.holder`. For
+those, `null` and absent carry identical meaning, so a conversion loses
+nothing semantically. The remaining ten are optional nested objects and
+enums where the same is usually but not always true.
+
+The 27 are 18 distinct component fields plus inline duplicates of the same
+schemas in path responses, which is why the count exceeds the field list.
 
 ## Binary bodies are exempt, and must be
 

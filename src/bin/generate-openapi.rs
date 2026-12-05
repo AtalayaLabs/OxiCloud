@@ -183,6 +183,33 @@ async fn main() {
     // Budget ZERO, deliberately: unlike the unions, there is no legitimate
     // reason to add one, and `Object` is always available when a body really
     // is ad-hoc JSON.
+    // A nullable-`$ref` union (`oneOf: [null, $ref]`) NAMES its type, so it is
+    // allowed — unlike an empty schema. But it is weaker for a generated
+    // client than a direct `$ref`, so the count may not GROW: a new response
+    // field uses omit-when-absent instead. See
+    // `docs/architecture/api-contract.md`.
+    //
+    // A ceiling rather than a ban, because converting an existing one is a
+    // breaking change per field, and 27 breaks for tidiness is a worse trade
+    // than one break for a feature. Lower this when a conversion rides along
+    // with a change that was happening anyway.
+    let unions = count_nullable_ref_unions(&openapi);
+    if unions > NULLABLE_REF_UNION_CEILING {
+        eprintln!(
+            "\n{unions} nullable-$ref unions, ceiling is {NULLABLE_REF_UNION_CEILING}.\n\n  \
+             A new `Option<SomeDto>` RESPONSE field emits `oneOf: [null, $ref]`, \
+             which a\n  generated client must narrow. Omit the field when absent \
+             and name the\n  type instead:\n\n    \
+             #[serde(skip_serializing_if = \"Option::is_none\")]\n    \
+             #[schema(value_type = SomeDto)]\n    pub field: Option<SomeDto>,\n\n  \
+             On a REQUEST field the union is correct — a client may send null — \
+             so raise\n  the ceiling and say so. Same if null carries meaning \
+             the absence does not.\n"
+        );
+        std::process::exit(1);
+    }
+    println!("nullable-$ref unions: {unions} (ceiling {NULLABLE_REF_UNION_CEILING})");
+
     let untyped = untyped_schema_positions(&openapi);
     if !untyped.is_empty() {
         eprintln!(
@@ -341,4 +368,45 @@ fn untyped_schema_positions(spec: &utoipa::openapi::OpenApi) -> Vec<String> {
     }
 
     out
+}
+
+/// Today's count, which may fall but not rise.
+///
+/// 27 when the rule was written: 18 distinct component fields plus inline
+/// duplicates of the same schemas in path responses.
+const NULLABLE_REF_UNION_CEILING: usize = 27;
+
+/// Counts `oneOf`/`anyOf` lists that mix `type: null` with a `$ref`.
+fn count_nullable_ref_unions(spec: &utoipa::openapi::OpenApi) -> usize {
+    fn walk(node: &serde_json::Value, found: &mut usize) {
+        match node {
+            serde_json::Value::Object(map) => {
+                for key in ["oneOf", "anyOf"] {
+                    if let Some(serde_json::Value::Array(variants)) = map.get(key) {
+                        let has_null = variants
+                            .iter()
+                            .any(|v| v.get("type").and_then(|t| t.as_str()) == Some("null"));
+                        let has_ref = variants.iter().any(|v| v.get("$ref").is_some());
+                        if has_null && has_ref {
+                            *found += 1;
+                        }
+                    }
+                }
+                for value in map.values() {
+                    walk(value, found);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item, found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let doc = serde_json::to_value(spec).expect("the spec serialises");
+    let mut found = 0;
+    walk(&doc, &mut found);
+    found
 }
