@@ -263,6 +263,17 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// The application-layer view of this service.
+///
+/// Thin on purpose: the port exists so the DTO enrichment can live beside
+/// the DTO, without the application layer knowing the answer comes from a
+/// memory-mapped file.
+impl crate::application::ports::geolocation_ports::CountryLookupPort for IpGeoLocationService {
+    fn country(&self, ip: &str) -> Option<String> {
+        IpGeoLocationService::country(self, ip)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

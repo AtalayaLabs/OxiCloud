@@ -1,4 +1,5 @@
 <script lang="ts">
+	import IPGeoLoc from './IPGeoLoc.svelte';
 	/**
 	 * The signed-in sessions table, shared by the admin panel and My Profile.
 	 *
@@ -90,9 +91,7 @@
      and not of this. -->
 {#snippet createdCell(s: SessionSummary)}
 	<span>{shortDateTime.format(new Date(s.created_at))}</span>
-	{#if s.created_ip}
-		<small class="section-cell__sub section-mono">{s.created_ip.ip}</small>
-	{/if}
+	<IPGeoLoc value={s.created_ip} />
 	{#if shortUserAgent(s.user_agent)}
 		<!-- `title` carries the full agent; the line shows the recognisable
 		     short form. Client-controlled text, escaped by Svelte on
@@ -114,29 +113,27 @@
 	{:else}
 		<span class="muted">{t('time.never', 'Never')}</span>
 	{/if}
-	{#if s.last_seen_ip}
-		<!-- Tinted only when it differs from the created-from address: the
-		     MISMATCH is the signal. A session authorised from one address and
-		     now used from another is the shape of a stolen credential, which
-		     neither address shows alone — and the two sit in adjacent cells,
-		     top-aligned, so the comparison is there to be made rather than
-		     encoded in an arrow. Equal addresses stay quiet so the common case
-		     does not look like an alert. -->
-		<!-- Compare the ADDRESSES, not the values: both are now objects, and
-		     `!==` on two of those is always true, which would tint every row. -->
-		{#if s.last_seen_ip.ip !== s.created_ip?.ip}
-			<small
-				class="section-cell__sub section-mono session-ip-roamed"
-				title={t(
+	<!-- Tinted only when it differs from the created-from address: the
+	     MISMATCH is the signal. A session authorised from one address and now
+	     used from another is the shape of a stolen credential, which neither
+	     address shows alone — and the two sit in adjacent cells, top-aligned,
+	     so the comparison is there to be made rather than encoded in an
+	     arrow. Equal addresses stay quiet so the common case does not look
+	     like an alert.
+	     Compare the ADDRESSES, not the values: both are objects, and `!==` on
+	     two of those is always true, which would tint every row. -->
+	{@const roamed = !!s.last_seen_ip && s.last_seen_ip.ip !== s.created_ip?.ip}
+	<IPGeoLoc
+		value={s.last_seen_ip}
+		{roamed}
+		title={roamed
+			? t(
 					'admin.sessions.ip_roamed_hint',
 					'Last used from a different address than it was created from. Normal for a roaming device; worth a look otherwise.'
-				)}
-				data-testid={`${testIdPrefix}-ip-roamed-${s.id}`}>{s.last_seen_ip.ip}</small
-			>
-		{:else}
-			<small class="section-cell__sub section-mono">{s.last_seen_ip.ip}</small>
-		{/if}
-	{/if}
+				)
+			: undefined}
+		testId={roamed ? `${testIdPrefix}-ip-roamed-${s.id}` : undefined}
+	/>
 {/snippet}
 
 {#snippet expiresCell(s: SessionSummary)}
@@ -310,13 +307,6 @@
 	.session-self-line {
 		display: block;
 		margin-top: var(--space-1);
-	}
-
-	/* Warning-coloured rather than danger: a roaming phone trips this
-	   constantly and legitimately, so it is a "look at this", not a
-	   "something is wrong". */
-	.session-ip-roamed {
-		color: var(--color-warning-text);
 	}
 
 	.bound-cell {

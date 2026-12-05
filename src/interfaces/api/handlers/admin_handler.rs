@@ -1926,7 +1926,7 @@ pub async fn list_sessions(
         session_id: auth_user.token.session_id,
     };
 
-    let sessions = auth
+    let mut sessions = auth
         .auth_application_service
         .admin_list_sessions_with_perms(
             state.authorization.as_ref(),
@@ -1954,6 +1954,16 @@ pub async fn list_sessions(
     //
     // Removed rather than zeroed: a field meaning "no delay" is a field
     // every client still has to interpret. No UI read it.
+    // Same one-pass enrichment as the self listing — the two render through
+    // one component, so they must carry the same fields.
+    crate::application::ports::geolocation_ports::resolve_countries(
+        state.ip_geolocation.as_deref().map(|g| g as _),
+        sessions
+            .iter_mut()
+            .flat_map(|s| [s.created_ip.as_mut(), s.last_seen_ip.as_mut()])
+            .flatten(),
+    );
+
     Ok(Json(SessionsPageDto {
         sessions,
         limit,

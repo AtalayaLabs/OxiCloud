@@ -187,7 +187,17 @@ pub async fn list_app_passwords(
         .as_ref()
         .ok_or_else(|| AppError::internal_error("App password service not configured"))?;
 
-    let response = service.list(user.id).await.map_err(AppError::from)?;
+    let mut response = service.list(user.id).await.map_err(AppError::from)?;
+
+    // The third surface carrying an address. Same helper, same one-pass
+    // dedupe: a user's clients often share one home connection.
+    crate::application::ports::geolocation_ports::resolve_countries(
+        state.ip_geolocation.as_deref().map(|g| g as _),
+        response
+            .app_passwords
+            .iter_mut()
+            .filter_map(|p| p.last_used_ip.as_mut()),
+    );
 
     Ok(Json(response))
 }

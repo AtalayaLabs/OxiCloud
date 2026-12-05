@@ -16,6 +16,7 @@
 		type ParsedScope
 	} from '$lib/utils/scopeAreas';
 	import ScopePicker from '$lib/components/ScopePicker.svelte';
+	import IPGeoLoc from '$lib/components/IPGeoLoc.svelte';
 	import ContentSection from '$lib/components/ContentSection.svelte';
 	import DataTable from '$lib/components/DataTable.svelte';
 	import Modal from '$lib/components/Modal.svelte';
@@ -335,9 +336,7 @@
 				{#snippet lastUsedCell(p: AppPasswordSummaryDto)}
 					{#if p.last_used_at}
 						<span>{lastSeenAgo(p.last_used_at)}</span>
-						{#if p.last_used_ip}
-							<small class="section-cell__sub">{p.last_used_ip.ip}</small>
-						{/if}
+						<IPGeoLoc value={p.last_used_ip} />
 						{#if deviceLabel(p.last_used_ua)}
 							<!-- `title` carries the full agent; the line shows the
 									     recognisable short form. Client-controlled text,

@@ -1,41 +1,22 @@
 # =============================================================
 # OxiCloud — created_ip vs last_seen_ip
 #
-# Both fields are OBJECTS since the geolocation work — `{ ip, country? }`
-# — so the assertions reach through `.ip`. The address is still the whole
-# subject of this file; `country` is absent until a database is configured,
-# which is why nothing here asserts it.
-# =============================================================
-# A session records two addresses, named to mirror the
-# timestamps they pair with:
-#
-#     created_at    created_ip    where it was made
+#     created_at    created_ip    where the session was made
 #     last_seen_at  last_seen_ip  where it is being used
 #
-# **The mismatch is the signal.** A session authorised from one
+# **The mismatch is the signal**: a session authorised from one
 # address and now used from another is the shape of a stolen
-# refresh token, and neither column shows that alone.
+# refresh token, and neither field shows that alone. Both are
+# `{ ip, country? }` objects, so the asserts reach through `.ip`.
 #
-# IP spoofing works here because `tests/common/server.env` sets
-# `OXICLOUD_TRUST_PROXY_CIDR=0.0.0.0/0`, so `X-Forwarded-For` is
-# honoured. Without that line every request would look like it
-# came from the loopback peer and this file could assert nothing.
-#
-# Coverage:
-#   1. Fixture user, logged in from a spoofed address
-#   2. created_ip records THAT address
-#   3. last_seen_ip picks up a DIFFERENT address after use
-#   4. created_ip is unchanged by step 3 — the property the
-#      whole pair depends on
-#   5. Teardown
+# Depends on `OXICLOUD_TRUST_PROXY_CIDR=0.0.0.0/0` in
+# `tests/common/server.env` — without it every request looks like
+# the loopback peer and this file can assert nothing.
 #
 # Not covered: that a refresh INHERITS `created_ip` rather than
-# re-capturing it. The rotation happens inside one request, so a
-# black-box test cannot distinguish "inherited" from "captured
-# from a refresh that came from the same address" without driving
-# the refresh from a third address AND waiting out another flush.
-# The inheritance is asserted where it is decided, in the
-# `refresh_token` unit tests.
+# re-capturing it. The rotation happens inside one request, so no
+# black-box test can tell the two apart; the `refresh_token` unit
+# tests assert it where it is decided.
 # =============================================================
 
 
@@ -101,6 +82,10 @@ HTTP 200
 jsonpath "$.sessions" count == 1
 jsonpath "$.sessions[0].created_ip.ip" == "198.51.100.7"
 jsonpath "$.sessions[0].last_seen_ip" == null
+# Feature-OFF shape: no database is configured here, so the
+# enrichment pass must leave `country` ABSENT — not null, not "".
+# The UI renders the address either way, so only the wire shows it.
+jsonpath "$.sessions[0].created_ip.country" not exists
 
 
 # ─────────────────────────────────────────────────────────────
