@@ -72,7 +72,8 @@ The archive contains:
 
 - `oxicloud` — the single self-contained binary. The server, all
   operator subcommands (`oxicloud opaque setup`, `oxicloud migrate
-  nfc-filenames`, `oxicloud storage select`), and the SvelteKit web
+  nfc-filenames`, `oxicloud storage select`, `oxicloud geoip update`),
+  and the SvelteKit web
   frontend are all baked in.
 - `example.env` — every OxiCloud environment variable documented with
   defaults. Copy to `.env` and edit as needed.
