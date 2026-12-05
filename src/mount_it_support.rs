@@ -16,9 +16,16 @@
 //! external mounts rather than a missing daemon.
 //!
 //! ```sh
-//! just podman-docker-socket
-//! export DOCKER_HOST="unix://$HOME/.podman-docker.sock"
+//! just podman-docker-socket     # then `just test-integration`
 //! ```
+//!
+//! Nothing to export. The recipe serves `~/.docker/run/docker.sock`, which
+//! is the third path this crate probes when `DOCKER_HOST` is unset
+//! (`testcontainers-0.25.2/src/core/env/config.rs`). An earlier version
+//! printed a `DOCKER_HOST=` line instead, which is a trap: a recipe runs in
+//! a child process and cannot export into the caller's shell, so the socket
+//! was live while the tests still looked at `/var/run/docker.sock` — the
+//! failure survived the fix and looked identical to it.
 //!
 //! Re-run it after a reboot or `podman machine start`: the forward dies with
 //! the machine, and the SSH port CAN change (observed 65441 → 62004, though a

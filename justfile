@@ -217,6 +217,14 @@ coverage-integration filter='mount':
 # right after `podman machine start` and dangles later. A socket under $HOME
 # does not have that problem.
 #
+# WHY `~/.docker/run/docker.sock` and NOT a DOCKER_HOST export: that is the
+# third path testcontainers probes on its own when no DOCKER_HOST is set
+# (`testcontainers-0.25.2/src/core/env/config.rs`: /var/run/docker.sock,
+# then $XDG_RUNTIME_DIR/.docker/run/docker.sock, then this one). Serving it
+# there means NOTHING has to be exported — an exported variable that reached
+# one shell and not the one running `just` is how this failed after the
+# socket itself was already working.
+#
 # The SSH port CAN change across `podman machine start` (observed 65441 ->
 # 62004; a later restart kept it), so it is derived here rather than written
 # down. Re-run this after a reboot or a machine restart: the forward dies
@@ -224,12 +232,12 @@ coverage-integration filter='mount':
 # existing socket and rebuilds only when the API does not answer, which is
 # what a restart leaves behind.
 #
-#   just podman-docker-socket
-#   export DOCKER_HOST="unix://$HOME/.podman-docker.sock"
+#   just podman-docker-socket      # then just test-integration, no exports
 podman-docker-socket:
     #!/usr/bin/env bash
     set -euo pipefail
-    sock="$HOME/.podman-docker.sock"
+    sock="$HOME/.docker/run/docker.sock"
+    mkdir -p "$(dirname "$sock")"
     key="$HOME/.local/share/containers/podman/machine/machine"
     if [[ ! -f "$key" ]]; then
       echo "no podman machine key at $key — is this a podman machine setup?" >&2
@@ -239,8 +247,7 @@ podman-docker-socket:
     # probe it and only rebuild when it does not answer.
     if [[ -S "$sock" ]] && curl -s --max-time 3 --unix-socket "$sock" \
          http://d/v1.41/version >/dev/null 2>&1; then
-      echo "already serving at $sock"
-      echo "export DOCKER_HOST=\"unix://$sock\""
+      echo "already serving at $sock (no DOCKER_HOST needed)"
       exit 0
     fi
     uri=$(podman system connection list --format json \
@@ -259,8 +266,7 @@ podman-docker-socket:
       echo "forwarded $sock but the Docker API did not answer" >&2
       exit 1
     fi
-    echo "serving the podman socket at $sock"
-    echo "export DOCKER_HOST=\"unix://$sock\""
+    echo "serving the podman socket at $sock (no DOCKER_HOST needed)"
 
 
 # DB-dependent integration tests gated on `--features integration_tests`.
