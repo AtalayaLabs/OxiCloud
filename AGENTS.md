@@ -522,6 +522,14 @@ Never duplicate logic across modules/components. Extract shared behaviour:
 - Component styles live in the component's scoped `<style>`; cross-cutting tokens/styles in `lib/styles/`.
 - **All colors must use `var(--*)`** — no raw hex, rgb, or named colors (Stylelint enforces `function-disallowed-list`); define tokens in `lib/styles/base/variables.css`.
 - Mobile-first: media queries expand, they don't restrict.
+- **Reflow on the COMPONENT's width, not the window's** — `@container` with
+  `container-type: inline-size`, at one of three widths: `40rem`, `48rem`,
+  `64rem` (Tailwind `sm`/`md`/`lg`, two of which this repo already uses
+  most). `@media` stays for what genuinely belongs to the device. When
+  space runs out: merge facts into one cell, then drop a column by
+  priority, then stack into cards — in that order, because each step loses
+  more than the last. Full rule, and the debt it does not yet cover:
+  `docs/architecture/responsive.md`.
 - Dark mode keys off `<html data-color-scheme="dark">`.
 - **Product norms live in `docs/architecture/ui-conventions.md`** — where a
   card's action buttons sit, where a dialog's errors are rendered, how a

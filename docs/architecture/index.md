@@ -83,3 +83,4 @@ src/
 - [Dates and Timestamps →](/architecture/dates) — which column means `btime`, `mtime`, `ctime` or capture time, which WebDAV / NextCloud slot each one feeds, and how far a client-supplied date is trusted
 - [Frontend Components →](/architecture/components) — every reusable component in the SvelteKit app, what it is and why it exists; read before building UI, so the next menu or gesture list is reused rather than written a second time
 - [UI Conventions →](/architecture/ui-conventions) — the norms every surface follows: where action buttons sit, where a dialog's errors go
+- [Responsive Design →](/architecture/responsive) — the three widths every surface reflows at, and what to do at each: merge, then drop, then stack

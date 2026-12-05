@@ -8,6 +8,11 @@ surface behaves* — the decisions that are invisible until two screens
 disagree about them. Both of the norms below were already true in one place
 and false in another, which is how they got written down.
 
+For *what a surface does when there is less room than it wants* — the three
+widths every component reflows at, and the merge → drop → stack order — see
+[Responsive Design](/architecture/responsive). The stacked-cell grammar
+below is the first of those three steps, which is why it is lossless.
+
 A norm here is not advice. It is the expected behaviour of every surface, and
 a surface that breaks one is a defect rather than a variation. Where a norm is
 mechanically enforceable, the enforcement is named; where it is a convention,
