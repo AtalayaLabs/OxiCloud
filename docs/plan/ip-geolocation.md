@@ -136,6 +136,33 @@ file with an OLDER build than the one in place. The lookup is still worth
 doing for a known public address, since it catches a structurally valid file
 with no data in it.
 
+**Use a published checksum when the source has one.** Per Ed. MaxMind
+publishes a `.sha256` beside each download (NetBird fetches exactly that);
+whether db-ip publishes one for the free Lite files has to be confirmed
+against the live endpoint at implementation time, not from a comparison
+article. Where one exists: fetch it, fetch the archive, compare before
+gunzip. Where none exists, the layers below still stand.
+
+Worth being exact about what each layer actually catches, because they are
+not interchangeable:
+
+| layer | catches |
+|---|---|
+| gzip's own CRC32 + length trailer | **an unterminated download** — a truncated `.mmdb.gz` cannot decompress cleanly, so this one is already covered even with no published checksum |
+| published checksum | a *well-formed but wrong* body: a proxy's error page served as 200, a captive-portal interception, a corrupted-in-transit file that still gunzips |
+| `maxminddb` open + `database_type` | the wrong VARIANT — a City file where a Country one was asked for, which every layer above happily passes |
+| `build_epoch` not older than the file in place | a mirror that served last month's file, or a rollback dressed as an update |
+
+So the checksum is not what protects against a half-finished download —
+gzip does that. It protects against a body that is intact and wrong, which
+is the failure no amount of parsing can see.
+
+**On a checksum mismatch, retry once before failing.** The likeliest cause
+is not corruption but the source rotating between the two requests — the new
+month published while the archive was in flight. A second attempt pairs a
+matching checksum and archive; a second mismatch is a real problem and
+should say so.
+
 **A running server keeps serving the old data.** The database is
 memory-mapped, so a rename leaves the previous inode alive for the process
 holding it. `geoip update` therefore takes effect at the next restart unless
