@@ -345,13 +345,18 @@
        stack several lines; label and status pair with the actions column the
        way the sessions table pairs `who` with it. */
     .section-page .section-table--credentials tbody tr {
-        grid-template-columns: minmax(0, 1fr) auto;
+        /* Three columns, because the action cells share the last row: the
+           table splits enable/disable, scopes and delete into their own
+           columns so they align across rows, and card mode puts them back
+           side by side. */
+        grid-template-columns: minmax(0, 1fr) auto auto;
         grid-template-areas:
-            'label actions'
-            'status status'
-            'access access'
-            'created created'
-            'lastused lastused';
+            'label label label'
+            'status status status'
+            'access access access'
+            'created created created'
+            'lastused lastused lastused'
+            'toggle scopes delete';
     }
 
     .section-page .section-table--credentials tbody td[data-area='label'] {
@@ -366,8 +371,8 @@
         justify-self: start;
     }
 
-    .section-page .section-table--credentials tbody td[data-area='actions'] {
-        place-self: start end;
+    .section-page .section-table--credentials tbody td[data-area='delete'] {
+        justify-self: end;
     }
 
     .section-page .section-table--drives tbody tr {
@@ -711,10 +716,44 @@
     border-left: 3px solid var(--color-accent);
 }
 
-/* The credential list's action cell. Global because it is passed to
-   `DataTable` as a `cellClass` and lands on a `<td>` that component renders
-   — a rule scoped to the page cannot reach it. Same reason as the sessions
-   row accent above. */
-.section-page .section-table--credentials td.credential-actions {
+/* EVERY cell in a credential row aligns to the top, not just the time ones.
+   Several cells stack lines — the label carries its prefix, access its scope
+   groups, last-used up to three — so a middle-aligned status badge or action
+   row floats against top-aligned neighbours and the row reads ragged. One
+   rule for the variant beats tagging six columns, and it means the three row
+   buttons (enable/disable, scopes, delete) sit on the first line where the
+   eye already is.
+
+   Global for the usual reason: these `<td>`s are rendered by `DataTable`, so
+   a rule in the page's scoped `<style>` cannot reach them. */
+.section-page .section-table--credentials tbody td {
+    vertical-align: top;
+}
+
+/* Each action cell holds one control and never wraps it. The columns are
+   separate so the browser aligns them down the table — with all three in one
+   cell, a wider first label pushed the rest to a different x in every row,
+   and no min-width guess survives 16 locales. */
+.section-page .section-table--credentials td.credential-action {
     white-space: nowrap;
+    /* Shrink to the control. Without it the three action columns divide the
+       leftover width between them and the buttons drift apart. */
+    width: 1%;
+    /* 4px a side, so adjacent cells leave 8px between controls — the gap the
+       single flex cell had before the split. The table's own 15px gutter
+       applied three times over put ~30px between each button, which is what
+       made them read as unrelated. */
+    padding-left: var(--space-1);
+    padding-right: var(--space-1);
+}
+
+/* The first of the three keeps the table's normal gutter, so the group is
+   separated from the Status column rather than crowding it. */
+.section-page .section-table--credentials td[data-area='toggle'] {
+    padding-left: 15px;
+}
+
+/* …and the last keeps it on the other side, against the table's edge. */
+.section-page .section-table--credentials td[data-area='delete'] {
+    padding-right: 15px;
 }
