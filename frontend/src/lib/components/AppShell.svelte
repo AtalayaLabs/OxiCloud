@@ -398,7 +398,9 @@
 			{
 				href: '/admin/plugins',
 				label: t('admin.plugins', 'Plugins'),
-				icon: 'layer-group',
+				// A plugin is a piece that fits into the whole; `layer-group`
+				// (stacked planes) said something else entirely.
+				icon: 'puzzle-piece',
 				section: 'admin-plugins'
 			},
 			{

@@ -266,35 +266,22 @@
             'quota last';
     }
 
-    .section-page .section-table--users tbody td:nth-child(1) {
-        grid-area: who;
+    .section-page .section-table--users tbody td[data-area='who'] {
         min-width: 0;
     }
 
-    .section-page .section-table--users tbody td:nth-child(2) {
-        grid-area: role;
-    }
 
-    .section-page .section-table--users tbody td:nth-child(3) {
-        grid-area: auth;
-    }
 
-    .section-page .section-table--users tbody td:nth-child(4) {
-        grid-area: status;
+    .section-page .section-table--users tbody td[data-area='status'] {
         justify-self: end;
     }
 
-    .section-page .section-table--users tbody td:nth-child(5) {
-        grid-area: quota;
-    }
 
-    .section-page .section-table--users tbody td:nth-child(6) {
-        grid-area: last;
+    .section-page .section-table--users tbody td[data-area='last'] {
         justify-self: end;
     }
 
-    .section-page .section-table--users tbody td:nth-child(7) {
-        grid-area: actions;
+    .section-page .section-table--users tbody td[data-area='actions'] {
         place-self: start end;
     }
 
@@ -334,6 +321,39 @@
     }
 
     .section-page .section-table--sessions tbody td[data-area='actions'] {
+        place-self: start end;
+    }
+
+    /* External mounts. This table had NO card mode: it rendered as a
+       six-column table at phone width and overflowed sideways, because the
+       wrapper carried `section-table--cards` with no variant to name the
+       areas — the class alone does nothing. Moving it onto `DataTable` made
+       the fix a template.
+       Name pairs with the delete button; kind and read-only share a line
+       because both are one short word; path gets its own row since it is the
+       long value. */
+    .section-page .section-table--mounts tbody tr {
+        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-areas:
+            'name actions'
+            'kind readonly'
+            'drive drive'
+            'path path';
+    }
+
+    .section-page .section-table--mounts tbody td[data-area='name'] {
+        min-width: 0;
+    }
+
+    .section-page .section-table--mounts tbody td[data-area='path'] {
+        min-width: 0;
+    }
+
+    .section-page .section-table--mounts tbody td[data-area='readonly'] {
+        justify-self: end;
+    }
+
+    .section-page .section-table--mounts tbody td[data-area='actions'] {
         place-self: start end;
     }
 
@@ -383,31 +403,21 @@
             'usage created';
     }
 
-    .section-page .section-table--drives tbody td:nth-child(1) {
-        grid-area: who;
+    .section-page .section-table--drives tbody td[data-area='who'] {
         min-width: 0;
     }
 
-    .section-page .section-table--drives tbody td:nth-child(2) {
-        grid-area: kind;
-    }
 
-    .section-page .section-table--drives tbody td:nth-child(3) {
-        grid-area: owners;
+    .section-page .section-table--drives tbody td[data-area='owners'] {
         justify-self: end;
     }
 
-    .section-page .section-table--drives tbody td:nth-child(4) {
-        grid-area: usage;
-    }
 
-    .section-page .section-table--drives tbody td:nth-child(5) {
-        grid-area: created;
+    .section-page .section-table--drives tbody td[data-area='created'] {
         justify-self: end;
     }
 
-    .section-page .section-table--drives tbody td:nth-child(6) {
-        grid-area: actions;
+    .section-page .section-table--drives tbody td[data-area='actions'] {
         place-self: start end;
     }
 

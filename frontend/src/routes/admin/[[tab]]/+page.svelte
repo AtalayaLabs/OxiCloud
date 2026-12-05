@@ -120,6 +120,7 @@
 	import UserVignette from '$lib/components/UserVignette.svelte';
 	import SessionsTable from '$lib/components/SessionsTable.svelte';
 	import SessionsFilters from '$lib/components/SessionsFilters.svelte';
+	import DataTable from '$lib/components/DataTable.svelte';
 	import { t, LANGUAGES } from '$lib/i18n/index.svelte';
 	import { session } from '$lib/stores/session.svelte';
 	import { drives as drivesStore } from '$lib/stores/drives.svelte';
@@ -4066,239 +4067,264 @@
 		{#if usersError}
 			<EmptyState icon="exclamation-circle" title={usersError} error />
 		{:else}
-			<div class="section-table section-table--cards section-table--users">
-				<table>
-					<thead>
-						<tr>
-							<th>{t('admin.user', 'User')}</th>
-							<th>{t('admin.role', 'Role')}</th>
-							<th>{t('admin.auth', 'Auth')}</th>
-							<th>{t('admin.status', 'Status')}</th>
-							<th>{t('admin.quota', 'Storage usage')}</th>
-							<th>{t('admin.last_login', 'Last login')}</th>
-							<th></th>
-						</tr>
-					</thead>
-					<tbody>
-						{#each users as u (u.user.id)}
-							{@const pct = quotaPct(u)}
-							<tr>
-								<td>
-									<div class="user-vignette-cell">
-										<UserVignette
-											userId={u.user.id}
-											fallbackLabel={u.user.username || u.user.email}
-											fallbackSublabel={u.user.email}
-										/>
-										{#if isSelf(u)}
-											<span class="section-chip section-chip--self"
-												>{t('admin.you_badge', 'you')}</span
-											>
-										{/if}
-									</div>
-								</td>
-								<td data-label={t('admin.role', 'Role')}>
-									<!-- Two badges (role + optional external) live in this
-								     cell. `.role-badges` prevents them from splitting
-								     across lines when the column narrows: nowrap + a
-								     tiny gap keeps them shoulder-to-shoulder, and each
-								     badge is `white-space: nowrap` so the badge label
-								     itself never wraps mid-word either. -->
-									<div class="role-badges">
-										<span
-											class="section-chip section-chip--{isOwner(u.user.role)
-												? 'owner'
-												: isAtLeastAdmin(u.user.role)
-													? 'admin'
-													: 'user'}"
-										>
-											{#if isOwner(u.user.role)}<Icon
-													name="crown"
-												/>{:else if isAtLeastAdmin(u.user.role)}<Icon name="shield-alt" />{/if}
-											{u.user.role}
-										</span>
-										{#if u.user.is_external}
-											<!-- Origin flag, orthogonal to `role`. Grant-only
-										     accounts (magic-link / OCM) can never be admin
-										     (DB CHECK `users_external_not_admin`) so the two
-										     badges never collide in practice — but the
-										     "External" badge stacks after the role badge so a
-										     future rules change wouldn't hide either signal. -->
-											<span
-												class="section-chip section-chip--external"
-												title={t(
-													'admin.external_user_hint',
-													'Grant-only account (magic-link or OCM). Cannot be admin and has no storage envelope.'
-												)}
-											>
-												<Icon name="building-circle-xmark" />
-												{t('admin.external_user', 'external')}
-											</span>
-										{/if}
-									</div>
-								</td>
-								<!-- Auth cell — capped width. The OIDC provider label is
-							     free-form ("keycloak", "google-workspace", …) and
-							     drives the column arbitrarily wide when localized
-							     column headers ("Authentication" → "Authentification"
-							     in fr) also demand room. `.auth-cell` truncates the
-							     badge label with an ellipsis so the column stays
-							     narrow; the full provider stays reachable via the
-							     tooltip on the badge. -->
-								<td class="auth-cell" data-label={t('admin.auth', 'Auth')}>
-									<!--
-									Auth-capability chip set — ADMIN-ONLY (fields
-									scoped to `FullUserDto`; never on
-									`UserDto`). Any user carries ZERO OR MORE of:
-									  * SSO/OIDC — `federation_kind === 'oidc'`,
-									    identity delegated to the IdP; label is
-									    the provider name.
-									  * password — `has_password` — server has a
-									    verifiable password on file. Silent
-									    migration adds `envelope` alongside.
-									  * OPAQUE — migrated=true (green) or
-									    envelope=true (info shade, waiting for
-									    first OPAQUE login).
-									  * mail — user has NONE of the
-									    above (no oidc, no password, no
-									    envelope). Magic-link-only login. This
-									    is the default for externals (grant-only
-									    recipients) and for pre-signup accounts
-									    awaiting their welcome magic-link.
-								-->
-									{#if isOidcUser(u)}
-										<span class="section-chip section-chip--oidc" title={u.federation_issuer}>
-											<Icon name="shield-alt" />
-											<span class="section-chip__label">oidc</span>
-										</span>
-									{/if}
-									{#if u.has_password}
-										<span
-											class="section-chip section-chip--password"
-											title={t(
-												'admin.has_password_title',
-												'User has a password on file (legacy or admin-set)'
-											)}
-										>
-											<Icon name="key" />
-											<span class="section-chip__label">{t('admin.auth_password', 'password')}</span
-											>
-										</span>
-									{/if}
-									{#if u.opaque_migrated}
-										<span
-											class="section-chip section-chip--opaque"
-											title={t(
-												'admin.opaque_migrated_title',
-												'User has completed at least one OPAQUE login'
-											)}
-										>
-											<Icon name="shield-alt" />
-											<span class="section-chip__label">OPAQUE</span>
-										</span>
-									{:else if u.opaque_registered}
-										<span
-											class="section-chip section-chip--opaque-registered"
-											title={t(
-												'admin.opaque_registered_title',
-												'OPAQUE envelope on file — waiting for the user to complete an OPAQUE login'
-											)}
-										>
-											<Icon name="shield-alt" />
-											<span class="section-chip__label"
-												>{t('admin.opaque_envelope', 'envelope')}</span
-											>
-										</span>
-									{/if}
-									{#if !isOidcUser(u) && !u.has_password && !u.opaque_registered}
-										<!--
-										`mail` chip — user's only login path is a
-										magic-link to their mailbox. Renamed from
-										`passwordless` (2026-08-05) because "mail"
-										names the credential channel the operator
-										actually cares about (does the user need
-										email access to log in? yes) rather than
-										the absence of another one.
-									-->
-										<span
-											class="section-chip section-chip--mail"
-											title={t(
-												'admin.mail_login_title',
-												'No password, no OPAQUE envelope, no SSO — user logs in via magic-link only'
-											)}
-										>
-											<Icon name="envelope" />
-											<span class="section-chip__label">{t('admin.auth_mail', 'mail')}</span>
-										</span>
-									{/if}
-								</td>
-								<td data-label={t('admin.status', 'Status')}>
-									<span class="section-chip section-chip--{u.active ? 'active' : 'inactive'}">
-										{u.active ? t('admin.active', 'Active') : t('admin.inactive', 'Inactive')}
-									</span>
-								</td>
-								<td data-label={t('admin.quota', 'Storage usage')}>
-									{#if u.user.is_external}
-										<!-- External accounts have no storage envelope by
-									     design (DB CHECK `users_external_no_storage`
-									     enforces storage_quota_bytes = 0). Rendering the
-									     usage bar with `0 / 0` reads as "over quota"
-									     visually and is misleading; show an em-dash
-									     instead. -->
-										<span
-											class="muted"
-											title={t(
-												'admin.no_storage_for_external',
-												'External accounts have no storage envelope.'
-											)}>—</span
-										>
-									{:else}
-										<div class="quota-cell">
-											<div class="quota-bar">
-												<div
-													class="quota-fill"
-													class:quota-fill--warn={pct > 70}
-													class:quota-fill--danger={pct > 90}
-													style:width="{Math.min(pct, 100)}%"
-												></div>
-											</div>
-											<span class="muted">
-												{formatBytes(u.storage_used_bytes)} / {u.storage_quota_bytes > 0
-													? formatBytes(u.storage_quota_bytes)
-													: '∞'}
-											</span>
-										</div>
-									{/if}
-								</td>
-								<td class="muted" data-label={t('admin.last_login', 'Last login')}
-									>{coarseTimeAgo(u.last_login_at)}</td
-								>
-								<td>
-									<!-- One menu, not six icon buttons.
-								     The column had grown to six glyphs per row,
-								     several sharing a symbol for different things
-								     (a crown meant "make admin", "is the owner",
-								     and "hand over the server"). Labels settle
-								     that, and the fixed-width placeholder grid
-								     that kept the icons aligned is no longer
-								     needed — every row is one button wide. -->
-									<div class="actions actions--user">
-										<ActionMenu
-											items={userActions(u)}
-											label={t(
-												'admin.user_actions',
-												{ name: u.user.username ?? u.user.email },
-												'Actions for {{name}}'
-											)}
-											testId={`admin-user-actions-${u.user.id}`}
-										/>
-									</div>
-								</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-			</div>
+			{#snippet userWhoCell(u: FullUser)}
+				<div class="user-vignette-cell">
+					<UserVignette
+						userId={u.user.id}
+						fallbackLabel={u.user.username || u.user.email}
+						fallbackSublabel={u.user.email}
+					/>
+					{#if isSelf(u)}
+						<span class="section-chip section-chip--self">{t('admin.you_badge', 'you')}</span>
+					{/if}
+				</div>
+			{/snippet}
+
+			{#snippet userRoleCell(u: FullUser)}
+				<!-- Two badges (role + optional external) live in this
+				     cell. `.role-badges` prevents them from splitting
+				     across lines when the column narrows: nowrap + a
+				     tiny gap keeps them shoulder-to-shoulder, and each
+				     badge is `white-space: nowrap` so the badge label
+				     itself never wraps mid-word either. -->
+				<div class="role-badges">
+					<span
+						class="section-chip section-chip--{isOwner(u.user.role)
+							? 'owner'
+							: isAtLeastAdmin(u.user.role)
+								? 'admin'
+								: 'user'}"
+					>
+						{#if isOwner(u.user.role)}<Icon
+								name="crown"
+							/>{:else if isAtLeastAdmin(u.user.role)}<Icon name="shield-alt" />{/if}
+						{u.user.role}
+					</span>
+					{#if u.user.is_external}
+						<!-- Origin flag, orthogonal to `role`. Grant-only
+						     accounts (magic-link / OCM) can never be admin
+						     (DB CHECK `users_external_not_admin`) so the two
+						     badges never collide in practice — but the
+						     "External" badge stacks after the role badge so a
+						     future rules change wouldn't hide either signal. -->
+						<span
+							class="section-chip section-chip--external"
+							title={t(
+								'admin.external_user_hint',
+								'Grant-only account (magic-link or OCM). Cannot be admin and has no storage envelope.'
+							)}
+						>
+							<Icon name="building-circle-xmark" />
+							{t('admin.external_user', 'external')}
+						</span>
+					{/if}
+				</div>
+			{/snippet}
+
+			<!-- Auth cell — capped width. The OIDC provider label is
+										     free-form ("keycloak", "google-workspace", …) and
+										     drives the column arbitrarily wide when localized
+										     column headers ("Authentication" → "Authentification"
+										     in fr) also demand room. `.auth-cell` truncates the
+										     badge label with an ellipsis so the column stays
+										     narrow; the full provider stays reachable via the
+										     tooltip on the badge. -->
+
+			{#snippet userAuthCell(u: FullUser)}
+				<!--
+					Auth-capability chip set — ADMIN-ONLY (fields
+					scoped to `FullUserDto`; never on
+					`UserDto`). Any user carries ZERO OR MORE of:
+					  * SSO/OIDC — `federation_kind === 'oidc'`,
+					    identity delegated to the IdP; label is
+					    the provider name.
+					  * password — `has_password` — server has a
+					    verifiable password on file. Silent
+					    migration adds `envelope` alongside.
+					  * OPAQUE — migrated=true (green) or
+					    envelope=true (info shade, waiting for
+					    first OPAQUE login).
+					  * mail — user has NONE of the
+					    above (no oidc, no password, no
+					    envelope). Magic-link-only login. This
+					    is the default for externals (grant-only
+					    recipients) and for pre-signup accounts
+					    awaiting their welcome magic-link.
+				-->
+				{#if isOidcUser(u)}
+					<span class="section-chip section-chip--oidc" title={u.federation_issuer}>
+						<Icon name="shield-alt" />
+						<span class="section-chip__label">oidc</span>
+					</span>
+				{/if}
+				{#if u.has_password}
+					<span
+						class="section-chip section-chip--password"
+						title={t(
+							'admin.has_password_title',
+							'User has a password on file (legacy or admin-set)'
+						)}
+					>
+						<Icon name="key" />
+						<span class="section-chip__label">{t('admin.auth_password', 'password')}</span>
+					</span>
+				{/if}
+				{#if u.opaque_migrated}
+					<span
+						class="section-chip section-chip--opaque"
+						title={t('admin.opaque_migrated_title', 'User has completed at least one OPAQUE login')}
+					>
+						<Icon name="shield-alt" />
+						<span class="section-chip__label">OPAQUE</span>
+					</span>
+				{:else if u.opaque_registered}
+					<span
+						class="section-chip section-chip--opaque-registered"
+						title={t(
+							'admin.opaque_registered_title',
+							'OPAQUE envelope on file — waiting for the user to complete an OPAQUE login'
+						)}
+					>
+						<Icon name="shield-alt" />
+						<span class="section-chip__label">{t('admin.opaque_envelope', 'envelope')}</span>
+					</span>
+				{/if}
+				{#if !isOidcUser(u) && !u.has_password && !u.opaque_registered}
+					<!--
+						`mail` chip — user's only login path is a
+						magic-link to their mailbox. Renamed from
+						`passwordless` (2026-08-05) because "mail"
+						names the credential channel the operator
+						actually cares about (does the user need
+						email access to log in? yes) rather than
+						the absence of another one.
+					-->
+					<span
+						class="section-chip section-chip--mail"
+						title={t(
+							'admin.mail_login_title',
+							'No password, no OPAQUE envelope, no SSO — user logs in via magic-link only'
+						)}
+					>
+						<Icon name="envelope" />
+						<span class="section-chip__label">{t('admin.auth_mail', 'mail')}</span>
+					</span>
+				{/if}
+			{/snippet}
+
+			{#snippet userStatusCell(u: FullUser)}
+				<span class="section-chip section-chip--{u.active ? 'active' : 'inactive'}">
+					{u.active ? t('admin.active', 'Active') : t('admin.inactive', 'Inactive')}
+				</span>
+			{/snippet}
+
+			{#snippet userQuotaCell(u: FullUser)}
+				{@const pct = quotaPct(u)}
+				{#if u.user.is_external}
+					<!-- External accounts have no storage envelope by
+				     design (DB CHECK `users_external_no_storage`
+				     enforces storage_quota_bytes = 0). Rendering the
+				     usage bar with `0 / 0` reads as "over quota"
+				     visually and is misleading; show an em-dash
+				     instead. -->
+					<span
+						class="muted"
+						title={t(
+							'admin.no_storage_for_external',
+							'External accounts have no storage envelope.'
+						)}>—</span
+					>
+				{:else}
+					<div class="quota-cell">
+						<div class="quota-bar">
+							<div
+								class="quota-fill"
+								class:quota-fill--warn={pct > 70}
+								class:quota-fill--danger={pct > 90}
+								style:width="{Math.min(pct, 100)}%"
+							></div>
+						</div>
+						<span class="muted">
+							{formatBytes(u.storage_used_bytes)} / {u.storage_quota_bytes > 0
+								? formatBytes(u.storage_quota_bytes)
+								: '∞'}
+						</span>
+					</div>
+				{/if}
+			{/snippet}
+
+			{#snippet userLastCell(u: FullUser)}
+				{coarseTimeAgo(u.last_login_at)}
+			{/snippet}
+
+			{#snippet userActionsCell(u: FullUser)}
+				<!-- One menu, not six icon buttons.
+				     The column had grown to six glyphs per row,
+				     several sharing a symbol for different things
+				     (a crown meant "make admin", "is the owner",
+				     and "hand over the server"). Labels settle
+				     that, and the fixed-width placeholder grid
+				     that kept the icons aligned is no longer
+				     needed — every row is one button wide. -->
+				<div class="actions actions--user">
+					<ActionMenu
+						items={userActions(u)}
+						label={t(
+							'admin.user_actions',
+							{ name: u.user.username ?? u.user.email },
+							'Actions for {{name}}'
+						)}
+						testId={`admin-user-actions-${u.user.id}`}
+					/>
+				</div>
+			{/snippet}
+
+			<DataTable
+				variant="users"
+				rows={users}
+				rowKey={(u) => u.user.id}
+				columns={[
+					{
+						area: 'who',
+						label: t('admin.user', 'User'),
+						cell: userWhoCell,
+						unlabelled: true
+					},
+					{
+						area: 'role',
+						label: t('admin.role', 'Role'),
+						cell: userRoleCell
+					},
+					{
+						area: 'auth',
+						label: t('admin.auth', 'Auth'),
+						cell: userAuthCell,
+						cellClass: 'auth-cell'
+					},
+					{
+						area: 'status',
+						label: t('admin.status', 'Status'),
+						cell: userStatusCell
+					},
+					{
+						area: 'quota',
+						label: t('admin.quota', 'Storage usage'),
+						cell: userQuotaCell
+					},
+					{
+						area: 'last',
+						label: t('admin.last_login', 'Last login'),
+						cell: userLastCell,
+						cellClass: 'muted'
+					},
+					{
+						area: 'actions',
+						label: '',
+						cell: userActionsCell,
+						unlabelled: true
+					}
+				]}
+			/>
 			<div class="section-pager">
 				<Button
 					small
@@ -4398,46 +4424,60 @@
 				hint={t('admin.mounts.help', 'Mount a host directory as a folder in your drive.')}
 			/>
 		{:else}
-			<div class="section-table section-table--cards">
-				<table>
-					<thead>
-						<tr>
-							<th>{t('admin.mounts.name', 'Name')}</th>
-							<th>{t('admin.mounts.kind', 'Kind')}</th>
-							<th>{t('admin.mounts.drive', 'Drive')}</th>
-							<th>{t('admin.mounts.path', 'Path')}</th>
-							<th>{t('admin.mounts.readonly', 'Read-only')}</th>
-							<th></th>
-						</tr>
-					</thead>
-					<tbody>
-						{#each mounts as m (m.mount_folder_id)}
-							<tr>
-								<td data-label={t('admin.mounts.name', 'Name')}>{m.name}</td>
-								<td data-label={t('admin.mounts.kind', 'Kind')}>{m.kind}</td>
-								<td data-label={t('admin.mounts.drive', 'Drive')}>{mountDriveName(m.drive_id)}</td>
-								<td class="muted" data-label={t('admin.mounts.path', 'Path')}>
-									{m.mount_path}
-								</td>
-								<td data-label={t('admin.mounts.readonly', 'Read-only')}>
-									{m.read_only ? t('common.yes', 'Yes') : t('common.no', 'No')}
-								</td>
-								<td>
-									<button
-										class="btn-action btn-action--delete"
-										data-testid={`mount-delete-${m.mount_folder_id}`}
-										title={t('admin.mounts.delete_title', 'Delete mount')}
-										aria-label={t('admin.mounts.delete_title', 'Delete mount')}
-										onclick={() => void deleteMount(m.mount_folder_id)}
-									>
-										<Icon name="trash-alt" />
-									</button>
-								</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-			</div>
+			{#snippet mountNameCell(m: ExternalMount)}
+				{m.name}
+			{/snippet}
+
+			{#snippet mountKindCell(m: ExternalMount)}
+				{m.kind}
+			{/snippet}
+
+			{#snippet mountDriveCell(m: ExternalMount)}
+				{mountDriveName(m.drive_id)}
+			{/snippet}
+
+			{#snippet mountPathCell(m: ExternalMount)}
+				{m.mount_path}
+			{/snippet}
+
+			{#snippet mountReadOnlyCell(m: ExternalMount)}
+				{m.read_only ? t('common.yes', 'Yes') : t('common.no', 'No')}
+			{/snippet}
+
+			{#snippet mountActionsCell(m: ExternalMount)}
+				<button
+					class="btn-action btn-action--delete"
+					data-testid={`mount-delete-${m.mount_folder_id}`}
+					title={t('admin.mounts.delete_title', 'Delete mount')}
+					aria-label={t('admin.mounts.delete_title', 'Delete mount')}
+					onclick={() => void deleteMount(m.mount_folder_id)}
+				>
+					<Icon name="trash-alt" />
+				</button>
+			{/snippet}
+
+			<DataTable
+				variant="mounts"
+				rows={mounts ?? []}
+				rowKey={(m) => m.mount_folder_id}
+				columns={[
+					{ area: 'name', label: t('admin.mounts.name', 'Name'), cell: mountNameCell },
+					{ area: 'kind', label: t('admin.mounts.kind', 'Kind'), cell: mountKindCell },
+					{ area: 'drive', label: t('admin.mounts.drive', 'Drive'), cell: mountDriveCell },
+					{
+						area: 'path',
+						label: t('admin.mounts.path', 'Path'),
+						cell: mountPathCell,
+						cellClass: 'muted'
+					},
+					{
+						area: 'readonly',
+						label: t('admin.mounts.readonly', 'Read-only'),
+						cell: mountReadOnlyCell
+					},
+					{ area: 'actions', label: '', cell: mountActionsCell, unlabelled: true }
+				]}
+			/>
 		{/if}
 	{:else if tab === 'drives'}
 		<!--
@@ -4462,188 +4502,184 @@
 		{:else if drivesList.length === 0}
 			<EmptyState icon="hdd" title={t('admin.no_drives', 'No drives yet.')} />
 		{:else}
-			<div class="section-table section-table--cards section-table--drives">
-				<table>
-					<thead>
-						<tr>
-							<th>{t('admin.drive_name', 'Name')}</th>
-							<th>{t('admin.drive_kind', 'Kind')}</th>
-							<th>{t('admin.drive_owners', 'Owners')}</th>
-							<th>{t('admin.drive_usage', 'Usage')}</th>
-							<th>{t('admin.drive_created_at', 'Created')}</th>
-							<th></th>
-						</tr>
-					</thead>
-					<tbody>
-						{#each drivesList as d (d.id)}
-							{@const owner = d.kind === 'personal' ? personalDriveOwners[d.id] : undefined}
-							<!--
-						  Effective quota:
-						  - Shared drive: `d.quota_bytes` (null → unlimited, shown as ∞).
-						  - Personal drive: the owner user's `storage_quota_bytes`
-						    envelope caps the sum of used_bytes across their personal
-						    drives (per memory `project_user_envelope_quota_model`).
-						    `d.quota_bytes` is always null for personal drives so we
-						    fall back to the owner's cap; 0 also means "no limit"
-						    (backend convention — see `User.storage_quota_bytes` doc).
-						-->
-							<!-- Personal-drive fallback used to read
-						     `owner.storage_quota_bytes` off the resolved DTO.
-						     Post the UserDto refactor
-						     (docs/plan/userdto-refactor.md) `owner` here is a
-						     `PublicUser` (public identity, no quota); the
-						     envelope quota only lives on `FullUser` /
-						     `SelfUser`. Rather than widen the resolver's shape
-						     just for this fallback, hold the effective quota at
-						     `null` when the drive itself doesn't declare one —
-						     the row renders "—" and the admin can consult the
-						     user's row for their envelope cap. Explicit
-						     shared-drive quota still surfaces as before. -->
-							{@const effectiveQuota =
-								d.kind === 'personal'
-									? null
-									: d.quota_bytes && d.quota_bytes > 0
-										? d.quota_bytes
-										: null}
-							{@const pct =
-								effectiveQuota !== null
-									? Math.min(100, (d.used_bytes / effectiveQuota) * 100)
-									: null}
-							<tr>
-								<td>
-									<div class="user-cell">
-										<strong>{d.name}</strong>
-										{#if d.kind === 'personal'}
-											{#if owner}
-												<span class="muted">{owner.username ?? owner.email}</span>
-											{:else}
-												<span class="muted">{t('common.loading', 'Loading…')}</span>
-											{/if}
-										{/if}
-									</div>
-								</td>
-								<td>
-									<div class="drive-kind-cell">
-										<span
-											class="section-chip section-chip--{d.kind === 'shared' ? 'admin' : 'user'}"
-										>
-											{driveKindLabel(d)}
-										</span>
-										{#if driveDefaultSuffix(d)}
-											<span class="muted drive-kind-cell__suffix">{driveDefaultSuffix(d)}</span>
-										{/if}
-									</div>
-								</td>
-								<td>
-									{#if driveMembers[d.id]}
-										<OwnerAvatarStack members={driveMembers[d.id]} />
-									{:else}
-										<span class="muted">{t('common.loading', 'Loading…')}</span>
-									{/if}
-								</td>
-								<td>
-									<div class="quota-cell">
-										{#if pct !== null}
-											<div class="quota-bar">
-												<div
-													class="quota-fill"
-													class:quota-fill--warn={pct > 70}
-													class:quota-fill--danger={pct > 90}
-													style:width="{pct}%"
-												></div>
-											</div>
-										{/if}
-										<span class="muted">
-											{formatBytes(d.used_bytes)} / {effectiveQuota !== null
-												? formatBytes(effectiveQuota)
-												: '∞'}
-										</span>
-									</div>
-								</td>
-								<td class="muted" data-label={t('admin.drive_created_at', 'Created')}
-									>{coarseTimeAgo(d.created_at)}</td
-								>
-								<td>
-									<!-- Wrapper div carries the `actions` flex layout; the
-								     <td> stays a plain table cell so its baseline +
-								     bottom-border align with the rest of the row even on
-								     personal-drive rows where the wrapper is empty. -->
-									<div class="actions actions--drive">
-										<!-- Each action sits in a fixed grid column so icons
-									     line up across rows even when the row's drive
-									     kind doesn't support some of them (personal drives
-									     have no owner roster; default drives can't be
-									     deleted). Inapplicable actions render as invisible
-									     placeholders to reserve their column. -->
-										{#if d.kind === 'shared'}
-											<button
-												class="btn-action"
-												data-testid={`admin-drive-manage-owners-${d.id}`}
-												title={t('admin.drive_manage_owners', 'Manage owners')}
-												aria-label={t('admin.drive_manage_owners', 'Manage owners')}
-												onclick={() => openManageOwners(d)}
-											>
-												<Icon name="users-cog" />
-											</button>
-										{:else}
-											<span class="btn-action btn-action--placeholder" aria-hidden="true"></span>
-										{/if}
-										<!-- Shared-drive quota edit. Personal drives use the
-									     owner user's `storage_quota_bytes` envelope; the
-									     backend refuses PATCH /api/drives/{id}/quota on a
-									     personal drive with 400 (see the service-layer
-									     guard and Step 25 of drive_quota.hurl). Render an
-									     invisible placeholder on personal rows so the
-									     column stays aligned. -->
-										{#if d.kind === 'shared'}
-											<button
-												class="btn-action"
-												data-testid={`admin-drive-edit-quota-${d.id}`}
-												title={t('admin.drive_edit_quota', 'Edit quota')}
-												aria-label={t('admin.drive_edit_quota', 'Edit quota')}
-												onclick={() => openDriveQuota(d)}
-											>
-												<Icon name="gauge-simple-high" />
-											</button>
-										{:else}
-											<span class="btn-action btn-action--placeholder" aria-hidden="true"></span>
-										{/if}
-										<!-- Default-personal drives can never be deleted
-									     (backend returns 405). Render an invisible
-									     placeholder so the row's columns still line up
-									     with the deletable rows above and below. -->
-										{#if !d.default_for_user}
-											<ConfirmButton
-												icon="trash-alt"
-												variant="icon"
-												data-testid={`admin-drive-delete-${d.id}`}
-												title={t('admin.drive_delete', 'Delete drive')}
-												onconfirm={() => requestDeleteDrive(d)}
-											/>
-										{:else}
-											<span class="btn-action btn-action--placeholder" aria-hidden="true"></span>
-										{/if}
-										<!-- D5 policy editor — admin-only mutation (the
-									     owner UI no longer surfaces policies at all).
-									     Available on every drive kind including personal,
-									     so the operator can lock a personal drive's
-									     external-sharing surface from outside. -->
-										<button
-											class="btn-action"
-											data-testid={`admin-drive-manage-policies-${d.id}`}
-											title={t('admin.drive_manage_policies', 'Manage policies')}
-											aria-label={t('admin.drive_manage_policies', 'Manage policies')}
-											onclick={() => openManagePolicies(d)}
-										>
-											<Icon name="shield-alt" />
-										</button>
-									</div>
-								</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-			</div>
+			{#snippet driveNameCell(d: Drive)}
+				{@const owner = d.kind === 'personal' ? personalDriveOwners[d.id] : undefined}
+				<div class="user-cell">
+					<strong>{d.name}</strong>
+					{#if d.kind === 'personal'}
+						{#if owner}
+							<span class="muted">{owner.username ?? owner.email}</span>
+						{:else}
+							<span class="muted">{t('common.loading', 'Loading…')}</span>
+						{/if}
+					{/if}
+				</div>
+			{/snippet}
+
+			{#snippet driveKindCell(d: Drive)}
+				<div class="drive-kind-cell">
+					<span class="section-chip section-chip--{d.kind === 'shared' ? 'admin' : 'user'}">
+						{driveKindLabel(d)}
+					</span>
+					{#if driveDefaultSuffix(d)}
+						<span class="muted drive-kind-cell__suffix">{driveDefaultSuffix(d)}</span>
+					{/if}
+				</div>
+			{/snippet}
+
+			{#snippet driveOwnersCell(d: Drive)}
+				{#if driveMembers[d.id]}
+					<OwnerAvatarStack members={driveMembers[d.id]} />
+				{:else}
+					<span class="muted">{t('common.loading', 'Loading…')}</span>
+				{/if}
+			{/snippet}
+
+			{#snippet driveUsageCell(d: Drive)}
+				{@const effectiveQuota =
+					d.kind === 'personal' ? null : d.quota_bytes && d.quota_bytes > 0 ? d.quota_bytes : null}
+				{@const pct =
+					effectiveQuota !== null ? Math.min(100, (d.used_bytes / effectiveQuota) * 100) : null}
+				<div class="quota-cell">
+					{#if pct !== null}
+						<div class="quota-bar">
+							<div
+								class="quota-fill"
+								class:quota-fill--warn={pct > 70}
+								class:quota-fill--danger={pct > 90}
+								style:width="{pct}%"
+							></div>
+						</div>
+					{/if}
+					<span class="muted">
+						{formatBytes(d.used_bytes)} / {effectiveQuota !== null
+							? formatBytes(effectiveQuota)
+							: '∞'}
+					</span>
+				</div>
+			{/snippet}
+
+			{#snippet driveCreatedCell(d: Drive)}
+				{coarseTimeAgo(d.created_at)}
+			{/snippet}
+
+			{#snippet driveActionsCell(d: Drive)}
+				<!-- Wrapper div carries the `actions` flex layout; the
+				     <td> stays a plain table cell so its baseline +
+				     bottom-border align with the rest of the row even on
+				     personal-drive rows where the wrapper is empty. -->
+				<div class="actions actions--drive">
+					<!-- Each action sits in a fixed grid column so icons
+					     line up across rows even when the row's drive
+					     kind doesn't support some of them (personal drives
+					     have no owner roster; default drives can't be
+					     deleted). Inapplicable actions render as invisible
+					     placeholders to reserve their column. -->
+					{#if d.kind === 'shared'}
+						<button
+							class="btn-action"
+							data-testid={`admin-drive-manage-owners-${d.id}`}
+							title={t('admin.drive_manage_owners', 'Manage owners')}
+							aria-label={t('admin.drive_manage_owners', 'Manage owners')}
+							onclick={() => openManageOwners(d)}
+						>
+							<Icon name="users-cog" />
+						</button>
+					{:else}
+						<span class="btn-action btn-action--placeholder" aria-hidden="true"></span>
+					{/if}
+					<!-- Shared-drive quota edit. Personal drives use the
+					     owner user's `storage_quota_bytes` envelope; the
+					     backend refuses PATCH /api/drives/{id}/quota on a
+					     personal drive with 400 (see the service-layer
+					     guard and Step 25 of drive_quota.hurl). Render an
+					     invisible placeholder on personal rows so the
+					     column stays aligned. -->
+					{#if d.kind === 'shared'}
+						<button
+							class="btn-action"
+							data-testid={`admin-drive-edit-quota-${d.id}`}
+							title={t('admin.drive_edit_quota', 'Edit quota')}
+							aria-label={t('admin.drive_edit_quota', 'Edit quota')}
+							onclick={() => openDriveQuota(d)}
+						>
+							<Icon name="gauge-simple-high" />
+						</button>
+					{:else}
+						<span class="btn-action btn-action--placeholder" aria-hidden="true"></span>
+					{/if}
+					<!-- Default-personal drives can never be deleted
+					     (backend returns 405). Render an invisible
+					     placeholder so the row's columns still line up
+					     with the deletable rows above and below. -->
+					{#if !d.default_for_user}
+						<ConfirmButton
+							icon="trash-alt"
+							variant="icon"
+							data-testid={`admin-drive-delete-${d.id}`}
+							title={t('admin.drive_delete', 'Delete drive')}
+							onconfirm={() => requestDeleteDrive(d)}
+						/>
+					{:else}
+						<span class="btn-action btn-action--placeholder" aria-hidden="true"></span>
+					{/if}
+					<!-- D5 policy editor — admin-only mutation (the
+					     owner UI no longer surfaces policies at all).
+					     Available on every drive kind including personal,
+					     so the operator can lock a personal drive's
+					     external-sharing surface from outside. -->
+					<button
+						class="btn-action"
+						data-testid={`admin-drive-manage-policies-${d.id}`}
+						title={t('admin.drive_manage_policies', 'Manage policies')}
+						aria-label={t('admin.drive_manage_policies', 'Manage policies')}
+						onclick={() => openManagePolicies(d)}
+					>
+						<Icon name="shield-alt" />
+					</button>
+				</div>
+			{/snippet}
+
+			<DataTable
+				variant="drives"
+				rows={drivesList}
+				rowKey={(d) => d.id}
+				columns={[
+					{
+						area: 'who',
+						label: t('admin.drive_name', 'Name'),
+						cell: driveNameCell,
+						unlabelled: true
+					},
+					{
+						area: 'kind',
+						label: t('admin.drive_kind', 'Kind'),
+						cell: driveKindCell
+					},
+					{
+						area: 'owners',
+						label: t('admin.drive_owners', 'Owners'),
+						cell: driveOwnersCell
+					},
+					{
+						area: 'usage',
+						label: t('admin.drive_usage', 'Usage'),
+						cell: driveUsageCell
+					},
+					{
+						area: 'created',
+						label: t('admin.drive_created_at', 'Created'),
+						cell: driveCreatedCell,
+						cellClass: 'muted'
+					},
+					{
+						area: 'actions',
+						label: '',
+						cell: driveActionsCell,
+						unlabelled: true
+					}
+				]}
+			/>
 		{/if}
 	{:else if tab === 'policies'}
 		<!-- Self-contained: loads its own defaults and findings, so there is
