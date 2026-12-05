@@ -144,6 +144,13 @@ pub struct AppPasswordSummaryDto {
     /// misses, so at most once per TTL per credential. Of limited use for
     /// identifying a device, since everything behind one NAT reports the
     /// same address.
+    /// Omitted when absent rather than serialised as null, so the spec can
+    /// declare this as the TYPE directly instead of a `oneOf` union with
+    /// null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+    /// only describe as `any`, and an untyped field is worse for a client
+    /// than an absent one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = IpGeoLocDto)]
     pub last_used_ip: Option<IpGeoLocDto>,
     /// User agent at the last uncached verification.
     ///

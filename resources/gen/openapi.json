@@ -18517,15 +18517,8 @@
             ]
           },
           "last_used_ip": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/IpGeoLocDto",
-                "description": "Source address at the last uncached verification.\n\nA sample rather than a log — written only when the Basic-auth cache\nmisses, so at most once per TTL per credential. Of limited use for\nidentifying a device, since everything behind one NAT reports the\nsame address."
-              }
-            ]
+            "$ref": "#/components/schemas/IpGeoLocDto",
+            "description": "Source address at the last uncached verification.\n\nA sample rather than a log — written only when the Basic-auth cache\nmisses, so at most once per TTL per credential. Of limited use for\nidentifying a device, since everything behind one NAT reports the\nsame address.\nOmitted when absent rather than serialised as null, so the spec can\ndeclare this as the TYPE directly instead of a `oneOf` union with\nnull — which OpenAPI 3.1 encodes correctly but which a diff tool can\nonly describe as `any`, and an untyped field is worse for a client\nthan an absent one."
           },
           "last_used_ua": {
             "type": [
@@ -20927,15 +20920,8 @@
             "description": "When the device was AUTHORISED — the approval moment."
           },
           "created_ip": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/IpGeoLocDto",
-                "description": "Where the human approved it from. The device never reaches the\napproval endpoint, so this is the approver's browser.\n\nAn address and its country are ONE value here, as on every other\nsurface that carries one. This was the last field left as a bare\nstring, which meant the same concept had two wire shapes and a\nclient had to know which door it came through."
-              }
-            ]
+            "$ref": "#/components/schemas/IpGeoLocDto",
+            "description": "Where the human approved it from. The device never reaches the\napproval endpoint, so this is the approver's browser.\n\nAn address and its country are ONE value here, as on every other\nsurface that carries one. This was the last field left as a bare\nstring, which meant the same concept had two wire shapes and a\nclient had to know which door it came through.\nOmitted when absent rather than serialised as null, so the spec can\ndeclare this as the TYPE directly instead of a `oneOf` union with\nnull — which OpenAPI 3.1 encodes correctly but which a diff tool can\nonly describe as `any`, and an untyped field is worse for a client\nthan an absent one."
           },
           "expires_at": {
             "type": "string"
@@ -20953,15 +20939,8 @@
             "description": "Genuine liveness, maintained per request. This is the field that\nmakes the list answer \"is this thing still talking to me?\",\nwhich the old one could not."
           },
           "last_seen_ip": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/IpGeoLocDto",
-                "description": "Where the device is actually being used from, to within the\nlast-seen flush interval. A mismatch against `created_ip` is\nworth an operator's attention."
-              }
-            ]
+            "$ref": "#/components/schemas/IpGeoLocDto",
+            "description": "Where the device is actually being used from, to within the\nlast-seen flush interval. A mismatch against `created_ip` is\nworth an operator's attention.\nOmitted when absent rather than serialised as null, so the spec can\ndeclare this as the TYPE directly instead of a `oneOf` union with\nnull — which OpenAPI 3.1 encodes correctly but which a diff tool can\nonly describe as `any`, and an untyped field is worse for a client\nthan an absent one."
           },
           "status": {
             "type": "string",
@@ -22151,14 +22130,8 @@
             "description": "Last observed request from this user, from ANY session, and where\nfrom. Distinct from `last_login_at`: this moves whenever the account\ndoes anything, that only on an interactive sign-in — so a desktop\nclient syncing nightly keeps this fresh and that stale.\n\nWritten by `LastSeenTracker`'s batched flush, so it lags by up to its\n30 s window, and it comes from the APP clock while `last_login_at`\ncomes from the database's. Don't subtract one from the other."
           },
           "last_seen_ip": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/IpGeoLocDto"
-              }
-            ]
+            "$ref": "#/components/schemas/IpGeoLocDto",
+            "description": "Omitted when absent rather than serialised as null, so the spec can\ndeclare this as the TYPE directly instead of a `oneOf` union with\nnull — which OpenAPI 3.1 encodes correctly but which a diff tool can\nonly describe as `any`, and an untyped field is worse for a client\nthan an absent one."
           },
           "opaque_migrated": {
             "type": "boolean",
@@ -25850,15 +25823,8 @@
             "format": "date-time"
           },
           "created_ip": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/IpGeoLocDto",
-                "description": "IP the session was CREATED from: the login IP, or for\n`origin = device` the approver's browser IP. Inherited across\nrotation, so it stays the family's authorisation point rather\nthan drifting to \"where it last refreshed\".\n\nAn `IpGeoLocDto` rather than a bare string since the geolocation\nwork: the address and what it resolves to are one value, so a\ncountry without its address is not representable."
-              }
-            ]
+            "$ref": "#/components/schemas/IpGeoLocDto",
+            "description": "IP the session was CREATED from: the login IP, or for\n`origin = device` the approver's browser IP. Inherited across\nrotation, so it stays the family's authorisation point rather\nthan drifting to \"where it last refreshed\".\n\nAn `IpGeoLocDto` rather than a bare string since the geolocation\nwork: the address and what it resolves to are one value, so a\ncountry without its address is not representable.\nOmitted when absent rather than serialised as null, so the spec can\ndeclare this as the TYPE directly instead of a `oneOf` union with\nnull — which OpenAPI 3.1 encodes correctly but which a diff tool can\nonly describe as `any`, and an untyped field is worse for a client\nthan an absent one."
           },
           "dpop_jkt_prefix": {
             "type": [
@@ -25901,15 +25867,8 @@
             "description": "Wall-clock time this session was last observed serving an\nauthenticated request. Moved forward per request by the\nin-process [`LastSeenTracker`](crate::infrastructure::services::last_seen_tracker)\nvia a batched UPDATE every 30 s — so this value trails the\ntrue \"last seen\" by at most one flush interval on a running\nserver. On DB read it always converges after a graceful\nshutdown flush. Distinct from `created_at`: that only moves\non session rotation (silent refresh), so its resolution is\ncapped at the access-token TTL. The admin table renders a\n\"last seen X ago\" column off this field."
           },
           "last_seen_ip": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/IpGeoLocDto",
-                "description": "IP the session was last USED from, to within the last-seen\nflush interval. `None` until it serves a request.\n\nRendered beside `created_ip` because **the mismatch is the\nsignal**: a session authorised from one address and now used\nfrom another is the shape of a stolen credential, which neither\ncolumn shows alone."
-              }
-            ]
+            "$ref": "#/components/schemas/IpGeoLocDto",
+            "description": "IP the session was last USED from, to within the last-seen\nflush interval. `None` until it serves a request.\n\nRendered beside `created_ip` because **the mismatch is the\nsignal**: a session authorised from one address and now used\nfrom another is the shape of a stolen credential, which neither\ncolumn shows alone.\nOmitted when absent rather than serialised as null, so the spec can\ndeclare this as the TYPE directly instead of a `oneOf` union with\nnull — which OpenAPI 3.1 encodes correctly but which a diff tool can\nonly describe as `any`, and an untyped field is worse for a client\nthan an absent one."
           },
           "origin": {
             "$ref": "#/components/schemas/SessionOrigin",

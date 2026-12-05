@@ -131,6 +131,13 @@ pub struct SessionSummaryDto {
     /// An `IpGeoLocDto` rather than a bare string since the geolocation
     /// work: the address and what it resolves to are one value, so a
     /// country without its address is not representable.
+    /// Omitted when absent rather than serialised as null, so the spec can
+    /// declare this as the TYPE directly instead of a `oneOf` union with
+    /// null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+    /// only describe as `any`, and an untyped field is worse for a client
+    /// than an absent one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = IpGeoLocDto)]
     pub created_ip: Option<IpGeoLocDto>,
     /// IP the session was last USED from, to within the last-seen
     /// flush interval. `None` until it serves a request.
@@ -139,6 +146,13 @@ pub struct SessionSummaryDto {
     /// signal**: a session authorised from one address and now used
     /// from another is the shape of a stolen credential, which neither
     /// column shows alone.
+    /// Omitted when absent rather than serialised as null, so the spec can
+    /// declare this as the TYPE directly instead of a `oneOf` union with
+    /// null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+    /// only describe as `any`, and an untyped field is worse for a client
+    /// than an absent one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = IpGeoLocDto)]
     pub last_seen_ip: Option<IpGeoLocDto>,
     pub user_agent: Option<String>,
     /// `true` iff the session is DPoP-bound. Rendered as a lock icon

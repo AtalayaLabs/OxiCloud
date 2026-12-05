@@ -223,7 +223,13 @@ pub struct FullUserDto {
     /// comes from the database's. Don't subtract one from the other.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<DateTime<Utc>>,
+    /// Omitted when absent rather than serialised as null, so the spec can
+    /// declare this as the TYPE directly instead of a `oneOf` union with
+    /// null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+    /// only describe as `any`, and an untyped field is worse for a client
+    /// than an absent one.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = crate::application::dtos::ip_geoloc_dto::IpGeoLocDto)]
     pub last_seen_ip: Option<crate::application::dtos::ip_geoloc_dto::IpGeoLocDto>,
     /// Account-active flag — a deactivated user couldn't reach `/me`
     /// anyway, but admin needs to see it.

@@ -631,10 +631,24 @@ pub struct DeviceInfoDto {
     /// surface that carries one. This was the last field left as a bare
     /// string, which meant the same concept had two wire shapes and a
     /// client had to know which door it came through.
+    /// Omitted when absent rather than serialised as null, so the spec can
+    /// declare this as the TYPE directly instead of a `oneOf` union with
+    /// null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+    /// only describe as `any`, and an untyped field is worse for a client
+    /// than an absent one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = crate::application::dtos::ip_geoloc_dto::IpGeoLocDto)]
     pub created_ip: Option<crate::application::dtos::ip_geoloc_dto::IpGeoLocDto>,
     /// Where the device is actually being used from, to within the
     /// last-seen flush interval. A mismatch against `created_ip` is
     /// worth an operator's attention.
+    /// Omitted when absent rather than serialised as null, so the spec can
+    /// declare this as the TYPE directly instead of a `oneOf` union with
+    /// null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+    /// only describe as `any`, and an untyped field is worse for a client
+    /// than an absent one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = crate::application::dtos::ip_geoloc_dto::IpGeoLocDto)]
     pub last_seen_ip: Option<crate::application::dtos::ip_geoloc_dto::IpGeoLocDto>,
     /// Whether the session is DPoP-bound. Device-flow sessions are
     /// unbound by design (CLI and TV clients have no WebCrypto), so a

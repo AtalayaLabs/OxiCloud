@@ -345,7 +345,20 @@ export type AppPasswordSummaryDto = {
     id: string;
     label: string;
     last_used_at?: string | null;
-    last_used_ip?: null | IpGeoLocDto;
+    /**
+     * Source address at the last uncached verification.
+     *
+     * A sample rather than a log — written only when the Basic-auth cache
+     * misses, so at most once per TTL per credential. Of limited use for
+     * identifying a device, since everything behind one NAT reports the
+     * same address.
+     * Omitted when absent rather than serialised as null, so the spec can
+     * declare this as the TYPE directly instead of a `oneOf` union with
+     * null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+     * only describe as `any`, and an untyped field is worse for a client
+     * than an absent one.
+     */
+    last_used_ip?: IpGeoLocDto;
     /**
      * User agent at the last uncached verification.
      *
@@ -1997,7 +2010,21 @@ export type DeviceInfoDto = {
      * When the device was AUTHORISED — the approval moment.
      */
     created_at: string;
-    created_ip?: null | IpGeoLocDto;
+    /**
+     * Where the human approved it from. The device never reaches the
+     * approval endpoint, so this is the approver's browser.
+     *
+     * An address and its country are ONE value here, as on every other
+     * surface that carries one. This was the last field left as a bare
+     * string, which meant the same concept had two wire shapes and a
+     * client had to know which door it came through.
+     * Omitted when absent rather than serialised as null, so the spec can
+     * declare this as the TYPE directly instead of a `oneOf` union with
+     * null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+     * only describe as `any`, and an untyped field is worse for a client
+     * than an absent one.
+     */
+    created_ip?: IpGeoLocDto;
     expires_at: string;
     /**
      * The SESSION id — what `DELETE /api/auth/device/devices/{id}`
@@ -2017,7 +2044,17 @@ export type DeviceInfoDto = {
      * which the old one could not.
      */
     last_seen_at: string;
-    last_seen_ip?: null | IpGeoLocDto;
+    /**
+     * Where the device is actually being used from, to within the
+     * last-seen flush interval. A mismatch against `created_ip` is
+     * worth an operator's attention.
+     * Omitted when absent rather than serialised as null, so the spec can
+     * declare this as the TYPE directly instead of a `oneOf` union with
+     * null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+     * only describe as `any`, and an untyped field is worse for a client
+     * than an absent one.
+     */
+    last_seen_ip?: IpGeoLocDto;
     /**
      * `active`, or `expired` for a row past `expires_at` that nobody
      * revoked. Revoked sessions are not listed at all.
@@ -3158,7 +3195,14 @@ export type FullUserDto = {
      * comes from the database's. Don't subtract one from the other.
      */
     last_seen_at?: string | null;
-    last_seen_ip?: null | IpGeoLocDto;
+    /**
+     * Omitted when absent rather than serialised as null, so the spec can
+     * declare this as the TYPE directly instead of a `oneOf` union with
+     * null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+     * only describe as `any`, and an untyped field is worse for a client
+     * than an absent one.
+     */
+    last_seen_ip?: IpGeoLocDto;
     /**
      * TRUE when the user has completed ≥1 successful OPAQUE login.
      * Distinct from `opaque_registered`: an admin can invalidate the
@@ -6015,7 +6059,22 @@ export type SessionOrigin = 'password' | 'opaque' | 'magic_link' | 'oidc' | 'dev
  */
 export type SessionSummaryDto = {
     created_at: string;
-    created_ip?: null | IpGeoLocDto;
+    /**
+     * IP the session was CREATED from: the login IP, or for
+     * `origin = device` the approver's browser IP. Inherited across
+     * rotation, so it stays the family's authorisation point rather
+     * than drifting to "where it last refreshed".
+     *
+     * An `IpGeoLocDto` rather than a bare string since the geolocation
+     * work: the address and what it resolves to are one value, so a
+     * country without its address is not representable.
+     * Omitted when absent rather than serialised as null, so the spec can
+     * declare this as the TYPE directly instead of a `oneOf` union with
+     * null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+     * only describe as `any`, and an untyped field is worse for a client
+     * than an absent one.
+     */
+    created_ip?: IpGeoLocDto;
     /**
      * First 8 chars of the DPoP thumbprint when bound, `None` otherwise.
      * Enough to distinguish two bindings of the same user across
@@ -6081,7 +6140,21 @@ export type SessionSummaryDto = {
      * "last seen X ago" column off this field.
      */
     last_seen_at: string;
-    last_seen_ip?: null | IpGeoLocDto;
+    /**
+     * IP the session was last USED from, to within the last-seen
+     * flush interval. `None` until it serves a request.
+     *
+     * Rendered beside `created_ip` because **the mismatch is the
+     * signal**: a session authorised from one address and now used
+     * from another is the shape of a stolen credential, which neither
+     * column shows alone.
+     * Omitted when absent rather than serialised as null, so the spec can
+     * declare this as the TYPE directly instead of a `oneOf` union with
+     * null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+     * only describe as `any`, and an untyped field is worse for a client
+     * than an absent one.
+     */
+    last_seen_ip?: IpGeoLocDto;
     /**
      * How the session was minted — see [`SessionOrigin`]. Set at
      * INSERT time by the login handler and carried over on refresh

@@ -88,7 +88,11 @@ HTTP 200
 [Asserts]
 jsonpath "$.sessions" count == 1
 jsonpath "$.sessions[0].created_ip.ip" == "198.51.100.7"
-jsonpath "$.sessions[0].last_seen_ip" == null
+# ABSENT, not null. The field is omitted when there is no observation,
+# which is what lets the spec declare it as `IpGeoLocDto` directly instead
+# of a `oneOf` union with null — a union OpenAPI 3.1 reads correctly and a
+# diff tool can only call `any`, telling a consumer nothing about the shape.
+jsonpath "$.sessions[0].last_seen_ip" not exists
 # The RESOLVED branch, end to end: the fixture maps
 # 198.51.100.0/24 to FR, so this proves the whole path — proxy
 # header, login stamp, lookup, enrichment pass, wire.

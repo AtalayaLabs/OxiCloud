@@ -171,6 +171,36 @@ async fn main() {
 
     mark_policies(&mut openapi, &registry);
 
+    // A field typed `Option<SomeRef>` is emitted as `oneOf: [null, $ref]`,
+    // which OpenAPI 3.1 reads correctly and a diff tool can only describe as
+    // `any` — so a consumer is told nothing about the shape. The remedy,
+    // where the wire allows it, is to omit the field when absent and declare
+    // the type directly (`skip_serializing_if` + `schema(value_type = …)`),
+    // which is what the five address fields do.
+    //
+    // This gate FREEZES the existing count rather than demanding the sweep:
+    // converting the rest means deciding per field whether null stays on the
+    // wire, and that is a breaking change each time. New ones, though, are
+    // cheap to avoid at the moment of writing — which is the only moment
+    // anyone has the context to decide.
+    let unions = count_nullable_ref_unions(&openapi);
+    if unions > NULLABLE_REF_UNION_BUDGET {
+        eprintln!(
+            "\n{unions} nullable-$ref unions in the spec, budget is \
+             {NULLABLE_REF_UNION_BUDGET}.\n\n  \
+             A new `Option<SomeDto>` field emits `oneOf: [null, $ref]`, which \
+             a consumer reads as untyped.\n  Prefer omitting the field when \
+             absent and naming the type directly:\n\n    \
+             #[serde(skip_serializing_if = \"Option::is_none\")]\n    \
+             #[schema(value_type = SomeDto)]\n    pub field: Option<SomeDto>,\n\n  \
+             If null genuinely has to stay on the wire, raise \
+             NULLABLE_REF_UNION_BUDGET in src/bin/generate-openapi.rs and say \
+             why.\n"
+        );
+        std::process::exit(1);
+    }
+    println!("nullable-$ref unions: {unions} (budget {NULLABLE_REF_UNION_BUDGET})");
+
     let json =
         serde_json::to_string_pretty(&openapi).expect("Failed to serialize OpenAPI spec to JSON");
 
@@ -181,4 +211,49 @@ async fn main() {
     fs::write(&output_path, json).expect("Failed to write OpenAPI spec to file");
 
     println!("OpenAPI spec written to {}", output_path.display());
+}
+
+/// What the spec is allowed to carry today, not a target.
+///
+/// Lower it when a union is removed; raising it needs a reason in the
+/// commit message. 27 at the time of writing, every one of them a field
+/// typed `Option<SomeRef>` that predates the gate.
+const NULLABLE_REF_UNION_BUDGET: usize = 27;
+
+/// Counts `oneOf`/`anyOf` lists that mix `type: null` with a `$ref`.
+///
+/// Walks the whole document rather than just `components`, because an
+/// inline response schema can carry the same shape.
+fn count_nullable_ref_unions(spec: &utoipa::openapi::OpenApi) -> usize {
+    fn walk(node: &serde_json::Value, found: &mut usize) {
+        match node {
+            serde_json::Value::Object(map) => {
+                for key in ["oneOf", "anyOf"] {
+                    if let Some(serde_json::Value::Array(variants)) = map.get(key) {
+                        let has_null = variants
+                            .iter()
+                            .any(|v| v.get("type").and_then(|t| t.as_str()) == Some("null"));
+                        let has_ref = variants.iter().any(|v| v.get("$ref").is_some());
+                        if has_null && has_ref {
+                            *found += 1;
+                        }
+                    }
+                }
+                for value in map.values() {
+                    walk(value, found);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item, found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let as_json = serde_json::to_value(spec).expect("the spec serialises");
+    let mut found = 0;
+    walk(&as_json, &mut found);
+    found
 }
