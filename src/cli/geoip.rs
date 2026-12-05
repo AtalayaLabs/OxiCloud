@@ -51,12 +51,26 @@ pub enum Action {
         /// A `.gz` URL is unpacked; anything else is written as-is.
         #[arg(long)]
         url: Option<String>,
+        /// Do nothing if the database already in place was built within this
+        /// many days. Exits 0 without fetching.
+        ///
+        /// For a container that runs this at START as well as on a timer: a
+        /// restart loop would otherwise re-download several megabytes every
+        /// time, and the data only changes monthly. Measured from the file's
+        /// own build date, not its mtime, so re-fetching the same month's
+        /// release does not make it look fresh.
+        #[arg(long, value_name = "DAYS")]
+        max_age_days: Option<u32>,
     },
 }
 
 pub async fn run(action: Action) -> u8 {
     match action {
-        Action::Update { path, url } => match update(path, url).await {
+        Action::Update {
+            path,
+            url,
+            max_age_days,
+        } => match update(path, url, max_age_days).await {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("geoip update failed: {e}");
@@ -66,7 +80,11 @@ pub async fn run(action: Action) -> u8 {
     }
 }
 
-async fn update(path: Option<PathBuf>, url: Option<String>) -> Result<(), String> {
+async fn update(
+    path: Option<PathBuf>,
+    url: Option<String>,
+    max_age_days: Option<u32>,
+) -> Result<(), String> {
     let path = match path.or_else(|| {
         std::env::var("OXICLOUD_GEOIP_DATABASE_PATH")
             .ok()
@@ -84,6 +102,24 @@ async fn update(path: Option<PathBuf>, url: Option<String>) -> Result<(), String
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+
+    // Fresh enough? Then do no network work at all. Checked by OPENING the
+    // existing file, so a corrupt one is treated as absent and replaced
+    // rather than trusted for its age.
+    if let Some(days) = max_age_days.filter(|d| *d > 0) {
+        if let Ok(current) = IpGeoLocationService::open(&path) {
+            let built = current.build_epoch() as i64;
+            let age_secs = chrono::Utc::now().timestamp() - built;
+            if built > 0 && age_secs < i64::from(days) * 24 * 60 * 60 {
+                println!(
+                    "{} was built {} and is within {days} days — nothing to do",
+                    path.display(),
+                    format_epoch(current.build_epoch()),
+                );
+                return Ok(());
+            }
+        }
     }
 
     // `.tmp` BESIDE the target, never in /tmp: the swap below is a
