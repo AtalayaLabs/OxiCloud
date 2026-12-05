@@ -327,6 +327,41 @@ mod tests {
         );
     }
 
+    /// The committed test fixture resolves exactly what it claims to.
+    ///
+    /// Not opt-in: the fixture is in the repo, so this always runs. It
+    /// exists because `tests/api/auth_session_ip_columns.hurl` asserts
+    /// `FR` on one address and no country on another, and those
+    /// assertions are only meaningful if the fixture really holds that.
+    /// A mis-regenerated fixture fails HERE, naming the address, instead
+    /// of failing an HTTP scenario that cannot say why.
+    #[test]
+    fn the_committed_fixture_holds_what_the_api_scenario_expects() {
+        let svc = IpGeoLocationService::open("tests/fixtures/geoip-country-test.mmdb")
+            .expect("the committed fixture must open — regenerate with scripts/helpers/make-geoip-fixture.py");
+
+        // The resolved branch, asserted as an exact country: these are RFC
+        // 5737 documentation ranges, so no vendor publishes them and the
+        // value cannot drift with a monthly release.
+        assert_eq!(svc.country("198.51.100.7").as_deref(), Some("FR"));
+        // The probe address, which is why `open` above succeeded at all.
+        assert_eq!(svc.country("8.8.8.8").as_deref(), Some("US"));
+        // Absent ON PURPOSE: this is the address the API scenario roams to,
+        // so leaving it out of the fixture is what lets two assertions
+        // there cover both branches of the enrichment pass.
+        assert_eq!(svc.country("203.0.113.9"), None);
+
+        // An IPv6 address against this IPv4-only fixture: the crate returns
+        // an error, which must surface as a plain miss. Realistic rather
+        // than hypothetical — a request arriving over IPv6 loopback stamps
+        // `::1`, and every page of a session list would then carry a
+        // per-row error if this were not swallowed.
+        assert_eq!(svc.country("::1"), None);
+        assert_eq!(svc.country("2001:db8::1"), None);
+
+        assert_eq!(svc.database_type(), "OxiCloud-Test-Country");
+    }
+
     /// Opt-in end-to-end check against a real database.
     ///
     /// Skipped unless `GEOIP_TEST_DATABASE` points at one, because the

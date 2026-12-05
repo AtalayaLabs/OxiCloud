@@ -9,6 +9,13 @@
 # refresh token, and neither field shows that alone. Both are
 # `{ ip, country? }` objects, so the asserts reach through `.ip`.
 #
+# Also the end-to-end cover for IP→country. `run.sh` points the
+# server at `tests/fixtures/geoip-country-test.mmdb`, which holds
+# 198.51.100.0/24 as FR and deliberately OMITS 203.0.113.0/24 —
+# so the two addresses below pin both branches of the enrichment
+# pass. Documentation ranges, so no vendor publishes them and the
+# expected country cannot drift with a monthly release.
+#
 # Depends on `OXICLOUD_TRUST_PROXY_CIDR=0.0.0.0/0` in
 # `tests/common/server.env` — without it every request looks like
 # the loopback peer and this file can assert nothing.
@@ -82,10 +89,10 @@ HTTP 200
 jsonpath "$.sessions" count == 1
 jsonpath "$.sessions[0].created_ip.ip" == "198.51.100.7"
 jsonpath "$.sessions[0].last_seen_ip" == null
-# Feature-OFF shape: no database is configured here, so the
-# enrichment pass must leave `country` ABSENT — not null, not "".
-# The UI renders the address either way, so only the wire shows it.
-jsonpath "$.sessions[0].created_ip.country" not exists
+# The RESOLVED branch, end to end: the fixture maps
+# 198.51.100.0/24 to FR, so this proves the whole path — proxy
+# header, login stamp, lookup, enrichment pass, wire.
+jsonpath "$.sessions[0].created_ip.country" == "FR"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -130,6 +137,13 @@ HTTP 200
 jsonpath "$.sessions" count == 1
 jsonpath "$.sessions[0].last_seen_ip.ip" == "203.0.113.9"
 jsonpath "$.sessions[0].created_ip.ip" == "198.51.100.7"
+# Both enrichment branches, from the two addresses already here:
+# 198.51.100.0/24 is in the fixture, 203.0.113.0/24 is left out of
+# it on purpose. So a country resolves on one field and is ABSENT
+# on the other — absent, not null and not "", which only the wire
+# can show since the UI renders the address either way.
+jsonpath "$.sessions[0].created_ip.country" == "FR"
+jsonpath "$.sessions[0].last_seen_ip.country" not exists
 
 
 # ─────────────────────────────────────────────────────────────
