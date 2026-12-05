@@ -524,9 +524,16 @@ Never duplicate logic across modules/components. Extract shared behaviour:
 - Mobile-first: media queries expand, they don't restrict.
 - Dark mode keys off `<html data-color-scheme="dark">`.
 - **Product norms live in `docs/architecture/ui-conventions.md`** — where a
-  card's action buttons sit, where a dialog's errors are rendered. Read it
-  before building a surface; add to it when two surfaces disagree and you
-  have to pick.
+  card's action buttons sit, where a dialog's errors are rendered, how a
+  cell stacks several facts. Read it before building a surface; add to it
+  when two surfaces disagree and you have to pick.
+- **A table that lists rows goes through `lib/components/DataTable.svelte`.**
+  Never hand-write `<table>` in a page: card mode needs `data-area` and
+  `data-label` on every cell, and writing them by hand fails silently. A new
+  table is a column list plus one `grid-template-areas` block under
+  `.section-table--<variant>`. The exceptions — detail tables inside an
+  expanded row, a capability matrix, the log viewer — are named in
+  `ui-conventions.md` § Every section table goes through `DataTable`.
 
 ## Frontend Pre-commit checks
 

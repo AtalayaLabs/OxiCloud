@@ -149,6 +149,64 @@ narrow) and the app-password list with `lastSeenAgo`
 wording is not. Worth unifying, but it changes one surface's copy either
 way, so it is a decision rather than a cleanup.
 
+### Every section table goes through `DataTable`
+
+**A table that lists rows under a section header is rendered by
+`lib/components/DataTable.svelte`. Do not hand-write `<table>` in a page.**
+
+A new one needs three things and no CSS beyond the third:
+
+1. a snippet per column — `{#snippet createdCell(row)}…{/snippet}`;
+2. a `columns` array naming each column's `area`, `label` and `cell`, built
+   in the MARKUP (snippets live in the template's scope, not the script's);
+3. a `grid-template-areas` block in `styles/ported/section.css` under
+   `.section-table--<variant>`, which is how the table stacks into cards at
+   phone width.
+
+**Why this is a rule and not a preference.** Card mode needs `data-area` and
+`data-label` on every cell, and hand-writing them fails silently: a wrong
+area lands the cell in flow and reads as a styling accident; a missing one
+leaves the cell uncaptioned once the header is gone. The sessions table
+shipped that bug twice — first with positional `nth-child` rules, then when
+a conditional column shifted every index — and the app-password list simply
+had no card mode at all, overflowing sideways on a phone, because its
+wrapper carried `section-table--cards` with no variant to name the areas.
+The class alone does nothing. A column list cannot make either mistake.
+
+Two constraints come with it, both reported by svelte-check as unused
+selectors when you get them wrong:
+
+- a `cellClass` must be a GLOBAL class — the `<td>` is rendered by
+  `DataTable`, so a rule in the caller's scoped `<style>` never matches it;
+- the same for any row-level rule, since `rowClass` lands on a `<tr>` the
+  component owns. Both belong in `section.css` under the variant.
+
+**Through it today:** the sessions table (`SessionsTable`, shared by the
+admin panel and My Profile), the app-password list, and admin's users,
+external mounts and drives.
+
+**Not yet, and that is debt rather than precedent** — do not copy from
+these:
+
+| | |
+|---|---|
+| admin jobs (`AdminJobsPanel.svelte`) | a plain section table; same state mounts was in, with no card mode |
+| admin plugins (`admin/[[tab]]`) | likewise |
+
+**Genuinely different shapes**, where the rule does not apply and judgement
+does:
+
+| | why |
+|---|---|
+| `jobs-panel__inner-table`, and the table nested inside it | detail tables inside an expanded row, not a section's row list — stacking them into cards says nothing |
+| `dp__table` (`AdminDrivePoliciesPanel`) | a capability matrix (areas × access), not a list of rows |
+| `logs-table` (`admin/[[tab]]`) | a log viewer: dense, monospaced, scrolled rather than stacked |
+| `ResourceList` | the files/photos surface, with its own selection, sorting and drag machinery; not a `<table>` at all |
+
+If a new table is one of those shapes, say so in a comment where you write
+it. A hand-written `<table>` with no such note reads as someone who did not
+know the rule.
+
 ## Adding a norm
 
 Add one when two surfaces disagree and you have to pick, or when a reviewer
