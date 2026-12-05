@@ -54,9 +54,29 @@ A subcommand, not a flag and not the server. It joins the existing
 server.
 
 ```
-oxicloud geoip update    # fetch this month's file to the configured path
-oxicloud geoip verify    # load the configured file, print a sample lookup
+oxicloud geoip update    # fetch, verify, swap in; keeps one previous copy
 ```
+
+**One command, because verification is part of updating rather than a thing
+you can forget to do.** Ed's sequence, which is also what makes a separate
+`verify` redundant:
+
+1. download to `$OXICLOUD_GEOIP_DATABASE_PATH.tmp` — *beside* the target,
+   not in `/tmp`, so the swap below is a rename within one filesystem and
+   therefore atomic;
+2. open the `.tmp` with `maxminddb` and check it (below) — a half-downloaded
+   file never reaches the configured path at all;
+3. swap it in, keeping the previous file as `…​.old`;
+4. report the file's build date, so a cron log says what it got.
+
+A `geoip verify` would only answer "is the file at the path good?", and
+after an update the answer is yes by construction. The one case it would
+have covered is a file the operator placed BY HAND — the air-gapped route.
+That is already covered, by the fail-fast rule above: the server refuses to
+boot on an unreadable database, naming the path. A panic is a blunt way to
+learn, but it is the project's existing convention for broken config, and a
+second command that an operator has to know to run is not better than an
+error they cannot miss.
 
 Not `--download-ip-db`: the v0.9.0 help text shows flags were deliberately
 migrated to `<noun> <action>` (`--select-storage` → `storage select`,
@@ -70,10 +90,9 @@ Four reasons this beats documenting a URL for the operator to `curl`:
   month and an operator's cron silently 404s. The subcommand computes the
   current month and falls back to the previous one — the new month's file
   is not published at 00:00 on the 1st.
-- **It can be atomic.** Download → gunzip → open with `maxminddb` and
-  resolve a known address → only then move into place. A truncated file at
-  the configured path is a boot panic under the fail-fast rule above, so
-  verify-then-move is not optional.
+- **It can be atomic.** The `.tmp` → verify → swap sequence above. A
+  truncated file at the configured path is a boot panic under the fail-fast
+  rule, so verify-before-swap is not optional.
 - **The operator owns the schedule.** `oxicloud geoip update` in their own
   cron or systemd timer gives refresh with no mirror of ours and no
   in-server timer phoning db-ip.com.
@@ -91,6 +110,47 @@ reaches out to a third party every month is the thing `AGENTS.md` means by
 "nothing may silently depend on a cloud service". The subcommand is the
 primitive; the job is a convenience on top of it, and the operator opting
 in is what makes it acceptable.
+
+### The swap, and the four things that make it correct
+
+**Hardlink the old file, then rename over the target.** The obvious
+sequence — rename `path` to `path.old`, then rename `path.tmp` to `path` —
+leaves a window with nothing at `path`, and a server starting in that window
+fails to boot. Instead:
+
+```
+unlink(path.old)        # link() refuses an existing target; nothing reads .old
+link(path, path.old)    # instant, no second copy on disk
+rename(path.tmp, path)  # atomic, replaces in place
+```
+
+`path` is never absent, and `.old` costs no space until the next update
+breaks the link.
+
+**Verify the TYPE, not just a lookup.** A sample lookup does not catch the
+realistic mistake, because a City database answers a country query
+perfectly well — so downloading the wrong variant would pass. MMDB metadata
+carries `database_type` (`DBIP-Country-Lite`, `GeoLite2-Country`, …) and
+`build_epoch`; check the type contains `Country`, and refuse to replace a
+file with an OLDER build than the one in place. The lookup is still worth
+doing for a known public address, since it catches a structurally valid file
+with no data in it.
+
+**A running server keeps serving the old data.** The database is
+memory-mapped, so a rename leaves the previous inode alive for the process
+holding it. `geoip update` therefore takes effect at the next restart unless
+the server learns to reopen the path. Say so in the command's own output —
+an operator who updates, sees "ok", and observes no change will otherwise
+assume the update failed.
+
+**Two updates at once must not interleave.** Both would write the same
+`.tmp`. Create it with `O_EXCL` and exit with a clear message if it already
+exists, rather than inventing a lock file: a stale `.tmp` from a killed run
+is itself the signal, and deleting it is an obvious remedy.
+
+`…​.old` exists for one purpose: a human rolling back by renaming it over
+the target. One generation only — more would need a retention policy, and
+the file is re-downloadable in a single command.
 
 ## Why not mirror it
 
