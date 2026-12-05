@@ -1,6 +1,6 @@
 # Plan — country for an IP address
 
-**Status: SHIPPED** on `feat/ip-geolocalisation`, and verified on a live
+**Status: IMPLEMENTED.** Shipped on `feat/ip-geolocalisation` and verified on a live
 instance — a session created through `X-Forwarded-For: 8.8.8.8` renders
 `8.8.8.8 États-Unis` from a wire that carried only `US`.
 
