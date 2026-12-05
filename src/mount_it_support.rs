@@ -21,7 +21,8 @@
 //! ```
 //!
 //! Re-run it after a reboot or `podman machine start`: the forward dies with
-//! the machine and the SSH port changes each time (observed 65441 → 62004).
+//! the machine, and the SSH port CAN change (observed 65441 → 62004, though a
+//! later restart kept the port — so it is derived rather than recorded).
 //! The recipe is idempotent — it probes the existing socket and rebuilds
 //! only if the API does not answer.
 //!

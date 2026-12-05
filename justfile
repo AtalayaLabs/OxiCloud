@@ -217,9 +217,12 @@ coverage-integration filter='mount':
 # right after `podman machine start` and dangles later. A socket under $HOME
 # does not have that problem.
 #
-# The SSH port CHANGES on every `podman machine start` (observed 65441 ->
-# 62004), so it is derived here rather than written down. Re-run this after
-# a reboot or a machine restart; it is idempotent.
+# The SSH port CAN change across `podman machine start` (observed 65441 ->
+# 62004; a later restart kept it), so it is derived here rather than written
+# down. Re-run this after a reboot or a machine restart: the forward dies
+# with the machine even when the port survives. Idempotent — it probes the
+# existing socket and rebuilds only when the API does not answer, which is
+# what a restart leaves behind.
 #
 #   just podman-docker-socket
 #   export DOCKER_HOST="unix://$HOME/.podman-docker.sock"
