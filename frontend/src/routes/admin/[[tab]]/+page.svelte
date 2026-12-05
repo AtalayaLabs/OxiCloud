@@ -4688,9 +4688,16 @@
 	{:else if tab === 'jobs'}
 		<AdminJobsPanel />
 	{:else if !pluginsAvailable}
+		<!-- Same glyph as the sidebar's Plugins entry. `box` said "a parcel",
+		     which is not what this page is about — and an empty state is
+		     exactly where a reader needs the icon to confirm they are where
+		     they meant to be. -->
 		<EmptyState
-			icon="box"
-			title={t('admin.plugins_disabled', 'The plugin subsystem is disabled.')}
+			icon="puzzle-piece"
+			title={t(
+				'admin.plugins_disabled',
+				'Plugins are disabled on this server. Set OXICLOUD_ENABLE_PLUGINS=true (and build with the "plugins" feature) to manage WASM plugins here.'
+			)}
 		/>
 	{:else if pluginsError}
 		<EmptyState icon="exclamation-circle" title={pluginsError} error />
@@ -4726,7 +4733,7 @@
 		</section>
 		{#if plugins.length === 0}
 			<EmptyState
-				icon="box"
+				icon="puzzle-piece"
 				title={t('admin.no_plugins', 'No plugins installed.')}
 				hint={t('admin.plugins_install_hint', 'Upload a plugin bundle (.zip).')}
 			/>
