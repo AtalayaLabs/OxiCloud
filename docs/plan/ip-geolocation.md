@@ -103,13 +103,37 @@ Four reasons this beats documenting a URL for the operator to `curl`:
 stale or wrong-variant file resolves nothing and looks exactly like "no
 match for this address".
 
-**Not a scheduled job, at least not first.** There is a job registry
-(`OXICLOUD_SCHEDULED_JOBS`) and a `geoip_refresh` job could wrap this
-later, but it would have to ship OFF by default: a server that quietly
-reaches out to a third party every month is the thing `AGENTS.md` means by
-"nothing may silently depend on a cloud service". The subcommand is the
-primitive; the job is a convenience on top of it, and the operator opting
-in is what makes it acceptable.
+### Why not a job that downloads it periodically
+
+Three reasons, the first of which is the one that actually decides it.
+
+**Because the operator may be using their own database.** Per Ed. The whole
+design is "you supply the file": DB-IP Lite, or GeoLite2 refreshed by
+MaxMind's own `geoipupdate` with the operator's licence key, or a copy
+carried onto an air-gapped host. A server that downloads on a timer
+contradicts that contract — and in the MaxMind case it would literally
+fight the operator's own tool over the same path, each replacing the
+other's file on its own schedule. The subcommand can refuse to clobber a
+hand-placed file (`--force`); a background job cannot ask.
+
+**Because `AGENTS.md` says nothing may silently depend on a cloud
+service.** A server that quietly reaches out to db-ip.com every month is
+exactly that, and "off by default" only narrows the problem rather than
+removing it.
+
+**Because their scheduler is better at scheduling than ours.** cron and
+systemd timers already give logging, failure mail, retry and `systemctl
+list-timers` visibility, aligned with db-ip's monthly publish. An in-server
+job would have to reimplement the parts an operator actually needs when a
+download fails at 3am.
+
+**What a job COULD usefully do is notice staleness, not fix it.** The
+reload check (above) already knows the live `build_epoch`. A
+`geoip_staleness` job that logs — and fires the existing alert sinks —
+when the live database is older than N days answers the real risk, which
+is an operator who sets the cron up once and never looks again. It needs
+no egress, cannot clobber anything, and tells them the one thing they
+cannot see for themselves. That is the shape to add later, if anything.
 
 ### The swap, and the four things that make it correct
 
