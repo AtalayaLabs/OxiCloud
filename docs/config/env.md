@@ -40,6 +40,7 @@ Every variable below can also be written in a TOML config file — the key is th
 | --- | --- | --- |
 | `OXICLOUD_THEMES_PATH` | `./resources/themes` | Read-only theme catalogue, relative to the process working directory. Explicit paths must exist. |
 | `OXICLOUD_FORCE_DEFAULT_THEME` | `false` | Recovery override: bypass operator CSS and preserve the saved selection. |
+| `OXICLOUD_GEOIP_DATABASE_PATH` | *(unset)* | MaxMind-format (`.mmdb`) database used to resolve an IP address to a country, shown beside the address on the sessions and app-password lists. Unset leaves the feature off; a path that cannot be opened **fails the boot** rather than skipping silently. Operator-supplied — OxiCloud ships no database and downloads none at boot, so nothing leaves the instance to resolve an address. `oxicloud geoip update` fetches DB-IP Lite (CC BY 4.0, credited in About); MaxMind's GeoLite2 via their own `geoipupdate` works identically, as does a City database. See [IP geolocation](/plan/ip-geolocation). |
 
 See [Themes](themes.md) for the file contract, security boundaries and deployment.
 

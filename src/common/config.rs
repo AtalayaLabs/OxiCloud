@@ -3789,6 +3789,15 @@ impl Default for PluginConfig {
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub themes: ThemesConfig,
+    /// Path to a MaxMind-format (`.mmdb`) database used to resolve an IP
+    /// address to a country, or `None` to leave the feature off.
+    ///
+    /// Operator-supplied on purpose: we ship no database and download none
+    /// at boot. DB-IP Lite (CC BY 4.0) is the documented default, and
+    /// MaxMind's GeoLite2 refreshed by the operator's own `geoipupdate`
+    /// works identically — nothing in the reader is vendor-specific. See
+    /// `docs/plan/ip-geolocation.md`.
+    pub geoip_database_path: Option<PathBuf>,
     /// Storage directory path
     pub storage_path: PathBuf,
     /// Static files directory path
@@ -4042,6 +4051,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             themes: ThemesConfig::default(),
+            // Off unless an operator points us at a database.
+            geoip_database_path: None,
             storage_path: PathBuf::from("./storage"),
             static_path: PathBuf::from("./static"),
             temp_dir: env::temp_dir(),
@@ -4095,6 +4106,15 @@ impl AppConfig {
 
     pub fn from_env() -> Self {
         let mut config = Self {
+            // Absent means the feature is off. A present-but-unusable path is
+            // NOT tolerated — the service refuses to open it and boot fails,
+            // because an operator who configured a path and silently got no
+            // countries cannot tell that from "no match for this address".
+            geoip_database_path: env::var("OXICLOUD_GEOIP_DATABASE_PATH")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
             themes: ThemesConfig::parse(env::var("OXICLOUD_THEMES_PATH").ok())
                 .and_then(|config| {
                     config.with_force_default(env::var("OXICLOUD_FORCE_DEFAULT_THEME").ok())

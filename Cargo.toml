@@ -232,6 +232,7 @@ libc = { version = "0.2", optional = true }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 rustix = { version = "1", features = ["fs"] }
+maxminddb = { version = "0.33.0", features = ["mmap"] }
 
 [features]
 default = []

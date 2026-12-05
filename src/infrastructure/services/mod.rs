@@ -42,6 +42,7 @@ pub mod grant_cleanup_service;
 pub mod image_decode;
 pub mod image_transcode_service;
 pub mod in_process_message_bus;
+pub mod ip_geolocation_service;
 pub mod job_runs_cleanup_service;
 pub mod jwt_service;
 pub mod last_seen_tracker;
