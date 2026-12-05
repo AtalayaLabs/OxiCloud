@@ -2528,6 +2528,21 @@ export type FeaturesDto = {
      */
     faces: boolean;
     /**
+     * What the loaded IP→country database calls itself, or absent when no
+     * database is configured.
+     *
+     * Published for ATTRIBUTION, not for behaviour. DB-IP's CC BY 4.0
+     * obliges crediting them when their data is in use — and crediting
+     * them when the operator loaded MaxMind's would be a false statement,
+     * so the About dialog needs to know which it is. Absent means no data
+     * is in use and nothing is owed.
+     *
+     * Never branch on this value for anything else: the reader is
+     * deliberately vendor-neutral, and `docs/plan/ip-geolocation.md`
+     * § Nothing in the reader may be provider-specific is why.
+     */
+    geoip_database?: string | null;
+    /**
      * Collaborative `.md` editing over the message-bus WebSocket
      * (Yjs CRDT). When `false`, the FE hides the "New markdown"
      * menu entry and falls back to the plain `.md` viewer when

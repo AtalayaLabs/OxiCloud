@@ -395,7 +395,9 @@
     "manage_groups": "Manage groups",
     "admin": "Admin",
     "mit_license": "MIT License",
-    "title": "User menu"
+    "title": "User menu",
+    "credits": "Credits & licences",
+    "geoip_database": "IP geolocation database"
   },
   "share": {
     "dialogTitle": "Share Link",

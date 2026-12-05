@@ -297,7 +297,9 @@
     "manage_groups": "Gérer les groupes",
     "admin": "Admin",
     "mit_license": "Licence MIT",
-    "title": "Menu utilisateur"
+    "title": "Menu utilisateur",
+    "credits": "Crédits et licences",
+    "geoip_database": "Base de géolocalisation IP"
   },
   "share": {
     "dialogTitle": "Lien de partage",

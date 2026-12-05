@@ -21561,6 +21561,13 @@
             "type": "boolean",
             "description": "Face detection + identity clustering (\"People\"). Biometric —\nOFF by default. See `FeaturesConfig::enable_faces`."
           },
+          "geoip_database": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the loaded IP→country database calls itself, or absent when no\ndatabase is configured.\n\nPublished for ATTRIBUTION, not for behaviour. DB-IP's CC BY 4.0\nobliges crediting them when their data is in use — and crediting\nthem when the operator loaded MaxMind's would be a false statement,\nso the About dialog needs to know which it is. Absent means no data\nis in use and nothing is owed.\n\nNever branch on this value for anything else: the reader is\ndeliberately vendor-neutral, and `docs/plan/ip-geolocation.md`\n§ Nothing in the reader may be provider-specific is why."
+          },
           "markdown_collab": {
             "type": "boolean",
             "description": "Collaborative `.md` editing over the message-bus WebSocket\n(Yjs CRDT). When `false`, the FE hides the \"New markdown\"\nmenu entry and falls back to the plain `.md` viewer when\nopening one. See `FeaturesConfig::enable_markdown_collab`."
