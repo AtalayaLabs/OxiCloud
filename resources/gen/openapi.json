@@ -1911,7 +1911,9 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "type": "object"
+              }
             }
           },
           "required": true
@@ -3697,7 +3699,9 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "type": "object"
+              }
             }
           },
           "required": true
@@ -6824,7 +6828,9 @@
             "description": "Authorize URL to navigate the user to",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "type": "object"
+                }
               }
             }
           },
@@ -11742,10 +11748,14 @@
           }
         ],
         "requestBody": {
-          "description": "{\"name\": \"new-name.txt\"}",
           "content": {
-            "application/json": {}
-          }
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenameFileDto"
+              }
+            }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -14624,7 +14634,9 @@
             "description": "Recluster complete",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "type": "object"
+                }
               }
             }
           },
@@ -24794,6 +24806,19 @@
           "enabled": {
             "type": "boolean",
             "description": "`true` when `POST /api/auth/register` is accepting requests.\n`false` when disabled by env var or admin UI."
+          }
+        }
+      },
+      "RenameFileDto": {
+        "type": "object",
+        "description": "DTO for file rename requests.\n\nSpec-only, deliberately: `rename_file_impl` still takes\n`Json<serde_json::Value>`, so the error shape for a malformed body is\nunchanged. The declaration exists because the endpoint previously\npublished `request_body(content_type = \"application/json\")` with NO\nschema — an empty schema, which tells an SDK consumer nothing, where the\nbody has always been exactly `{ \"name\": … }`.\n\nSibling of `RenameFolderDto`, not a reuse of it: the same shape for a\ndifferent resource, and a folder DTO on a file endpoint would misname\nwhat a client is sending.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "New name for the file, including its extension."
           }
         }
       },

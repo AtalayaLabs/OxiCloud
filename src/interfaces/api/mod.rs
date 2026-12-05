@@ -492,6 +492,7 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
             PreflightExistingFolderDto,
             PreflightExistingFileDto,
             PreflightKindConflictDto,
+            crate::application::dtos::file_dto::RenameFileDto,
             RenameFolderDto,
             MoveFolderDto,
             FolderListingDto,

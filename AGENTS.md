@@ -104,6 +104,16 @@ regenerates only the first, so the SDK is left stale and a reviewer
 commits the other half by hand. `just check-openapi-gen` is the gate that
 catches it.
 
+**Every JSON payload the API publishes declares its shape.** The SDK is
+derived from the spec, so an untyped field there is an untyped field in
+every consumer's client. Aim for a `$ref` to a named DTO; `body = Object`
+is acceptable when the payload is genuinely ad-hoc JSON; an EMPTY schema
+is banned and `generate-openapi` exits non-zero on one. The usual cause
+is `serde_json::Value` in a `#[utoipa::path]`, which emits `{}` — use
+`Object`, or declare a DTO. Binary and form media types are exempt by
+design. Full rule, including why a nullable `$ref` union is allowed but a
+direct `$ref` is better: `docs/architecture/api-contract.md`.
+
 **Keep one feature set locally: `--features dev`** (= `plugins` + `dev_tools` +
 `test_utils`). Every feature of this package — even an empty marker — is part
 of the lib's build fingerprint, so switching feature sets recompiles the whole

@@ -5,6 +5,42 @@
 //! `fresh_db()` spins up an ephemeral Postgres, applies every migration, and
 //! returns a pool — so the DB-backed tests are self-contained and need only
 //! docker, not the external `spawn-db.sh` compose harness.
+//!
+//! ## On podman, testcontainers needs a DOCKER-compatible socket
+//!
+//! `testcontainers` talks to a Docker daemon through bollard, which knows
+//! `unix://` and `tcp://` and nothing else. Under podman it finds no socket
+//! and every test here fails at `fresh_db()`, while the rest of the
+//! `integration_tests` suite passes — because the rest uses the compose DB
+//! on 5433 and these do not. So the failure looks like a bug in external
+//! mounts rather than a missing daemon, which is why this is written down.
+//!
+//! **The trap:** `podman machine inspect` reports a
+//! `ConnectionInfo.PodmanSocket.Path` under `$TMPDIR`, but a machine
+//! connected over SSH — check `podman system connection list`, which shows
+//! `ssh://core@127.0.0.1:…` — never creates that file. Pointing
+//! `DOCKER_HOST` at it yields "No such file or directory" while the machine
+//! is plainly running.
+//!
+//! Either give macOS a real `/var/run/docker.sock` once:
+//!
+//! ```sh
+//! sudo podman-mac-helper install
+//! podman machine stop && podman machine start
+//! unset DOCKER_HOST          # bollard finds the default socket by itself
+//! ```
+//!
+//! or forward the machine's own socket per shell, with no sudo:
+//!
+//! ```sh
+//! eval "$(podman system connection list --format '{{.URI}}' | head -1 |
+//!   sed -E 's#ssh://([^@]+)@([^:]+):([0-9]+)(/.*)#ssh -fN -p \3 -i '"$HOME"'/.local/share/containers/podman/machine/machine -L /tmp/podman.sock:\4 \1@\2#')"
+//! export DOCKER_HOST=unix:///tmp/podman.sock
+//! ```
+//!
+//! Then `export TESTCONTAINERS_RYUK_DISABLED=true`: the reaper container
+//! testcontainers starts to clean up after itself commonly fails under
+//! rootless podman, and its failure surfaces as something unrelated.
 
 use std::sync::Arc;
 

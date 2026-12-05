@@ -5217,6 +5217,27 @@ export type RegistrationDto = {
 };
 
 /**
+ * DTO for file rename requests.
+ *
+ * Spec-only, deliberately: `rename_file_impl` still takes
+ * `Json<serde_json::Value>`, so the error shape for a malformed body is
+ * unchanged. The declaration exists because the endpoint previously
+ * published `request_body(content_type = "application/json")` with NO
+ * schema — an empty schema, which tells an SDK consumer nothing, where the
+ * body has always been exactly `{ "name": … }`.
+ *
+ * Sibling of `RenameFolderDto`, not a reuse of it: the same shape for a
+ * different resource, and a folder DTO on a file endpoint would misname
+ * what a client is sending.
+ */
+export type RenameFileDto = {
+    /**
+     * New name for the file, including its extension.
+     */
+    name: string;
+};
+
+/**
  * DTO for folder rename requests
  */
 export type RenameFolderDto = {
@@ -8180,7 +8201,9 @@ export type GetDrivePolicyDefaultsResponses = {
 export type GetDrivePolicyDefaultsResponse = GetDrivePolicyDefaultsResponses[keyof GetDrivePolicyDefaultsResponses];
 
 export type SetDrivePolicyDefaultsData = {
-    body: unknown;
+    body: {
+        [key: string]: unknown;
+    };
     path: {
         /**
          * personal | shared
@@ -9116,7 +9139,9 @@ export type SaveOidcSettingsResponses = {
 export type SaveOidcSettingsResponse = SaveOidcSettingsResponses[keyof SaveOidcSettingsResponses];
 
 export type SetRegistrationSettingData = {
-    body: unknown;
+    body: {
+        [key: string]: unknown;
+    };
     path?: never;
     query?: never;
     url: '/api/admin/settings/registration';
@@ -10726,8 +10751,12 @@ export type OidcLinkStartResponses = {
     /**
      * Authorize URL to navigate the user to
      */
-    200: unknown;
+    200: {
+        [key: string]: unknown;
+    };
 };
+
+export type OidcLinkStartResponse = OidcLinkStartResponses[keyof OidcLinkStartResponses];
 
 export type OidcUnlinkData = {
     body?: never;
@@ -13191,10 +13220,7 @@ export type MoveFileSimpleResponses = {
 export type MoveFileSimpleResponse = MoveFileSimpleResponses[keyof MoveFileSimpleResponses];
 
 export type RenameFileData = {
-    /**
-     * {"name": "new-name.txt"}
-     */
-    body?: unknown;
+    body: RenameFileDto;
     path: {
         /**
          * File ID
@@ -14686,8 +14712,12 @@ export type ReclusterResponses = {
     /**
      * Recluster complete
      */
-    200: unknown;
+    200: {
+        [key: string]: unknown;
+    };
 };
+
+export type ReclusterResponse = ReclusterResponses[keyof ReclusterResponses];
 
 export type RenamePersonData = {
     body: RenamePersonRequest;

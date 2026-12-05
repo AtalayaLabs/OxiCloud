@@ -1746,7 +1746,8 @@ pub async fn oidc_authorize(
     post,
     path = "/api/auth/oidc/link/start",
     responses(
-        (status = 200, description = "Authorize URL to navigate the user to", body = serde_json::Value),
+        // `Object`, not `serde_json::Value`, which emits an EMPTY schema.
+        (status = 200, description = "Authorize URL to navigate the user to", body = Object),
         (status = 401, description = "Not authenticated", body = crate::interfaces::errors::ApiErrorBody),
         (status = 404, description = "OIDC not enabled", body = crate::interfaces::errors::ApiErrorBody),
         (status = 409, description = "User is already linked — unlink first", body = crate::interfaces::errors::ApiErrorBody),

@@ -171,35 +171,35 @@ async fn main() {
 
     mark_policies(&mut openapi, &registry);
 
-    // A field typed `Option<SomeRef>` is emitted as `oneOf: [null, $ref]`,
-    // which OpenAPI 3.1 reads correctly and a diff tool can only describe as
-    // `any` — so a consumer is told nothing about the shape. The remedy,
-    // where the wire allows it, is to omit the field when absent and declare
-    // the type directly (`skip_serializing_if` + `schema(value_type = …)`),
-    // which is what the five address fields do.
+    // An EMPTY schema — `{}`, no type, no `$ref`, no `oneOf` — tells a
+    // consumer nothing whatever. `body = serde_json::Value` in a utoipa
+    // declaration produces exactly that, and four endpoints had it.
     //
-    // This gate FREEZES the existing count rather than demanding the sweep:
-    // converting the rest means deciding per field whether null stays on the
-    // wire, and that is a breaking change each time. New ones, though, are
-    // cheap to avoid at the moment of writing — which is the only moment
-    // anyone has the context to decide.
-    let unions = count_nullable_ref_unions(&openapi);
-    if unions > NULLABLE_REF_UNION_BUDGET {
+    // A nullable-`$ref` union (`oneOf: [null, $ref]`) is NOT this and is
+    // fine: it names the type. Ed drew that line, and it is the right one —
+    // `object` is weak but honest, where an empty schema is silence
+    // pretending to be a contract.
+    //
+    // Budget ZERO, deliberately: unlike the unions, there is no legitimate
+    // reason to add one, and `Object` is always available when a body really
+    // is ad-hoc JSON.
+    let untyped = untyped_schema_positions(&openapi);
+    if !untyped.is_empty() {
         eprintln!(
-            "\n{unions} nullable-$ref unions in the spec, budget is \
-             {NULLABLE_REF_UNION_BUDGET}.\n\n  \
-             A new `Option<SomeDto>` field emits `oneOf: [null, $ref]`, which \
-             a consumer reads as untyped.\n  Prefer omitting the field when \
-             absent and naming the type directly:\n\n    \
-             #[serde(skip_serializing_if = \"Option::is_none\")]\n    \
-             #[schema(value_type = SomeDto)]\n    pub field: Option<SomeDto>,\n\n  \
-             If null genuinely has to stay on the wire, raise \
-             NULLABLE_REF_UNION_BUDGET in src/bin/generate-openapi.rs and say \
-             why.\n"
+            "\n{} schema position(s) carry NO type information:\n",
+            untyped.len()
+        );
+        for position in &untyped {
+            eprintln!("  {position}");
+        }
+        eprintln!(
+            "\n  An empty schema is `any` to every consumer. If the payload is \
+             genuinely\n  ad-hoc JSON, declare `Object` — weak, but it says \
+             `object`. Never\n  `serde_json::Value`, which emits `{{}}`.\n"
         );
         std::process::exit(1);
     }
-    println!("nullable-$ref unions: {unions} (budget {NULLABLE_REF_UNION_BUDGET})");
+    println!("schema positions with no type: 0");
 
     let json =
         serde_json::to_string_pretty(&openapi).expect("Failed to serialize OpenAPI spec to JSON");
@@ -213,47 +213,132 @@ async fn main() {
     println!("OpenAPI spec written to {}", output_path.display());
 }
 
-/// What the spec is allowed to carry today, not a target.
+/// Is this media type JSON, and therefore owed a schema?
 ///
-/// Lower it when a union is removed; raising it needs a reason in the
-/// commit message. 27 at the time of writing, every one of them a field
-/// typed `Option<SomeRef>` that predates the gate.
-const NULLABLE_REF_UNION_BUDGET: usize = 27;
+/// Binary and form payloads are NOT: for `application/octet-stream`,
+/// `application/zip`, `image/webp` or `multipart/form-data`, OpenAPI 3.1
+/// treats an absent schema as the correct encoding rather than an omission,
+/// and demanding one would produce fifteen false alarms — which is what the
+/// first version of this gate did.
+fn is_json(media: &str) -> bool {
+    media == "application/json" || media.ends_with("+json")
+}
 
-/// Counts `oneOf`/`anyOf` lists that mix `type: null` with a `$ref`.
+/// Schema positions that carry no shape information at all.
 ///
-/// Walks the whole document rather than just `components`, because an
-/// inline response schema can carry the same shape.
-fn count_nullable_ref_unions(spec: &utoipa::openapi::OpenApi) -> usize {
-    fn walk(node: &serde_json::Value, found: &mut usize) {
-        match node {
-            serde_json::Value::Object(map) => {
-                for key in ["oneOf", "anyOf"] {
-                    if let Some(serde_json::Value::Array(variants)) = map.get(key) {
-                        let has_null = variants
-                            .iter()
-                            .any(|v| v.get("type").and_then(|t| t.as_str()) == Some("null"));
-                        let has_ref = variants.iter().any(|v| v.get("$ref").is_some());
-                        if has_null && has_ref {
-                            *found += 1;
-                        }
-                    }
-                }
-                for value in map.values() {
-                    walk(value, found);
+/// Walks only places that genuinely hold a schema — a component, a
+/// property, `items`, a composition branch, a request body, a response
+/// body — so a `properties` MAP (whose keys are field names) is never
+/// mistaken for a schema, which a naive key-based walk does.
+fn untyped_schema_positions(spec: &utoipa::openapi::OpenApi) -> Vec<String> {
+    const SHAPE: [&str; 10] = [
+        "type",
+        "$ref",
+        "oneOf",
+        "anyOf",
+        "allOf",
+        "properties",
+        "items",
+        "enum",
+        "const",
+        "additionalProperties",
+    ];
+
+    fn visit(schema: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+        let Some(map) = schema.as_object() else {
+            return;
+        };
+        if !SHAPE.iter().any(|k| map.contains_key(*k)) {
+            out.push(path.to_string());
+            return;
+        }
+        if let Some(props) = map.get("properties").and_then(|p| p.as_object()) {
+            for (name, sub) in props {
+                visit(sub, &format!("{path}.{name}"), out);
+            }
+        }
+        for key in ["items", "additionalProperties", "not"] {
+            if let Some(sub) = map.get(key).filter(|v| v.is_object()) {
+                visit(sub, &format!("{path}.{key}"), out);
+            }
+        }
+        for key in ["oneOf", "anyOf", "allOf"] {
+            if let Some(branches) = map.get(key).and_then(|v| v.as_array()) {
+                for (i, sub) in branches.iter().enumerate() {
+                    visit(sub, &format!("{path}.{key}[{i}]"), out);
                 }
             }
-            serde_json::Value::Array(items) => {
-                for item in items {
-                    walk(item, found);
-                }
-            }
-            _ => {}
         }
     }
 
-    let as_json = serde_json::to_value(spec).expect("the spec serialises");
-    let mut found = 0;
-    walk(&as_json, &mut found);
-    found
+    let doc = serde_json::to_value(spec).expect("the spec serialises");
+    let mut out = Vec::new();
+
+    if let Some(schemas) = doc
+        .get("components")
+        .and_then(|c| c.get("schemas"))
+        .and_then(|s| s.as_object())
+    {
+        for (name, schema) in schemas {
+            visit(schema, &format!("schema {name}"), &mut out);
+        }
+    }
+
+    if let Some(paths) = doc.get("paths").and_then(|p| p.as_object()) {
+        for (path, item) in paths {
+            let Some(methods) = item.as_object() else {
+                continue;
+            };
+            for (method, op) in methods {
+                // Request body.
+                if let Some(content) = op
+                    .get("requestBody")
+                    .and_then(|b| b.get("content"))
+                    .and_then(|c| c.as_object())
+                {
+                    for (media, body) in content {
+                        if !is_json(media) {
+                            continue;
+                        }
+                        match body.get("schema") {
+                            Some(schema) => visit(
+                                schema,
+                                &format!("{method} {path} request {media}"),
+                                &mut out,
+                            ),
+                            // No `schema` key at all is the same silence.
+                            None => {
+                                out.push(format!("{method} {path} request {media} (no schema)"))
+                            }
+                        }
+                    }
+                }
+                // Responses.
+                if let Some(responses) = op.get("responses").and_then(|r| r.as_object()) {
+                    for (status, response) in responses {
+                        let Some(content) = response.get("content").and_then(|c| c.as_object())
+                        else {
+                            continue;
+                        };
+                        for (media, body) in content {
+                            if !is_json(media) {
+                                continue;
+                            }
+                            match body.get("schema") {
+                                Some(schema) => visit(
+                                    schema,
+                                    &format!("{method} {path} {status} {media}"),
+                                    &mut out,
+                                ),
+                                None => out
+                                    .push(format!("{method} {path} {status} {media} (no schema)")),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }

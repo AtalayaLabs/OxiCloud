@@ -2358,6 +2358,10 @@ pub async fn admin_promote_external_to_internal(
 #[utoipa::path(
     put,
     path = "/api/admin/settings/registration",
+    // Declared, because an ABSENT request_body on a handler that takes
+    // `Json<serde_json::Value>` emits an empty schema — indistinguishable
+    // from "we did not say", and a consumer cannot tell a body is required.
+    request_body = Object,
     responses(
         (status = 200, body = Object, description = "Registration setting updated"),
         (status = 400, description = "Missing field", body = crate::interfaces::errors::ApiErrorBody),
@@ -3058,7 +3062,8 @@ pub struct SetPolicyDefaultsQuery {
     put,
     path = "/api/admin/drive-policies/defaults/{kind}",
     params(("kind" = String, Path, description = "personal | shared"), SetPolicyDefaultsQuery),
-    request_body = serde_json::Value,
+    // `Object` rather than `serde_json::Value`, which emits an EMPTY schema.
+    request_body = Object,
     responses(
         (status = 200, body = Object, description = "Stored defaults, or the impact preview when dry_run=true"),
         (status = 400, description = "Unknown kind, unknown knob, or a knob that cannot be defaulted", body = crate::interfaces::errors::ApiErrorBody),
