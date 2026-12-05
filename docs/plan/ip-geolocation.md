@@ -163,12 +163,54 @@ month published while the archive was in flight. A second attempt pairs a
 matching checksum and archive; a second mismatch is a real problem and
 should say so.
 
-**A running server keeps serving the old data.** The database is
-memory-mapped, so a rename leaves the previous inode alive for the process
-holding it. `geoip update` therefore takes effect at the next restart unless
-the server learns to reopen the path. Say so in the command's own output —
-an operator who updates, sees "ok", and observes no change will otherwise
-assume the update failed.
+**A running server keeps serving the old data until it reopens.** The
+database is memory-mapped, so a rename leaves the previous inode alive for
+the process holding it — nothing about the swap reaches a running server by
+itself.
+
+### Reloading: a staleness check, not a signal
+
+**Check the file's identity behind a TTL, and reopen when it changes.** Not
+SIGHUP as the mechanism, for one decisive reason: the design already hands
+the operator the schedule — their cron runs `geoip update`. If reload needed
+a signal, that cron becomes `oxicloud geoip update && systemctl reload
+oxicloud`, and the first time someone forgets the second half the server
+runs a year-old database and says nothing. A staleness check makes the
+update command sufficient on its own, which is the property worth paying
+for.
+
+The cost is one `stat()` per window against a file that changes monthly, so
+the TTL can be generous — minutes, not seconds — and the check belongs on
+the reader handle rather than per lookup, or a 500-row session page would
+stat 500 times.
+
+**Compare the INODE, not just the mtime.** The swap is a rename, so the
+inode changes for certain; an mtime can be preserved by `cp -p` or rounded
+by a coarse-timestamp filesystem. Inode plus size plus mtime together, and
+a changed inode alone is enough to act on.
+
+**The concurrency shape already exists in this codebase.**
+`application/services/mount_registry.rs` holds an `ArcSwap` and reloads by
+`.store(Arc::new(…))`; the geo reader is the same shape. In-flight lookups
+keep the old reader, new ones get the new, and the previous mapping is
+released when the last reference drops.
+
+**SIGHUP as a bonus, never the only path.** `src/main.rs:1774` already wires
+SIGTERM through `tokio::signal::unix`, so adding SIGHUP is a few lines and
+gives an operator an immediate reload when they want one. It must not be
+load-bearing.
+
+**Boot fail-fasts; reload fails SAFE.** This asymmetry is deliberate and is
+the one thing not to get wrong. At boot, an unreadable or wrong-variant
+database is a panic — the project's convention for broken config, and
+nothing is serving yet. On reload the server IS serving: a bad file must
+leave the current reader in place and log loudly, never panic. Turning a
+bad download into an outage would be strictly worse than continuing with
+country data a month out of date, which is a hint on a session list. The
+verification is the same as the update command's (type, then `build_epoch`
+not older than what is live), and a failed check needs no backoff of its
+own — the TTL already spaces the retries. Log the live `build_epoch` on
+every successful swap, so an operator can see which generation is serving.
 
 **Two updates at once must not interleave.** Both would write the same
 `.tmp`. Create it with `O_EXCL` and exit with a clear message if it already
