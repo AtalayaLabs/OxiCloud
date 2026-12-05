@@ -473,8 +473,78 @@ differently each time:
 - the address is monospaced and the country is not, which is the existing
   `section-mono` / sub-line grammar rather than a new one.
 
+## Settled by downloading one (2026-12-05)
+
+The one blocking question, closed by inspection rather than by reading
+comparisons. All of this is from the December 2026 file.
+
+**URL pattern.** `https://download.db-ip.com/free/dbip-country-lite-YYYY-MM.mmdb.gz`
+— both the current and the previous month answer 200, so the fallback is
+available. 4,166,653 bytes gzipped, 8,412,283 unpacked.
+
+**It is country-only, which settles the dispute in the sources.** The data
+section contains `country`, `continent` and `is_in_european_union`, and the
+keys `city`, `subdivisions`, `location` and `postal` are *entirely absent*.
+The repository that shipped it as country-level was right.
+
+**The literals the implementation needs:**
+
+| | |
+|---|---|
+| `database_type` | **`DBIP-Country-Lite`** — the exact string to verify |
+| `build_epoch` | `1796092673` = **2026-12-01T02:37:53Z** |
+| `ip_version` | **6** — one tree serves IPv4 (as `::ffff:/96`) and IPv6; no second database to ship |
+| `record_size` / `node_count` | 24 / 1,393,730 (711,243 records per the page) |
+
+**The previous-month fallback is load-bearing, now with evidence.** The
+December file was built at 02:37Z on the 1st and its `Last-Modified` is
+06:48Z — so a cron firing at midnight on the 1st finds last month's file,
+exactly as the plan assumed.
+
+**Two bonus fields are already in the file**: `continent` and
+`is_in_european_union`. That is post-hoc justification for the nested
+`IpGeoLocDto` — the "more information later" that made the object the right
+shape is not hypothetical, it is sitting in the database we are already
+shipping, and `is_in_european_union` is the kind of flag a self-hosted
+operator has real use for.
+
+**The file also carries country names in ten languages** (en, de, es, fr,
+ja, pt-BR, ru, zh-CN, fa, ko). We still do not use them:
+`Intl.DisplayNames` covers all sixteen of our locales, needs no server
+work, and keeps names off the wire entirely. Ten of sixteen would be the
+worse deal.
+
+### Checksums: published, but only as HTML
+
+The page shows MD5 and SHA1 per format, and **they cover the UNCOMPRESSED
+`.mmdb`** — verified: the unpacked file's hashes match the page
+(`7e1ded68…` / `4b021e5c…`) while the `.gz`'s do not. So a check happens
+after gunzip, not before.
+
+There is no machine-readable copy. Fourteen standard conventions were
+probed and every one 404s — `.sum`, `.chk`, `.hash`, `.sha`, `.sha1`,
+`.md5`, `.sha256`, `.sha512` on both the `.gz` and the `.mmdb`, plus
+`SHA1SUMS`, `MD5SUMS` and `CHECKSUMS` at the directory root, which itself
+302s rather than listing. `…/ip-to-country-lite.json` answers **200 with
+the literal body `error`**, which is its own argument for parsing what you
+fetch rather than trusting a status code.
+
+**So: no scraping, and an optional operator-supplied hash.**
+
+- the default path verifies without it — `Content-Length` against bytes
+  received, gzip's CRC, the MMDB parse, `database_type`, `build_epoch`;
+- `oxicloud geoip update --sha1 <hex>` (or `--md5`) lets an operator paste
+  the value from the page when they want that assurance, and fails closed
+  when it does not match.
+
+Scraping the page was considered and rejected: it breaks on any markup
+change, and the failure mode is the worst kind — either the update refuses
+to proceed because a regex missed, or it proceeds unverified while
+appearing to have checked.
+
 ## Open
 
-- **Does the free db-ip file actually need checking before we document
-  it?** Sources disagree on whether the Lite country file is what it says.
-  Settle it by downloading one and inspecting, not by reading comparisons.
+- Nothing blocking. The remaining choices are implementation details the
+  plan deliberately leaves open: the staleness TTL (minutes), whether
+  `last_login_ip` is written in `register_login()` or at `create_session`,
+  and `<IPGeoLoc>`'s exact markup.
