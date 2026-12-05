@@ -621,6 +621,40 @@ keeps one previous generation as `<path>.old`. A failed download therefore
 leaves the working database untouched, and a running server picks up the
 new file within about five minutes — **no restart needed**.
 
+### Letting the server keep it current
+
+Instead of a cron, the server can refresh it itself. **Off unless you
+schedule it** — the schedule IS the opt-in, so doing nothing leaves an
+operator's own `geoipupdate` unopposed:
+
+```yaml
+environment:
+  OXICLOUD_GEOIP_DATABASE_PATH: /app/storage/geoip/dbip-country-lite.mmdb
+  # Poll often; see below for why this is not a monthly interval.
+  OXICLOUD_JOBS_SCHEDULED: geoip_update=72h
+  # Bootstrap an empty deployment on first boot.
+  OXICLOUD_STARTUP_JOBS: geoip_update
+```
+
+Then the admin jobs panel shows each run, its outcome and the build date of
+what it fetched — and a failure reaches your configured alert sink
+(`OXICLOUD_WEBHOOK_URL` / `OXICLOUD_JOBS_NOTIFY_EMAIL_TO`) instead of
+sitting silently in a container log, which is the main thing a cron cannot
+do for you.
+
+**Why 72h and not 720h.** Worst-case staleness is roughly *publication
+cadence + poll period*: polling monthly means a release landing the day
+after a run waits another month, so the data can be ~59 days old. Polling
+often costs nothing here, because **the month is the version** — DB-IP
+names each file for its month, so a run compares the local database's build
+month with the current one and does **no network work** when they match. A
+short interval therefore caps staleness at the publication lag itself, and
+the only download is the one real release per month.
+
+Start-up runs behave differently on purpose: they skip when the file is
+merely young (so a restart loop re-downloads nothing), where a scheduled
+run asks the sharper question "is a newer release out?".
+
 ### Binary / systemd
 
 ```sh

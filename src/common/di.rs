@@ -3065,6 +3065,23 @@ impl AppServiceFactory {
                         "🌍 IP geolocation enabled",
                     );
                     app_state.ip_geolocation = Some(Arc::new(svc));
+
+                    // The optional self-update job. Registered with NO
+                    // interval, so it never fires until an operator adds
+                    // `geoip_update=<interval>` to `OXICLOUD_JOBS_SCHEDULED`
+                    // — the schedule IS the opt-in, which keeps "the
+                    // operator may bring their own database" true by
+                    // default and avoids a second flag to forget.
+                    //
+                    // Registered only when a path is configured: a job that
+                    // can only fail is worse than one that is absent.
+                    let _ = Arc::new(
+                        crate::infrastructure::services::geoip_update_service::GeoipUpdateJob::new(
+                            path.clone(),
+                        ),
+                    )
+                    .register(&app_state.core.job_registry)
+                    .await;
                 }
                 Err(e) => panic!("OXICLOUD_GEOIP_DATABASE_PATH is set but unusable: {e}"),
             }

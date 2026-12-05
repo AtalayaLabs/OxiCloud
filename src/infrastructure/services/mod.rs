@@ -38,6 +38,7 @@ pub mod file_system_i18n_service;
 pub mod file_touches_cleanup_service;
 pub mod files_consistency_service;
 pub mod folders_consistency_service;
+pub mod geoip_update_service;
 pub mod grant_cleanup_service;
 pub mod image_decode;
 pub mod image_transcode_service;
