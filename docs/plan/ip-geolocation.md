@@ -289,6 +289,24 @@ lists what we actually use, with db-ip as one entry. Adding it for db-ip
 alone would leave the existing obligations unmet while demonstrating we
 know how to meet them.
 
+### A fourth address field, left out of scope
+
+`GET /api/auth/device/devices` answers `DeviceInfoDto`
+(`application/services/device_auth_service.rs`), a parallel listing of
+device-flow SESSIONS — its `id` is a session id — with its own
+`created_ip: Option<String>`. Step 1 converted the three fields on
+`SessionSummaryDto` and `AppPasswordSummaryDto` and left this one a bare
+string, which a Hurl assertion found immediately.
+
+Deliberately out of scope rather than forgotten: no frontend code reads
+that endpoint, so it has no surface to show a country on. But it leaves
+**two shapes for "an address on the wire"**, which is the kind of
+inconsistency someone later copies. Worth converting for that reason alone
+— it is the same three-line change, and the device list is a session list,
+so the argument for the shape is identical. Decide before the resolver
+lands, because afterwards the asymmetry becomes "one listing shows the
+country and the other cannot".
+
 ## Nothing in the reader may be provider-specific
 
 Per Ed, and it corrects an earlier draft of this plan that said to verify

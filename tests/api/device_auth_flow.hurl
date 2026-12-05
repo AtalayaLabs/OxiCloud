@@ -233,9 +233,12 @@ device_id_b: jsonpath "$[?(@.client_name=='hurl-device-flow-B')].id"
 [Asserts]
 jsonpath "$[?(@.client_name=='hurl-device-flow-B')].status" == "active"
 jsonpath "$[?(@.client_name=='hurl-device-flow-B')].last_seen_at" exists
-# `.ip` — `created_ip` is an object (`{ ip, country? }`) since the
-# geolocation work.
-jsonpath "$[?(@.client_name=='hurl-device-flow-B')].created_ip.ip" exists
+# A plain string, NOT the `{ ip, country? }` object the session and
+# app-password DTOs now carry: this endpoint answers `DeviceInfoDto`, a
+# parallel listing with its own `created_ip` field, which the geolocation
+# work did not touch. Nothing renders it, so it was left out of scope —
+# see docs/plan/ip-geolocation.md § A fourth address field.
+jsonpath "$[?(@.client_name=='hurl-device-flow-B')].created_ip" exists
 jsonpath "$[?(@.client_name=='hurl-device-flow-B')].is_bound" == false
 # Chain A collected its tokens, so its `device_codes` row is gone
 # — and it is STILL listed, because its session is not. That row's
