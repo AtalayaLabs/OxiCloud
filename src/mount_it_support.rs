@@ -38,9 +38,14 @@
 //! export DOCKER_HOST=unix:///tmp/podman.sock
 //! ```
 //!
-//! Then `export TESTCONTAINERS_RYUK_DISABLED=true`: the reaper container
-//! testcontainers starts to clean up after itself commonly fails under
-//! rootless podman, and its failure surfaces as something unrelated.
+//! If a run then fails naming `ryuk` or the reaper, add
+//! `export TESTCONTAINERS_RYUK_DISABLED=true`. Ryuk is a container
+//! testcontainers starts to clean up after itself; it bind-mounts the
+//! socket and talks back through it, which is the part that commonly fails
+//! under rootless podman. Via the mac-helper shim it may work, so try
+//! without it first — this is reported behaviour, not something measured
+//! here, and the variable costs only the automatic cleanup of leftover
+//! containers.
 
 use std::sync::Arc;
 
