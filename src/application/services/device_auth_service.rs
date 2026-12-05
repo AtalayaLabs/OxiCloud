@@ -461,8 +461,15 @@ impl DeviceAuthService {
                 created_at: s.created_at().to_rfc3339(),
                 expires_at: s.expires_at().to_rfc3339(),
                 last_seen_at: s.last_seen_at().to_rfc3339(),
-                created_ip: s.created_ip().map(str::to_owned),
-                last_seen_ip: s.last_seen_ip().map(str::to_owned),
+                // Unresolved here; the handler fills the country in one
+                // pass, so a device list costs one lookup per DISTINCT
+                // address rather than one per row.
+                created_ip: s
+                    .created_ip()
+                    .map(crate::application::dtos::ip_geoloc_dto::IpGeoLocDto::unresolved),
+                last_seen_ip: s
+                    .last_seen_ip()
+                    .map(crate::application::dtos::ip_geoloc_dto::IpGeoLocDto::unresolved),
                 is_bound: s.dpop_jkt().is_some(),
                 status: if s.is_expired() { "expired" } else { "active" }.to_string(),
             })
@@ -619,11 +626,16 @@ pub struct DeviceInfoDto {
     pub last_seen_at: String,
     /// Where the human approved it from. The device never reaches the
     /// approval endpoint, so this is the approver's browser.
-    pub created_ip: Option<String>,
+    ///
+    /// An address and its country are ONE value here, as on every other
+    /// surface that carries one. This was the last field left as a bare
+    /// string, which meant the same concept had two wire shapes and a
+    /// client had to know which door it came through.
+    pub created_ip: Option<crate::application::dtos::ip_geoloc_dto::IpGeoLocDto>,
     /// Where the device is actually being used from, to within the
     /// last-seen flush interval. A mismatch against `created_ip` is
     /// worth an operator's attention.
-    pub last_seen_ip: Option<String>,
+    pub last_seen_ip: Option<crate::application::dtos::ip_geoloc_dto::IpGeoLocDto>,
     /// Whether the session is DPoP-bound. Device-flow sessions are
     /// unbound by design (CLI and TV clients have no WebCrypto), so a
     /// `true` here would be surprising and worth surfacing.

@@ -275,13 +275,24 @@ pub async fn list_devices(
 ) -> Result<impl IntoResponse, AppError> {
     let device_service = get_device_service(&state)?;
 
-    let devices = device_service
+    let mut devices = device_service
         .list_user_devices(auth_user.id)
         .await
         .map_err(|e| {
             tracing::error!("List devices failed: {}", e);
             AppError::from(e)
         })?;
+
+    // The fifth surface carrying an address. Same one-pass dedupe: a
+    // device list is short, but a CLI and a TV in one household share one
+    // egress address.
+    crate::application::ports::geolocation_ports::resolve_countries(
+        state.ip_geolocation.as_deref().map(|g| g as _),
+        devices
+            .iter_mut()
+            .flat_map(|d| [d.created_ip.as_mut(), d.last_seen_ip.as_mut()])
+            .flatten(),
+    );
 
     Ok((StatusCode::OK, Json(devices)))
 }

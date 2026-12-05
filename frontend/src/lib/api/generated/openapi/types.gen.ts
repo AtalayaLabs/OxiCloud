@@ -1659,6 +1659,27 @@ export type DashboardStatsDto = {
      */
     external_users: number;
     /**
+     * `true` when an IP→country database is loaded and its own build date
+     * is over 35 days old — i.e. at least one monthly release has been
+     * missed, and `oxicloud geoip update` is worth running.
+     *
+     * Measured from the database's `build_epoch`, NOT the file's mtime:
+     * re-downloading the same month's file moves the mtime and changes
+     * nothing about how old the DATA is, which is the only thing an
+     * operator can act on.
+     *
+     * 35 days rather than 30: DB-IP publishes on the 1st, so a file built
+     * on the 1st is still the newest available on the 30th and an advisory
+     * then would be a false alarm. The threshold errs toward silence,
+     * because a banner that cries wolf gets ignored — and the cost of
+     * noticing a few days late is a country that moved ISP, not an outage.
+     *
+     * `false` when no database is configured: the feature is simply off,
+     * and nagging an operator to update something they never installed is
+     * how banners get dismissed permanently.
+     */
+    geoip_database_stale: boolean;
+    /**
      * `true` when neither outbound alert path is usable:
      * * **Email** — needs BOTH `OXICLOUD_JOBS_NOTIFY_EMAIL_TO`
      * (non-empty recipients) AND `OXICLOUD_SMTP_HOST`. Setting
@@ -1976,11 +1997,7 @@ export type DeviceInfoDto = {
      * When the device was AUTHORISED — the approval moment.
      */
     created_at: string;
-    /**
-     * Where the human approved it from. The device never reaches the
-     * approval endpoint, so this is the approver's browser.
-     */
-    created_ip?: string | null;
+    created_ip?: null | IpGeoLocDto;
     expires_at: string;
     /**
      * The SESSION id — what `DELETE /api/auth/device/devices/{id}`
@@ -2000,12 +2017,7 @@ export type DeviceInfoDto = {
      * which the old one could not.
      */
     last_seen_at: string;
-    /**
-     * Where the device is actually being used from, to within the
-     * last-seen flush interval. A mismatch against `created_ip` is
-     * worth an operator's attention.
-     */
-    last_seen_ip?: string | null;
+    last_seen_ip?: null | IpGeoLocDto;
     /**
      * `active`, or `expired` for a row past `expires_at` that nobody
      * revoked. Revoked sessions are not listed at all.

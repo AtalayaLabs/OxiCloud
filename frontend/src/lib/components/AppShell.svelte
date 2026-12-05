@@ -1723,6 +1723,29 @@
 				ariaLabel={t('admin.opaque_migration_recommended_title', 'Enable OPAQUE in migrate mode')}
 			/>
 		{/if}
+		<!-- Stale geo database. Advisory in the strongest sense: resolution
+		     keeps working, it just answers with last month's view of who owns
+		     an address. Same admin gating and `role="status"` as the two
+		     above, and it stays silent when no database is configured —
+		     nagging about something never installed is how a banner earns a
+		     permanent dismissal. -->
+		{#if isAdminSection && isAdmin && adminAdvisories().geoipDatabaseStale}
+			<Banner
+				severity="warning"
+				title={t('admin.geoip_database_stale_title', 'Update the IP geolocation database')}
+				body={t(
+					'admin.geoip_database_stale_body',
+					'The loaded database was built over a month ago, so at least one monthly release has been missed. Countries shown beside session addresses may be out of date.'
+				)}
+				progressLine={t(
+					'admin.geoip_database_stale_howto',
+					'Run `oxicloud geoip update` — it verifies the download before swapping it in, keeps the previous file as .old, and the running server picks it up within minutes with no restart.'
+				)}
+				role="status"
+				testid="admin-geoip-advisory"
+				ariaLabel={t('admin.geoip_database_stale_title', 'Update the IP geolocation database')}
+			/>
+		{/if}
 		{#if isAdminSection && isAdmin && adminAdvisories().notificationSinkMissing}
 			<Banner
 				severity="warning"

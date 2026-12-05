@@ -1,6 +1,45 @@
 # Plan — country for an IP address
 
-**Status: PLANNED.** Nothing implemented.
+**Status: SHIPPED** on `feat/ip-geolocalisation`, and verified on a live
+instance — a session created through `X-Forwarded-For: 8.8.8.8` renders
+`8.8.8.8 États-Unis` from a wire that carried only `US`.
+
+What landed, in build order:
+
+| | |
+|---|---|
+| the wire shape | an address and its country are one value, `{ ip, country? }` |
+| the lookup service | mmap + `ArcSwap`, boot fail-fast, reload fails safe, vendor-neutral |
+| four surfaces | profile sessions, admin sessions, app passwords, admin users |
+| `<IPGeoLoc>` | one renderer for all four |
+| `oxicloud geoip update` | download, verify by OPENING it, atomic swap, one generation kept |
+| attribution | a folded credits list in About, from a machine-checked record |
+
+Four things the implementation decided that this plan did not, each
+recorded where the code is rather than only here: the staleness TTL is five
+minutes; `auth.users.last_seen_at` is written by the batched rollup AND by
+the app-password touch (two clocks, documented at both); the admin cell
+shows the later of `last_seen_at` and `last_login_at`, because the rollup's
+write-rate guard can leave the former behind the latter; and the test
+fixture is ours, built by `scripts/helpers/make-geoip-fixture.py` from RFC
+5737 documentation ranges so the expected country cannot drift with a
+monthly release.
+
+Still open, and none of it blocking:
+
+- **Retention.** `auth.users.last_seen_ip` has none. A session's address
+  disappears when `delete_expired_sessions` prunes the row; this one lives
+  as long as the account. An IP is personal data (CJEU *Breyer*,
+  C-582/14), and storage limitation is the one GDPR principle this feature
+  does not yet satisfy — the lawful basis and the local-only lookup cover
+  the rest. Nulling it past N days in the existing janitor is the cheap fix;
+  truncating to a /24 keeps the country while dropping the identification.
+- **`DeviceInfoDto.created_ip` is still a bare string** while the other
+  four surfaces are objects. One wire shape or two is a product call.
+- **Recording the deliberate break.** `check-openapi-breaking` reports the
+  `string` → object change against `origin/main`, correctly. Whether this
+  repo has a mechanism for an intended break is unknown to the author of
+  this line.
 
 Show which country a session's address belongs to, so "do I recognise
 this?" is answerable from the sessions list. **Country only.** City is not
@@ -637,7 +676,9 @@ appearing to have checked.
 
 ## Open
 
-- Nothing blocking. The remaining choices are implementation details the
-  plan deliberately leaves open: the staleness TTL (minutes), whether
-  `last_login_ip` is written in `register_login()` or at `create_session`,
-  and `<IPGeoLoc>`'s exact markup.
+Superseded by the status block at the top of this file, which lists what
+shipped and what remains. The three questions this section used to hold are
+all answered: the staleness TTL is five minutes; the user's address is
+written by the rollup and the app-password touch rather than at
+`register_login`; and `<IPGeoLoc>` renders the address with the localised
+country beside it, no flag — for reasons recorded in the component.

@@ -20469,6 +20469,7 @@
           "registration_enabled",
           "storage_cache_recommended",
           "opaque_migration_recommended",
+          "geoip_database_stale",
           "notification_sink_missing",
           "content_cache",
           "thumbnail_cache"
@@ -20520,6 +20521,10 @@
             "type": "integer",
             "format": "int64",
             "description": "Grant-only accounts (magic-link / OIDC-only / OCM recipients).\nFiltered out of `total_users` / `active_users` since those\ncolumns count operational seats (see the SELECT comment). Here\nas its own metric because operators of external-heavy\ndeployments (public shares, invited-collab shops) need to see\nthe invited population at a glance."
+          },
+          "geoip_database_stale": {
+            "type": "boolean",
+            "description": "`true` when an IP→country database is loaded and its own build date\nis over 35 days old — i.e. at least one monthly release has been\nmissed, and `oxicloud geoip update` is worth running.\n\nMeasured from the database's `build_epoch`, NOT the file's mtime:\nre-downloading the same month's file moves the mtime and changes\nnothing about how old the DATA is, which is the only thing an\noperator can act on.\n\n35 days rather than 30: DB-IP publishes on the 1st, so a file built\non the 1st is still the newest available on the 30th and an advisory\nthen would be a false alarm. The threshold errs toward silence,\nbecause a banner that cries wolf gets ignored — and the cost of\nnoticing a few days late is a country that moved ISP, not an outage.\n\n`false` when no database is configured: the feature is simply off,\nand nagging an operator to update something they never installed is\nhow banners get dismissed permanently."
           },
           "notification_sink_missing": {
             "type": "boolean",
@@ -20922,11 +20927,15 @@
             "description": "When the device was AUTHORISED — the approval moment."
           },
           "created_ip": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Where the human approved it from. The device never reaches the\napproval endpoint, so this is the approver's browser."
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IpGeoLocDto",
+                "description": "Where the human approved it from. The device never reaches the\napproval endpoint, so this is the approver's browser.\n\nAn address and its country are ONE value here, as on every other\nsurface that carries one. This was the last field left as a bare\nstring, which meant the same concept had two wire shapes and a\nclient had to know which door it came through."
+              }
+            ]
           },
           "expires_at": {
             "type": "string"
@@ -20944,11 +20953,15 @@
             "description": "Genuine liveness, maintained per request. This is the field that\nmakes the list answer \"is this thing still talking to me?\",\nwhich the old one could not."
           },
           "last_seen_ip": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Where the device is actually being used from, to within the\nlast-seen flush interval. A mismatch against `created_ip` is\nworth an operator's attention."
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IpGeoLocDto",
+                "description": "Where the device is actually being used from, to within the\nlast-seen flush interval. A mismatch against `created_ip` is\nworth an operator's attention."
+              }
+            ]
           },
           "status": {
             "type": "string",

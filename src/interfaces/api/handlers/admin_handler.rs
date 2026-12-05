@@ -1695,6 +1695,16 @@ pub async fn get_dashboard_stats(
                 .is_method_allowed(AuthMethod::Password)
                 && state.core.config.opaque.mode == OpaqueMode::Off
         },
+        // Stale geo database. Asks the service for the loaded file's own
+        // build date, so this says nothing when the feature is off.
+        geoip_database_stale: state.ip_geolocation.as_ref().is_some_and(|g| {
+            const STALE_AFTER_DAYS: i64 = 35;
+            let built = g.build_epoch() as i64;
+            // A zero or future epoch is not evidence of staleness — a
+            // database that lies about its build date should not produce
+            // a banner the operator cannot act on.
+            built > 0 && chrono::Utc::now().timestamp() - built > STALE_AFTER_DAYS * 24 * 60 * 60
+        }),
         // No notification sink configured — see
         // [`compute_notification_sink_missing`] for the rule.
         notification_sink_missing: compute_notification_sink_missing(

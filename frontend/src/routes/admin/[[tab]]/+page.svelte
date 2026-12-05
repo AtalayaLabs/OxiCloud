@@ -106,7 +106,8 @@
 	import {
 		setCacheRecommended,
 		setNotificationSinkMissing,
-		setOpaqueMigrationRecommended
+		setOpaqueMigrationRecommended,
+		setGeoipDatabaseStale
 	} from '$lib/stores/adminAdvisories.svelte';
 	import ActionMenu, { type ActionMenuItem } from '$lib/components/ActionMenu.svelte';
 	import ConfirmButton from '$lib/components/ConfirmButton.svelte';
@@ -458,6 +459,7 @@
 			setCacheRecommended(dashboard.storage_cache_recommended === true);
 			setNotificationSinkMissing(dashboard.notification_sink_missing === true);
 			setOpaqueMigrationRecommended(dashboard.opaque_migration_recommended === true);
+			setGeoipDatabaseStale(dashboard.geoip_database_stale === true);
 		} catch (e) {
 			dashboardError = errorMessage(e);
 		}
