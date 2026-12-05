@@ -264,14 +264,86 @@ narrow enough to swap behind.
   pin — the one thing here with a legal obligation attached is the one
   thing worth a test.
 
+## Where the country appears, and in what field
+
+Decided. Every IP already on the wire gains a sibling country field, and the
+server resolves it — the database never leaves the instance, which is the
+whole reason this is a local lookup rather than an API.
+
+| surface | IP field | new field |
+|---|---|---|
+| profile → sessions, Created cell | `created_ip` | `created_country` |
+| profile → sessions, Last Used cell | `last_seen_ip` | `last_seen_country` |
+| profile → app passwords, Last Used | `last_used_ip` | `last_used_country` |
+| admin → users | **neither exists** — see below | `last_login_ip`, `last_login_country` |
+| admin → sessions | — | nothing: it renders `SessionsTable`, so it inherits both |
+
+That last row is the payoff from sharing the component: the admin sessions
+view needs no work at all.
+
+**ISO 3166-1 alpha-2 on the wire, two characters, nothing else.** The client
+turns `FR` into a localised name with `Intl.DisplayNames`:
+
+```ts
+new Intl.DisplayNames([i18n.locale], { type: 'region' }).of('FR')
+// "France" · "Francia" · "フランス" · "فرنسا"
+```
+
+So localisation is free and the server stays out of it. The alternative —
+sending a country NAME — would mean either English everywhere or ~250 names
+across 16 locale files, and it is the reason city support is a different
+proposition: city names have no `Intl` equivalent and would need the
+geonames database that NetBird carries alongside its MMDB.
+
+A flag emoji is derivable from the same two letters (regional-indicator
+arithmetic, no asset), but it must stay decorative with the name as the
+accessible text: Windows renders no flag emoji, only the letters.
+
+### `admin → users` needs a column, not just a projection
+
+`last_login_ip` exists nowhere — not on `FullUserDto`, not in
+`auth.users`, not in any migration. Two ways to get it:
+
+- **a new `auth.users.last_login_ip`**, written wherever `last_login_at` is
+  already stamped. **Recommended.** It pairs with the `Last login` column
+  the table already shows, so "the IP of that login" needs no new concept;
+  it is one read with no join; and it survives session pruning, where a
+  derived value would blank out for exactly the dormant accounts an admin
+  is most likely to be looking at.
+- a `LATERAL` join onto the newest session, reading its `last_seen_ip`. No
+  schema change, and it reflects last ACTIVITY rather than last login —
+  but it goes empty once sessions are cleaned up, and "newest of several
+  sessions" is a fuzzier claim than the column's.
+
+## `<IPGeoLoc>`, one component for every one of them
+
+Per Ed, and it earns a component for the same reason `DataTable` did: five
+places render the same pair, and consistency by convention lasts until the
+sixth.
+
+```svelte
+<IPGeoLoc ip={s.created_ip} country={s.created_country} />
+<IPGeoLoc ip={s.last_seen_ip} country={s.last_seen_country} tone="warn" />
+```
+
+It owns the whole shape, including the cases that otherwise get decided
+differently each time:
+
+- **no country** → the address alone. Never "Unknown": a lookup that misses
+  is not a fact about the address, and the plan already says the country is
+  a hint rather than a claim;
+- **no IP** → renders nothing, not an em dash, so an empty cell stays empty
+  rather than gaining a character the caller has to think about;
+- **`tone="warn"`** → the roam emphasis the sessions table needs when the
+  last-used address differs from the created-from one. A prop rather than a
+  class the caller passes, because the `<td>` belongs to `DataTable` and a
+  caller's scoped rule cannot reach into it (see
+  `docs/architecture/ui-conventions.md`);
+- the address is monospaced and the country is not, which is the existing
+  `section-mono` / sub-line grammar rather than a new one.
+
 ## Open
 
-- **Which field, where.** Country on `SessionSummaryDto` next to
-  `last_seen_ip`, or resolved client-side from a lookup endpoint? Server
-  is simpler and keeps the file off the wire; it also means the sessions
-  query does N lookups, which is fine memory-mapped.
-- **App passwords too?** They carry `last_used_ip` and the same cell
-  grammar. Probably yes, same field, once sessions proves it.
 - **Does the free db-ip file actually need checking before we document
   it?** Sources disagree on whether the Lite country file is what it says.
   Settle it by downloading one and inspecting, not by reading comparisons.
