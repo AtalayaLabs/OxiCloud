@@ -47,7 +47,10 @@ pub type UserRepositoryResult<T> = Result<T, UserRepositoryError>;
 ///
 /// See `docs/plan/userdto-refactor.md` for the design; this type
 /// replaced the earlier `UserListEntry` narrow projection as of P6.
-#[derive(Debug, Clone, Copy)]
+// No longer `Copy`: `last_seen_ip` is a `String`. The type is built once
+// per row and consumed once, so the clones this costs are at call sites
+// that were already moving it.
+#[derive(Debug, Clone)]
 pub struct UserDerivedFlags {
     pub has_password: bool,
     pub opaque_registered: bool,
@@ -62,6 +65,20 @@ pub struct UserDerivedFlags {
     /// because `/me` is a hot path and the flags SELECT already has the
     /// row open.
     pub image_from_idp: bool,
+    /// Last observed request from this user, from any session, and the
+    /// address it came from (`auth.users.last_seen_at` / `last_seen_ip`).
+    ///
+    /// Stored columns rather than derived, riding here for the same reason
+    /// `image_from_idp` does: putting them on the `User` entity would mean
+    /// threading two fields through every construction site of it, and the
+    /// admin users list is the only reader.
+    ///
+    /// Written by `LastSeenTracker`'s batched flush, NOT by the login path —
+    /// so this is "last did anything", where `last_login_at` is "last signed
+    /// in". They also come from different clocks: this one is the app's, and
+    /// `last_login_at` is the database's.
+    pub last_seen_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_seen_ip: Option<String>,
 }
 
 // Conversion from UserRepositoryError to DomainError

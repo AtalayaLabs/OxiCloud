@@ -3,7 +3,7 @@
 //! Distinct from [`geo_dto`](super::geo_dto), which is the photo map's EXIF
 //! coordinates — same word, unrelated feature.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 /// An address, and what the geolocation database says about it.
@@ -26,7 +26,11 @@ use utoipa::ToSchema;
 /// fact about the address, so neither is worth distinguishing on the wire —
 /// and a client that cannot tell them apart cannot accidentally present a
 /// miss as "unknown country".
-#[derive(Debug, Clone, Serialize, ToSchema)]
+// `Deserialize` because `FullUserDto` carries one and is itself
+// deserialised (the plugin user-lifecycle hook round-trips it). `country`
+// needs `default` to survive the `skip_serializing_if` above it: a payload
+// written by us omits the field entirely when it did not resolve.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct IpGeoLocDto {
     /// The address itself, as observed.
     pub ip: String,
@@ -34,7 +38,7 @@ pub struct IpGeoLocDto {
     /// with `Intl.DisplayNames`, so no country NAME crosses the wire — which
     /// is also why the database's own ten languages go unused: `Intl` covers
     /// all sixteen of ours.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub country: Option<String>,
 }
 

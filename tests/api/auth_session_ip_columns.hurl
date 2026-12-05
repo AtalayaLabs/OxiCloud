@@ -147,6 +147,40 @@ jsonpath "$.sessions[0].last_seen_ip.country" not exists
 
 
 # ─────────────────────────────────────────────────────────────
+# 5b — the same observation, rolled up onto the USER.
+#
+# `auth.users.last_seen_at` / `last_seen_ip` feed the admin users
+# list's "last connection" column. They are written by the SAME
+# flush that wrote the session columns above, so this needs no
+# retry of its own: the previous request already proved the flush
+# ran.
+#
+# Why a column at all rather than max() over the user's sessions:
+# `delete_expired_sessions` REMOVES expired rows, so a derived
+# value would blank out exactly for the users who have been away
+# longest.
+#
+# **The ADDRESS is asserted by pattern, not by value, and that is
+# not laziness.** The rollup only moves a user's row when the new
+# observation is more than five minutes newer — a cap on write
+# amplification, since otherwise every active user's row is
+# rewritten every 30 s. A consequence is that WHICH of this
+# scenario's two addresses lands here depends on whether both
+# stamps fell in one flush window or two, which is timing, not
+# behaviour. Pinning one of them would buy a flaky test. What is
+# deterministic — and what a regression would actually break — is
+# that the rollup ran at all and that the field is an OBJECT.
+# ─────────────────────────────────────────────────────────────
+GET {{base_url}}/api/admin/users/{{fixture_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.last_seen_at" exists
+jsonpath "$.last_seen_ip.ip" matches "^(198[.]51[.]100[.]7|203[.]0[.]113[.]9)$"
+
+
+# ─────────────────────────────────────────────────────────────
 # 6 — Teardown.
 # ─────────────────────────────────────────────────────────────
 DELETE {{base_url}}/api/admin/users/{{fixture_id}}

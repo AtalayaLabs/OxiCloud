@@ -1661,7 +1661,9 @@
       "refreshed": "Fichiers des thèmes rechargés. Rechargez la page pour appliquer les modifications CSS.",
       "recovery": "L’opérateur a forcé le thème intégré pour récupérer l’interface. La sélection enregistrée est conservée."
     },
-    "oidc_callbacks": "URL de rappel"
+    "oidc_callbacks": "URL de rappel",
+    "last_seen": "Dernière connexion",
+    "last_seen_login_fallback": "Aucune requête observée pour le moment — affichage de la dernière authentification."
   },
   "profile": {
     "page_title": "Profil",
@@ -2331,7 +2333,7 @@
   },
   "time": {
     "never": "Jamais",
-    "just_now": "tout à l' heure",
+    "just_now": "à l'instant",
     "min_ago": "il y a {{n}} min",
     "hour_ago": "il y a {{n}} h",
     "day_ago": "il y a {{n}} j"

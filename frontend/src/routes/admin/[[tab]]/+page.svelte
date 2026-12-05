@@ -99,6 +99,7 @@
 	import { serverConfig } from '$lib/stores/serverConfig.svelte';
 	import { serverStatus } from '$lib/stores/serverStatus.svelte';
 	import ContentSection from '$lib/components/ContentSection.svelte';
+	import IPGeoLoc from '$lib/components/IPGeoLoc.svelte';
 	import AdminJobsPanel from '$lib/components/AdminJobsPanel.svelte';
 	import AdminDrivePoliciesPanel from '$lib/components/AdminDrivePoliciesPanel.svelte';
 	import Icon from '$lib/icons/Icon.svelte';
@@ -4253,8 +4254,28 @@
 				{/if}
 			{/snippet}
 
+			<!-- Last connection: when, and from where. `last_seen_at` moves
+			     whenever the account does anything, where `last_login_at`
+			     only moves on an interactive sign-in — so a desktop client
+			     syncing nightly keeps the first fresh and the second stale,
+			     and the first is what an admin is actually asking about.
+			     Falls back to the sign-in because the migration adds the
+			     column WITHOUT a backfill: every existing row reads NULL
+			     until its next request, and inventing activity we never
+			     observed would be worse than showing the older fact and
+			     saying so in the tooltip. -->
 			{#snippet userLastCell(u: FullUser)}
-				{coarseTimeAgo(u.last_login_at)}
+				{#if u.last_seen_at}
+					<span>{coarseTimeAgo(u.last_seen_at)}</span>
+				{:else}
+					<span
+						title={t(
+							'admin.last_seen_login_fallback',
+							'No request observed yet — showing the last sign-in instead.'
+						)}>{coarseTimeAgo(u.last_login_at)}</span
+					>
+				{/if}
+				<IPGeoLoc value={u.last_seen_ip} />
 			{/snippet}
 
 			{#snippet userActionsCell(u: FullUser)}
@@ -4313,7 +4334,7 @@
 					},
 					{
 						area: 'last',
-						label: t('admin.last_login', 'Last login'),
+						label: t('admin.last_seen', 'Last connection'),
 						cell: userLastCell,
 						cellClass: 'muted'
 					},

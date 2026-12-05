@@ -3622,11 +3622,11 @@
         },
         "responses": {
           "200": {
-            "description": "OIDC settings saved",
+            "description": "OIDC settings saved and applied — `{ message }`",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SessionsPageDto"
+                  "type": "object"
                 }
               }
             }
@@ -22121,6 +22121,24 @@
             ],
             "format": "date-time",
             "description": "Activity signal — private to the subject; admin sees it too."
+          },
+          "last_seen_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last observed request from this user, from ANY session, and where\nfrom. Distinct from `last_login_at`: this moves whenever the account\ndoes anything, that only on an interactive sign-in — so a desktop\nclient syncing nightly keeps this fresh and that stale.\n\nWritten by `LastSeenTracker`'s batched flush, so it lags by up to its\n30 s window, and it comes from the APP clock while `last_login_at`\ncomes from the database's. Don't subtract one from the other."
+          },
+          "last_seen_ip": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IpGeoLocDto"
+              }
+            ]
           },
           "opaque_migrated": {
             "type": "boolean",

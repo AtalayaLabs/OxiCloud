@@ -1762,7 +1762,9 @@
       "refresh": "Refresh",
       "refreshed": "Theme files reloaded. Reload the page to apply CSS changes.",
       "recovery": "The operator has forced the built-in theme for recovery. The saved selection is preserved."
-    }
+    },
+    "last_seen": "Last connection",
+    "last_seen_login_fallback": "No request observed yet — showing the last sign-in instead."
   },
   "profile": {
     "page_title": "Profile",

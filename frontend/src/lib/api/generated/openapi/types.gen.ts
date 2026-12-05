@@ -3121,6 +3121,18 @@ export type FullUserDto = {
      */
     last_login_at?: string | null;
     /**
+     * Last observed request from this user, from ANY session, and where
+     * from. Distinct from `last_login_at`: this moves whenever the account
+     * does anything, that only on an interactive sign-in — so a desktop
+     * client syncing nightly keeps this fresh and that stale.
+     *
+     * Written by `LastSeenTracker`'s batched flush, so it lags by up to its
+     * 30 s window, and it comes from the APP clock while `last_login_at`
+     * comes from the database's. Don't subtract one from the other.
+     */
+    last_seen_at?: string | null;
+    last_seen_ip?: null | IpGeoLocDto;
+    /**
      * TRUE when the user has completed ≥1 successful OPAQUE login.
      * Distinct from `opaque_registered`: an admin can invalidate the
      * envelope leaving the user registered=false but with historical
@@ -8994,9 +9006,11 @@ export type SaveOidcSettingsError = SaveOidcSettingsErrors[keyof SaveOidcSetting
 
 export type SaveOidcSettingsResponses = {
     /**
-     * OIDC settings saved
+     * OIDC settings saved and applied — `{ message }`
      */
-    200: SessionsPageDto;
+    200: {
+        [key: string]: unknown;
+    };
 };
 
 export type SaveOidcSettingsResponse = SaveOidcSettingsResponses[keyof SaveOidcSettingsResponses];
