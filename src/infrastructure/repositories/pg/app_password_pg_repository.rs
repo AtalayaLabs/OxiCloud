@@ -505,6 +505,23 @@ mod integration_tests {
         unused_days: 15,
     };
 
+    /// Serialises the tests that touch the janitor's GLOBAL sweeps.
+    ///
+    /// `delete_idle` is a whole-table `DELETE … WHERE last_used_at < NOW() -
+    /// (idle_days + grace_days)` — unscoped by user, as a sweep must be. So
+    /// any test seeding a long-quiet credential has its own fixture deleted
+    /// out from under it by a sibling's sweep, since `#[tokio::test]`
+    /// functions in one binary run concurrently. That is not hypothetical:
+    /// `the_lifecycle_lookup_sees_what_auth_hides` seeds a credential last
+    /// used 200 days ago against `idle_days: 180`, and it failed exactly
+    /// this way.
+    ///
+    /// Per-test user scoping — which every fixture here already does — cannot
+    /// help, because the sweep does not look at `user_id`. Holding this
+    /// while either sweeping or seeding something sweepable is the remedy.
+    static SWEEP: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
     async fn repo() -> AppPasswordPgRepository {
         let pool = PgPoolOptions::new()
             .max_connections(2)
@@ -700,6 +717,8 @@ mod integration_tests {
     /// choice, never evidence of garbage.
     #[tokio::test]
     async fn disabled_but_recently_used_is_kept() {
+        // See `SWEEP`: the janitor deletes across the whole table.
+        let _sweep = SWEEP.lock().await;
         let repo = repo().await;
         let user_id = Uuid::new_v4();
         seed_user(&repo, user_id).await;
@@ -724,6 +743,8 @@ mod integration_tests {
     /// or rotate, rather than finding the row gone.
     #[tokio::test]
     async fn quiet_is_collected_only_after_the_grace() {
+        // See `SWEEP`: the janitor deletes across the whole table.
+        let _sweep = SWEEP.lock().await;
         let repo = repo().await;
         let user_id = Uuid::new_v4();
         seed_user(&repo, user_id).await;
@@ -754,6 +775,8 @@ mod integration_tests {
     /// authenticated has no client to inconvenience.
     #[tokio::test]
     async fn never_used_is_collected_without_grace() {
+        // See `SWEEP`: the janitor deletes across the whole table.
+        let _sweep = SWEEP.lock().await;
         let repo = repo().await;
         let user_id = Uuid::new_v4();
         seed_user(&repo, user_id).await;
@@ -785,6 +808,8 @@ mod integration_tests {
     /// candidate at all.
     #[tokio::test]
     async fn the_auth_lookup_hides_a_quiet_credential() {
+        // See `SWEEP`: the janitor deletes across the whole table.
+        let _sweep = SWEEP.lock().await;
         let repo = repo().await;
         let user_id = Uuid::new_v4();
         seed_user(&repo, user_id).await;
@@ -817,6 +842,8 @@ mod integration_tests {
     /// not revoke, delete or rotate.
     #[tokio::test]
     async fn the_lifecycle_lookup_sees_what_auth_hides() {
+        // See `SWEEP`: the janitor deletes across the whole table.
+        let _sweep = SWEEP.lock().await;
         let repo = repo().await;
         let user_id = Uuid::new_v4();
         seed_user(&repo, user_id).await;
