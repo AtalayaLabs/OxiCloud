@@ -1663,7 +1663,7 @@
     },
     "oidc_callbacks": "URL de rappel",
     "last_seen": "Dernière connexion",
-    "last_seen_login_fallback": "Aucune requête observée pour le moment — affichage de la dernière authentification."
+    "last_seen_login_fallback": "Affichage de la dernière authentification : elle est plus récente que la dernière requête observée."
   },
   "profile": {
     "page_title": "Profil",

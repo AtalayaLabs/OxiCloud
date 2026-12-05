@@ -94,7 +94,7 @@
 		User,
 		OpsBanner
 	} from '$lib/api/types';
-	import { coarseTimeAgo } from '$lib/utils/time';
+	import { coarseTimeAgo, latestActivity } from '$lib/utils/time';
 	import { triggerJob } from '$lib/api/endpoints/adminJobs';
 	import { serverConfig } from '$lib/stores/serverConfig.svelte';
 	import { serverStatus } from '$lib/stores/serverStatus.svelte';
@@ -4265,15 +4265,18 @@
 			     observed would be worse than showing the older fact and
 			     saying so in the tooltip. -->
 			{#snippet userLastCell(u: FullUser)}
-				{#if u.last_seen_at}
-					<span>{coarseTimeAgo(u.last_seen_at)}</span>
-				{:else}
+				{@const activity = latestActivity(u.last_seen_at, u.last_login_at)}
+				{#if !activity}
+					<span class="muted">{t('time.never', 'Never')}</span>
+				{:else if activity.isLogin}
 					<span
 						title={t(
 							'admin.last_seen_login_fallback',
-							'No request observed yet — showing the last sign-in instead.'
-						)}>{coarseTimeAgo(u.last_login_at)}</span
+							'Showing the last sign-in: it is more recent than the last observed request.'
+						)}>{coarseTimeAgo(activity.at)}</span
 					>
+				{:else}
+					<span>{coarseTimeAgo(activity.at)}</span>
 				{/if}
 				<IPGeoLoc value={u.last_seen_ip} />
 			{/snippet}
