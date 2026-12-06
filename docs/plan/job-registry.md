@@ -737,9 +737,9 @@ trigger) resumes any `Paused` row per the normal flow.
 Consistency-check.md's existing consistency-scoped sweep collapses
 into this general one.
 
-### Resolved: the schedule variable now APPENDS to the defaults
+### Resolved: the schedule variable now OVERRIDES the defaults per job
 
-**Fixed.** `OXICLOUD_JOBS_SCHEDULED` appends; what follows is the record of
+**Fixed.** `OXICLOUD_JOBS_SCHEDULED` overrides per job name; what follows is the record of
 why, kept because the per-job variant below is still open.
 
 Previously: `OXICLOUD_JOBS_SCHEDULED` applies instead of
@@ -758,7 +758,7 @@ the variable.
 
 Two candidate fixes, deliberately deferred:
 
-- **Merge rather than replace** — start from the defaults and overlay the
+- **Override rather than replace** — start from the defaults and overlay the
   operator's entries. Small and contained; disabling a default stays
   possible through the existing `off` value. Changes behaviour on upgrade
   for anyone who set the variable intending a default off, in the safe
@@ -769,10 +769,10 @@ Two candidate fixes, deliberately deferred:
   name statically, and the `?args=` syntax needs a new home. Both forms
   would have to coexist for a release.
 
-**Merge is the weaker of the two, and the reset question is why.** Ed asked
-how an operator resets previous values under append semantics. Today's
+**Override is the weaker of the two, and the reset question is why.** Ed
+asked how an operator resets previous values under these semantics. Today's
 vocabulary is `job=off` to disable one and an empty string to disable
-everything; merge mode has no way to say "ONLY what I list". Expressing it
+everything; override mode has no way to say "ONLY what I list". Expressing it
 needs either naming every default you want gone — which breaks the instant
 a release adds one, the very problem being fixed — or new syntax (a
 `!defaults` token), or a second `_MODE` variable that can disagree with the
@@ -786,16 +786,17 @@ implementation cost is real — the static env-var guard needs a pattern, the
 `?args=` syntax needs a home, and both forms coexist for a release — but it
 is cost against a cleaner interface, not a correctness trade.
 
-**What landed:** append, with the empty string kept as the full reset so
+**What landed:** per-job override, with the empty string kept as the full
+reset so
 there is still a way to say "ignore the release's opinion entirely". An
 operator's entry overrides a default of the same name — overriding is the
 point, so it is not treated as the duplicate that two entries in one value
 still are. `name=off` disables a default without naming the rest.
 
-Pinned by `appending_one_job_keeps_the_defaults`, which fails under the old
-semantics with "the default must survive an unrelated entry".
+Pinned by `overriding_one_job_keeps_the_other_defaults`, which fails under
+the old semantics with "the default must survive an unrelated entry".
 
-**Still open:** the per-job form, `OXICLOUD_JOBS_<NAME>_SCHEDULED`. Append
+**Still open:** the per-job form, `OXICLOUD_JOBS_<NAME>_SCHEDULED`. Override
 removes the hazard and the evolution gap; per-job variables would also
 remove the need for a reset token and read better as TOML sections
 (`[jobs.geoip_update]`), which the config file already supports. Not

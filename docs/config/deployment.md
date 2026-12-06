@@ -632,8 +632,9 @@ environment:
   OXICLOUD_GEOIP_DATABASE_PATH: /app/storage/geoip/dbip-country-lite.mmdb
   # Poll often; see below for why this is not a monthly interval.
   #
-  # APPENDS to the built-in schedule, so the defaults — `consistency_batch`
-  # at 168h among them — keep running. Disable one explicitly with
+  # OVERRIDES the built-in schedule per job, rather than replacing all of
+  # it: the defaults — `consistency_batch` at 168h among them — keep
+  # running, and naming a job here changes only that job. Disable one with
   # `name=off`; an empty value disables everything, defaults included.
   OXICLOUD_JOBS_SCHEDULED: geoip_update=72h
   # Bootstrap an empty deployment on first boot. (`OXICLOUD_STARTUP_JOBS`
