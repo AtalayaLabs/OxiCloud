@@ -3465,8 +3465,11 @@ fn parse_notify_emails(raw: &str) -> Result<Vec<String>, String> {
 /// ```
 const DEFAULT_SCHEDULED_JOBS: &str = "consistency_batch=168h";
 
-/// Parse the whole `OXICLOUD_JOBS_SCHEDULED` value. Empty → nothing
-/// scheduled beyond what the code registers; unset → [`DEFAULT_SCHEDULED_JOBS`].
+/// Parse one `OXICLOUD_JOBS_SCHEDULED`-shaped value in isolation.
+///
+/// Used for the defaults and for the operator's value separately;
+/// [`parse_scheduled_jobs_appending`] combines them and owns the
+/// unset/empty/non-empty semantics.
 ///
 /// # Panics
 ///
@@ -3480,6 +3483,52 @@ const DEFAULT_SCHEDULED_JOBS: &str = "consistency_batch=168h";
 /// would be picked up by the next shallow tick. The way to get that is a
 /// second job registered under its own name, which also gets its own run
 /// history and findings.
+/// Parse the operator's value and APPEND it to the built-in defaults.
+///
+/// Why append rather than replace, which is what this used to do: the
+/// defaults are the release's schedule, not a starter example.
+/// `consistency_batch` registers with `interval: None` and takes its 168h
+/// cadence ONLY from `DEFAULT_SCHEDULED_JOBS`, so an operator who set this
+/// variable to schedule any other job silently stopped consistency
+/// detection — the mechanism that finds corruption. Enabling a cosmetic
+/// geolocation refresh must not disable that, and the old semantics made it
+/// the default outcome rather than an accident.
+///
+/// It also makes the configuration evolutive, which is how Ed put it: a job
+/// that gains a default cadence in a future release now reaches a
+/// deployment that has already set this variable, instead of never running
+/// there.
+///
+/// The three states, all explicit:
+///
+/// * **unset** → the defaults alone.
+/// * **empty** → NOTHING scheduled, defaults included. The reset, kept from
+///   the previous semantics precisely because append needs one: it is how an
+///   operator says "ignore the release's opinion entirely".
+/// * **non-empty** → defaults overlaid with these entries, per job. `off`
+///   disables one default without naming the rest.
+fn parse_scheduled_jobs_appending(raw: &str) -> Vec<ScheduledJob> {
+    // Empty is the full reset, NOT "append nothing". An operator who wrote
+    // `OXICLOUD_JOBS_SCHEDULED=` to silence every job must keep getting
+    // silence, or this change would turn their deliberate off into an on.
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let mut merged = parse_scheduled_jobs(DEFAULT_SCHEDULED_JOBS);
+    for entry in parse_scheduled_jobs(raw) {
+        // The operator wins per job name. Not a duplicate — overriding a
+        // default is the point — so this must not go through the
+        // duplicate check, which still guards two entries in the SAME
+        // value.
+        match merged.iter_mut().find(|j| j.name == entry.name) {
+            Some(existing) => *existing = entry,
+            None => merged.push(entry),
+        }
+    }
+    merged
+}
+
 fn parse_scheduled_jobs(raw: &str) -> Vec<ScheduledJob> {
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     raw.split(',')
@@ -4242,7 +4291,9 @@ impl AppConfig {
         // job on whatever the code hardcoded, so the panel shows a cadence
         // and the operator believes their override took effect.
         if let Ok(raw) = env::var("OXICLOUD_JOBS_SCHEDULED") {
-            config.scheduled_jobs = parse_scheduled_jobs(&raw);
+            // Appends to the defaults — see `parse_scheduled_jobs_appending`
+            // for why, and for what the empty string still means.
+            config.scheduled_jobs = parse_scheduled_jobs_appending(&raw);
         }
 
         // Alerting. Every one of these panics on a bad value rather than
@@ -5870,6 +5921,98 @@ pub fn default_config() -> AppConfig {
 
 #[cfg(test)]
 mod tests {
+    use super::{DEFAULT_SCHEDULED_JOBS, parse_scheduled_jobs_appending};
+
+    /// **The pin this change exists for.**
+    ///
+    /// Scheduling ONE job must not silently unschedule the defaults.
+    /// `consistency_batch` registers with `interval: None`, so its 168h
+    /// cadence comes only from `DEFAULT_SCHEDULED_JOBS` — under the previous
+    /// replace semantics, an operator adding `geoip_update=72h` stopped
+    /// consistency detection, which is how corruption is found. Enabling a
+    /// cosmetic geolocation refresh must never disable that.
+    #[test]
+    fn appending_one_job_keeps_the_defaults() {
+        let jobs = parse_scheduled_jobs_appending("geoip_update=72h");
+
+        let consistency = jobs
+            .iter()
+            .find(|j| j.name == "consistency_batch")
+            .expect("the default must survive an unrelated entry");
+        assert_eq!(
+            consistency.interval,
+            Some(std::time::Duration::from_secs(168 * 3600)),
+            "and keep its cadence, not merely appear"
+        );
+
+        let geoip = jobs
+            .iter()
+            .find(|j| j.name == "geoip_update")
+            .expect("the operator's entry must be applied");
+        assert_eq!(
+            geoip.interval,
+            Some(std::time::Duration::from_secs(72 * 3600))
+        );
+    }
+
+    /// An operator's entry WINS over a default of the same name, rather than
+    /// colliding with it. Overriding is the point; only two entries in the
+    /// same value are a duplicate, and that still panics.
+    #[test]
+    fn an_operator_entry_overrides_the_default_for_that_job() {
+        let jobs = parse_scheduled_jobs_appending("consistency_batch=24h");
+        let matches: Vec<_> = jobs
+            .iter()
+            .filter(|j| j.name == "consistency_batch")
+            .collect();
+
+        assert_eq!(matches.len(), 1, "override, not two cadences for one job");
+        assert_eq!(
+            matches[0].interval,
+            Some(std::time::Duration::from_secs(24 * 3600))
+        );
+    }
+
+    /// `off` disables a default WITHOUT having to name every other job —
+    /// which is the whole reason append needs an explicit disable rather
+    /// than relying on omission.
+    #[test]
+    fn off_disables_a_default_without_naming_the_rest() {
+        let jobs = parse_scheduled_jobs_appending("consistency_batch=off");
+        let consistency = jobs
+            .iter()
+            .find(|j| j.name == "consistency_batch")
+            .expect("still declared, so the registry is told to unschedule it");
+        assert_eq!(
+            consistency.interval, None,
+            "`off` means no cadence, not a cadence of zero"
+        );
+    }
+
+    /// The EMPTY string stays the full reset.
+    ///
+    /// Kept from the previous semantics on purpose: append needs a way to
+    /// say "ignore the release's opinion entirely", and an operator who
+    /// already wrote `OXICLOUD_JOBS_SCHEDULED=` to silence every job must
+    /// keep getting silence — otherwise this change would turn their
+    /// deliberate off into an on.
+    #[test]
+    fn the_empty_value_is_still_a_full_reset() {
+        assert!(parse_scheduled_jobs_appending("").is_empty());
+        assert!(parse_scheduled_jobs_appending("   ").is_empty());
+    }
+
+    /// Unset is handled by the caller, not here — this pins that the
+    /// default string itself still parses to a scheduled job, since every
+    /// assertion above rests on it.
+    #[test]
+    fn the_default_string_schedules_consistency_batch() {
+        let jobs = super::parse_scheduled_jobs(DEFAULT_SCHEDULED_JOBS);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].name, "consistency_batch");
+        assert!(jobs[0].interval.is_some());
+    }
+
     use super::*;
 
     /// Optional URL knobs: unset and empty both mean "derive", a trailing

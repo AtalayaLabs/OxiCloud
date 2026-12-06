@@ -737,9 +737,12 @@ trigger) resumes any `Paused` row per the normal flow.
 Consistency-check.md's existing consistency-scoped sweep collapses
 into this general one.
 
-### Known hazard: the schedule variable REPLACES the defaults
+### Resolved: the schedule variable now APPENDS to the defaults
 
-**Open, not fixed.** `OXICLOUD_JOBS_SCHEDULED` applies instead of
+**Fixed.** `OXICLOUD_JOBS_SCHEDULED` appends; what follows is the record of
+why, kept because the per-job variant below is still open.
+
+Previously: `OXICLOUD_JOBS_SCHEDULED` applies instead of
 `DEFAULT_SCHEDULED_JOBS`, not on top of it. Since `consistency_batch`
 registers with `interval: None` and takes its 168h cadence purely from that
 default, an operator who sets the variable for ANY other job silently stops
@@ -783,8 +786,20 @@ implementation cost is real — the static env-var guard needs a pattern, the
 `?args=` syntax needs a home, and both forms coexist for a release — but it
 is cost against a cleaner interface, not a correctness trade.
 
-Until one lands, every example that sets the variable must list
-`consistency_batch` too.
+**What landed:** append, with the empty string kept as the full reset so
+there is still a way to say "ignore the release's opinion entirely". An
+operator's entry overrides a default of the same name — overriding is the
+point, so it is not treated as the duplicate that two entries in one value
+still are. `name=off` disables a default without naming the rest.
+
+Pinned by `appending_one_job_keeps_the_defaults`, which fails under the old
+semantics with "the default must survive an unrelated entry".
+
+**Still open:** the per-job form, `OXICLOUD_JOBS_<NAME>_SCHEDULED`. Append
+removes the hazard and the evolution gap; per-job variables would also
+remove the need for a reset token and read better as TOML sections
+(`[jobs.geoip_update]`), which the config file already supports. Not
+urgent now that the dangerous half is fixed.
 
 ### Startup jobs — `OXICLOUD_STARTUP_JOBS`
 
