@@ -737,10 +737,11 @@ trigger) resumes any `Paused` row per the normal flow.
 Consistency-check.md's existing consistency-scoped sweep collapses
 into this general one.
 
-### Resolved: the schedule variable now OVERRIDES the defaults per job
+### Job configuration — Phase A **DONE**, Phase B not started
 
-**Fixed.** `OXICLOUD_JOBS_SCHEDULED` overrides per job name; what follows is the record of
-why, kept because the per-job variant below is still open.
+**Phase A — `OXICLOUD_JOBS_SCHEDULED` overrides the defaults per job name.
+DONE, `87e0a45b1`.** What follows records why, because Phase B is still
+open and the reasoning should not be re-derived.
 
 Previously: `OXICLOUD_JOBS_SCHEDULED` applies instead of
 `DEFAULT_SCHEDULED_JOBS`, not on top of it. Since `consistency_batch`
@@ -796,11 +797,29 @@ still are. `name=off` disables a default without naming the rest.
 Pinned by `overriding_one_job_keeps_the_other_defaults`, which fails under
 the old semantics with "the default must survive an unrelated entry".
 
-**Still open:** the per-job form, `OXICLOUD_JOBS_<NAME>_SCHEDULED`. Override
+#### Phase B — `OXICLOUD_JOBS_<JOB_NAME>_SCHEDULED` — NOT STARTED
+
+One variable per job, Ed's original proposal. Override
 removes the hazard and the evolution gap; per-job variables would also
 remove the need for a reset token and read better as TOML sections
-(`[jobs.geoip_update]`), which the config file already supports. Not
-urgent now that the dangerous half is fixed.
+(`[jobs.geoip_update]`), which the config file already supports. Not urgent now that Phase A has removed the danger — this is an interface
+improvement, not a correctness fix.
+
+What it would take, so the cost is known before anyone starts:
+
+- `known_table_covers_every_env_var` enumerates every `OXICLOUD_*` name
+  statically; a dynamic one per job needs that guard to learn a pattern,
+  and keeping the guard honest is the point of it;
+- the `?repair=true` args syntax needs a home — simplest is keeping it on
+  the value, `OXICLOUD_JOBS_THUMB_DERIVED_IMPORT_SCHEDULED=24h?repair=true`;
+- both forms coexist for a release, as the `OXICLOUD_STARTUP_JOBS` →
+  `OXICLOUD_JOBS_STARTUP` rename already did, with setting both being a
+  boot panic rather than a silent winner;
+- the same treatment for `OXICLOUD_JOBS_STARTUP`, or the two halves of job
+  configuration drift apart in shape;
+- the TOML form is where this pays off most — `[jobs.geoip_update]` with
+  `scheduled` and `startup` keys, since the config file already supports
+  nested sections and 34 env vars read far worse than 17 sections.
 
 ### Startup jobs — `OXICLOUD_STARTUP_JOBS`
 
