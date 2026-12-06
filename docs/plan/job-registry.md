@@ -737,6 +737,38 @@ trigger) resumes any `Paused` row per the normal flow.
 Consistency-check.md's existing consistency-scoped sweep collapses
 into this general one.
 
+### Known hazard: the schedule variable REPLACES the defaults
+
+**Open, not fixed.** `OXICLOUD_JOBS_SCHEDULED` applies instead of
+`DEFAULT_SCHEDULED_JOBS`, not on top of it. Since `consistency_batch`
+registers with `interval: None` and takes its 168h cadence purely from that
+default, an operator who sets the variable for ANY other job silently stops
+consistency detection — the mechanism that finds corruption.
+
+Found while documenting the geolocation self-update job, whose compose
+snippet had exactly this bug until the example was changed to list
+`consistency_batch=168h` explicitly.
+
+The same shape blocks evolution, which is how Ed put it: a job that gains a
+default cadence in a future release never reaches a deployment that has set
+the variable.
+
+Two candidate fixes, deliberately deferred:
+
+- **Merge rather than replace** — start from the defaults and overlay the
+  operator's entries. Small and contained; disabling a default stays
+  possible through the existing `off` value. Changes behaviour on upgrade
+  for anyone who set the variable intending a default off, in the safe
+  direction.
+- **Per-job variables**, `OXICLOUD_JOBS_<NAME>_SCHEDULED` — additive by
+  construction and the better interface, but it collides with
+  `known_table_covers_every_env_var`, which enumerates every `OXICLOUD_*`
+  name statically, and the `?args=` syntax needs a new home. Both forms
+  would have to coexist for a release.
+
+Until one lands, every example that sets the variable must list
+`consistency_batch` too.
+
 ### Startup jobs — `OXICLOUD_STARTUP_JOBS`
 
 A comma-separated list of jobs to dispatch once, in the background,

@@ -631,7 +631,13 @@ operator's own `geoipupdate` unopposed:
 environment:
   OXICLOUD_GEOIP_DATABASE_PATH: /app/storage/geoip/dbip-country-lite.mmdb
   # Poll often; see below for why this is not a monthly interval.
-  OXICLOUD_JOBS_SCHEDULED: geoip_update=72h
+  #
+  # ⚠️ `OXICLOUD_JOBS_SCHEDULED` REPLACES the built-in schedule rather than
+  # adding to it, so list every job you want scheduled — including
+  # `consistency_batch`, whose 168h cadence comes from that default and NOT
+  # from code. Setting this variable with `geoip_update` alone silently
+  # stops consistency detection, which is how corruption is found.
+  OXICLOUD_JOBS_SCHEDULED: consistency_batch=168h,geoip_update=72h
   # Bootstrap an empty deployment on first boot. (`OXICLOUD_STARTUP_JOBS`
   # is the deprecated pre-1.0 spelling; setting BOTH panics at boot.)
   OXICLOUD_JOBS_STARTUP: geoip_update
