@@ -39,11 +39,6 @@ Still open, and none of it blocking:
   the scheduler), and a FRESH volume bootstrapping itself — his instance
   already had the database, so the defer-then-pick-up sequence has only
   been proven by unit test.
-- **Recording the deliberate break.** `check-openapi-breaking` reports the
-  `string` → object change against `origin/main`, correctly. Whether this
-  repo has a mechanism for an intended break is unknown to the author of
-  this line.
-
 Show which country a session's address belongs to, so "do I recognise
 this?" is answerable from the sessions list. **Country only.** City is not
 in scope and does not need to be: it is the question nobody asked, it is
