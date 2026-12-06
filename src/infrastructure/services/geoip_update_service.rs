@@ -332,6 +332,22 @@ impl JobHandler for GeoipUpdateJob {
         Self::NAME
     }
 
+    /// Replaces a file on disk on every successful run, so NOT read-only.
+    ///
+    /// Left at the `Mutates::Never` default at first, which made the admin
+    /// panel announce `lecture seule` for a job whose entire purpose is to
+    /// write — Ed spotted it on his own instance. `Always` rather than
+    /// `OnRepairOnly`: there is no flag involved, a plain run swaps the
+    /// database.
+    ///
+    /// Note this is NOT the backend-write gate: that one guards the blob
+    /// backend during a storage migration, and this job writes a local
+    /// file, never an object. So it stays outside the gate while still
+    /// declaring honestly that it changes state.
+    fn mutates(&self) -> crate::infrastructure::scheduler::Mutates {
+        crate::infrastructure::scheduler::Mutates::Always
+    }
+
     /// Recoverable: a 404 on the 1st of the month, a DNS blip or a proxy
     /// hiccup is transient, and the retry-then-pause machinery is a better
     /// answer than a hard failure — the previous database keeps serving
