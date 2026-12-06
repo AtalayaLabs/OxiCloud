@@ -632,8 +632,9 @@ environment:
   OXICLOUD_GEOIP_DATABASE_PATH: /app/storage/geoip/dbip-country-lite.mmdb
   # Poll often; see below for why this is not a monthly interval.
   OXICLOUD_JOBS_SCHEDULED: geoip_update=72h
-  # Bootstrap an empty deployment on first boot.
-  OXICLOUD_STARTUP_JOBS: geoip_update
+  # Bootstrap an empty deployment on first boot. (`OXICLOUD_STARTUP_JOBS`
+  # is the deprecated pre-1.0 spelling; setting BOTH panics at boot.)
+  OXICLOUD_JOBS_STARTUP: geoip_update
 ```
 
 Then the admin jobs panel shows each run, its outcome and the build date of

@@ -3072,7 +3072,7 @@ impl AppServiceFactory {
 
             // The optional self-update job, registered whenever a path is
             // configured — INCLUDING when no database is there yet, since
-            // that is precisely the case `OXICLOUD_STARTUP_JOBS=geoip_update`
+            // that is precisely the case `OXICLOUD_JOBS_STARTUP=geoip_update`
             // exists to fix. Registering only on success was the other half
             // of the deadlock.
             //

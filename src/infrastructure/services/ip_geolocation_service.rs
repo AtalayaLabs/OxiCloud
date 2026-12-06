@@ -124,7 +124,7 @@ impl IpGeoLocationService {
     /// aimed at: a container cannot start without the database, and
     /// `oxicloud geoip update` cannot run without the container. Ed hit it
     /// on his own server — `service "oxicloud" is not running`. Nor could
-    /// `OXICLOUD_STARTUP_JOBS` rescue it, since DI panicked before any job
+    /// `OXICLOUD_JOBS_STARTUP` rescue it, since DI panicked before any job
     /// ran.
     ///
     /// So the absence is reported loudly and the server serves. The
