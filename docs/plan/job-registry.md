@@ -766,6 +766,23 @@ Two candidate fixes, deliberately deferred:
   name statically, and the `?args=` syntax needs a new home. Both forms
   would have to coexist for a release.
 
+**Merge is the weaker of the two, and the reset question is why.** Ed asked
+how an operator resets previous values under append semantics. Today's
+vocabulary is `job=off` to disable one and an empty string to disable
+everything; merge mode has no way to say "ONLY what I list". Expressing it
+needs either naming every default you want gone — which breaks the instant
+a release adds one, the very problem being fixed — or new syntax (a
+`!defaults` token), or a second `_MODE` variable that can disagree with the
+first.
+
+Per-job variables make the question disappear: schedule one by setting its
+variable, disable a default with `off`, reset one by unsetting it, reset all
+by unsetting them all. Nothing is shared, so there is nothing to clear, and
+a job added in a future release arrives with its default intact. The
+implementation cost is real — the static env-var guard needs a pattern, the
+`?args=` syntax needs a home, and both forms coexist for a release — but it
+is cost against a cleaner interface, not a correctness trade.
+
 Until one lands, every example that sets the variable must list
 `consistency_batch` too.
 
