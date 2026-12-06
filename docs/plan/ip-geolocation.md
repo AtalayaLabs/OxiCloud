@@ -34,8 +34,11 @@ Still open, and none of it blocking:
   does not yet satisfy — the lawful basis and the local-only lookup cover
   the rest. Nulling it past N days in the existing janitor is the cheap fix;
   truncating to a /24 keeps the country while dropping the identification.
-- **`DeviceInfoDto.created_ip` is still a bare string** while the other
-  four surfaces are objects. One wire shape or two is a product call.
+- **Two paths nobody has exercised end to end.** The scheduled job firing
+  on its timer (Ed's live test used the `/trigger` endpoint, which skips
+  the scheduler), and a FRESH volume bootstrapping itself — his instance
+  already had the database, so the defer-then-pick-up sequence has only
+  been proven by unit test.
 - **Recording the deliberate break.** `check-openapi-breaking` reports the
   `string` → object change against `origin/main`, correctly. Whether this
   repo has a mechanism for an intended break is unknown to the author of
