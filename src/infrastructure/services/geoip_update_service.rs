@@ -371,8 +371,17 @@ impl JobHandler for GeoipUpdateJob {
             // Not a failure: already holding the newest release there is.
             // Counted as 0 so the admin panel reads "nothing to do" rather
             // than implying a download happened.
+            //
+            // **The key is `skipped`, NOT `reason`.** `extra.reason` is the
+            // RESERVED pause vocabulary — `recoverable.rs` writes it beside
+            // `"paused": true`, and `jobVerdict`'s `stoppedReason` treats
+            // ANY string `reason` on an `ok` outcome as "the job gave up",
+            // because a retryable pause reports `ok` on the wire. Using it
+            // for an informational message made the admin panel render this
+            // successful no-op as stopped — Ed saw `Arrêté` on his own
+            // instance for a run that had done exactly what it should.
             Ok(Outcome::Skipped(skipped)) => {
-                let (reason, epoch) = match skipped {
+                let (skipped_because, epoch) = match skipped {
                     Skipped::AlreadyCurrentRelease { build_epoch } => {
                         ("already_current_release", build_epoch)
                     }
@@ -382,7 +391,7 @@ impl JobHandler for GeoipUpdateJob {
                     0,
                     serde_json::json!({
                         "installed": false,
-                        "reason": reason,
+                        "skipped": skipped_because,
                         "build_date": format_epoch(epoch),
                     }),
                 )
@@ -399,6 +408,39 @@ mod tests {
 
     fn at(y: i32, m: u32, d: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, m, d, 12, 0, 0).unwrap()
+    }
+
+    /// A successful no-op must NOT carry `extra.reason`.
+    ///
+    /// `extra.reason` is the pause vocabulary: `recoverable.rs` writes it
+    /// beside `"paused": true`, and the panel's `stoppedReason` treats any
+    /// string `reason` on an `ok` outcome as "the job gave up", since a
+    /// retryable pause legitimately reports `ok`. Putting an informational
+    /// message there rendered this job as `Arrêté` on a live instance for a
+    /// run that had done exactly the right thing.
+    ///
+    /// Pinned at the OUTCOME, not the wording, because the collision is
+    /// about the key and nothing else checks it.
+    #[tokio::test]
+    async fn a_skipped_run_reports_skipped_not_reason() {
+        use crate::infrastructure::scheduler::{JobHandler, JobRunArgs};
+
+        // The committed fixture declares 2026-12-01, so any clock in that
+        // month takes the already-current-release path with no network.
+        let job = GeoipUpdateJob::new(PathBuf::from("tests/fixtures/geoip-country-test.mmdb"));
+        let outcome = job.run(&JobRunArgs::new(Default::default())).await;
+
+        let extra = serde_json::to_value(&outcome).expect("outcome serialises");
+        let extra = extra
+            .get("extra")
+            .or_else(|| extra.get("Ok").and_then(|o| o.get("extra")))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+
+        assert!(
+            extra.get("reason").is_none(),
+            "`reason` is reserved for pauses; found {extra}"
+        );
     }
 
     #[test]

@@ -171,6 +171,14 @@ impl IpGeoLocationService {
     /// Is a database actually loaded? Drives the admin advisory, which must
     /// distinguish "configured but absent" from "absent because off".
     pub fn is_loaded(&self) -> bool {
+        // Refreshes FIRST, because this answers "is there a database?" for
+        // an operator — the admin advisory and `/api/config` both read it.
+        // Without this, a startup job that downloads the file leaves the
+        // panel claiming none is loaded until somebody happens to view a
+        // session list, since only a lookup would have triggered the check.
+        // Ed asked exactly this: does the startup job enable the feature?
+        // It does, and this is what makes the ANSWER visible too.
+        self.refresh_if_stale();
         self.current.load().is_some()
     }
 
@@ -189,6 +197,9 @@ impl IpGeoLocationService {
 
     /// The live database's build timestamp, for the admin surface and logs.
     pub fn build_epoch(&self) -> u64 {
+        // Same reason as `is_loaded`: reported to operators, so it must not
+        // lag behind the file on disk.
+        self.refresh_if_stale();
         self.current
             .load()
             .as_ref()
@@ -199,6 +210,7 @@ impl IpGeoLocationService {
     /// The live database's self-declared type. Informational: never branched
     /// on, because it names the vendor and the variant and we accept both.
     pub fn database_type(&self) -> String {
+        self.refresh_if_stale();
         self.current
             .load()
             .as_ref()
@@ -261,12 +273,16 @@ impl IpGeoLocationService {
         // against a five-minute delay after they install the file. The CLI
         // and the docs promise "picked up within minutes"; this is what
         // makes the absent-at-boot case immediate instead.
-        if self.is_loaded() && now.saturating_sub(last) < STALENESS_CHECK.as_secs() {
+        // Reads the slot DIRECTLY, never through `is_loaded`: that one calls
+        // this, and routing back through it is mutual recursion — a stack
+        // overflow the first test to touch it found immediately.
+        let loaded = self.current.load().is_some();
+        if loaded && now.saturating_sub(last) < STALENESS_CHECK.as_secs() {
             return;
         }
         // Claim the window before doing the work, so concurrent lookups do
         // not all stat the file.
-        if self.is_loaded()
+        if loaded
             && self
                 .last_checked_secs
                 .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
@@ -295,7 +311,15 @@ impl IpGeoLocationService {
 
         match Self::load(&self.path) {
             Ok(next) => {
-                let live = self.build_epoch();
+                // Direct read, not `self.build_epoch()`: that refreshes,
+                // and refreshing from inside the refresh is the same
+                // recursion as above.
+                let live = self
+                    .current
+                    .load()
+                    .as_ref()
+                    .as_ref()
+                    .map_or(0, |l| l.build_epoch);
                 if live > 0 && next.build_epoch < live {
                     tracing::warn!(
                         target: "oxicloud::geoip",
@@ -468,14 +492,23 @@ mod tests {
         // operator with scp. The staleness check must notice WITHOUT a
         // restart, which is what the CLI output and the docs promise.
         std::fs::copy("tests/fixtures/geoip-country-test.mmdb", &path).expect("install");
-        // The deferred constructor zeroes the check window precisely so this
-        // does not have to wait one out.
+        // `is_loaded` FIRST, deliberately: it must notice on its own, not
+        // depend on a lookup having happened. The admin advisory and
+        // `/api/config` read it, so if it lagged, an operator would be told
+        // no database is loaded immediately after the startup job installed
+        // one — the question Ed asked.
+        assert!(
+            svc.is_loaded(),
+            "the operator-facing read must notice the file without a lookup"
+        );
+        assert_eq!(svc.database_type(), "OxiCloud-Test-Country");
+        assert!(svc.build_epoch() > 0);
+
         assert_eq!(
             svc.country("198.51.100.7").as_deref(),
             Some("FR"),
-            "the file appeared and must be picked up on the next lookup"
+            "and resolution works, with no restart anywhere in this sequence"
         );
-        assert!(svc.is_loaded());
     }
 
     /// The same for a file that exists but is unusable.
