@@ -3218,14 +3218,83 @@ const DEFAULT_STARTUP_JOBS: &str = "thumb_derived_import?repair=true,\
      transcode_import?repair=true,\
      backend_rechunk";
 
-/// Parse the whole `OXICLOUD_JOBS_STARTUP` value. Empty → no startup
-/// jobs (an explicit opt-out); unset → [`DEFAULT_STARTUP_JOBS`].
+/// Parse one `OXICLOUD_JOBS_STARTUP`-shaped value in isolation.
+///
+/// Used for the defaults and for the operator's value separately;
+/// [`parse_startup_jobs_with_overrides`] combines them.
 ///
 /// # Panics
 ///
 /// On any malformed entry. A startup-job list that half-parses is worse
 /// than one that fails: the server would come up looking healthy with a
 /// migration that never runs.
+/// Parse the operator's value and OVERRIDE the built-in defaults with it.
+///
+/// Same semantics as [`parse_scheduled_jobs_with_overrides`], and for the
+/// same reason: `DEFAULT_STARTUP_JOBS` names four jobs —
+/// `thumb_derived_import`, `thumb_attached_import` and `transcode_import`
+/// all with `?repair=true`, plus `backend_rechunk`. Under the previous
+/// replace semantics, an operator adding ONE entry stopped all four from
+/// running at boot. Scheduling a geolocation refresh must not silently
+/// disable thumbnail and transcode repair.
+///
+/// Keeping the two halves of job configuration identical in shape is
+/// deliberate: an operator who learns one should not be surprised by the
+/// other, and a difference here would be a trap rather than a feature.
+///
+/// * **unset** → the defaults alone.
+/// * **empty** → NO startup jobs, defaults included. The explicit opt-out,
+///   kept from the previous semantics.
+/// * **non-empty** → the defaults, with these entries overriding them per
+///   job name. An entry for a job the defaults name replaces its PARAMS,
+///   which is how `?repair=true` is turned off without losing the job;
+///   `name=off` removes that job from the boot list entirely.
+fn parse_startup_jobs_with_overrides(raw: &str) -> Vec<StartupJob> {
+    // Empty stays the full opt-out, not "override nothing" — an operator
+    // who disabled startup jobs deliberately must keep that.
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let mut merged = parse_startup_jobs(DEFAULT_STARTUP_JOBS);
+
+    // `name=off` REMOVES that job from the boot list, and is handled here
+    // rather than in `parse_startup_job` because the two halves of job
+    // configuration must read the same way to an operator — scheduled
+    // entries already take `name=off`.
+    //
+    // Removal is right for startup, where `off` means "do not dispatch at
+    // boot" and there is nothing left to express. A SCHEDULED `off` is
+    // deliberately different: the entry stays with no interval, so the job
+    // keeps its admin-panel row and its Run button, which is why that one
+    // un-schedules rather than removes.
+    //
+    // Without this an operator could not disable ONE default: override
+    // replaces a default's params but still runs it, and the empty value
+    // kills all four at once.
+    let mut keep = Vec::new();
+    for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        match entry.strip_suffix("=off") {
+            Some(name) => {
+                let name = name.trim();
+                if name.is_empty() {
+                    panic!("OXICLOUD_JOBS_STARTUP: `=off` with no job name before it");
+                }
+                merged.retain(|j| j.name != name);
+            }
+            None => keep.push(entry),
+        }
+    }
+
+    for entry in parse_startup_jobs(&keep.join(",")) {
+        match merged.iter_mut().find(|j| j.name == entry.name) {
+            Some(existing) => *existing = entry,
+            None => merged.push(entry),
+        }
+    }
+    merged
+}
+
 fn parse_startup_jobs(raw: &str) -> Vec<StartupJob> {
     raw.split(',')
         .map(str::trim)
@@ -4277,7 +4346,9 @@ impl AppConfig {
         let startup_jobs_raw = new_name.or(old_name);
         let startup_jobs_explicit = startup_jobs_raw.is_some();
         if let Some(raw) = startup_jobs_raw.as_deref() {
-            config.startup_jobs = parse_startup_jobs(raw);
+            // Overrides the defaults per job — see
+            // `parse_startup_jobs_with_overrides`.
+            config.startup_jobs = parse_startup_jobs_with_overrides(raw);
         }
 
         // `OXICLOUD_LEGACY_RECHUNK=false` still defers the re-chunk sweep while
@@ -5930,7 +6001,10 @@ pub fn default_config() -> AppConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_SCHEDULED_JOBS, parse_scheduled_jobs_with_overrides};
+    use super::{
+        DEFAULT_SCHEDULED_JOBS, parse_scheduled_jobs_with_overrides,
+        parse_startup_jobs_with_overrides,
+    };
 
     /// **The pin this change exists for.**
     ///
@@ -6009,6 +6083,101 @@ mod tests {
     fn the_empty_value_is_still_a_full_reset() {
         assert!(parse_scheduled_jobs_with_overrides("").is_empty());
         assert!(parse_scheduled_jobs_with_overrides("   ").is_empty());
+    }
+
+    /// **The same pin, for the other half of job configuration.**
+    ///
+    /// `DEFAULT_STARTUP_JOBS` names four jobs — three `?repair=true`
+    /// imports and `backend_rechunk`. Under replace semantics, an operator
+    /// adding one entry stopped all four at boot, and the compose snippet
+    /// documented for the geolocation job did exactly that.
+    #[test]
+    fn a_startup_entry_keeps_the_other_defaults() {
+        let jobs = parse_startup_jobs_with_overrides("geoip_update");
+        let names: Vec<&str> = jobs.iter().map(|j| j.name.as_str()).collect();
+
+        for expected in [
+            "thumb_derived_import",
+            "thumb_attached_import",
+            "transcode_import",
+            "backend_rechunk",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "`{expected}` must survive an unrelated entry, found {names:?}"
+            );
+        }
+        assert!(names.contains(&"geoip_update"));
+    }
+
+    /// An entry for a default's own name replaces its PARAMS, which is how
+    /// `?repair=true` is turned off without losing the job itself.
+    #[test]
+    fn a_startup_entry_overrides_the_params_of_a_default() {
+        let jobs = parse_startup_jobs_with_overrides("thumb_derived_import");
+        let matches: Vec<_> = jobs
+            .iter()
+            .filter(|j| j.name == "thumb_derived_import")
+            .collect();
+
+        assert_eq!(matches.len(), 1, "override, not two runs of one job");
+        assert!(
+            matches[0].raw_params.is_empty(),
+            "the default's `?repair=true` must be replaced, not merged: {:?}",
+            matches[0].raw_params
+        );
+    }
+
+    /// `name=off` removes ONE default from the boot list.
+    ///
+    /// The gap this closes: override replaces a default's params but still
+    /// runs it, so before this an operator could not disable a single
+    /// startup job — only all four, via the empty value. Asked for by Ed
+    /// once the override change made it reachable.
+    #[test]
+    fn a_startup_off_entry_removes_just_that_default() {
+        let jobs = parse_startup_jobs_with_overrides("transcode_import=off");
+        let names: Vec<&str> = jobs.iter().map(|j| j.name.as_str()).collect();
+
+        assert!(
+            !names.contains(&"transcode_import"),
+            "`=off` must drop it from the boot list, found {names:?}"
+        );
+        for kept in [
+            "thumb_derived_import",
+            "thumb_attached_import",
+            "backend_rechunk",
+        ] {
+            assert!(
+                names.contains(&kept),
+                "`{kept}` must survive disabling a sibling, found {names:?}"
+            );
+        }
+    }
+
+    /// `=off` and a normal entry compose in one value, which is the shape
+    /// an operator actually writes: add the job I want, drop the one I do
+    /// not, keep everything else.
+    #[test]
+    fn a_startup_off_entry_composes_with_an_added_one() {
+        let jobs = parse_startup_jobs_with_overrides("geoip_update,transcode_import=off");
+        let names: Vec<&str> = jobs.iter().map(|j| j.name.as_str()).collect();
+
+        assert!(names.contains(&"geoip_update"), "{names:?}");
+        assert!(!names.contains(&"transcode_import"), "{names:?}");
+        assert!(names.contains(&"thumb_derived_import"), "{names:?}");
+        assert_eq!(
+            names.len(),
+            4,
+            "three defaults plus the added one: {names:?}"
+        );
+    }
+
+    /// Empty stays the explicit opt-out, as it was before.
+    #[test]
+    fn the_empty_startup_value_is_still_a_full_opt_out() {
+        assert!(parse_startup_jobs_with_overrides("").is_empty());
+        assert!(parse_startup_jobs_with_overrides("  ").is_empty());
     }
 
     /// Unset is handled by the caller, not here — this pins that the
