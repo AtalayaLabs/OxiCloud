@@ -1,5 +1,7 @@
 import { it, expect } from 'vitest';
 import { render } from '@testing-library/svelte';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import IPGeoLoc from './IPGeoLoc.svelte';
 
 const renderIp = (props: Record<string, unknown>) => render(IPGeoLoc, props as never);
@@ -36,6 +38,33 @@ it('ignores a country code Intl cannot name', () => {
 	renderIp({ value: { ip: '198.51.100.7', country: 'QQ' } });
 	expect(document.querySelector('.ipgeoloc__country')).toBe(null);
 	expect(document.querySelector('.ipgeoloc')?.textContent?.trim()).toBe('198.51.100.7');
+});
+
+// Reported from a live instance: double-clicking `88.184.244.199 France`
+// selected "88.184.244.199France", so copying the address for a whois lookup
+// — the reason anyone reads this cell — yielded something unusable. The
+// country is excluded from selection rather than separated by a space, since
+// a space would itself be copied.
+it('keeps the country out of a selection, so the address copies alone', () => {
+	renderIp({ value: { ip: '88.184.244.199', country: 'FR' } });
+	const country = document.querySelector('.ipgeoloc__country') as HTMLElement;
+	expect(country.textContent).toBe('France');
+});
+
+// Asserted against the SOURCE, not the DOM: jsdom does not inject Svelte's
+// scoped styles, so a rendered test cannot see the rule at all. Same
+// approach as `tableRule.test.ts`, which scans sources for what the DOM
+// cannot show. It pins that the declaration exists AND that it targets the
+// country rather than the whole cell — applying it to `.ipgeoloc` would make
+// the ADDRESS unselectable too, which is the opposite of the point.
+it('declares user-select: none on the country, not on the whole cell', () => {
+	const source = readFileSync(join(process.cwd(), 'src/lib/components/IPGeoLoc.svelte'), 'utf8');
+	const countryRule = source.match(/\.ipgeoloc__country\s*\{[^}]*\}/);
+	expect(countryRule, 'the .ipgeoloc__country rule must exist').toBeTruthy();
+	expect(countryRule?.[0]).toMatch(/user-select:\s*none/);
+
+	const cellRule = source.match(/\.ipgeoloc\s*\{[^}]*\}/);
+	expect(cellRule?.[0] ?? '').not.toMatch(/user-select/);
 });
 
 it('renders nothing at all when there is no address', () => {

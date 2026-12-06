@@ -58,12 +58,21 @@
 	.ipgeoloc__country {
 		font-family: var(--font-sans);
 		color: var(--color-text-subtle);
-		/* Margin, not a literal space: the two are adjacent inline nodes, so
-		   COPYING the cell yields "8.8.8.8États-Unis" with no gap. Left as is
-		   deliberately — the display is what this cell is for, `{' '}` trips
-		   `svelte/no-useless-mustaches`, and `&nbsp;` would paste an invisible
-		   U+00A0 into wherever the address is going. */
 		margin-inline-start: 0.4em;
+
+		/* EXCLUDED FROM SELECTION, which is the point of this rule.
+		   Double-clicking the address is how someone gets it into a whois
+		   lookup or a firewall rule, and without this the selection swallows
+		   the country too — "88.184.244.199France", reported from a live
+		   instance. The two are adjacent inline nodes, so a margin separates
+		   them visually and not textually.
+		   `user-select: none` rather than inserting a space: a space would be
+		   copied as part of the address, `{' '}` trips
+		   `svelte/no-useless-mustaches`, and `&nbsp;` pastes an invisible
+		   U+00A0 into whatever receives it. The country is a derived hint, so
+		   leaving it out of a copy loses nothing — and a screen reader still
+		   announces it. */
+		user-select: none;
 	}
 
 	/* Warning-coloured rather than danger: a roaming phone trips this
