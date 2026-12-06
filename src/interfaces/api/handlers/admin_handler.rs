@@ -1698,6 +1698,15 @@ pub async fn get_dashboard_stats(
         // Stale geo database. Asks the service for the loaded file's own
         // build date, so this says nothing when the feature is off.
         geoip_database_stale: state.ip_geolocation.as_ref().is_some_and(|g| {
+            // A path configured with NOTHING loaded also wants the banner,
+            // and it is the more urgent case: the operator asked for
+            // countries and is getting none. Boot used to panic on this, so
+            // it could not be missed; now that it warns and serves, the
+            // panel is where it must be visible. Reported through the same
+            // flag because the remedy is identical — run the update.
+            if !g.is_loaded() {
+                return true;
+            }
             // Operator-configurable, because the VENDOR's release cadence is
             // not ours to assume: 35 days suits DB-IP's monthly publication,
             // GeoLite2 differs, and a vendor is free to slow down. A fixed

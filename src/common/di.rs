@@ -3053,38 +3053,38 @@ impl AppServiceFactory {
         // no entry for this address", so the silence would be a lie. Absent
         // config is simply the feature being off.
         if let Some(path) = self.config.geoip_database_path.clone() {
-            match crate::infrastructure::services::ip_geolocation_service::IpGeoLocationService::open(
-                &path,
-            ) {
-                Ok(svc) => {
-                    tracing::info!(
-                        target: "oxicloud::geoip",
-                        path = %path.display(),
-                        database_type = %svc.database_type(),
-                        build_epoch = svc.build_epoch(),
-                        "🌍 IP geolocation enabled",
-                    );
-                    app_state.ip_geolocation = Some(Arc::new(svc));
+            // NOT fatal when the file is absent, and that is a correction.
+            // It used to panic, which deadlocked the deployment the feature
+            // targets: a container cannot start without the database, and
+            // `oxicloud geoip update` cannot run without the container —
+            // `service "oxicloud" is not running`. `OXICLOUD_STARTUP_JOBS`
+            // could not rescue it either, because this runs before any job.
+            //
+            // `open_or_defer` logs the absence loudly and the staleness
+            // check picks the file up once something installs it, with no
+            // restart. The "configured but silently useless" case the panic
+            // guarded is covered by that warning plus the admin advisory.
+            app_state.ip_geolocation = Some(Arc::new(
+                crate::infrastructure::services::ip_geolocation_service::IpGeoLocationService::open_or_defer(
+                    path.clone(),
+                ),
+            ));
 
-                    // The optional self-update job. Registered with NO
-                    // interval, so it never fires until an operator adds
-                    // `geoip_update=<interval>` to `OXICLOUD_JOBS_SCHEDULED`
-                    // — the schedule IS the opt-in, which keeps "the
-                    // operator may bring their own database" true by
-                    // default and avoids a second flag to forget.
-                    //
-                    // Registered only when a path is configured: a job that
-                    // can only fail is worse than one that is absent.
-                    let _ = Arc::new(
-                        crate::infrastructure::services::geoip_update_service::GeoipUpdateJob::new(
-                            path.clone(),
-                        ),
-                    )
-                    .register(&app_state.core.job_registry)
-                    .await;
-                }
-                Err(e) => panic!("OXICLOUD_GEOIP_DATABASE_PATH is set but unusable: {e}"),
-            }
+            // The optional self-update job, registered whenever a path is
+            // configured — INCLUDING when no database is there yet, since
+            // that is precisely the case `OXICLOUD_STARTUP_JOBS=geoip_update`
+            // exists to fix. Registering only on success was the other half
+            // of the deadlock.
+            //
+            // `interval: None`, so it never fires until an operator adds
+            // `geoip_update=<interval>` to `OXICLOUD_JOBS_SCHEDULED`: the
+            // schedule is the opt-in, and doing nothing leaves an operator's
+            // own `geoipupdate` unopposed.
+            let _ = Arc::new(
+                crate::infrastructure::services::geoip_update_service::GeoipUpdateJob::new(path),
+            )
+            .register(&app_state.core.job_registry)
+            .await;
         }
 
         if let Some(url) = self.config.webhook.url.clone() {

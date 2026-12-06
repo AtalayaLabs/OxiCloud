@@ -94,7 +94,9 @@ struct Loaded {
 /// save a fraction of a millisecond per page of rows.
 pub struct IpGeoLocationService {
     path: PathBuf,
-    current: ArcSwap<Loaded>,
+    /// `None` until a usable database exists at `path`. A deployment that
+    /// has not fetched one yet is NORMAL — see `open_or_defer`.
+    current: ArcSwap<Option<Arc<Loaded>>>,
     last_checked_secs: AtomicU64,
 }
 
@@ -108,9 +110,68 @@ impl IpGeoLocationService {
         let loaded = Self::load(&path)?;
         Ok(Self {
             path,
-            current: ArcSwap::from(Arc::new(loaded)),
+            current: ArcSwap::from(Arc::new(Some(Arc::new(loaded)))),
             last_checked_secs: AtomicU64::new(now_secs()),
         })
+    }
+
+    /// Opens the database if it is there, and otherwise waits for it.
+    ///
+    /// **Why boot must not fail on an absent file.** It used to, on the
+    /// reasoning that an operator who configured a path and silently got no
+    /// countries could not tell that from "no match for this address". True,
+    /// but it produced a deadlock in exactly the deployment the feature is
+    /// aimed at: a container cannot start without the database, and
+    /// `oxicloud geoip update` cannot run without the container. Ed hit it
+    /// on his own server — `service "oxicloud" is not running`. Nor could
+    /// `OXICLOUD_STARTUP_JOBS` rescue it, since DI panicked before any job
+    /// ran.
+    ///
+    /// So the absence is reported loudly and the server serves. The
+    /// staleness check then picks the file up once something installs it,
+    /// with no restart — which is what the CLI and the docs already promise.
+    /// The silence the panic guarded against is covered instead by this
+    /// warning and by the admin advisory, which says a path is configured
+    /// with no database loaded.
+    pub fn open_or_defer(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        match Self::load(&path) {
+            Ok(loaded) => {
+                tracing::info!(
+                    target: "oxicloud::geoip",
+                    path = %path.display(),
+                    database_type = %loaded.database_type,
+                    build_epoch = loaded.build_epoch,
+                    "🌍 IP geolocation enabled",
+                );
+                Self {
+                    path,
+                    current: ArcSwap::from(Arc::new(Some(Arc::new(loaded)))),
+                    last_checked_secs: AtomicU64::new(now_secs()),
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "oxicloud::geoip",
+                    path = %path.display(),
+                    error = %e,
+                    "IP geolocation is configured but no database is loaded — addresses will                      show without a country. Run `oxicloud geoip update` (or list                      `geoip_update` in OXICLOUD_STARTUP_JOBS); it is picked up within minutes,                      no restart needed",
+                );
+                Self {
+                    path,
+                    current: ArcSwap::from(Arc::new(None)),
+                    // Zero, so the very next lookup re-checks rather than
+                    // waiting out a window the operator never asked for.
+                    last_checked_secs: AtomicU64::new(0),
+                }
+            }
+        }
+    }
+
+    /// Is a database actually loaded? Drives the admin advisory, which must
+    /// distinguish "configured but absent" from "absent because off".
+    pub fn is_loaded(&self) -> bool {
+        self.current.load().is_some()
     }
 
     /// The country for an address, or `None` when the database has no answer.
@@ -121,19 +182,28 @@ impl IpGeoLocationService {
     pub fn country(&self, ip: &str) -> Option<String> {
         self.refresh_if_stale();
         let addr: IpAddr = ip.parse().ok()?;
-        let loaded = self.current.load();
+        let guard = self.current.load();
+        let loaded = guard.as_ref().as_ref()?;
         lookup_iso(&loaded.reader, addr)
     }
 
     /// The live database's build timestamp, for the admin surface and logs.
     pub fn build_epoch(&self) -> u64 {
-        self.current.load().build_epoch
+        self.current
+            .load()
+            .as_ref()
+            .as_ref()
+            .map_or(0, |l| l.build_epoch)
     }
 
     /// The live database's self-declared type. Informational: never branched
     /// on, because it names the vendor and the variant and we accept both.
     pub fn database_type(&self) -> String {
-        self.current.load().database_type.clone()
+        self.current
+            .load()
+            .as_ref()
+            .as_ref()
+            .map_or_else(|| "(none loaded)".to_string(), |l| l.database_type.clone())
     }
 
     fn load(path: &Path) -> Result<Loaded, String> {
@@ -185,15 +255,22 @@ impl IpGeoLocationService {
     fn refresh_if_stale(&self) {
         let now = now_secs();
         let last = self.last_checked_secs.load(Ordering::Relaxed);
-        if now.saturating_sub(last) < STALENESS_CHECK.as_secs() {
+        // The window applies only while a database IS loaded. With nothing
+        // loaded there is nothing to protect and an operator is actively
+        // waiting, so every lookup re-checks: one `stat` in a degraded state
+        // against a five-minute delay after they install the file. The CLI
+        // and the docs promise "picked up within minutes"; this is what
+        // makes the absent-at-boot case immediate instead.
+        if self.is_loaded() && now.saturating_sub(last) < STALENESS_CHECK.as_secs() {
             return;
         }
         // Claim the window before doing the work, so concurrent lookups do
         // not all stat the file.
-        if self
-            .last_checked_secs
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
+        if self.is_loaded()
+            && self
+                .last_checked_secs
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
         {
             return;
         }
@@ -206,14 +283,20 @@ impl IpGeoLocationService {
             );
             return;
         };
-        if ident == self.current.load().ident {
+        // An unchanged file needs no work — but an EMPTY slot does, because
+        // the file may have appeared since boot.
+        let guard = self.current.load();
+        if let Some(loaded) = guard.as_ref().as_ref()
+            && ident == loaded.ident
+        {
             return;
         }
+        drop(guard);
 
         match Self::load(&self.path) {
             Ok(next) => {
-                let live = self.current.load().build_epoch;
-                if next.build_epoch < live {
+                let live = self.build_epoch();
+                if live > 0 && next.build_epoch < live {
                     tracing::warn!(
                         target: "oxicloud::geoip",
                         path = %self.path.display(),
@@ -230,7 +313,7 @@ impl IpGeoLocationService {
                     build_epoch = next.build_epoch,
                     "🌍 geoip database reloaded",
                 );
-                self.current.store(Arc::new(next));
+                self.current.store(Arc::new(Some(Arc::new(next))));
             }
             Err(e) => {
                 tracing::warn!(
@@ -360,6 +443,63 @@ mod tests {
         assert_eq!(svc.country("2001:db8::1"), None);
 
         assert_eq!(svc.database_type(), "OxiCloud-Test-Country");
+    }
+
+    /// A configured path with no file is NOT fatal, and the database is
+    /// picked up once it appears — no restart.
+    ///
+    /// This is the regression Ed hit in production: boot panicked, so his
+    /// container could not start, so `docker compose exec … geoip update`
+    /// reported `service "oxicloud" is not running`. A deadlock that no test
+    /// covered because every test handed the service a file that existed.
+    #[test]
+    fn a_missing_database_defers_instead_of_failing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("not-there-yet.mmdb");
+
+        let svc = IpGeoLocationService::open_or_defer(&path);
+        assert!(!svc.is_loaded(), "nothing to load yet");
+        // Answering None rather than panicking is what lets the server serve:
+        // an address simply shows without a country.
+        assert_eq!(svc.country("8.8.8.8"), None);
+        assert_eq!(svc.build_epoch(), 0);
+
+        // Something installs the database — the startup job, the CLI, an
+        // operator with scp. The staleness check must notice WITHOUT a
+        // restart, which is what the CLI output and the docs promise.
+        std::fs::copy("tests/fixtures/geoip-country-test.mmdb", &path).expect("install");
+        // The deferred constructor zeroes the check window precisely so this
+        // does not have to wait one out.
+        assert_eq!(
+            svc.country("198.51.100.7").as_deref(),
+            Some("FR"),
+            "the file appeared and must be picked up on the next lookup"
+        );
+        assert!(svc.is_loaded());
+    }
+
+    /// The same for a file that exists but is unusable.
+    ///
+    /// Also non-fatal, for the same reason: refusing to serve FILES because
+    /// a geolocation hint is corrupt is a worse outcome than serving them
+    /// without countries. `is_loaded()` is false, so the admin advisory
+    /// surfaces it.
+    #[test]
+    fn a_corrupt_database_defers_too_and_recovers() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("corrupt.mmdb");
+        let mut f = std::fs::File::create(&path).expect("create");
+        f.write_all(b"this is not a maxmind database")
+            .expect("write");
+        drop(f);
+
+        let svc = IpGeoLocationService::open_or_defer(&path);
+        assert!(!svc.is_loaded());
+        assert_eq!(svc.country("8.8.8.8"), None);
+
+        std::fs::copy("tests/fixtures/geoip-country-test.mmdb", &path).expect("replace");
+        assert_eq!(svc.country("198.51.100.7").as_deref(), Some("FR"));
     }
 
     /// Opt-in end-to-end check against a real database.
