@@ -34,16 +34,15 @@ Still open, and none of it blocking:
   does not yet satisfy — the lawful basis and the local-only lookup cover
   the rest. Nulling it past N days in the existing janitor is the cheap fix;
   truncating to a /24 keeps the country while dropping the identification.
-- **Two paths nobody has exercised end to end.** The scheduled job firing
-  on its timer (Ed's live test used the `/trigger` endpoint, which skips
-  the scheduler), and a FRESH volume bootstrapping itself — his instance
-  already had the database, so the defer-then-pick-up sequence has only
-  been proven by unit test.
-Show which country a session's address belongs to, so "do I recognise
-this?" is answerable from the sessions list. **Country only.** City is not
-in scope and does not need to be: it is the question nobody asked, it is
-the half that is unreliable, and the upgrade path costs nothing later
-(below).
+- **Verified on a live server, 2026-12-06.** All three paths that unit
+  tests could only approximate: the scheduled cadence (`tous les 3 j` in
+  the panel, with the other periodic jobs keeping theirs), the startup
+  dispatch (`au démarrage`, with `thumb_*_import` and `transcode_import`
+  still running `réparation · Ok Completed` beside it), and
+  bootstrap-from-nothing — Ed deleted the database and restarted, and the
+  startup job fetched 8 412 283 bytes in 372 ms with
+  `installed: true, kept_previous: false`, on a boot that would have
+  panicked a day earlier.
 
 ## Decisions taken
 
