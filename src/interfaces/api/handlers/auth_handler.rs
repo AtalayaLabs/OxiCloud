@@ -1997,6 +1997,8 @@ pub async fn oidc_callback(
             let key = match reason {
                 "idp_asserts_unverified" => "email_not_verified_at_idp",
                 "claim_absent_and_required" => "email_verification_required",
+                "group_not_allowed" => "group_not_allowed",
+                "groups_claim_missing" => "groups_claim_missing",
                 // Future-proof fallback — a new backend reason without an
                 // explicit map here lands on the generic bucket rather
                 // than silently 200'ing the user through.

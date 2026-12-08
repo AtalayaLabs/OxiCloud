@@ -574,6 +574,8 @@
 				scopes: oidc.scopes || null,
 				auto_provision: oidc.auto_provision,
 				admin_groups: oidc.admin_groups || null,
+				groups_claim: oidc.groups_claim || null,
+				allowed_groups: oidc.allowed_groups || null,
 				disable_password_login: oidc.disable_password_login,
 				provider_name: oidc.provider_name || null
 			});
@@ -2767,6 +2769,32 @@
 							bind:value={oidc.admin_groups}
 							data-testid="admin-oidc-admin-groups-input"
 							disabled={isEnvLocked(oidc.env_overrides, 'admin_groups')}
+						/></label
+					>
+					<label
+						><span
+							>{t('admin.oidc_groups_claim', 'Groups claim path')}{@render envBadge(
+								isEnvLocked(oidc.env_overrides, 'groups_claim')
+							)}</span
+						>
+						<input
+							bind:value={oidc.groups_claim}
+							data-testid="admin-oidc-groups-claim-input"
+							placeholder="groups"
+							disabled={isEnvLocked(oidc.env_overrides, 'groups_claim')}
+						/></label
+					>
+					<label
+						><span
+							>{t(
+								'admin.oidc_allowed_groups',
+								'Allowed groups (empty = everyone)'
+							)}{@render envBadge(isEnvLocked(oidc.env_overrides, 'allowed_groups'))}</span
+						>
+						<input
+							bind:value={oidc.allowed_groups}
+							data-testid="admin-oidc-allowed-groups-input"
+							disabled={isEnvLocked(oidc.env_overrides, 'allowed_groups')}
 						/></label
 					>
 					<label class="section-check">

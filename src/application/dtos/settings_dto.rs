@@ -79,6 +79,10 @@ pub struct OidcSettingsDto {
     pub scopes: String,
     pub auto_provision: bool,
     pub admin_groups: String,
+    /// Claim path to the group names, e.g. `realm_access.roles` (#1001).
+    pub groups_claim: String,
+    /// Comma-separated; non-empty restricts OIDC login to these groups (#1001).
+    pub allowed_groups: String,
     pub disable_password_login: bool,
     pub provider_name: String,
     /// Auto-generated callback URL the admin must register in their IdP
@@ -102,6 +106,8 @@ pub struct SaveOidcSettingsDto {
     pub scopes: Option<String>,
     pub auto_provision: Option<bool>,
     pub admin_groups: Option<String>,
+    pub groups_claim: Option<String>,
+    pub allowed_groups: Option<String>,
     pub disable_password_login: Option<bool>,
     pub provider_name: Option<String>,
 }
