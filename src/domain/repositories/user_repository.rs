@@ -52,6 +52,7 @@ pub type UserRepositoryResult<T> = Result<T, UserRepositoryError>;
 // that were already moving it.
 #[derive(Debug, Clone)]
 pub struct UserDerivedFlags {
+    pub sso_pending: bool,
     pub has_password: bool,
     pub opaque_registered: bool,
     pub opaque_migrated: bool,

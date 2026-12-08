@@ -159,13 +159,14 @@ export type AdminCreateUserDto = {
      * password is set but never used.
      */
     is_external?: boolean | null;
-    password: string;
+    password?: string;
     /**
      * Storage quota in bytes; 0 = unlimited. If omitted, uses role default.
      * Ignored when `is_external = true` (external users have no storage).
      */
     quota_bytes?: number | null;
     role?: null | UserRoleDto;
+    sso_pending?: boolean;
     username: string;
 };
 
@@ -3219,6 +3220,7 @@ export type FullUserDto = {
      * them needs this — other callers use their own locale.
      */
     preferred_locale?: string | null;
+    sso_pending: boolean;
     /**
      * Storage quotas — personal financials. Admin manages others';
      * self sees own.

@@ -71,6 +71,129 @@ pub struct UserPgRepository {
 }
 
 impl UserPgRepository {
+    pub async fn create_sso_pending_user(&self, user: User) -> UserRepositoryResult<User> {
+        self.insert_user(user, true).await
+    }
+    pub async fn is_sso_pending(&self, id: Uuid) -> UserRepositoryResult<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM auth.users WHERE id = $1 AND sso_pending)")
+            .bind(id)
+            .fetch_one(&*self.pool)
+            .await
+            .map_err(Self::map_sqlx_error)
+    }
+    pub async fn claim_sso_pending_identity(
+        &self,
+        id: Uuid,
+        issuer: &str,
+        subject: &str,
+        email: &str,
+    ) -> Result<(), DomainError> {
+        // Claim only the explicit admin approval. Credentials are deliberately
+        // neither predicates nor updated columns: password/OPAQUE remain usable.
+        let result = sqlx::query(
+            "UPDATE auth.users SET federation_kind = 'oidc', federation_issuer = $2,
+             federation_subject = $3, sso_pending = FALSE, updated_at = NOW()
+             WHERE id = $1 AND sso_pending AND federation_kind IS NULL
+             AND role = 'user' AND active AND NOT is_external
+             AND identity_lookup_email = $4
+             AND (SELECT count(*) FROM auth.users WHERE identity_lookup_email = $4) = 1",
+        )
+        .bind(id)
+        .bind(issuer)
+        .bind(subject)
+        .bind(email)
+        .execute(&*self.pool)
+        .await
+        .map_err(Self::map_sqlx_error)
+        .map_err(DomainError::from)?;
+        if result.rows_affected() != 1 {
+            return Err(DomainError::already_exists(
+                "User",
+                "SSO invitation changed or was already claimed",
+            ));
+        }
+        Ok(())
+    }
+    async fn insert_user(&self, user: User, sso_pending: bool) -> UserRepositoryResult<User> {
+        // Create a copy of the user for the closure
+        let user_clone = user.clone();
+
+        with_transaction(&self.pool, "create_user", |tx| {
+            // We need to move the closure into a BoxFuture to return inside
+            // the with_transaction call
+            Box::pin(async move {
+                // Use getters to extract the values
+                // Convert user.role() to string to pass it as plain text
+                let role_str = user_clone.role().to_string();
+
+                // Modify the SQL to do an explicit cast to the auth.userrole type
+                // `image` is included here (was missing pre-fix); without
+                // it a JIT-provisioned OIDC user landed in the row with
+                // a NULL profile picture even when the IdP's `picture`
+                // claim was non-empty. `update_user` already wrote the
+                // column so existing-user re-logins worked, but the
+                // first-time INSERT silently dropped it — surfaced by
+                // tests/oidc/oidc.hurl Step 6 asserting on `$.image`.
+                let _result = sqlx::query(
+                    r#"
+                        INSERT INTO auth.users (
+                            id, username, email, password_hash, role,
+                            storage_quota_bytes, storage_used_bytes,
+                            created_at, updated_at, last_login_at, active,
+                            federation_kind, federation_issuer, federation_subject,
+                            image, image_source, is_external,
+                            given_name, family_name, email_verified_at,
+                            preferred_locale, notify_on_share, ui_preferences, sso_pending
+                        ) VALUES (
+                            $1, $2, $3, $4, $5::auth.userrole, $6, $7, $8, $9, $10, $11,
+                            $12, $13, $14, $15,
+                            CASE WHEN $15::text IS NOT NULL AND $13::text IS NOT NULL THEN 'idp' ELSE 'user' END,
+                            $16, $17, $18, $19, $20, $21, $22, $23
+                        )
+                        RETURNING *
+                        "#,
+                )
+                .bind(user_clone.id())
+                .bind(user_clone.username())
+                .bind(user_clone.email())
+                .bind(user_clone.password_hash())
+                .bind(&role_str) // Convert to string but with explicit cast in SQL
+                .bind(user_clone.storage_quota_bytes())
+                .bind(user_clone.storage_used_bytes())
+                .bind(user_clone.created_at())
+                .bind(user_clone.updated_at())
+                .bind(user_clone.last_login_at())
+                .bind(user_clone.is_active())
+                .bind(user_clone.federation_kind().map(|k| k.as_str()))
+                .bind(user_clone.federation_issuer())
+                .bind(user_clone.federation_subject())
+                .bind(user_clone.image())
+                .bind(user_clone.is_external())
+                .bind(user_clone.given_name())
+                .bind(user_clone.family_name())
+                .bind(user_clone.email_verified_at())
+                .bind(user_clone.preferred_locale())
+                .bind(user_clone.notify_on_share())
+                // ui_preferences bind: always a JSON object. `User::new`
+                // initialises the bag to `{}`; ownership stays with the
+                // repo for shallow-merge writes via `update_ui_preferences`.
+                .bind(user_clone.ui_preferences())
+                .bind(sso_pending)
+                .execute(&mut **tx)
+                .await
+                .map_err(Self::map_sqlx_error)?;
+
+                // We could perform additional operations here,
+                // such as configuring permissions, roles, etc.
+
+                Ok(user_clone)
+            }) as BoxFuture<'_, UserRepositoryResult<User>>
+        })
+        .await?;
+
+        Ok(user) // Return the original user for simplicity
+    }
+
     pub fn new(pool: Arc<PgPool>) -> Self {
         Self { pool }
     }
@@ -378,101 +501,7 @@ impl UserPgRepository {
 impl UserRepository for UserPgRepository {
     /// Creates a new user using a transaction
     async fn create_user(&self, user: User) -> UserRepositoryResult<User> {
-        // Create a copy of the user for the closure
-        let user_clone = user.clone();
-
-        with_transaction(&self.pool, "create_user", |tx| {
-            // We need to move the closure into a BoxFuture to return inside
-            // the with_transaction call
-            Box::pin(async move {
-                // Use getters to extract the values
-                // Convert user.role() to string to pass it as plain text
-                let role_str = user_clone.role().to_string();
-
-                // Modify the SQL to do an explicit cast to the auth.userrole type
-                // `image` is included here (was missing pre-fix); without
-                // it a JIT-provisioned OIDC user landed in the row with
-                // a NULL profile picture even when the IdP's `picture`
-                // claim was non-empty. `update_user` already wrote the
-                // column so existing-user re-logins worked, but the
-                // first-time INSERT silently dropped it — surfaced by
-                // tests/oidc/oidc.hurl Step 6 asserting on `$.image`.
-                let _result = sqlx::query(
-                    r#"
-                        INSERT INTO auth.users (
-                            id, username, email, password_hash, role,
-                            storage_quota_bytes, storage_used_bytes,
-                            created_at, updated_at, last_login_at, active,
-                            federation_kind, federation_issuer, federation_subject,
-                            image, image_source, is_external,
-                            given_name, family_name, email_verified_at,
-                            preferred_locale, notify_on_share, ui_preferences
-                        ) VALUES (
-                            $1, $2, $3, $4, $5::auth.userrole, $6, $7, $8, $9, $10, $11,
-                            $12, $13, $14, $15,
-                            -- Provenance, derived rather than bound: at
-                            -- CREATION a federated user's avatar can only
-                            -- have come from the IdP's `picture` claim,
-                            -- because nothing else has had a chance to set
-                            -- one yet. That is the one moment it IS
-                            -- derivable — later it is not, which is why the
-                            -- column exists.
-                            --
-                            -- Without this, a JIT-provisioned OIDC user
-                            -- took the column's 'user' default and so
-                            -- reported `can_edit_image: true` while the IdP
-                            -- was supplying the picture. Only the
-                            -- repeat-login sync stamped it, so the bug
-                            -- showed on the FIRST login and fixed itself on
-                            -- the second.
-                            CASE
-                                WHEN $15::text IS NOT NULL AND $13::text IS NOT NULL
-                                    THEN 'idp'
-                                ELSE 'user'
-                            END,
-                            $16, $17, $18, $19, $20, $21, $22
-                        )
-                        RETURNING *
-                        "#,
-                )
-                .bind(user_clone.id())
-                .bind(user_clone.username())
-                .bind(user_clone.email())
-                .bind(user_clone.password_hash())
-                .bind(&role_str) // Convert to string but with explicit cast in SQL
-                .bind(user_clone.storage_quota_bytes())
-                .bind(user_clone.storage_used_bytes())
-                .bind(user_clone.created_at())
-                .bind(user_clone.updated_at())
-                .bind(user_clone.last_login_at())
-                .bind(user_clone.is_active())
-                .bind(user_clone.federation_kind().map(|k| k.as_str()))
-                .bind(user_clone.federation_issuer())
-                .bind(user_clone.federation_subject())
-                .bind(user_clone.image())
-                .bind(user_clone.is_external())
-                .bind(user_clone.given_name())
-                .bind(user_clone.family_name())
-                .bind(user_clone.email_verified_at())
-                .bind(user_clone.preferred_locale())
-                .bind(user_clone.notify_on_share())
-                // ui_preferences bind: always a JSON object. `User::new`
-                // initialises the bag to `{}`; ownership stays with the
-                // repo for shallow-merge writes via `update_ui_preferences`.
-                .bind(user_clone.ui_preferences())
-                .execute(&mut **tx)
-                .await
-                .map_err(Self::map_sqlx_error)?;
-
-                // We could perform additional operations here,
-                // such as configuring permissions, roles, etc.
-
-                Ok(user_clone)
-            }) as BoxFuture<'_, UserRepositoryResult<User>>
-        })
-        .await?;
-
-        Ok(user) // Return the original user for simplicity
+        self.insert_user(user, false).await
     }
 
     /// Gets a user by ID
@@ -550,6 +579,7 @@ impl UserRepository for UserPgRepository {
                 federation_kind, federation_issuer, federation_subject, image, is_external,
                 given_name, family_name, email_verified_at, preferred_locale, notify_on_share,
                 ui_preferences,
+                sso_pending,
                 (password_hash IS NOT NULL)       AS has_password,
                 (opaque_envelope IS NOT NULL)     AS opaque_registered,
                 (opaque_migrated_at IS NOT NULL)  AS opaque_migrated,
@@ -601,6 +631,7 @@ impl UserRepository for UserPgRepository {
         );
         let flags = crate::domain::repositories::user_repository::UserDerivedFlags {
             has_password: row.get("has_password"),
+            sso_pending: row.get("sso_pending"),
             opaque_registered: row.get("opaque_registered"),
             opaque_migrated: row.get("opaque_migrated"),
             is_online: row.get("is_online"),
@@ -1075,6 +1106,7 @@ impl UserRepository for UserPgRepository {
                 federation_kind, federation_issuer, federation_subject, image, is_external,
                 given_name, family_name, email_verified_at, preferred_locale, notify_on_share,
                 ui_preferences,
+                sso_pending,
                 (password_hash IS NOT NULL)       AS has_password_flag,
                 (opaque_envelope IS NOT NULL)     AS opaque_registered,
                 (opaque_migrated_at IS NOT NULL)  AS opaque_migrated,
@@ -1135,6 +1167,7 @@ impl UserRepository for UserPgRepository {
                 );
                 let flags = crate::domain::repositories::user_repository::UserDerivedFlags {
                     has_password: row.get("has_password_flag"),
+                    sso_pending: row.get("sso_pending"),
                     opaque_registered: row.get("opaque_registered"),
                     opaque_migrated: row.get("opaque_migrated"),
                     is_online: row.get("is_online"),
@@ -1841,7 +1874,8 @@ impl UserStoragePort for UserPgRepository {
         let result = sqlx::query(
             r#"
             UPDATE auth.users
-               SET federation_kind    = $2,
+               SET sso_pending        = FALSE,
+                   federation_kind    = $2,
                    federation_issuer  = $3,
                    federation_subject = $4,
                    updated_at         = NOW()
@@ -2066,6 +2100,91 @@ mod integration_tests {
             .expect("connect to integration-test PostgreSQL");
         ensure_clean_test_db(&pool).await;
         UserPgRepository::new(Arc::new(pool))
+    }
+
+    #[tokio::test]
+    async fn pending_sso_claim_is_atomic_and_preserves_local_credentials() {
+        let repo = test_repo().await;
+        let id = Uuid::new_v4();
+        let email = format!("pending-{id}@example.invalid");
+        insert_summary_fixture(
+            &repo,
+            id,
+            Some(&format!("pending-{id}")),
+            &email,
+            "user",
+            false,
+        )
+        .await;
+        // A later fallback password does not withdraw an explicit administrator approval.
+        sqlx::query("UPDATE auth.users SET sso_pending=true, password_hash='retained-local-hash' WHERE id=$1")
+            .bind(id).execute(repo.pool.as_ref()).await.unwrap();
+        let (one, two) = tokio::join!(
+            repo.claim_sso_pending_identity(id, "https://idp.example.invalid", "subject-a", &email),
+            repo.claim_sso_pending_identity(id, "https://idp.example.invalid", "subject-b", &email)
+        );
+        assert_ne!(one.is_ok(), two.is_ok(), "exactly one claim must succeed");
+        let user = UserRepository::get_user_by_id(&repo, id).await.unwrap();
+        assert_eq!(user.id(), id);
+        assert_eq!(user.password_hash(), Some("retained-local-hash"));
+        assert_eq!(
+            user.federation_issuer(),
+            Some("https://idp.example.invalid")
+        );
+        assert!(!repo.is_sso_pending(id).await.unwrap());
+        UserRepository::delete_user(&repo, id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_sso_claim_rejects_changed_account_approval_or_email() {
+        let repo = test_repo().await;
+        let id = Uuid::new_v4();
+        let email = format!("pending-policy-{id}@example.invalid");
+        insert_summary_fixture(
+            &repo,
+            id,
+            Some(&format!("pending-{id}")),
+            &email,
+            "user",
+            false,
+        )
+        .await;
+        assert!(
+            repo.claim_sso_pending_identity(id, "issuer", "subject", &email)
+                .await
+                .is_err()
+        );
+        sqlx::query("UPDATE auth.users SET sso_pending=true WHERE id=$1")
+            .bind(id)
+            .execute(repo.pool.as_ref())
+            .await
+            .unwrap();
+        assert!(
+            repo.claim_sso_pending_identity(id, "issuer", "subject", "wrong@example.invalid")
+                .await
+                .is_err()
+        );
+        sqlx::query("UPDATE auth.users SET active=false WHERE id=$1")
+            .bind(id)
+            .execute(repo.pool.as_ref())
+            .await
+            .unwrap();
+        assert!(
+            repo.claim_sso_pending_identity(id, "issuer", "subject", &email)
+                .await
+                .is_err()
+        );
+        sqlx::query("UPDATE auth.users SET active=true, role='admin' WHERE id=$1")
+            .bind(id)
+            .execute(repo.pool.as_ref())
+            .await
+            .unwrap();
+        assert!(
+            repo.claim_sso_pending_identity(id, "issuer", "subject", &email)
+                .await
+                .is_err()
+        );
+        UserRepository::delete_user(&repo, id).await.unwrap();
     }
 
     async fn insert_summary_fixture(
