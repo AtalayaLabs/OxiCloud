@@ -349,6 +349,7 @@ pub async fn get_oidc_settings(
             body = Object,
             description = "OIDC settings saved and applied — `{ message }`"
         ),
+        (status = 400, description = "Invalid groups claim path", body = crate::interfaces::errors::ApiErrorBody),
         (status = 401, description = "Unauthorized", body = crate::interfaces::errors::ApiErrorBody),
         (status = 403, description = "Admin required", body = crate::interfaces::errors::ApiErrorBody),
         (status = 409, description = "A changed field is pinned by an OXICLOUD_OIDC_* env var", body = crate::interfaces::errors::ApiErrorBody),

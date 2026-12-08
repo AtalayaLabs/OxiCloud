@@ -622,6 +622,8 @@ export interface OidcSettings {
 	scopes: string | null;
 	auto_provision: boolean;
 	admin_groups: string | null;
+	groups_claim: string | null;
+	allowed_groups: string | null;
 	disable_password_login: boolean;
 	provider_name: string | null;
 	callback_url?: string;

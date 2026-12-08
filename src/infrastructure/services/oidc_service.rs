@@ -12,7 +12,7 @@ use tokio::sync::RwLock;
 use crate::application::ports::auth_ports::{
     OidcIdClaims, OidcLogoutClaims, OidcServicePort, OidcTokenSet,
 };
-use crate::common::config::OidcConfig;
+use crate::common::config::{ClaimPath, ClaimPathSegment, OidcConfig};
 use crate::common::errors::{DomainError, ErrorKind};
 
 /// How long discovery/JWKS documents stay cached before re-fetching.
@@ -80,7 +80,6 @@ struct IdTokenClaims {
     name: Option<String>,
     given_name: Option<String>,
     family_name: Option<String>,
-    groups: Option<Vec<String>>,
     nonce: Option<String>,
     picture: Option<String>,
     locale: Option<String>,
@@ -97,6 +96,9 @@ struct IdTokenClaims {
     exp: Option<i64>,
     #[allow(dead_code)]
     iat: Option<i64>,
+    /// Every other claim; the groups come from `OXICLOUD_OIDC_GROUPS_CLAIM` here (#1001).
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// OIDC Back-Channel Logout 1.0, §2.4 — the logout_token JWT.
@@ -134,9 +136,11 @@ struct UserInfoResponse {
     name: Option<String>,
     given_name: Option<String>,
     family_name: Option<String>,
-    groups: Option<Vec<String>>,
     picture: Option<String>,
     locale: Option<String>,
+    /// See `IdTokenClaims::extra`.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 // ============================================================================
@@ -206,6 +210,16 @@ impl OidcService {
     /// discovery-fetching path. Callers that need a display hint
     /// (providers endpoint) MUST use this non-async path and fall back
     /// to a config value when it returns `None`.
+    /// Groups at the configured claim path; an unparseable path (refused at
+    /// startup) yields `None` so an allow-list gate fails closed.
+    fn groups_from(
+        &self,
+        extra: serde_json::Map<String, serde_json::Value>,
+    ) -> Option<Vec<String>> {
+        let path = self.config.groups_claim_path().ok()?;
+        extract_groups(&serde_json::Value::Object(extra), &path)
+    }
+
     pub fn cached_issuer(&self) -> Option<String> {
         // try_read is non-blocking; if the cache write lock is held
         // (extremely rare, only during a discovery refresh), we return
@@ -577,7 +591,7 @@ impl OidcServicePort for OidcService {
             name: claims.name,
             given_name: claims.given_name,
             family_name: claims.family_name,
-            groups: claims.groups.unwrap_or_default(),
+            groups: self.groups_from(claims.extra),
             picture: claims.picture,
             locale: claims.locale,
             sid: claims.sid,
@@ -639,7 +653,7 @@ impl OidcServicePort for OidcService {
             name: info.name,
             given_name: info.given_name,
             family_name: info.family_name,
-            groups: info.groups.unwrap_or_default(),
+            groups: self.groups_from(info.extra),
             picture: info.picture,
             locale: info.locale,
             // UserInfo endpoint doesn't emit sid — it's an id_token-only
@@ -845,6 +859,39 @@ mod urlencoding {
         }
         result
     }
+}
+
+/// Group names at `path` in `claims` (#1001). String leaves only (a single
+/// string is one group, non-strings are skipped); `None` = path not present.
+pub(crate) fn extract_groups(claims: &serde_json::Value, path: &ClaimPath) -> Option<Vec<String>> {
+    use serde_json::Value;
+    let mut nodes = vec![claims];
+    for segment in &path.0 {
+        let mut next = Vec::new();
+        for node in nodes {
+            match (segment, node) {
+                (ClaimPathSegment::Key(k), Value::Object(map)) => next.extend(map.get(k)),
+                (ClaimPathSegment::Each, Value::Array(items)) => next.extend(items),
+                _ => {}
+            }
+        }
+        nodes = next;
+    }
+    nodes.retain(|n| !n.is_null());
+    if nodes.is_empty() {
+        return None;
+    }
+    let mut groups = Vec::new();
+    for node in nodes {
+        match node {
+            Value::String(s) => groups.push(s.clone()),
+            Value::Array(items) => {
+                groups.extend(items.iter().filter_map(|v| v.as_str().map(str::to_owned)))
+            }
+            _ => {}
+        }
+    }
+    Some(groups)
 }
 
 #[cfg(test)]
@@ -1146,5 +1193,78 @@ mod tests {
             json_err.message
         );
         assert!(!json_err.message.contains(DISCOVERY_CONNECTION_HINT));
+    }
+
+    fn groups_at(claims: serde_json::Value, path: &str) -> Option<Vec<String>> {
+        extract_groups(&claims, &ClaimPath::parse(path).unwrap())
+    }
+
+    // #1001: group claim path resolution.
+    #[test]
+    fn extract_groups_resolves_flat_nested_and_array_paths() {
+        let claims = serde_json::json!({
+            "groups": ["a", "b"],
+            "realm_access": { "roles": ["kc-admin"] },
+            "roles": [{ "group_name": "g1" }, { "group_name": "g2" }, { "other": 1 }],
+        });
+        assert_eq!(
+            groups_at(claims.clone(), "groups"),
+            Some(vec!["a".into(), "b".into()])
+        );
+        assert_eq!(
+            groups_at(claims.clone(), "realm_access.roles"),
+            Some(vec!["kc-admin".into()])
+        );
+        assert_eq!(
+            groups_at(claims, "roles[].group_name"),
+            Some(vec!["g1".into(), "g2".into()])
+        );
+    }
+
+    #[test]
+    fn extract_groups_missing_path_is_none() {
+        let claims = serde_json::json!({ "groups": null, "realm_access": {}, "roles": "x" });
+        assert_eq!(groups_at(claims.clone(), "groups"), None);
+        assert_eq!(groups_at(claims.clone(), "realm_access.roles"), None);
+        assert_eq!(groups_at(claims.clone(), "nope"), None);
+        // `[]` on a non-array does not resolve.
+        assert_eq!(groups_at(claims, "roles[].group_name"), None);
+    }
+
+    #[test]
+    fn extract_groups_keeps_string_leaves_only() {
+        let claims = serde_json::json!({
+            "groups": ["a", 1, null, { "x": "y" }, ["nested"], "b"],
+            "single": "solo",
+            "number": 7,
+            "roles": [{ "group_name": "g" }, { "group_name": 5 }],
+        });
+        assert_eq!(
+            groups_at(claims.clone(), "groups"),
+            Some(vec!["a".into(), "b".into()])
+        );
+        assert_eq!(
+            groups_at(claims.clone(), "single"),
+            Some(vec!["solo".into()])
+        );
+        // Present but not a string: the claim exists, so no fallback to "missing".
+        assert_eq!(groups_at(claims.clone(), "number"), Some(vec![]));
+        assert_eq!(
+            groups_at(claims, "roles[].group_name"),
+            Some(vec!["g".into()])
+        );
+    }
+
+    #[test]
+    fn id_token_claims_keep_unknown_claims_for_the_group_path() {
+        let claims: IdTokenClaims = serde_json::from_value(serde_json::json!({
+            "sub": "s", "email": "e@x", "groups": ["a"], "aud": "c",
+            "realm_access": { "roles": ["r"] },
+        }))
+        .unwrap();
+        assert_eq!(claims.email.as_deref(), Some("e@x"));
+        let all = serde_json::Value::Object(claims.extra);
+        assert_eq!(groups_at(all.clone(), "groups"), Some(vec!["a".into()]));
+        assert_eq!(groups_at(all, "realm_access.roles"), Some(vec!["r".into()]));
     }
 }

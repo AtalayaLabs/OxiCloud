@@ -88,6 +88,77 @@ fn classify_email_verification(
     }
 }
 
+/// True if any `groups` entry is in the comma-separated `configured` list,
+/// case-insensitive and trimmed. Shared by admin mapping and the login gate.
+fn any_group_matches(configured: &str, groups: &[String]) -> bool {
+    configured
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .any(|c| groups.iter().any(|g| g.trim().eq_ignore_ascii_case(c)))
+}
+
+/// `OXICLOUD_OIDC_ALLOWED_GROUPS` gate (#1001): `Err(reason)` = reject.
+/// Fails closed: a configured gate with no groups claim rejects.
+fn check_oidc_allowed_groups(allowed: &str, groups: Option<&[String]>) -> Result<(), &'static str> {
+    if allowed.trim().is_empty() {
+        return Ok(());
+    }
+    match groups {
+        None => Err("groups_claim_missing"),
+        Some(g) if any_group_matches(allowed, g) => Ok(()),
+        Some(_) => Err("group_not_allowed"),
+    }
+}
+
+#[cfg(test)]
+mod oidc_group_gate_tests {
+    use super::{any_group_matches, check_oidc_allowed_groups};
+
+    fn g(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn empty_gate_allows_everyone_even_without_claim() {
+        assert_eq!(check_oidc_allowed_groups("", None), Ok(()));
+        assert_eq!(check_oidc_allowed_groups("  ", Some(&g(&[]))), Ok(()));
+    }
+
+    #[test]
+    fn member_of_an_allowed_group_passes_case_insensitive_and_trimmed() {
+        assert_eq!(
+            check_oidc_allowed_groups("staff, Admins ", Some(&g(&["x", " admins"]))),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn non_member_is_rejected() {
+        assert_eq!(
+            check_oidc_allowed_groups("staff", Some(&g(&["other"]))),
+            Err("group_not_allowed")
+        );
+        assert_eq!(
+            check_oidc_allowed_groups("staff", Some(&g(&[]))),
+            Err("group_not_allowed")
+        );
+    }
+
+    #[test]
+    fn missing_claim_fails_closed() {
+        assert_eq!(
+            check_oidc_allowed_groups("staff", None),
+            Err("groups_claim_missing")
+        );
+    }
+
+    #[test]
+    fn blank_entries_never_match() {
+        assert!(!any_group_matches("a,,", &g(&[""])));
+    }
+}
+
 /// Validate a client-supplied DPoP JWK thumbprint. RFC 7638 §3 produces
 /// a base64url-encoded SHA-256 (32 bytes → 43 base64url chars, no
 /// padding). We accept exactly that shape; anything else is a client
@@ -662,6 +733,8 @@ pub enum OidcCallbackResult {
     ///   `email_verified=false` AND `OXICLOUD_REQUIRE_VERIFIED_EMAIL=true`.
     /// - `claim_absent_and_required` — IdP omitted the `email_verified`
     ///   claim AND `OXICLOUD_REQUIRE_VERIFIED_EMAIL=true`.
+    /// - `group_not_allowed` / `groups_claim_missing` —
+    ///   `OXICLOUD_OIDC_ALLOWED_GROUPS` gate (#1001).
     ///
     /// See `project_oidc_callback_error_specific_reasons` memory.
     Rejected { reason: &'static str },
@@ -6123,8 +6196,12 @@ impl AuthApplicationService {
             .validate_id_token(&token_set.id_token, Some(&nonce))
             .await?;
 
-        // 3. Try to enrich claims from UserInfo endpoint if email is missing
-        let claims = if claims.email.is_none() {
+        // 3. Enrich from UserInfo when email is missing, or groups are needed
+        //    but absent from the ID token (#1001).
+        let needs_groups = claims.groups.is_none()
+            && !(oidc_config.allowed_groups.trim().is_empty()
+                && oidc_config.admin_groups.trim().is_empty());
+        let claims = if claims.email.is_none() || needs_groups {
             match oidc.fetch_user_info(&token_set.access_token).await {
                 Ok(user_info) => OidcIdClaims {
                     email: user_info.email.or(claims.email),
@@ -6134,10 +6211,9 @@ impl AuthApplicationService {
                     family_name: user_info.family_name.or(claims.family_name),
                     email_verified: user_info.email_verified.or(claims.email_verified),
                     locale: user_info.locale.or(claims.locale),
-                    groups: if user_info.groups.is_empty() {
-                        claims.groups
-                    } else {
-                        user_info.groups
+                    groups: match (user_info.groups, claims.groups) {
+                        (Some(u), _) if !u.is_empty() => Some(u),
+                        (u, c) => c.or(u),
                     },
                     ..claims
                 },
@@ -6165,6 +6241,22 @@ impl AuthApplicationService {
         } = intent
         {
             return self.complete_oidc_link(target_user_id, &claims).await;
+        }
+
+        // #1001: group gate before the user lookup, so it binds existing,
+        // auto-linked and JIT users alike (web and NC Login Flow v2).
+        if let Err(reason) =
+            check_oidc_allowed_groups(&oidc_config.allowed_groups, claims.groups.as_deref())
+        {
+            tracing::info!(
+                target: "audit",
+                event = "oidc.callback_rejected",
+                reason = reason,
+                federation_issuer = %claims.iss,
+                federation_subject = %claims.sub,
+                "👮🏻‍♂️ OIDC login refused: no allowed group",
+            );
+            return Ok(OidcCallbackResult::Rejected { reason });
         }
 
         let provider_name = oidc.provider_name().to_string();
@@ -6463,7 +6555,8 @@ impl AuthApplicationService {
                     }
 
                     // Determine role from OIDC groups
-                    let role = self.map_oidc_role(&claims.groups, &oidc_config);
+                    let role = self
+                        .map_oidc_role(claims.groups.as_deref().unwrap_or_default(), &oidc_config);
 
                     let quota = self.capped_quota(&role);
 
@@ -6722,16 +6815,11 @@ impl AuthApplicationService {
     /// act on. Ownership is claimed at setup or assigned by the CLI — both
     /// require access to the instance itself.
     fn map_oidc_role(&self, groups: &[String], config: &OidcConfig) -> UserRole {
-        if config.admin_groups.is_empty() {
-            return UserRole::User;
+        if any_group_matches(&config.admin_groups, groups) {
+            UserRole::Admin
+        } else {
+            UserRole::User
         }
-        let admin_groups: Vec<&str> = config.admin_groups.split(',').map(|s| s.trim()).collect();
-        for group in groups {
-            if admin_groups.iter().any(|ag| ag.eq_ignore_ascii_case(group)) {
-                return UserRole::Admin;
-            }
-        }
-        UserRole::User
     }
 
     // `create_personal_folder` was removed in PR 3 of the
