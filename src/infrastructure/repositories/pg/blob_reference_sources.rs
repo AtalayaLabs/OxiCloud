@@ -104,7 +104,7 @@ fn chunks_ref_sql(level: RefLevel, outer_hash_expr: &str) -> Option<String> {
             let m = MANIFEST_ALIAS;
             Some(format!(
                 "(SELECT COUNT(*) FROM storage.chunk_manifests {m}
-                   WHERE {outer_hash_expr} = ANY({m}.chunk_hashes))"
+                   WHERE {m}.chunk_hashes @> ARRAY[{outer_hash_expr}::text])"
             ))
         }
         // A manifest is never referenced by another manifest.
@@ -571,7 +571,7 @@ mod tests {
             "legacy term must keep the CDC guard: {expr}"
         );
         assert!(
-            expr.contains("= ANY(cnt_m.chunk_hashes)"),
+            expr.contains("cnt_m.chunk_hashes @> ARRAY[b.hash::text]"),
             "chunk term missing: {expr}"
         );
         assert!(expr.contains("b.hash"), "must correlate on the outer row");
