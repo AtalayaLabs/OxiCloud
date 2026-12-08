@@ -256,6 +256,19 @@ integration_tests = []
 dev = ["plugins", "dev_tools", "test_utils"]
 # WASM plugin runtime (Extism). Opt-in: bundles wasmtime, a large engine most
 # deployments won't use. Activation also requires OXICLOUD_ENABLE_PLUGINS=true.
+#
+# ⚠️ SECURITY, as of 2026-12-06: enabling this links wasmtime 49.0.4, which
+# carries 14 advisories disclosed 2026-12-04 — including RUSTSEC-2026-0634 at
+# 9.8, plus guest-triggerable memory-safety and sandbox bugs. There is NO
+# patched 49.x and there will not be: extism 1.41.0 (the latest) pins
+# `wasmtime = "49"`, while wasmtime backports only to its supported lines
+# (48, 50, 51). Default builds, the Docker image and the release binaries do
+# NOT enable this feature, so shipped artefacts are unaffected.
+#
+# If you enable it, treat every plugin binary as trusted code running with
+# the server's privileges — the sandbox it would normally give you is the
+# part that is unpatched. Rationale, the per-advisory reasoning and the
+# un-ignore trigger are in `.cargo/audit.toml`.
 plugins = ["dep:extism", "dep:file-rotate"]
 # Empty marker feature that gates the `load-seed` binary so it isn't built
 # by default (and skipped in prod Docker builds). Kept separate from

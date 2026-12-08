@@ -123,23 +123,79 @@ ignore = [
     # -2026-0194) all go away together.
     "RUSTSEC-2026-0275",
 
-    # wasmtime 43.0.2 — "Stores can mix up type indices between engines"
-    # (GHSA-hgjw-h833-99q9). Transitive via extism 1.30.0 (latest published;
-    # extism `main` still pins wasmtime 43, no upgrade path). The advisory
-    # has no patched 43.x — fix requires wasmtime >=46.0.2 or >=47.0.3, and
-    # forcing that via [patch.crates-io] would break extism (three major
-    # wasmtime API bumps between 43 and 46). Real fix waits on extism
-    # upstream to migrate.
+    # wasmtime 49.0.4 — 14 advisories, all disclosed 2026-12-04 in one
+    # coordinated wasmtime release. Worst is RUSTSEC-2026-0634 at 9.8
+    # (Cranelift spillslot offsets wrap for very large function frames);
+    # several others are guest-triggerable memory-safety or sandbox bugs.
     #
-    # Runtime exposure is zero in default deployments:
-    #   - `plugins` is an OPT-IN build feature; default builds and the CI
-    #     release binary don't link wasmtime at all.
-    #   - Runtime activation additionally requires OXICLOUD_ENABLE_PLUGINS=true.
-    #   - Plugin binaries are ADMIN-SUPPLIED, not attacker input.
-    #   - The advisory's attack pattern is multi-Engine Store-sharing;
-    #     OxiCloud's plugin runtime creates one fresh Plugin per invocation
-    #     with its own Store (see infrastructure/services/plugins/runtime.rs).
-    "RUSTSEC-2026-0222",
+    # NO UPGRADE PATH EXISTS, and that is the structural point rather than a
+    # temporary inconvenience. Transitive via extism 1.41.0 — the latest
+    # published, and extism is NOT unmaintained: 47 releases, tracking six
+    # wasmtime majors across eleven extism minors. But it pins exactly one
+    # major, `wasmtime = "49"`, and wasmtime backports security fixes only
+    # to its supported lines — here 48, 50 and 51. The fixed ranges are
+    # >=48.0.11 <49, >=50.0.4 <51 and >=51.0.1: there is no patched 49.x and
+    # there will not be, since wasmtime is publishing 52.0.0-rc.1.
+    #
+    # So `cargo update` cannot help and `[patch.crates-io]` cannot cross two
+    # majors. This WILL recur every time wasmtime's support window moves
+    # past extism's pin. The durable options are to upstream a bump to
+    # extism, to vendor it with one, or to drop extism for raw wasmtime —
+    # that last one costs the plugin ABI, since authors build against
+    # `extism-pdk`, so it is a product decision about the plugin ecosystem
+    # and not a dependency swap.
+    #
+    # Runtime exposure in default deployments is zero, verified rather than
+    # assumed, each claim with where it is enforced:
+    #   - `plugins` is an OPT-IN build feature (`default = []`), and no
+    #     shipped artefact enables it: the Dockerfile builds
+    #     `cargo build --release --bin oxicloud` and release-binaries builds
+    #     `--features bundled-assets`. Neither links wasmtime at all. The
+    #     only `--features plugins` build is a CI PR artefact (ci.yml:838).
+    #   - Runtime activation additionally requires OXICLOUD_ENABLE_PLUGINS
+    #     (`PluginConfig::enabled`, gated at di.rs:1051).
+    #   - Plugin binaries are ADMIN-SUPPLIED from `plugins_dir` on the
+    #     server's filesystem, not attacker input over the wire.
+    #   - Each invocation gets a fresh `Plugin` from the compiled module
+    #     with its own Store (plugins/runtime.rs:197-217), so the
+    #     cross-Store and cross-thread patterns in several of these need a
+    #     shape this runtime does not have.
+    #
+    # An operator who DOES enable plugins is nonetheless running an
+    # unpatched wasmtime with a critical, guest-triggerable bug. That is
+    # said out loud where they will see it — the `plugins` feature in
+    # Cargo.toml — because an audit ignore is invisible to them.
+    #
+    # Un-ignore trigger: extism publishes against wasmtime >=50.0.4, or we
+    # vendor it. Then DELETE this whole block — all 14 ids.
+    #     RUSTSEC-2026-0633 — Memory corruption when a non-exported module from a component 
+    #     RUSTSEC-2026-0634 — Cranelift spillslot offsets wrap for very large function frame
+    #     RUSTSEC-2026-0635 — Incorrect state on partial writes and cancellation can lead to
+    #     RUSTSEC-2026-0636 — Call hook error in table.grow: null in non-nullable table segf
+    #     RUSTSEC-2026-0637 — Cranelift: various jump offsets could overflow at extreme ends
+    #     RUSTSEC-2026-0638 — Fuel amplification: Cranelift LICM can cause execution time su
+    #     RUSTSEC-2026-0639 — Wasm bulk memory operations (`memory.copy`, `memory.fill`) lac
+    #     RUSTSEC-2026-0640 — Invalid roots returned from struct/array downcasts on `OwnedRo
+    #     RUSTSEC-2026-0641 — Stale exit FP in resource.drop lets guest segfault host via ca
+    #     RUSTSEC-2026-0642 — Stale stack limit on cross-thread re-entry allows guest to ove
+    #     RUSTSEC-2026-0643 — Guest can panic host after a host resource destructor swallows
+    #     RUSTSEC-2026-0646 — Component self-instantiation with resources may lead to runtim
+    #     RUSTSEC-2026-0647 — Panic from reusing subtask id from canceled task
+    #     RUSTSEC-2026-0648 — Lists of zero-sized types consume no hostcall fuel; guest can 
+    "RUSTSEC-2026-0633",
+    "RUSTSEC-2026-0634",
+    "RUSTSEC-2026-0635",
+    "RUSTSEC-2026-0636",
+    "RUSTSEC-2026-0637",
+    "RUSTSEC-2026-0638",
+    "RUSTSEC-2026-0639",
+    "RUSTSEC-2026-0640",
+    "RUSTSEC-2026-0641",
+    "RUSTSEC-2026-0642",
+    "RUSTSEC-2026-0643",
+    "RUSTSEC-2026-0646",
+    "RUSTSEC-2026-0647",
+    "RUSTSEC-2026-0648",
 
     # wasmtime 43.0.2 — "Filesystem sandbox escape when paths or symlinks
     # contain trailing slashes" (RUSTSEC-2026-0269, 8.8 high). Same crate,
