@@ -352,8 +352,13 @@ export type AppPasswordSummaryDto = {
      * misses, so at most once per TTL per credential. Of limited use for
      * identifying a device, since everything behind one NAT reports the
      * same address.
+     * Omitted when absent rather than serialised as null, so the spec can
+     * declare this as the TYPE directly instead of a `oneOf` union with
+     * null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+     * only describe as `any`, and an untyped field is worse for a client
+     * than an absent one.
      */
-    last_used_ip?: string | null;
+    last_used_ip?: IpGeoLocDto;
     /**
      * User agent at the last uncached verification.
      *
@@ -1667,6 +1672,27 @@ export type DashboardStatsDto = {
      */
     external_users: number;
     /**
+     * `true` when an IP→country database is loaded and its own build date
+     * is over 35 days old — i.e. at least one monthly release has been
+     * missed, and `oxicloud geoip update` is worth running.
+     *
+     * Measured from the database's `build_epoch`, NOT the file's mtime:
+     * re-downloading the same month's file moves the mtime and changes
+     * nothing about how old the DATA is, which is the only thing an
+     * operator can act on.
+     *
+     * 35 days rather than 30: DB-IP publishes on the 1st, so a file built
+     * on the 1st is still the newest available on the 30th and an advisory
+     * then would be a false alarm. The threshold errs toward silence,
+     * because a banner that cries wolf gets ignored — and the cost of
+     * noticing a few days late is a country that moved ISP, not an outage.
+     *
+     * `false` when no database is configured: the feature is simply off,
+     * and nagging an operator to update something they never installed is
+     * how banners get dismissed permanently.
+     */
+    geoip_database_stale: boolean;
+    /**
      * `true` when neither outbound alert path is usable:
      * * **Email** — needs BOTH `OXICLOUD_JOBS_NOTIFY_EMAIL_TO`
      * (non-empty recipients) AND `OXICLOUD_SMTP_HOST`. Setting
@@ -1987,8 +2013,18 @@ export type DeviceInfoDto = {
     /**
      * Where the human approved it from. The device never reaches the
      * approval endpoint, so this is the approver's browser.
+     *
+     * An address and its country are ONE value here, as on every other
+     * surface that carries one. This was the last field left as a bare
+     * string, which meant the same concept had two wire shapes and a
+     * client had to know which door it came through.
+     * Omitted when absent rather than serialised as null, so the spec can
+     * declare this as the TYPE directly instead of a `oneOf` union with
+     * null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+     * only describe as `any`, and an untyped field is worse for a client
+     * than an absent one.
      */
-    created_ip?: string | null;
+    created_ip?: IpGeoLocDto;
     expires_at: string;
     /**
      * The SESSION id — what `DELETE /api/auth/device/devices/{id}`
@@ -2012,8 +2048,13 @@ export type DeviceInfoDto = {
      * Where the device is actually being used from, to within the
      * last-seen flush interval. A mismatch against `created_ip` is
      * worth an operator's attention.
+     * Omitted when absent rather than serialised as null, so the spec can
+     * declare this as the TYPE directly instead of a `oneOf` union with
+     * null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+     * only describe as `any`, and an untyped field is worse for a client
+     * than an absent one.
      */
-    last_seen_ip?: string | null;
+    last_seen_ip?: IpGeoLocDto;
     /**
      * `active`, or `expired` for a row past `expires_at` that nobody
      * revoked. Revoked sessions are not listed at all.
@@ -2535,6 +2576,21 @@ export type FeaturesDto = {
      * OFF by default. See `FeaturesConfig::enable_faces`.
      */
     faces: boolean;
+    /**
+     * What the loaded IP→country database calls itself, or absent when no
+     * database is configured.
+     *
+     * Published for ATTRIBUTION, not for behaviour. DB-IP's CC BY 4.0
+     * obliges crediting them when their data is in use — and crediting
+     * them when the operator loaded MaxMind's would be a false statement,
+     * so the About dialog needs to know which it is. Absent means no data
+     * is in use and nothing is owed.
+     *
+     * Never branch on this value for anything else: the reader is
+     * deliberately vendor-neutral, and `docs/plan/ip-geolocation.md`
+     * § Nothing in the reader may be provider-specific is why.
+     */
+    geoip_database?: string | null;
     /**
      * Collaborative `.md` editing over the message-bus WebSocket
      * (Yjs CRDT). When `false`, the FE hides the "New markdown"
@@ -3129,6 +3185,25 @@ export type FullUserDto = {
      */
     last_login_at?: string | null;
     /**
+     * Last observed request from this user, from ANY session, and where
+     * from. Distinct from `last_login_at`: this moves whenever the account
+     * does anything, that only on an interactive sign-in — so a desktop
+     * client syncing nightly keeps this fresh and that stale.
+     *
+     * Written by `LastSeenTracker`'s batched flush, so it lags by up to its
+     * 30 s window, and it comes from the APP clock while `last_login_at`
+     * comes from the database's. Don't subtract one from the other.
+     */
+    last_seen_at?: string | null;
+    /**
+     * Omitted when absent rather than serialised as null, so the spec can
+     * declare this as the TYPE directly instead of a `oneOf` union with
+     * null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+     * only describe as `any`, and an untyped field is worse for a client
+     * than an absent one.
+     */
+    last_seen_ip?: IpGeoLocDto;
+    /**
      * TRUE when the user has completed ≥1 successful OPAQUE login.
      * Distinct from `opaque_registered`: an admin can invalidate the
      * envelope leaving the user registered=false but with historical
@@ -3465,6 +3540,42 @@ export type HolderHeader = {
  * actually accepts.
  */
 export type IncomingGrantOrderBy = 'granted_at' | 'granted_by' | 'name' | 'type';
+
+/**
+ * An address, and what the geolocation database says about it.
+ *
+ * **This replaced a bare `String` on three wire fields** —
+ * `SessionSummaryDto::created_ip`, `SessionSummaryDto::last_seen_ip` and
+ * `AppPasswordSummaryDto::last_used_ip` — rather than sitting beside them as
+ * a `*_country` sibling. The reason is that siblings permit a state that
+ * cannot exist: `created_country: "FR"` with `created_ip: null` is a country
+ * for an address we never recorded, representable by the type and forbidden
+ * by nothing. Nested, a country cannot exist without its address.
+ *
+ * Grouping an existing field is the one breaking change in the geolocation
+ * design, so it was taken while every consumer was still ours. See
+ * `docs/plan/ip-geolocation.md`.
+ *
+ * `country` is `None` whenever the lookup produced nothing, and that
+ * deliberately covers two cases at once: the feature is off (no database
+ * configured) or the database has no entry for this address. Neither is a
+ * fact about the address, so neither is worth distinguishing on the wire —
+ * and a client that cannot tell them apart cannot accidentally present a
+ * miss as "unknown country".
+ */
+export type IpGeoLocDto = {
+    /**
+     * ISO 3166-1 alpha-2, uppercase. The client renders a localised name
+     * with `Intl.DisplayNames`, so no country NAME crosses the wire — which
+     * is also why the database's own ten languages go unused: `Intl` covers
+     * all sixteen of ours.
+     */
+    country?: string | null;
+    /**
+     * The address itself, as observed.
+     */
+    ip: string;
+};
 
 /**
  * What a favorite points at. The server emits exactly these two values
@@ -5106,6 +5217,27 @@ export type RegistrationDto = {
 };
 
 /**
+ * DTO for file rename requests.
+ *
+ * Spec-only, deliberately: `rename_file_impl` still takes
+ * `Json<serde_json::Value>`, so the error shape for a malformed body is
+ * unchanged. The declaration exists because the endpoint previously
+ * published `request_body(content_type = "application/json")` with NO
+ * schema — an empty schema, which tells an SDK consumer nothing, where the
+ * body has always been exactly `{ "name": … }`.
+ *
+ * Sibling of `RenameFolderDto`, not a reuse of it: the same shape for a
+ * different resource, and a folder DTO on a file endpoint would misname
+ * what a client is sending.
+ */
+export type RenameFileDto = {
+    /**
+     * New name for the file, including its extension.
+     */
+    name: string;
+};
+
+/**
  * DTO for folder rename requests
  */
 export type RenameFolderDto = {
@@ -5953,8 +6085,17 @@ export type SessionSummaryDto = {
      * `origin = device` the approver's browser IP. Inherited across
      * rotation, so it stays the family's authorisation point rather
      * than drifting to "where it last refreshed".
+     *
+     * An `IpGeoLocDto` rather than a bare string since the geolocation
+     * work: the address and what it resolves to are one value, so a
+     * country without its address is not representable.
+     * Omitted when absent rather than serialised as null, so the spec can
+     * declare this as the TYPE directly instead of a `oneOf` union with
+     * null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+     * only describe as `any`, and an untyped field is worse for a client
+     * than an absent one.
      */
-    created_ip?: string | null;
+    created_ip?: IpGeoLocDto;
     /**
      * First 8 chars of the DPoP thumbprint when bound, `None` otherwise.
      * Enough to distinguish two bindings of the same user across
@@ -6028,8 +6169,13 @@ export type SessionSummaryDto = {
      * signal**: a session authorised from one address and now used
      * from another is the shape of a stolen credential, which neither
      * column shows alone.
+     * Omitted when absent rather than serialised as null, so the spec can
+     * declare this as the TYPE directly instead of a `oneOf` union with
+     * null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+     * only describe as `any`, and an untyped field is worse for a client
+     * than an absent one.
      */
-    last_seen_ip?: string | null;
+    last_seen_ip?: IpGeoLocDto;
     /**
      * How the session was minted — see [`SessionOrigin`]. Set at
      * INSERT time by the login handler and carried over on refresh
@@ -8055,7 +8201,9 @@ export type GetDrivePolicyDefaultsResponses = {
 export type GetDrivePolicyDefaultsResponse = GetDrivePolicyDefaultsResponses[keyof GetDrivePolicyDefaultsResponses];
 
 export type SetDrivePolicyDefaultsData = {
-    body: unknown;
+    body: {
+        [key: string]: unknown;
+    };
     path: {
         /**
          * personal | shared
@@ -8981,15 +9129,19 @@ export type SaveOidcSettingsError = SaveOidcSettingsErrors[keyof SaveOidcSetting
 
 export type SaveOidcSettingsResponses = {
     /**
-     * OIDC settings saved
+     * OIDC settings saved and applied — `{ message }`
      */
-    200: SessionsPageDto;
+    200: {
+        [key: string]: unknown;
+    };
 };
 
 export type SaveOidcSettingsResponse = SaveOidcSettingsResponses[keyof SaveOidcSettingsResponses];
 
 export type SetRegistrationSettingData = {
-    body: unknown;
+    body: {
+        [key: string]: unknown;
+    };
     path?: never;
     query?: never;
     url: '/api/admin/settings/registration';
@@ -10599,8 +10751,12 @@ export type OidcLinkStartResponses = {
     /**
      * Authorize URL to navigate the user to
      */
-    200: unknown;
+    200: {
+        [key: string]: unknown;
+    };
 };
+
+export type OidcLinkStartResponse = OidcLinkStartResponses[keyof OidcLinkStartResponses];
 
 export type OidcUnlinkData = {
     body?: never;
@@ -13064,10 +13220,7 @@ export type MoveFileSimpleResponses = {
 export type MoveFileSimpleResponse = MoveFileSimpleResponses[keyof MoveFileSimpleResponses];
 
 export type RenameFileData = {
-    /**
-     * {"name": "new-name.txt"}
-     */
-    body?: unknown;
+    body: RenameFileDto;
     path: {
         /**
          * File ID
@@ -14559,8 +14712,12 @@ export type ReclusterResponses = {
     /**
      * Recluster complete
      */
-    200: unknown;
+    200: {
+        [key: string]: unknown;
+    };
 };
+
+export type ReclusterResponse = ReclusterResponses[keyof ReclusterResponses];
 
 export type RenamePersonData = {
     body: RenamePersonRequest;

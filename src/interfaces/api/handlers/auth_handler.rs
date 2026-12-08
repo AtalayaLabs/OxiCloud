@@ -1236,11 +1236,21 @@ pub async fn list_own_sessions(
         session_id: auth_user.token.session_id,
     };
 
-    let sessions = auth
+    let mut sessions = auth
         .auth_application_service
         .list_own_sessions(caller, include_revoked, limit, offset)
         .await
         .map_err(AppError::from)?;
+
+    // Fill in the country for every address in one pass, each distinct
+    // address resolved once — a session list routinely repeats one.
+    crate::application::ports::geolocation_ports::resolve_countries(
+        state.ip_geolocation.as_deref().map(|g| g as _),
+        sessions
+            .iter_mut()
+            .flat_map(|s| [s.created_ip.as_mut(), s.last_seen_ip.as_mut()])
+            .flatten(),
+    );
 
     Ok(Json(SessionsPageDto {
         sessions,
@@ -1736,7 +1746,8 @@ pub async fn oidc_authorize(
     post,
     path = "/api/auth/oidc/link/start",
     responses(
-        (status = 200, description = "Authorize URL to navigate the user to", body = serde_json::Value),
+        // `Object`, not `serde_json::Value`, which emits an EMPTY schema.
+        (status = 200, description = "Authorize URL to navigate the user to", body = Object),
         (status = 401, description = "Not authenticated", body = crate::interfaces::errors::ApiErrorBody),
         (status = 404, description = "OIDC not enabled", body = crate::interfaces::errors::ApiErrorBody),
         (status = 409, description = "User is already linked — unlink first", body = crate::interfaces::errors::ApiErrorBody),

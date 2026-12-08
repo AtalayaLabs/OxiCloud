@@ -1,36 +1,29 @@
 # =============================================================
 # OxiCloud — created_ip vs last_seen_ip
-# =============================================================
-# A session records two addresses, named to mirror the
-# timestamps they pair with:
 #
-#     created_at    created_ip    where it was made
+#     created_at    created_ip    where the session was made
 #     last_seen_at  last_seen_ip  where it is being used
 #
-# **The mismatch is the signal.** A session authorised from one
+# **The mismatch is the signal**: a session authorised from one
 # address and now used from another is the shape of a stolen
-# refresh token, and neither column shows that alone.
+# refresh token, and neither field shows that alone. Both are
+# `{ ip, country? }` objects, so the asserts reach through `.ip`.
 #
-# IP spoofing works here because `tests/common/server.env` sets
-# `OXICLOUD_TRUST_PROXY_CIDR=0.0.0.0/0`, so `X-Forwarded-For` is
-# honoured. Without that line every request would look like it
-# came from the loopback peer and this file could assert nothing.
+# Also the end-to-end cover for IP→country. `run.sh` points the
+# server at `tests/fixtures/geoip-country-test.mmdb`, which holds
+# 198.51.100.0/24 as FR and deliberately OMITS 203.0.113.0/24 —
+# so the two addresses below pin both branches of the enrichment
+# pass. Documentation ranges, so no vendor publishes them and the
+# expected country cannot drift with a monthly release.
 #
-# Coverage:
-#   1. Fixture user, logged in from a spoofed address
-#   2. created_ip records THAT address
-#   3. last_seen_ip picks up a DIFFERENT address after use
-#   4. created_ip is unchanged by step 3 — the property the
-#      whole pair depends on
-#   5. Teardown
+# Depends on `OXICLOUD_TRUST_PROXY_CIDR=0.0.0.0/0` in
+# `tests/common/server.env` — without it every request looks like
+# the loopback peer and this file can assert nothing.
 #
 # Not covered: that a refresh INHERITS `created_ip` rather than
-# re-capturing it. The rotation happens inside one request, so a
-# black-box test cannot distinguish "inherited" from "captured
-# from a refresh that came from the same address" without driving
-# the refresh from a third address AND waiting out another flush.
-# The inheritance is asserted where it is decided, in the
-# `refresh_token` unit tests.
+# re-capturing it. The rotation happens inside one request, so no
+# black-box test can tell the two apart; the `refresh_token` unit
+# tests assert it where it is decided.
 # =============================================================
 
 
@@ -94,8 +87,16 @@ Authorization: Bearer {{admin_token}}
 HTTP 200
 [Asserts]
 jsonpath "$.sessions" count == 1
-jsonpath "$.sessions[0].created_ip" == "198.51.100.7"
-jsonpath "$.sessions[0].last_seen_ip" == null
+jsonpath "$.sessions[0].created_ip.ip" == "198.51.100.7"
+# ABSENT, not null. The field is omitted when there is no observation,
+# which is what lets the spec declare it as `IpGeoLocDto` directly instead
+# of a `oneOf` union with null — a union OpenAPI 3.1 reads correctly and a
+# diff tool can only call `any`, telling a consumer nothing about the shape.
+jsonpath "$.sessions[0].last_seen_ip" not exists
+# The RESOLVED branch, end to end: the fixture maps
+# 198.51.100.0/24 to FR, so this proves the whole path — proxy
+# header, login stamp, lookup, enrichment pass, wire.
+jsonpath "$.sessions[0].created_ip.country" == "FR"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -138,8 +139,49 @@ retry-interval: 1000ms
 HTTP 200
 [Asserts]
 jsonpath "$.sessions" count == 1
-jsonpath "$.sessions[0].last_seen_ip" == "203.0.113.9"
-jsonpath "$.sessions[0].created_ip" == "198.51.100.7"
+jsonpath "$.sessions[0].last_seen_ip.ip" == "203.0.113.9"
+jsonpath "$.sessions[0].created_ip.ip" == "198.51.100.7"
+# Both enrichment branches, from the two addresses already here:
+# 198.51.100.0/24 is in the fixture, 203.0.113.0/24 is left out of
+# it on purpose. So a country resolves on one field and is ABSENT
+# on the other — absent, not null and not "", which only the wire
+# can show since the UI renders the address either way.
+jsonpath "$.sessions[0].created_ip.country" == "FR"
+jsonpath "$.sessions[0].last_seen_ip.country" not exists
+
+
+# ─────────────────────────────────────────────────────────────
+# 5b — the same observation, rolled up onto the USER.
+#
+# `auth.users.last_seen_at` / `last_seen_ip` feed the admin users
+# list's "last connection" column. They are written by the SAME
+# flush that wrote the session columns above, so this needs no
+# retry of its own: the previous request already proved the flush
+# ran.
+#
+# Why a column at all rather than max() over the user's sessions:
+# `delete_expired_sessions` REMOVES expired rows, so a derived
+# value would blank out exactly for the users who have been away
+# longest.
+#
+# **The ADDRESS is asserted by pattern, not by value, and that is
+# not laziness.** The rollup only moves a user's row when the new
+# observation is more than five minutes newer — a cap on write
+# amplification, since otherwise every active user's row is
+# rewritten every 30 s. A consequence is that WHICH of this
+# scenario's two addresses lands here depends on whether both
+# stamps fell in one flush window or two, which is timing, not
+# behaviour. Pinning one of them would buy a flaky test. What is
+# deterministic — and what a regression would actually break — is
+# that the rollup ran at all and that the field is an OBJECT.
+# ─────────────────────────────────────────────────────────────
+GET {{base_url}}/api/admin/users/{{fixture_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.last_seen_at" exists
+jsonpath "$.last_seen_ip.ip" matches "^(198[.]51[.]100[.]7|203[.]0[.]113[.]9)$"
 
 
 # ─────────────────────────────────────────────────────────────

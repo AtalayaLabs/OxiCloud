@@ -3218,14 +3218,83 @@ const DEFAULT_STARTUP_JOBS: &str = "thumb_derived_import?repair=true,\
      transcode_import?repair=true,\
      backend_rechunk";
 
-/// Parse the whole `OXICLOUD_JOBS_STARTUP` value. Empty → no startup
-/// jobs (an explicit opt-out); unset → [`DEFAULT_STARTUP_JOBS`].
+/// Parse one `OXICLOUD_JOBS_STARTUP`-shaped value in isolation.
+///
+/// Used for the defaults and for the operator's value separately;
+/// [`parse_startup_jobs_with_overrides`] combines them.
 ///
 /// # Panics
 ///
 /// On any malformed entry. A startup-job list that half-parses is worse
 /// than one that fails: the server would come up looking healthy with a
 /// migration that never runs.
+/// Parse the operator's value and OVERRIDE the built-in defaults with it.
+///
+/// Same semantics as [`parse_scheduled_jobs_with_overrides`], and for the
+/// same reason: `DEFAULT_STARTUP_JOBS` names four jobs —
+/// `thumb_derived_import`, `thumb_attached_import` and `transcode_import`
+/// all with `?repair=true`, plus `backend_rechunk`. Under the previous
+/// replace semantics, an operator adding ONE entry stopped all four from
+/// running at boot. Scheduling a geolocation refresh must not silently
+/// disable thumbnail and transcode repair.
+///
+/// Keeping the two halves of job configuration identical in shape is
+/// deliberate: an operator who learns one should not be surprised by the
+/// other, and a difference here would be a trap rather than a feature.
+///
+/// * **unset** → the defaults alone.
+/// * **empty** → NO startup jobs, defaults included. The explicit opt-out,
+///   kept from the previous semantics.
+/// * **non-empty** → the defaults, with these entries overriding them per
+///   job name. An entry for a job the defaults name replaces its PARAMS,
+///   which is how `?repair=true` is turned off without losing the job;
+///   `name=off` removes that job from the boot list entirely.
+fn parse_startup_jobs_with_overrides(raw: &str) -> Vec<StartupJob> {
+    // Empty stays the full opt-out, not "override nothing" — an operator
+    // who disabled startup jobs deliberately must keep that.
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let mut merged = parse_startup_jobs(DEFAULT_STARTUP_JOBS);
+
+    // `name=off` REMOVES that job from the boot list, and is handled here
+    // rather than in `parse_startup_job` because the two halves of job
+    // configuration must read the same way to an operator — scheduled
+    // entries already take `name=off`.
+    //
+    // Removal is right for startup, where `off` means "do not dispatch at
+    // boot" and there is nothing left to express. A SCHEDULED `off` is
+    // deliberately different: the entry stays with no interval, so the job
+    // keeps its admin-panel row and its Run button, which is why that one
+    // un-schedules rather than removes.
+    //
+    // Without this an operator could not disable ONE default: override
+    // replaces a default's params but still runs it, and the empty value
+    // kills all four at once.
+    let mut keep = Vec::new();
+    for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        match entry.strip_suffix("=off") {
+            Some(name) => {
+                let name = name.trim();
+                if name.is_empty() {
+                    panic!("OXICLOUD_JOBS_STARTUP: `=off` with no job name before it");
+                }
+                merged.retain(|j| j.name != name);
+            }
+            None => keep.push(entry),
+        }
+    }
+
+    for entry in parse_startup_jobs(&keep.join(",")) {
+        match merged.iter_mut().find(|j| j.name == entry.name) {
+            Some(existing) => *existing = entry,
+            None => merged.push(entry),
+        }
+    }
+    merged
+}
+
 fn parse_startup_jobs(raw: &str) -> Vec<StartupJob> {
     raw.split(',')
         .map(str::trim)
@@ -3465,8 +3534,11 @@ fn parse_notify_emails(raw: &str) -> Result<Vec<String>, String> {
 /// ```
 const DEFAULT_SCHEDULED_JOBS: &str = "consistency_batch=168h";
 
-/// Parse the whole `OXICLOUD_JOBS_SCHEDULED` value. Empty → nothing
-/// scheduled beyond what the code registers; unset → [`DEFAULT_SCHEDULED_JOBS`].
+/// Parse one `OXICLOUD_JOBS_SCHEDULED`-shaped value in isolation.
+///
+/// Used for the defaults and for the operator's value separately;
+/// [`parse_scheduled_jobs_with_overrides`] combines them and owns the
+/// unset/empty/non-empty semantics.
 ///
 /// # Panics
 ///
@@ -3480,6 +3552,60 @@ const DEFAULT_SCHEDULED_JOBS: &str = "consistency_batch=168h";
 /// would be picked up by the next shallow tick. The way to get that is a
 /// second job registered under its own name, which also gets its own run
 /// history and findings.
+/// Parse the operator's value and OVERRIDE the built-in defaults with it.
+///
+/// Override, not append: an entry for a job the defaults already name
+/// REPLACES that job's cadence rather than adding a second one — a job has
+/// one run row and one cursor, so two cadences cannot coexist, which is why
+/// two entries in the same value still panic. An entry for a job the
+/// defaults do not name is simply added.
+///
+/// Why override rather than wholesale replace, which is what this used to
+/// do: the
+/// defaults are the release's schedule, not a starter example.
+/// `consistency_batch` registers with `interval: None` and takes its 168h
+/// cadence ONLY from `DEFAULT_SCHEDULED_JOBS`, so an operator who set this
+/// variable to schedule any other job silently stopped consistency
+/// detection — the mechanism that finds corruption. Enabling a cosmetic
+/// geolocation refresh must not disable that, and the old semantics made it
+/// the default outcome rather than an accident.
+///
+/// It also makes the configuration evolutive, which is how Ed put it: a job
+/// that gains a default cadence in a future release now reaches a
+/// deployment that has already set this variable, instead of never running
+/// there.
+///
+/// The three states, all explicit:
+///
+/// * **unset** → the defaults alone.
+/// * **empty** → NOTHING scheduled, defaults included. The reset, kept from
+///   the previous semantics precisely because override needs one: it is how an
+///   operator says "ignore the release's opinion entirely".
+/// * **non-empty** → the defaults, with these entries overriding them per
+///   job name. `off` disables one default without naming the rest.
+fn parse_scheduled_jobs_with_overrides(raw: &str) -> Vec<ScheduledJob> {
+    // Empty is the full reset, NOT "override nothing". An operator who wrote
+    // `OXICLOUD_JOBS_SCHEDULED=` to silence every job must keep getting
+    // silence, or this change would turn their deliberate off into an on.
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let mut merged = parse_scheduled_jobs(DEFAULT_SCHEDULED_JOBS);
+    for entry in parse_scheduled_jobs(raw) {
+        // The operator wins per job name. Not a duplicate — overriding a
+        // default is the point — so this must not go through the
+        // duplicate check, which still guards two entries in the SAME
+        // value, where two cadences for one run row would genuinely
+        // conflict.
+        match merged.iter_mut().find(|j| j.name == entry.name) {
+            Some(existing) => *existing = entry,
+            None => merged.push(entry),
+        }
+    }
+    merged
+}
+
 fn parse_scheduled_jobs(raw: &str) -> Vec<ScheduledJob> {
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     raw.split(',')
@@ -3789,6 +3915,24 @@ impl Default for PluginConfig {
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub themes: ThemesConfig,
+    /// Path to a MaxMind-format (`.mmdb`) database used to resolve an IP
+    /// address to a country, or `None` to leave the feature off.
+    ///
+    /// Operator-supplied on purpose: we ship no database and download none
+    /// at boot. DB-IP Lite (CC BY 4.0) is the documented default, and
+    /// MaxMind's GeoLite2 refreshed by the operator's own `geoipupdate`
+    /// works identically — nothing in the reader is vendor-specific. See
+    /// `docs/plan/ip-geolocation.md`.
+    pub geoip_database_path: Option<PathBuf>,
+    /// How old the loaded database may be before the admin panel advises an
+    /// update, in days. `0` silences the advisory.
+    ///
+    /// Configurable because **we do not control the vendor's release
+    /// cadence.** 35 days suits DB-IP's monthly publication; GeoLite2 has a
+    /// different rhythm, and a vendor is free to slow down. A fixed
+    /// threshold would then fire forever with nothing an operator can do,
+    /// which is how a banner earns a permanent dismissal.
+    pub geoip_stale_after_days: u32,
     /// Storage directory path
     pub storage_path: PathBuf,
     /// Static files directory path
@@ -4042,6 +4186,9 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             themes: ThemesConfig::default(),
+            // Off unless an operator points us at a database.
+            geoip_database_path: None,
+            geoip_stale_after_days: 35,
             storage_path: PathBuf::from("./storage"),
             static_path: PathBuf::from("./static"),
             temp_dir: env::temp_dir(),
@@ -4095,6 +4242,22 @@ impl AppConfig {
 
     pub fn from_env() -> Self {
         let mut config = Self {
+            // Absent means the feature is off. A present-but-unusable path is
+            // NOT tolerated — the service refuses to open it and boot fails,
+            // because an operator who configured a path and silently got no
+            // countries cannot tell that from "no match for this address".
+            // 0 disables the advisory; anything unparseable falls back to the
+            // default rather than silencing it, since a typo must not quietly
+            // turn off a warning.
+            geoip_stale_after_days: env::var("OXICLOUD_GEOIP_STALE_AFTER_DAYS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(35),
+            geoip_database_path: env::var("OXICLOUD_GEOIP_DATABASE_PATH")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
             themes: ThemesConfig::parse(env::var("OXICLOUD_THEMES_PATH").ok())
                 .and_then(|config| {
                     config.with_force_default(env::var("OXICLOUD_FORCE_DEFAULT_THEME").ok())
@@ -4183,7 +4346,9 @@ impl AppConfig {
         let startup_jobs_raw = new_name.or(old_name);
         let startup_jobs_explicit = startup_jobs_raw.is_some();
         if let Some(raw) = startup_jobs_raw.as_deref() {
-            config.startup_jobs = parse_startup_jobs(raw);
+            // Overrides the defaults per job — see
+            // `parse_startup_jobs_with_overrides`.
+            config.startup_jobs = parse_startup_jobs_with_overrides(raw);
         }
 
         // `OXICLOUD_LEGACY_RECHUNK=false` still defers the re-chunk sweep while
@@ -4205,7 +4370,10 @@ impl AppConfig {
         // job on whatever the code hardcoded, so the panel shows a cadence
         // and the operator believes their override took effect.
         if let Ok(raw) = env::var("OXICLOUD_JOBS_SCHEDULED") {
-            config.scheduled_jobs = parse_scheduled_jobs(&raw);
+            // Overrides the defaults per job — see
+            // `parse_scheduled_jobs_with_overrides`
+            // for why, and for what the empty string still means.
+            config.scheduled_jobs = parse_scheduled_jobs_with_overrides(&raw);
         }
 
         // Alerting. Every one of these panics on a bad value rather than
@@ -5833,6 +6001,196 @@ pub fn default_config() -> AppConfig {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        DEFAULT_SCHEDULED_JOBS, parse_scheduled_jobs_with_overrides,
+        parse_startup_jobs_with_overrides,
+    };
+
+    /// **The pin this change exists for.**
+    ///
+    /// Naming ONE job must not silently unschedule the others.
+    /// `consistency_batch` registers with `interval: None`, so its 168h
+    /// cadence comes only from `DEFAULT_SCHEDULED_JOBS` — under the previous
+    /// replace semantics, an operator adding `geoip_update=72h` stopped
+    /// consistency detection, which is how corruption is found. Enabling a
+    /// cosmetic geolocation refresh must never disable that.
+    #[test]
+    fn overriding_one_job_keeps_the_other_defaults() {
+        let jobs = parse_scheduled_jobs_with_overrides("geoip_update=72h");
+
+        let consistency = jobs
+            .iter()
+            .find(|j| j.name == "consistency_batch")
+            .expect("the default must survive an unrelated entry");
+        assert_eq!(
+            consistency.interval,
+            Some(std::time::Duration::from_secs(168 * 3600)),
+            "and keep its cadence, not merely appear"
+        );
+
+        let geoip = jobs
+            .iter()
+            .find(|j| j.name == "geoip_update")
+            .expect("the operator's entry must be applied");
+        assert_eq!(
+            geoip.interval,
+            Some(std::time::Duration::from_secs(72 * 3600))
+        );
+    }
+
+    /// An operator's entry WINS over a default of the same name, rather than
+    /// colliding with it. Overriding is the point; only two entries in the
+    /// same value are a duplicate, and that still panics.
+    #[test]
+    fn an_operator_entry_overrides_the_default_for_that_job() {
+        let jobs = parse_scheduled_jobs_with_overrides("consistency_batch=24h");
+        let matches: Vec<_> = jobs
+            .iter()
+            .filter(|j| j.name == "consistency_batch")
+            .collect();
+
+        assert_eq!(matches.len(), 1, "override, not two cadences for one job");
+        assert_eq!(
+            matches[0].interval,
+            Some(std::time::Duration::from_secs(24 * 3600))
+        );
+    }
+
+    /// `off` disables a default WITHOUT having to name every other job —
+    /// which is the whole reason override semantics need an explicit
+    /// disable rather than relying on omission.
+    #[test]
+    fn off_disables_a_default_without_naming_the_rest() {
+        let jobs = parse_scheduled_jobs_with_overrides("consistency_batch=off");
+        let consistency = jobs
+            .iter()
+            .find(|j| j.name == "consistency_batch")
+            .expect("still declared, so the registry is told to unschedule it");
+        assert_eq!(
+            consistency.interval, None,
+            "`off` means no cadence, not a cadence of zero"
+        );
+    }
+
+    /// The EMPTY string stays the full reset.
+    ///
+    /// Kept from the previous semantics on purpose: override needs a way to
+    /// say "ignore the release's opinion entirely", and an operator who
+    /// already wrote `OXICLOUD_JOBS_SCHEDULED=` to silence every job must
+    /// keep getting silence — otherwise this change would turn their
+    /// deliberate off into an on.
+    #[test]
+    fn the_empty_value_is_still_a_full_reset() {
+        assert!(parse_scheduled_jobs_with_overrides("").is_empty());
+        assert!(parse_scheduled_jobs_with_overrides("   ").is_empty());
+    }
+
+    /// **The same pin, for the other half of job configuration.**
+    ///
+    /// `DEFAULT_STARTUP_JOBS` names four jobs — three `?repair=true`
+    /// imports and `backend_rechunk`. Under replace semantics, an operator
+    /// adding one entry stopped all four at boot, and the compose snippet
+    /// documented for the geolocation job did exactly that.
+    #[test]
+    fn a_startup_entry_keeps_the_other_defaults() {
+        let jobs = parse_startup_jobs_with_overrides("geoip_update");
+        let names: Vec<&str> = jobs.iter().map(|j| j.name.as_str()).collect();
+
+        for expected in [
+            "thumb_derived_import",
+            "thumb_attached_import",
+            "transcode_import",
+            "backend_rechunk",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "`{expected}` must survive an unrelated entry, found {names:?}"
+            );
+        }
+        assert!(names.contains(&"geoip_update"));
+    }
+
+    /// An entry for a default's own name replaces its PARAMS, which is how
+    /// `?repair=true` is turned off without losing the job itself.
+    #[test]
+    fn a_startup_entry_overrides_the_params_of_a_default() {
+        let jobs = parse_startup_jobs_with_overrides("thumb_derived_import");
+        let matches: Vec<_> = jobs
+            .iter()
+            .filter(|j| j.name == "thumb_derived_import")
+            .collect();
+
+        assert_eq!(matches.len(), 1, "override, not two runs of one job");
+        assert!(
+            matches[0].raw_params.is_empty(),
+            "the default's `?repair=true` must be replaced, not merged: {:?}",
+            matches[0].raw_params
+        );
+    }
+
+    /// `name=off` removes ONE default from the boot list.
+    ///
+    /// The gap this closes: override replaces a default's params but still
+    /// runs it, so before this an operator could not disable a single
+    /// startup job — only all four, via the empty value. Asked for by Ed
+    /// once the override change made it reachable.
+    #[test]
+    fn a_startup_off_entry_removes_just_that_default() {
+        let jobs = parse_startup_jobs_with_overrides("transcode_import=off");
+        let names: Vec<&str> = jobs.iter().map(|j| j.name.as_str()).collect();
+
+        assert!(
+            !names.contains(&"transcode_import"),
+            "`=off` must drop it from the boot list, found {names:?}"
+        );
+        for kept in [
+            "thumb_derived_import",
+            "thumb_attached_import",
+            "backend_rechunk",
+        ] {
+            assert!(
+                names.contains(&kept),
+                "`{kept}` must survive disabling a sibling, found {names:?}"
+            );
+        }
+    }
+
+    /// `=off` and a normal entry compose in one value, which is the shape
+    /// an operator actually writes: add the job I want, drop the one I do
+    /// not, keep everything else.
+    #[test]
+    fn a_startup_off_entry_composes_with_an_added_one() {
+        let jobs = parse_startup_jobs_with_overrides("geoip_update,transcode_import=off");
+        let names: Vec<&str> = jobs.iter().map(|j| j.name.as_str()).collect();
+
+        assert!(names.contains(&"geoip_update"), "{names:?}");
+        assert!(!names.contains(&"transcode_import"), "{names:?}");
+        assert!(names.contains(&"thumb_derived_import"), "{names:?}");
+        assert_eq!(
+            names.len(),
+            4,
+            "three defaults plus the added one: {names:?}"
+        );
+    }
+
+    /// Empty stays the explicit opt-out, as it was before.
+    #[test]
+    fn the_empty_startup_value_is_still_a_full_opt_out() {
+        assert!(parse_startup_jobs_with_overrides("").is_empty());
+        assert!(parse_startup_jobs_with_overrides("  ").is_empty());
+    }
+
+    /// Unset is handled by the caller, not here — this pins that the
+    /// default string itself still parses to a scheduled job, since every
+    /// assertion above rests on it.
+    #[test]
+    fn the_default_string_schedules_consistency_batch() {
+        let jobs = super::parse_scheduled_jobs(DEFAULT_SCHEDULED_JOBS);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].name, "consistency_batch");
+        assert!(jobs[0].interval.is_some());
+    }
+
     use super::*;
 
     /// Optional URL knobs: unset and empty both mean "derive", a trailing

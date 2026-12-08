@@ -411,6 +411,14 @@ export interface AdminDashboard {
 	 *  the operator to set at least one. Flips to `false` the moment
 	 *  either env var is defined. */
 	notification_sink_missing: boolean;
+	/** True when an IP→country database IS loaded and its own build
+	 *  date is over 35 days old — at least one monthly release has
+	 *  been missed, so `oxicloud geoip update` is worth running.
+	 *  Measured from the database's build date, not the file's mtime:
+	 *  re-downloading the same month changes the mtime and nothing an
+	 *  operator can act on. False when no database is configured — the
+	 *  feature is simply off. */
+	geoip_database_stale: boolean;
 	/** Live occupancy of the moka in-memory file-content cache.
 	 *  Always present (the content cache runs unconditionally).
 	 *  Entries here are ASSEMBLED files (<10 MB each), NOT chunks —

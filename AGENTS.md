@@ -104,6 +104,16 @@ regenerates only the first, so the SDK is left stale and a reviewer
 commits the other half by hand. `just check-openapi-gen` is the gate that
 catches it.
 
+**Every JSON payload the API publishes declares its shape.** The SDK is
+derived from the spec, so an untyped field there is an untyped field in
+every consumer's client. Aim for a `$ref` to a named DTO; `body = Object`
+is acceptable when the payload is genuinely ad-hoc JSON; an EMPTY schema
+is banned and `generate-openapi` exits non-zero on one. The usual cause
+is `serde_json::Value` in a `#[utoipa::path]`, which emits `{}` — use
+`Object`, or declare a DTO. Binary and form media types are exempt by
+design. Full rule, including why a nullable `$ref` union is allowed but a
+direct `$ref` is better: `docs/architecture/api-contract.md`.
+
 **Keep one feature set locally: `--features dev`** (= `plugins` + `dev_tools` +
 `test_utils`). Every feature of this package — even an empty marker — is part
 of the lib's build fingerprint, so switching feature sets recompiles the whole
@@ -522,11 +532,26 @@ Never duplicate logic across modules/components. Extract shared behaviour:
 - Component styles live in the component's scoped `<style>`; cross-cutting tokens/styles in `lib/styles/`.
 - **All colors must use `var(--*)`** — no raw hex, rgb, or named colors (Stylelint enforces `function-disallowed-list`); define tokens in `lib/styles/base/variables.css`.
 - Mobile-first: media queries expand, they don't restrict.
+- **Reflow on the COMPONENT's width, not the window's** — `@container` with
+  `container-type: inline-size`, at one of three widths: `40rem`, `48rem`,
+  `64rem` (Tailwind `sm`/`md`/`lg`, two of which this repo already uses
+  most). `@media` stays for what genuinely belongs to the device. When
+  space runs out: merge facts into one cell, then drop a column by
+  priority, then stack into cards — in that order, because each step loses
+  more than the last. Full rule, and the debt it does not yet cover:
+  `docs/architecture/responsive.md`.
 - Dark mode keys off `<html data-color-scheme="dark">`.
 - **Product norms live in `docs/architecture/ui-conventions.md`** — where a
-  card's action buttons sit, where a dialog's errors are rendered. Read it
-  before building a surface; add to it when two surfaces disagree and you
-  have to pick.
+  card's action buttons sit, where a dialog's errors are rendered, how a
+  cell stacks several facts. Read it before building a surface; add to it
+  when two surfaces disagree and you have to pick.
+- **A table that lists rows goes through `lib/components/DataTable.svelte`.**
+  Never hand-write `<table>` in a page: card mode needs `data-area` and
+  `data-label` on every cell, and writing them by hand fails silently. A new
+  table is a column list plus one `grid-template-areas` block under
+  `.section-table--<variant>`. The exceptions — detail tables inside an
+  expanded row, a capability matrix, the log viewer — are named in
+  `ui-conventions.md` § Every section table goes through `DataTable`.
 
 ## Frontend Pre-commit checks
 

@@ -233,7 +233,13 @@ device_id_b: jsonpath "$[?(@.client_name=='hurl-device-flow-B')].id"
 [Asserts]
 jsonpath "$[?(@.client_name=='hurl-device-flow-B')].status" == "active"
 jsonpath "$[?(@.client_name=='hurl-device-flow-B')].last_seen_at" exists
-jsonpath "$[?(@.client_name=='hurl-device-flow-B')].created_ip" exists
+# `{ ip, country? }`, like every other surface that carries an address.
+# This endpoint answers `DeviceInfoDto`, which was the LAST field left as a
+# bare string — the same concept with two wire shapes, so a client had to
+# know which door it came through. The first attempt at this assertion
+# failed for exactly that reason (dc3af72a7 reverted it); it stands now
+# because the shape was unified rather than because the pin was weakened.
+jsonpath "$[?(@.client_name=='hurl-device-flow-B')].created_ip.ip" exists
 jsonpath "$[?(@.client_name=='hurl-device-flow-B')].is_bound" == false
 # Chain A collected its tokens, so its `device_codes` row is gone
 # — and it is STILL listed, because its session is not. That row's

@@ -266,87 +266,133 @@
             'quota last';
     }
 
-    .section-page .section-table--users tbody td:nth-child(1) {
-        grid-area: who;
+    .section-page .section-table--users tbody td[data-area='who'] {
         min-width: 0;
     }
 
-    .section-page .section-table--users tbody td:nth-child(2) {
-        grid-area: role;
-    }
 
-    .section-page .section-table--users tbody td:nth-child(3) {
-        grid-area: auth;
-    }
 
-    .section-page .section-table--users tbody td:nth-child(4) {
-        grid-area: status;
+    .section-page .section-table--users tbody td[data-area='status'] {
         justify-self: end;
     }
 
-    .section-page .section-table--users tbody td:nth-child(5) {
-        grid-area: quota;
-    }
 
-    .section-page .section-table--users tbody td:nth-child(6) {
-        grid-area: last;
+    .section-page .section-table--users tbody td[data-area='last'] {
         justify-self: end;
     }
 
-    .section-page .section-table--users tbody td:nth-child(7) {
-        grid-area: actions;
+    .section-page .section-table--users tbody td[data-area='actions'] {
         place-self: start end;
     }
 
+    /* Card mode. Only the TEMPLATE lives here now: `DataTable` writes each
+       cell's `grid-area` inline from its column, so adding a column to a
+       variant means naming it in the areas below and nothing else.
+       Before the component, these were `nth-child` rules — wrong the moment
+       the user column became conditional, because every index shifted and the
+       card silently mis-laid out. */
     .section-page .section-table--sessions tbody tr {
         grid-template-columns: minmax(0, 1fr) auto;
+        /* `who` is absent on the profile listing. A named area with no cell
+           collapses, so one template serves both callers. */
         grid-template-areas:
             'who actions'
             'origin status'
             'created created'
+            'lastused lastused'
             'expires expires'
-            'ip ip'
-            'agent agent'
             'bound bound';
     }
 
-    .section-page .section-table--sessions tbody td:nth-child(1) {
-        grid-area: who;
+    .section-page .section-table--sessions tbody td[data-area='who'] {
         min-width: 0;
     }
 
-    .section-page .section-table--sessions tbody td:nth-child(2) {
-        grid-area: origin;
+
+
+    .section-page .section-table--sessions tbody td[data-area='lastused'] {
+        min-width: 0;
     }
 
-    .section-page .section-table--sessions tbody td:nth-child(3) {
-        grid-area: created;
-    }
 
-    .section-page .section-table--sessions tbody td:nth-child(4) {
-        grid-area: expires;
-    }
 
-    .section-page .section-table--sessions tbody td:nth-child(5) {
-        grid-area: ip;
-    }
-
-    .section-page .section-table--sessions tbody td:nth-child(6) {
-        grid-area: agent;
-    }
-
-    .section-page .section-table--sessions tbody td:nth-child(7) {
-        grid-area: bound;
-    }
-
-    .section-page .section-table--sessions tbody td:nth-child(8) {
-        grid-area: status;
+    .section-page .section-table--sessions tbody td[data-area='status'] {
         justify-self: end;
     }
 
-    .section-page .section-table--sessions tbody td:nth-child(9) {
-        grid-area: actions;
+    .section-page .section-table--sessions tbody td[data-area='actions'] {
         place-self: start end;
+    }
+
+    /* External mounts. This table had NO card mode: it rendered as a
+       six-column table at phone width and overflowed sideways, because the
+       wrapper carried `section-table--cards` with no variant to name the
+       areas — the class alone does nothing. Moving it onto `DataTable` made
+       the fix a template.
+       Name pairs with the delete button; kind and read-only share a line
+       because both are one short word; path gets its own row since it is the
+       long value. */
+    .section-page .section-table--mounts tbody tr {
+        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-areas:
+            'name actions'
+            'kind readonly'
+            'drive drive'
+            'path path';
+    }
+
+    .section-page .section-table--mounts tbody td[data-area='name'] {
+        min-width: 0;
+    }
+
+    .section-page .section-table--mounts tbody td[data-area='path'] {
+        min-width: 0;
+    }
+
+    .section-page .section-table--mounts tbody td[data-area='readonly'] {
+        justify-self: end;
+    }
+
+    .section-page .section-table--mounts tbody td[data-area='actions'] {
+        place-self: start end;
+    }
+
+    /* Credentials (app passwords). The list had no card mode at all: at
+       phone width a six-column table overflowed sideways while the sessions
+       table beside it collapsed into cards. Moving it onto `DataTable` made
+       the fix a template.
+       `access` and `lastused` get their own full-width rows because both
+       stack several lines; label and status pair with the actions column the
+       way the sessions table pairs `who` with it. */
+    .section-page .section-table--credentials tbody tr {
+        /* Three columns, because the action cells share the last row: the
+           table splits enable/disable, scopes and delete into their own
+           columns so they align across rows, and card mode puts them back
+           side by side. */
+        grid-template-columns: minmax(0, 1fr) auto auto;
+        grid-template-areas:
+            'label label label'
+            'status status status'
+            'access access access'
+            'created created created'
+            'lastused lastused lastused'
+            'toggle scopes delete';
+    }
+
+    .section-page .section-table--credentials tbody td[data-area='label'] {
+        min-width: 0;
+    }
+
+    .section-page .section-table--credentials tbody td[data-area='lastused'] {
+        min-width: 0;
+    }
+
+    .section-page .section-table--credentials tbody td[data-area='status'] {
+        justify-self: start;
+    }
+
+    .section-page .section-table--credentials tbody td[data-area='delete'] {
+        justify-self: end;
     }
 
     .section-page .section-table--drives tbody tr {
@@ -357,31 +403,21 @@
             'usage created';
     }
 
-    .section-page .section-table--drives tbody td:nth-child(1) {
-        grid-area: who;
+    .section-page .section-table--drives tbody td[data-area='who'] {
         min-width: 0;
     }
 
-    .section-page .section-table--drives tbody td:nth-child(2) {
-        grid-area: kind;
-    }
 
-    .section-page .section-table--drives tbody td:nth-child(3) {
-        grid-area: owners;
+    .section-page .section-table--drives tbody td[data-area='owners'] {
         justify-self: end;
     }
 
-    .section-page .section-table--drives tbody td:nth-child(4) {
-        grid-area: usage;
-    }
 
-    .section-page .section-table--drives tbody td:nth-child(5) {
-        grid-area: created;
+    .section-page .section-table--drives tbody td[data-area='created'] {
         justify-self: end;
     }
 
-    .section-page .section-table--drives tbody td:nth-child(6) {
-        grid-area: actions;
+    .section-page .section-table--drives tbody td[data-area='actions'] {
         place-self: start end;
     }
 
@@ -649,4 +685,85 @@
     align-items: center;
     justify-content: flex-end;
     gap: var(--space-2);
+}
+
+/*
+ * Stacked fact cells, shared by the sessions tables and the app-password
+ * list. Both answer the same three questions about a moment — WHEN, then
+ * WHERE, then WHAT — and both were doing it with their own local copy of
+ * these two rules, in a different order, until the grammar was made
+ * explicit. See docs/architecture/ui-conventions.md § Stacked fact cells.
+ */
+
+/* A secondary line under a cell's primary value: an address, a device. */
+.section-page .section-cell__sub {
+    display: block;
+    color: var(--text-secondary);
+    font-size: 0.75rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* Time columns are read ACROSS, not down. Top-aligning them registers line
+   against line — when above when, where above where — so two addresses in
+   adjacent cells sit on one row and can be compared. Only the time cells:
+   a one-line value floated to the top of a three-line row reads as
+   misaligned rather than as a column. */
+.section-page .section-cell--top {
+    vertical-align: top;
+}
+
+/* Accent the caller's own session row so revoking it cannot happen by muscle
+   memory.
+   Global, and here rather than in `SessionsTable.svelte`, because the `<tr>`
+   is rendered by `DataTable` — a rule scoped to the component that supplies
+   the CELLS cannot reach the ROW that contains them. svelte-check caught this
+   as an unused selector when the table moved onto the component; the pins did
+   not, because they assert DOM and this is paint. Row-level styling for any
+   DataTable variant belongs in this file for the same reason. */
+.section-page .section-table--sessions tbody tr.current-session td:first-child {
+    border-left: 3px solid var(--color-accent);
+}
+
+/* EVERY cell in a credential row aligns to the top, not just the time ones.
+   Several cells stack lines — the label carries its prefix, access its scope
+   groups, last-used up to three — so a middle-aligned status badge or action
+   row floats against top-aligned neighbours and the row reads ragged. One
+   rule for the variant beats tagging six columns, and it means the three row
+   buttons (enable/disable, scopes, delete) sit on the first line where the
+   eye already is.
+
+   Global for the usual reason: these `<td>`s are rendered by `DataTable`, so
+   a rule in the page's scoped `<style>` cannot reach them. */
+.section-page .section-table--credentials tbody td {
+    vertical-align: top;
+}
+
+/* Each action cell holds one control and never wraps it. The columns are
+   separate so the browser aligns them down the table — with all three in one
+   cell, a wider first label pushed the rest to a different x in every row,
+   and no min-width guess survives 16 locales. */
+.section-page .section-table--credentials td.credential-action {
+    white-space: nowrap;
+    /* Shrink to the control. Without it the three action columns divide the
+       leftover width between them and the buttons drift apart. */
+    width: 1%;
+    /* 4px a side, so adjacent cells leave 8px between controls — the gap the
+       single flex cell had before the split. The table's own 15px gutter
+       applied three times over put ~30px between each button, which is what
+       made them read as unrelated. */
+    padding-left: var(--space-1);
+    padding-right: var(--space-1);
+}
+
+/* The first of the three keeps the table's normal gutter, so the group is
+   separated from the Status column rather than crowding it. */
+.section-page .section-table--credentials td[data-area='toggle'] {
+    padding-left: 15px;
+}
+
+/* …and the last keeps it on the other side, against the table's edge. */
+.section-page .section-table--credentials td[data-area='delete'] {
+    padding-right: 15px;
 }

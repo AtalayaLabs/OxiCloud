@@ -559,7 +559,8 @@ impl UserRepository for UserPgRepository {
                        AND s.revoked = FALSE
                        AND s.last_seen_at > NOW() - make_interval(secs => $2)
                 )                                 AS is_online,
-                (image_source = 'idp')            AS image_from_idp
+                (image_source = 'idp')            AS image_from_idp,
+                last_seen_at, last_seen_ip
             FROM auth.users
             WHERE id = $1
             "#,
@@ -604,6 +605,8 @@ impl UserRepository for UserPgRepository {
             opaque_migrated: row.get("opaque_migrated"),
             is_online: row.get("is_online"),
             image_from_idp: row.get("image_from_idp"),
+            last_seen_at: row.get("last_seen_at"),
+            last_seen_ip: row.get("last_seen_ip"),
         };
         Ok((user, flags))
     }
@@ -1081,7 +1084,8 @@ impl UserRepository for UserPgRepository {
                        AND s.revoked = FALSE
                        AND s.last_seen_at > NOW() - make_interval(secs => $4)
                 )                                 AS is_online,
-                (image_source = 'idp')            AS image_from_idp
+                (image_source = 'idp')            AS image_from_idp,
+                last_seen_at, last_seen_ip
             FROM auth.users
             WHERE ($3 OR is_external = FALSE)
             ORDER BY created_at DESC, id DESC
@@ -1135,6 +1139,8 @@ impl UserRepository for UserPgRepository {
                     opaque_migrated: row.get("opaque_migrated"),
                     is_online: row.get("is_online"),
                     image_from_idp: row.get("image_from_idp"),
+                    last_seen_at: row.get("last_seen_at"),
+                    last_seen_ip: row.get("last_seen_ip"),
                 };
                 Ok((user, flags))
             })

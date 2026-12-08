@@ -180,6 +180,87 @@ impl LastSeenTracker {
         .execute(&*self.pool)
         .await?;
 
+        // The same observations, rolled up onto the USER — the admin users
+        // list's "last connection".
+        //
+        // Joined through `auth.sessions` rather than carrying a `user_id` in
+        // the tracker: the stamp path would have to thread it through, and
+        // the sessions UPDATE above has just written these very rows.
+        //
+        // **The GROUP BY is load-bearing.** Several sessions of one user can
+        // be stamped in one window — a desktop client and a browser — and
+        // `UPDATE … FROM` with two matching source rows picks ONE
+        // arbitrarily, which could be the older observation. Aggregating to
+        // one row per user makes it the latest, deterministically, and the
+        // `ORDER BY … DESC` inside `array_agg` is what pairs the address
+        // with THAT observation rather than with an arbitrary sibling.
+        //
+        // `greatest`/`COALESCE` for the same reasons as the sessions UPDATE:
+        // a late flush must not move the column backwards, and a request
+        // that yielded no address must not erase a good one.
+        let user_rollup = sqlx::query(
+            r#"
+            UPDATE auth.users AS u
+               SET last_seen_at = greatest(u.last_seen_at, t.seen_at),
+                   last_seen_ip = COALESCE(t.seen_ip, u.last_seen_ip)
+              FROM (
+                    SELECT s.user_id,
+                           max(x.seen_at) AS seen_at,
+                           (array_agg(x.seen_ip ORDER BY x.seen_at DESC))[1] AS seen_ip
+                      FROM UNNEST($1::uuid[], $2::timestamptz[], $3::text[])
+                           AS x(id, seen_at, seen_ip)
+                      JOIN auth.sessions s ON s.id = x.id
+                     GROUP BY s.user_id
+                   ) AS t
+             WHERE u.id = t.user_id
+               -- COARSE ON PURPOSE. Without this guard an active user's row
+               -- is rewritten every flush: at the 10k target that is up to
+               -- 10k new row versions every 30 s — ~1.2M dead tuples an hour
+               -- on a 10k-row table, so autovacuum would be doing steady
+               -- work to keep a column nobody reads at that resolution.
+               --
+               -- The cost is the ROW COUNT, not the row width, which is
+               -- worth stating because the width is about to change: the
+               -- avatar is leaving `auth.users` (`docs/plan/hidden-system.md`).
+               -- A narrower row makes each rewrite cheaper and changes
+               -- nothing about how many of them there are, so this guard
+               -- still earns its place afterwards. Today the avatar is
+               -- `TEXT` and TOASTed out-of-line anyway, so it is not being
+               -- rewritten either way.
+               --
+               -- An admin list showing "last connection" does not need 30 s
+               -- precision; five minutes is indistinguishable in use and
+               -- caps the write rate at 12/hour per continuously-active
+               -- user. The precise observation stays on the SESSION, which
+               -- is where someone investigating an account actually looks.
+               --
+               -- The cost: a user who roams keeps a stale ADDRESS here for
+               -- up to five minutes. Same trade, same place to look.
+               AND (
+                     u.last_seen_at IS NULL
+                     OR t.seen_at > u.last_seen_at + interval '5 minutes'
+                   )
+            "#,
+        )
+        .bind(&ids)
+        .bind(&seen_at)
+        .bind(&seen_ip)
+        .execute(&*self.pool)
+        .await;
+
+        // A failure here must NOT fail the flush: the per-session columns
+        // are already written, and the user rollup is a convenience
+        // projection of them. Losing one window of it costs an admin list
+        // up to 30 s of staleness; failing the flush would cost the
+        // sessions their observation entirely and re-run the whole batch.
+        if let Err(e) = user_rollup {
+            tracing::warn!(
+                target: "oxicloud::sessions",
+                error = %e,
+                "last-seen rollup onto auth.users failed; session columns are written",
+            );
+        }
+
         // Only clear the drained keys on success. A key inserted
         // BETWEEN our copy above and the clear below survives
         // (retain drops only those whose value we already flushed,

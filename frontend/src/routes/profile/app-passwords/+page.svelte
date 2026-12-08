@@ -16,7 +16,9 @@
 		type ParsedScope
 	} from '$lib/utils/scopeAreas';
 	import ScopePicker from '$lib/components/ScopePicker.svelte';
+	import IPGeoLoc from '$lib/components/IPGeoLoc.svelte';
 	import ContentSection from '$lib/components/ContentSection.svelte';
+	import DataTable from '$lib/components/DataTable.svelte';
 	import Modal from '$lib/components/Modal.svelte';
 	import { accessLabel, groupScopesByAccess } from '$lib/utils/scopeAreas';
 	// Phase-4 cleanup: the two types we need come from the generated
@@ -226,30 +228,43 @@
 <svelte:head><title>{t('nav.profile', 'Profile')} · OxiCloud</title></svelte:head>
 
 <ContentSection title={t('profile.section_app_passwords', 'App passwords')}>
+	{#snippet actions()}
+		<!-- The section header, not the card: that is where every other section
+		     puts its primary action (admin's create buttons, the sessions
+		     filters), and it stays put when the credential list scrolls. -->
+		<button
+			class="btn btn-primary"
+			data-testid="profile-app-pw-generate-btn"
+			onclick={openCreateDialog}
+		>
+			<Icon name="plus" />
+			{t('profile.add', 'Add')}
+		</button>
+	{/snippet}
+
 	{#if session.user}
-		<!-- App passwords -->
+		<!-- The card carries no <h2>: `ContentSection`'s sticky header already
+		     says "App passwords", and this card is the whole section. The
+		     heading was right when this lived among several cards on one long
+		     profile page; once the page became a section it read as the title
+		     twice, a line apart.
+		     Sections with SEVERAL cards keep their per-card headings — see
+		     Authentication, where "Change Password" and the SSO card need
+		     telling apart. -->
+		<!-- No `.card` wrapper either: the section IS the card now — its title
+		     and its action live in `ContentSection`'s header, and
+		     `.section-page` already supplies the flex column and the gap the
+		     card was contributing. A surface inside a card inside a section
+		     was one frame too many. -->
 		{#if !appPwLoadFailed}
-			<div class="card">
-				<h2><Icon name="key" /> {t('profile.app_passwords', 'App Passwords')}</h2>
-				<p class="muted">
-					{t(
-						'profile.app_pw_desc',
-						'Generate passwords for WebDAV, CalDAV, and CardDAV clients. Each password is shown only once.'
-					)}
-				</p>
+			<p class="muted">
+				{t(
+					'profile.app_pw_desc',
+					'Generate passwords for WebDAV, CalDAV, and CardDAV clients. Each password is shown only once.'
+				)}
+			</p>
 
-				<div class="section-card__actions">
-					<button
-						class="btn btn-primary"
-						data-testid="profile-app-pw-generate-btn"
-						onclick={openCreateDialog}
-					>
-						<Icon name="plus" />
-						{t('profile.add', 'Add')}
-					</button>
-				</div>
-
-				<!--
+			<!--
 						ONE table, replacing the former "App Passwords" / "Client
 						Sessions" split. That split was never a server concept: it was
 						`AUTO_LABELS.includes(pw.label)` — an exact match on
@@ -262,168 +277,218 @@
 						so a disabled or expired client session was indistinguishable
 						from a working one exactly where it mattered most.
 					-->
-				{#if appPasswords.length === 0}
-					<p class="muted">{t('profile.no_app_passwords', 'No app passwords yet.')}</p>
-				{:else}
-					<table class="pw-table">
-						<thead>
-							<tr>
-								<th>{t('profile.col_label', 'Label')}</th>
-								<th>{t('profile.col_access', 'Access')}</th>
-								<th>{t('profile.col_created', 'Created')}</th>
-								<th>{t('profile.col_last_used', 'Last Used')}</th>
-								<th>{t('profile.col_status', 'Status')}</th>
-								<th></th>
-							</tr>
-						</thead>
-						<tbody>
-							{#each appPasswords as p (p.id)}
-								<tr>
-									<td>
-										{p.label}
-										<!--
-												The prefix is in the DTO and was shown nowhere. It is
-												what disambiguates several identically labelled rows,
-												which a user must be able to do before deleting one.
-											-->
-										<small class="pw-table__prefix">{p.prefix}</small>
-										{#if p.origin !== 'user'}
-											<span class="badge badge--count">{t('profile.origin_client', 'client')}</span>
-										{/if}
-									</td>
+			{#if appPasswords.length === 0}
+				<p class="muted">{t('profile.no_app_passwords', 'No app passwords yet.')}</p>
+			{:else}
+				{#snippet labelCell(p: AppPasswordSummaryDto)}
+					{p.label}
+					<!--
+								The prefix is in the DTO and was shown nowhere. It is
+								what disambiguates several identically labelled rows,
+								which a user must be able to do before deleting one.
+							-->
+					<small class="credential-prefix">{p.prefix}</small>
+					{#if p.origin !== 'user'}
+						<span class="badge badge--count">{t('profile.origin_client', 'client')}</span>
+					{/if}
+				{/snippet}
 
-									<td>
-										<!--
-												Grouped by LEVEL, not a flat list of names. A flat
-												"Files, Calendars, Contacts, Sharing" reads as full
-												access to all four, which is wrong whenever one of them
-												is read-only — and this is the cell a user consults
-												before deciding a credential is safe to leave enabled.
-												Annotating every name repeats the level three or four
-												times; one marker per level says it once.
+				{#snippet accessCell(p: AppPasswordSummaryDto)}
+					<!--
+								Grouped by LEVEL, not a flat list of names. A flat
+								"Files, Calendars, Contacts, Sharing" reads as full
+								access to all four, which is wrong whenever one of them
+								is read-only — and this is the cell a user consults
+								before deciding a credential is safe to leave enabled.
+								Annotating every name repeats the level three or four
+								times; one marker per level says it once.
 
-												The icons are the picker's own (`pencil-alt` / `eye`),
-												so the column needs no legend — the user has just seen
-												them on the switch.
+								The icons are the picker's own (`pencil-alt` / `eye`),
+								so the column needs no legend — the user has just seen
+								them on the switch.
 
-												An empty set means the credential reaches NOTHING,
-												which is a real state and was the symptom of the `all`
-												bug, so it is said plainly rather than left blank.
-											-->
-										{#each groupScopesByAccess(p.scopes) as group (group.access)}
-											<span class="pw-table__scopes" title={accessLabel(group.access)}>
-												<Icon name={group.icon} />
-												{group.areas.join(', ')}
-											</span>
-										{/each}
-										{#if groupScopesByAccess(p.scopes).length === 0}
-											<span class="muted">{t('profile.scopes_none', 'Nothing')}</span>
-										{/if}
-									</td>
-									<td>{formatDate(p.created_at)}</td>
-									<!--
-											Three lines — when, as what, from where — in one cell,
-											because all three are written by the SAME touch. Separate
-											columns implied they were independent measurements; they
-											are one sample taken on an auth-cache miss, not a history.
-										-->
-									<td>
-										{#if p.last_used_at}
-											<span>{lastSeenAgo(p.last_used_at)}</span>
-											{#if deviceLabel(p.last_used_ua)}
-												<!-- `title` carries the full agent; the line shows the
-													     recognisable short form. Client-controlled text,
-													     escaped by Svelte on interpolation. -->
-												<small class="pw-table__sub" title={p.last_used_ua ?? ''}>
-													{deviceLabel(p.last_used_ua)}
-												</small>
-											{/if}
-											{#if p.last_used_ip}
-												<small class="pw-table__sub">{p.last_used_ip}</small>
-											{/if}
-										{:else}
-											<span class="muted">{t('profile.never', 'Never')}</span>
-										{/if}
-									</td>
-									<td>
-										{#if p.status === 'active'}
-											<span class="badge badge--active">{t('profile.active', 'Active')}</span>
-										{:else if p.status === 'disabled'}
-											<span class="badge badge--revoked">{t('profile.disabled', 'Disabled')}</span>
-										{:else}
-											<span class="badge badge--revoked">{t('profile.expired', 'Expired')}</span>
-										{/if}
-									</td>
-									<td class="pw-table__actions">
-										<div class="pw-table__actions-inner">
-											<!--
-												Enable/disable is a plain button: it is reversible and
-												keeps the secret, so it needs no confirmation. Delete
-												is a ConfirmButton because it is permanent now — a
-												second DELETE answers 404.
-											-->
-											{#if p.status !== 'expired'}
-												<!--
-													Icon + label, never icon alone: these are opposed
-													actions, and the label is what disambiguates them.
-													The icons name the ACTION, not the state — a
-													`toggle-on` glyph beside a "Disable" label would
-													have the icon describing what is and the label
-													describing what happens, leaving the user to pick
-													which to trust.
+								An empty set means the credential reaches NOTHING,
+								which is a real state and was the symptom of the `all`
+								bug, so it is said plainly rather than left blank.
+							-->
+					{#each groupScopesByAccess(p.scopes) as group (group.access)}
+						<span class="credential-scopes" title={accessLabel(group.access)}>
+							<Icon name={group.icon} />
+							{group.areas.join(', ')}
+						</span>
+					{/each}
+					{#if groupScopesByAccess(p.scopes).length === 0}
+						<span class="muted">{t('profile.scopes_none', 'Nothing')}</span>
+					{/if}
+				{/snippet}
 
-													`ban` already means "blocked / refused" elsewhere
-													in this app (upload skip, revoked share), so it
-													carries the right meaning rather than borrowing a
-													new one. `play` was avoided because it already
-													means playback.
+				{#snippet createdCell(p: AppPasswordSummaryDto)}
+					{formatDate(p.created_at)}
+				{/snippet}
 
-													Red for the restrictive action, accent for the
-													permissive one — never green.
-												-->
-												<button
-													class="pw-table__btn"
-													class:pw-table__btn--danger={p.status === 'active'}
-													data-testid={`profile-app-pw-toggle-${p.id}`}
-													disabled={busyPw === p.id}
-													onclick={() => togglePw(p)}
-												>
-													<Icon name={p.status === 'active' ? 'ban' : 'check'} />
-													<span>
-														{p.status === 'active'
-															? t('profile.disable', 'Disable')
-															: t('profile.enable', 'Enable')}
-													</span>
-												</button>
-											{/if}
-											<!--
-													Opens the same picker the create form uses. A button
-													rather than inline controls, so the row stays
-													scannable and the areas get room for their help text.
-												-->
-											<button
-												class="pw-table__btn"
-												data-testid={`profile-app-pw-scopes-${p.id}`}
-												onclick={() => openScopeEditor(p)}
-											>
-												<Icon name="sliders-h" />
-												<span>{t('profile.scopes_edit', 'Scopes')}</span>
-											</button>
-											<ConfirmButton
-												icon="trash-alt"
-												variant="icon"
-												data-testid={`profile-app-pw-revoke-${p.id}`}
-												title={t('profile.delete_title', 'Delete')}
-												onconfirm={() => revokePw(p)}
-											/>
-										</div>
-									</td>
-								</tr>
-							{/each}
-						</tbody>
-					</table>
-				{/if}
-			</div>
+				<!--
+																Three lines — when, as what, from where — in one cell,
+																because all three are written by the SAME touch. Separate
+																columns implied they were independent measurements; they
+																are one sample taken on an auth-cache miss, not a history.
+															-->
+
+				{#snippet lastUsedCell(p: AppPasswordSummaryDto)}
+					{#if p.last_used_at}
+						<span>{lastSeenAgo(p.last_used_at)}</span>
+						<IPGeoLoc value={p.last_used_ip} />
+						{#if deviceLabel(p.last_used_ua)}
+							<!-- `title` carries the full agent; the line shows the
+									     recognisable short form. Client-controlled text,
+									     escaped by Svelte on interpolation. -->
+							<small class="section-cell__sub" title={p.last_used_ua ?? ''}>
+								{deviceLabel(p.last_used_ua)}
+							</small>
+						{/if}
+					{:else}
+						<span class="muted">{t('profile.never', 'Never')}</span>
+					{/if}
+				{/snippet}
+
+				{#snippet statusCell(p: AppPasswordSummaryDto)}
+					{#if p.status === 'active'}
+						<span class="badge badge--active">{t('profile.active', 'Active')}</span>
+					{:else if p.status === 'disabled'}
+						<span class="badge badge--revoked">{t('profile.disabled', 'Disabled')}</span>
+					{:else}
+						<span class="badge badge--revoked">{t('profile.expired', 'Expired')}</span>
+					{/if}
+				{/snippet}
+
+				<!-- Three controls, three COLUMNS — not one cell holding three
+				     buttons. In one cell each row is its own flex container, so a
+				     wider first label ("Désactiver" against "Activer") pushed
+				     Scopes and the bin to a different x in every row. A fixed
+				     min-width would have to guess the longest label in 16
+				     locales; three columns let the TABLE align them, which is
+				     what a table is for.
+				     An expired credential renders an empty toggle cell, so the
+				     other two still line up with every other row. -->
+				{#snippet toggleCell(p: AppPasswordSummaryDto)}
+					<!--
+						Enable/disable is a plain button: it is reversible and keeps the
+						secret, so it needs no confirmation. Delete is a ConfirmButton
+						because it is permanent now — a second DELETE answers 404.
+					-->
+					{#if p.status !== 'expired'}
+						<!--
+							Icon + label, never icon alone: these are opposed actions, and
+							the label is what disambiguates them. The icons name the
+							ACTION, not the state — a `toggle-on` glyph beside a "Disable"
+							label would have the icon describing what is and the label
+							describing what happens, leaving the user to pick which to
+							trust.
+
+							`ban` already means "blocked / refused" elsewhere in this app
+							(upload skip, revoked share), so it carries the right meaning
+							rather than borrowing a new one. `play` was avoided because it
+							already means playback.
+
+							Red for the restrictive action, accent for the permissive one
+							— never green.
+						-->
+						<button
+							class="credential-btn"
+							class:credential-btn--danger={p.status === 'active'}
+							data-testid={`profile-app-pw-toggle-${p.id}`}
+							disabled={busyPw === p.id}
+							onclick={() => togglePw(p)}
+						>
+							<Icon name={p.status === 'active' ? 'ban' : 'check'} />
+							<span>
+								{p.status === 'active'
+									? t('profile.disable', 'Disable')
+									: t('profile.enable', 'Enable')}
+							</span>
+						</button>
+					{/if}
+				{/snippet}
+
+				{#snippet scopesCell(p: AppPasswordSummaryDto)}
+					<!--
+						Opens the same picker the create form uses. A button rather than
+						inline controls, so the row stays scannable and the areas get
+						room for their help text.
+					-->
+					<button
+						class="credential-btn"
+						data-testid={`profile-app-pw-scopes-${p.id}`}
+						onclick={() => openScopeEditor(p)}
+					>
+						<Icon name="sliders-h" />
+						<span>{t('profile.scopes_edit', 'Scopes')}</span>
+					</button>
+				{/snippet}
+
+				{#snippet deleteCell(p: AppPasswordSummaryDto)}
+					<ConfirmButton
+						icon="trash-alt"
+						variant="icon"
+						data-testid={`profile-app-pw-revoke-${p.id}`}
+						title={t('profile.delete_title', 'Delete')}
+						onconfirm={() => revokePw(p)}
+					/>
+				{/snippet}
+
+				<DataTable
+					variant="credentials"
+					rows={appPasswords}
+					rowKey={(p) => p.id}
+					columns={[
+						{
+							area: 'label',
+							label: t('profile.col_label', 'Label'),
+							cell: labelCell
+						},
+						{
+							area: 'access',
+							label: t('profile.col_access', 'Access'),
+							cell: accessCell
+						},
+						{
+							area: 'created',
+							label: t('profile.col_created', 'Created'),
+							cell: createdCell
+						},
+						{
+							area: 'lastused',
+							label: t('profile.col_last_used', 'Last Used'),
+							cell: lastUsedCell
+						},
+						{
+							area: 'status',
+							label: t('profile.col_status', 'Status'),
+							cell: statusCell
+						},
+						{
+							area: 'toggle',
+							label: '',
+							cell: toggleCell,
+							cellClass: 'credential-action',
+							unlabelled: true
+						},
+						{
+							area: 'scopes',
+							label: '',
+							cell: scopesCell,
+							cellClass: 'credential-action',
+							unlabelled: true
+						},
+						{
+							area: 'delete',
+							label: '',
+							cell: deleteCell,
+							cellClass: 'credential-action',
+							unlabelled: true
+						}
+					]}
+				/>
+			{/if}
 		{/if}
 	{:else}
 		<p>{t('common.loading', 'Loading…')}</p>
@@ -538,24 +603,6 @@
 	   seven columns wide now and was being squeezed into a column sized
 	   for a login form. */
 
-	.card {
-		display: flex;
-		flex-direction: column;
-		gap: 0.75rem;
-		padding: 1.5rem;
-		background: var(--color-bg-surface);
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-lg);
-	}
-
-	.card h2 {
-		margin: 0 0 0.25rem;
-		font-size: 1.125rem;
-		display: flex;
-		align-items: center;
-		gap: 0.5rem;
-	}
-
 	.muted {
 		color: var(--color-text-muted);
 		font-size: var(--text-sm);
@@ -565,16 +612,10 @@
 	/* Secondary lines under the timestamp: device, then address. */
 	/* One line per level, so a mixed credential reads as two short lines
 	   rather than one long one. */
-	.pw-table__scopes {
+	.credential-scopes {
 		display: flex;
 		align-items: baseline;
 		gap: 0.3rem;
-	}
-
-	.pw-table__sub {
-		display: block;
-		color: var(--text-secondary);
-		font-size: 0.75rem;
 	}
 
 	/* The dialog's label field. The row's old `input` rule went with the
@@ -607,24 +648,6 @@
 		flex-direction: column;
 		gap: 0.25rem;
 		margin-bottom: var(--space-3);
-	}
-
-	.pw-table {
-		width: 100%;
-		border-collapse: collapse;
-		font-size: var(--text-sm);
-	}
-
-	.pw-table th,
-	.pw-table td {
-		text-align: left;
-		padding: 0.4rem 0.5rem;
-		border-bottom: 1px solid var(--color-border);
-	}
-
-	.pw-table th {
-		color: var(--color-text-muted);
-		font-weight: var(--weight-semibold, 600);
 	}
 
 	.badge {
@@ -685,13 +708,7 @@
 		border-color: transparent;
 	}
 
-	@media (width <= 48rem) {
-		.card button:not(.avatar-edit-btn, .avatar-tab, .btn-action, .app-pw-auto__toggle) {
-			width: 100%;
-		}
-	}
-
-	.pw-table__btn {
+	.credential-btn {
 		display: inline-flex;
 		align-items: center;
 		gap: 0.375rem;
@@ -704,18 +721,18 @@
 		cursor: pointer;
 	}
 
-	.pw-table__btn:hover:not(:disabled) {
+	.credential-btn:hover:not(:disabled) {
 		background: var(--color-accent-bg);
 	}
 
-	.pw-table__btn:disabled {
+	.credential-btn:disabled {
 		opacity: 0.5;
 		cursor: default;
 	}
 
 	/* Restrictive half of the pair. Delete in the same cell is also red,
 	   but it is icon-only — the label is what tells these apart. */
-	.pw-table__btn--danger {
+	.credential-btn--danger {
 		color: var(--color-danger-alt);
 	}
 
@@ -730,7 +747,7 @@
 	   Beware the two confusable token names: `--color-danger-bg-hover` is
 	   this filled surface, while `--color-danger-hover-bg` is a 10% tint
 	   meant to sit under `--color-danger-alt` text. */
-	.pw-table__btn--danger:hover:not(:disabled) {
+	.credential-btn--danger:hover:not(:disabled) {
 		background: var(--color-danger-bg-hover);
 		border-color: var(--color-danger-bg-hover);
 		color: var(--color-danger-text);
@@ -740,17 +757,8 @@
 	   leaves the table's row-height algorithm, so it stops stretching to
 	   the row and the last column rendered shorter than its neighbours.
 	   The cell stays a `table-cell`; an inner wrapper does the flexing. */
-	.pw-table__actions {
-		white-space: nowrap;
-	}
 
-	.pw-table__actions-inner {
-		display: flex;
-		align-items: center;
-		gap: 0.375rem;
-	}
-
-	.pw-table__prefix {
+	.credential-prefix {
 		display: block;
 		color: var(--text-secondary);
 		font-size: 0.75rem;

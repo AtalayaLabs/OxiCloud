@@ -108,6 +108,7 @@ Paths are relative to `frontend/src/lib/`. Components with inline
 
 | Component | What it is |
 | --- | --- |
+| `components/DataTable.svelte` | **The table chrome every section table shares**: wrapper, header row, and the card-mode plumbing that stacks a table into cards at phone width. A column carries its own cell snippet, so the component writes `data-area` and `data-label` on every `<td>` — the attributes the sessions table got wrong twice by hand. Callers: `SessionsTable`, the app-password list. `cellClass` must be a GLOBAL class, since the `<td>` belongs to this component. |
 | `components/SessionsTable.svelte` | The signed-in sessions table. TWO callers — the admin panel (`showUser`) and My Profile (no user column) — over the same `SessionsPageDto` rows. Fetching and filtering stay with the caller: presentation is shared, authority is not. |
 | `components/SessionsFilters.svelte` | That table's header controls: the show-revoked toggle, refresh, and the admin-only user filter. Shared for the same reason — the two were a checkbox and a toggle until this made them one control. |
 | `components/AdminJobsPanel.svelte` | The Jobs tab: registered jobs, run history, findings per run. |

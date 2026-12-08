@@ -2960,6 +2960,8 @@ impl AppServiceFactory {
             )),
             email_sender: None,                   // populated below
             mock_email_sender: None,              // populated below
+            // Filled in below when a database path is configured.
+            ip_geolocation: None,
             webhook_sink: None,                   // populated below
             email_alert_sink: None,               // populated below
             magic_link_invite_service: None,      // populated below
@@ -3045,6 +3047,46 @@ impl AppServiceFactory {
         // operator who configured alerting and got a server running
         // without it would believe they are covered, and that belief is
         // the whole point of the feature.
+        // IP geolocation. Fatal when configured-but-unusable, for the same
+        // reason the webhook below is: an operator who set a path and got a
+        // server with no countries cannot tell that from "the database has
+        // no entry for this address", so the silence would be a lie. Absent
+        // config is simply the feature being off.
+        if let Some(path) = self.config.geoip_database_path.clone() {
+            // NOT fatal when the file is absent, and that is a correction.
+            // It used to panic, which deadlocked the deployment the feature
+            // targets: a container cannot start without the database, and
+            // `oxicloud geoip update` cannot run without the container —
+            // `service "oxicloud" is not running`. `OXICLOUD_STARTUP_JOBS`
+            // could not rescue it either, because this runs before any job.
+            //
+            // `open_or_defer` logs the absence loudly and the staleness
+            // check picks the file up once something installs it, with no
+            // restart. The "configured but silently useless" case the panic
+            // guarded is covered by that warning plus the admin advisory.
+            app_state.ip_geolocation = Some(Arc::new(
+                crate::infrastructure::services::ip_geolocation_service::IpGeoLocationService::open_or_defer(
+                    path.clone(),
+                ),
+            ));
+
+            // The optional self-update job, registered whenever a path is
+            // configured — INCLUDING when no database is there yet, since
+            // that is precisely the case `OXICLOUD_JOBS_STARTUP=geoip_update`
+            // exists to fix. Registering only on success was the other half
+            // of the deadlock.
+            //
+            // `interval: None`, so it never fires until an operator adds
+            // `geoip_update=<interval>` to `OXICLOUD_JOBS_SCHEDULED`: the
+            // schedule is the opt-in, and doing nothing leaves an operator's
+            // own `geoipupdate` unopposed.
+            let _ = Arc::new(
+                crate::infrastructure::services::geoip_update_service::GeoipUpdateJob::new(path),
+            )
+            .register(&app_state.core.job_registry)
+            .await;
+        }
+
         if let Some(url) = self.config.webhook.url.clone() {
             match crate::infrastructure::services::webhook_notification_sink::WebhookNotificationSink::new(
                 url,
@@ -4659,6 +4701,13 @@ pub struct AppState {
     /// webhook is a transport, not a jobs feature: the next thing that
     /// wants to post somewhere should reuse this rather than configure a
     /// second URL.
+    /// Resolves an IP address to a country, when an operator configured a
+    /// database. `None` leaves every `IpGeoLocDto.country` absent, which is
+    /// indistinguishable on the wire from "no entry for this address" — by
+    /// design, since neither is a fact about the address.
+    pub ip_geolocation: Option<
+        Arc<crate::infrastructure::services::ip_geolocation_service::IpGeoLocationService>,
+    >,
     pub webhook_sink:
         Option<Arc<dyn crate::application::ports::notification_sink_ports::NotificationSink>>,
     /// Job findings by mail, when `OXICLOUD_JOBS_NOTIFY_EMAIL_TO` names at

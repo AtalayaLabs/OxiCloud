@@ -564,6 +564,124 @@ If one surface works and another fails against the same internal CA, the gap is 
 | Thumbnails | No | No | Always on |
 | Chunked uploads | No | No | Always on |
 
+## IP geolocation database
+
+Resolving a session address to a country needs a MaxMind-format `.mmdb` that
+**you supply** — OxiCloud ships none and downloads none at boot. The feature
+is off until `OXICLOUD_GEOIP_DATABASE_PATH` is set.
+
+### Why it is not in the image
+
+Deliberately not baked at build time, for four reasons:
+
+- the data is published monthly, so a file in an image is stale the day the
+  tag is cut — and the admin panel would then advise updating the image's
+  own copy;
+- DB-IP Lite is CC BY 4.0 and may be redistributed, but **MaxMind's GeoLite2
+  may not** — each user obtains it under their own account. Baking one picks
+  a vendor on your behalf;
+- `oxicloud geoip update` swaps the file in place, so it must live on a
+  **volume** or every update is lost on the next restart;
+- setting the path for you would enable a privacy-adjacent feature nobody
+  asked for.
+
+### Compose
+
+Put the database on the storage volume you already persist, so updates
+survive a container replacement:
+
+```yaml
+services:
+  oxicloud:
+    environment:
+      OXICLOUD_GEOIP_DATABASE_PATH: /app/storage/geoip/dbip-country-lite.mmdb
+      # Days before the admin panel advises an update (default 35, 0 silences).
+      # Raise it if your source publishes less often than monthly.
+      OXICLOUD_GEOIP_STALE_AFTER_DAYS: "35"
+    volumes:
+      - storage_data:/app/storage
+```
+
+Fetch it once, then on a schedule:
+
+```sh
+# First install, and every refresh thereafter:
+docker compose exec oxicloud oxicloud geoip update
+
+# Monthly, from the HOST's crontab — the container has no cron:
+0 4 3 * *  cd /srv/oxicloud && docker compose exec -T oxicloud oxicloud geoip update
+```
+
+`-T` matters in cron: without a TTY, `exec` fails on a non-interactive
+stdin.
+
+The command downloads beside the target, **verifies the file by opening it
+with the same reader the server uses**, then swaps it in atomically and
+keeps one previous generation as `<path>.old`. A failed download therefore
+leaves the working database untouched, and a running server picks up the
+new file within about five minutes — **no restart needed**.
+
+### Letting the server keep it current
+
+Instead of a cron, the server can refresh it itself. **Off unless you
+schedule it** — the schedule IS the opt-in, so doing nothing leaves an
+operator's own `geoipupdate` unopposed:
+
+```yaml
+environment:
+  OXICLOUD_GEOIP_DATABASE_PATH: /app/storage/geoip/dbip-country-lite.mmdb
+  # Poll often; see below for why this is not a monthly interval.
+  #
+  # OVERRIDES the built-in schedule per job, rather than replacing all of
+  # it: the defaults — `consistency_batch` at 168h among them — keep
+  # running, and naming a job here changes only that job. Disable one with
+  # `name=off`; an empty value disables everything, defaults included.
+  OXICLOUD_JOBS_SCHEDULED: geoip_update=72h
+  # Bootstrap an empty deployment on first boot. (`OXICLOUD_STARTUP_JOBS`
+  # is the deprecated pre-1.0 spelling; setting BOTH panics at boot.)
+  OXICLOUD_JOBS_STARTUP: geoip_update
+```
+
+Then the admin jobs panel shows each run, its outcome and the build date of
+what it fetched — and a failure reaches your configured alert sink
+(`OXICLOUD_WEBHOOK_URL` / `OXICLOUD_JOBS_NOTIFY_EMAIL_TO`) instead of
+sitting silently in a container log, which is the main thing a cron cannot
+do for you.
+
+**Why 72h and not 720h.** Worst-case staleness is roughly *publication
+cadence + poll period*: polling monthly means a release landing the day
+after a run waits another month, so the data can be ~59 days old. Polling
+often costs nothing here, because **the month is the version** — DB-IP
+names each file for its month, so a run compares the local database's build
+month with the current one and does **no network work** when they match. A
+short interval therefore caps staleness at the publication lag itself, and
+the only download is the one real release per month.
+
+Start-up runs behave differently on purpose: they skip when the file is
+merely young (so a restart loop re-downloads nothing), where a scheduled
+run asks the sharper question "is a newer release out?".
+
+### Binary / systemd
+
+```sh
+oxicloud geoip update                 # honours OXICLOUD_GEOIP_DATABASE_PATH
+oxicloud geoip update --path /var/lib/oxicloud/geoip/dbip-country-lite.mmdb
+oxicloud geoip update --url https://mirror.internal/dbip-country-lite.mmdb.gz
+```
+
+A systemd timer is the tidier form of the cron above; the command is
+idempotent and safe to run more often than the data changes.
+
+### Using MaxMind instead
+
+Nothing in the reader is vendor-specific: it reads `country.iso_code` and
+never branches on `database_type`, so a GeoLite2 Country **or City**
+database works unchanged. Refresh it with MaxMind's own `geoipupdate` on
+your schedule and point `OXICLOUD_GEOIP_DATABASE_PATH` at the result —
+`oxicloud geoip update` is then unnecessary, and no background job of ours
+will fight yours. The About dialog credits whichever vendor is actually
+loaded.
+
 ## Persistent themes
 
 Slate and Basalt are shipped as editable CSS files under `/app/resources/themes` in the Docker

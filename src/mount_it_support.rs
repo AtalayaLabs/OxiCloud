@@ -5,6 +5,49 @@
 //! `fresh_db()` spins up an ephemeral Postgres, applies every migration, and
 //! returns a pool — so the DB-backed tests are self-contained and need only
 //! docker, not the external `spawn-db.sh` compose harness.
+//!
+//! ## On podman: `just podman-docker-socket`
+//!
+//! `testcontainers` talks to a DOCKER daemon through bollard, which knows
+//! `unix://` and `tcp://` and nothing else — podman's own SSH connection is
+//! neither. Under podman every test here fails at `fresh_db()` while the
+//! rest of the `integration_tests` suite passes, because the rest uses the
+//! compose DB on 5433 and these do not. So the failure reads as a bug in
+//! external mounts rather than a missing daemon.
+//!
+//! ```sh
+//! just podman-docker-socket     # then `just test-integration`
+//! ```
+//!
+//! Nothing to export. The recipe serves `~/.docker/run/docker.sock`, which
+//! is the third path this crate probes when `DOCKER_HOST` is unset
+//! (`testcontainers-0.25.2/src/core/env/config.rs`). An earlier version
+//! printed a `DOCKER_HOST=` line instead, which is a trap: a recipe runs in
+//! a child process and cannot export into the caller's shell, so the socket
+//! was live while the tests still looked at `/var/run/docker.sock` — the
+//! failure survived the fix and looked identical to it.
+//!
+//! Re-run it after a reboot or `podman machine start`: the forward dies with
+//! the machine, and the SSH port CAN change (observed 65441 → 62004, though a
+//! later restart kept the port — so it is derived rather than recorded).
+//! The recipe is idempotent — it probes the existing socket and rebuilds
+//! only if the API does not answer.
+//!
+//! **Two paths that look right and are not.** `podman machine inspect`
+//! reports a `ConnectionInfo.PodmanSocket.Path` under `$TMPDIR` that an
+//! SSH-connected machine never creates. And `podman-mac-helper`, even when
+//! installed, leaves `/var/run/docker.sock` pointing through
+//! `~/.local/share/containers/podman/machine/podman.sock` to that same
+//! `$TMPDIR` path — a chain that ends inside `/var/folders`, which macOS
+//! scopes per session and garbage-collects. It therefore works right after
+//! a machine start and dangles later, which is exactly how it was found:
+//! one restart fixed it, the next did not. The recipe puts the socket under
+//! `$HOME` instead, where nothing cleans it.
+//!
+//! If a run then fails naming `ryuk` or the reaper, add
+//! `export TESTCONTAINERS_RYUK_DISABLED=true` — that part is reported
+//! behaviour rather than measured here, and the variable costs only the
+//! automatic cleanup of leftover containers.
 
 use std::sync::Arc;
 

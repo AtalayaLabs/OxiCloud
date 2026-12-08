@@ -352,6 +352,25 @@ pub struct DashboardStatsDto {
     /// turned OPAQUE off" from "OPAQUE is moot on this deployment" —
     /// `effective_mode` collapses both to `Off`.
     pub opaque_migration_recommended: bool,
+    /// `true` when an IP→country database is loaded and its own build date
+    /// is over 35 days old — i.e. at least one monthly release has been
+    /// missed, and `oxicloud geoip update` is worth running.
+    ///
+    /// Measured from the database's `build_epoch`, NOT the file's mtime:
+    /// re-downloading the same month's file moves the mtime and changes
+    /// nothing about how old the DATA is, which is the only thing an
+    /// operator can act on.
+    ///
+    /// 35 days rather than 30: DB-IP publishes on the 1st, so a file built
+    /// on the 1st is still the newest available on the 30th and an advisory
+    /// then would be a false alarm. The threshold errs toward silence,
+    /// because a banner that cries wolf gets ignored — and the cost of
+    /// noticing a few days late is a country that moved ISP, not an outage.
+    ///
+    /// `false` when no database is configured: the feature is simply off,
+    /// and nagging an operator to update something they never installed is
+    /// how banners get dismissed permanently.
+    pub geoip_database_stale: bool,
     /// `true` when neither outbound alert path is usable:
     /// * **Email** — needs BOTH `OXICLOUD_JOBS_NOTIFY_EMAIL_TO`
     ///   (non-empty recipients) AND `OXICLOUD_SMTP_HOST`. Setting

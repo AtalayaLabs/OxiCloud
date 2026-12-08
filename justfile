@@ -202,6 +202,72 @@ coverage filter='':
 # Coverage including the testcontainers integration tests (needs docker).
 coverage-integration filter='mount':
     cargo llvm-cov --features integration_tests --lib --summary-only -- {{filter}}
+# Give testcontainers a Docker-compatible socket when the container
+# runtime is podman.
+#
+# WHY this exists: `testcontainers` (used by the external-mount integration
+# tests via `src/mount_it_support.rs`) talks to a DOCKER daemon through
+# bollard, which knows `unix://` and `tcp://` only. podman's own SSH
+# connection is neither.
+#
+# WHY podman-mac-helper is not enough: it installs
+# `/var/run/docker.sock -> ~/.local/share/containers/podman/machine/podman.sock
+# -> $TMPDIR/podman/<machine>-api.sock`. That chain ends inside `/var/folders`,
+# which macOS launchd scopes per session and garbage-collects — so it works
+# right after `podman machine start` and dangles later. A socket under $HOME
+# does not have that problem.
+#
+# WHY `~/.docker/run/docker.sock` and NOT a DOCKER_HOST export: that is the
+# third path testcontainers probes on its own when no DOCKER_HOST is set
+# (`testcontainers-0.25.2/src/core/env/config.rs`: /var/run/docker.sock,
+# then $XDG_RUNTIME_DIR/.docker/run/docker.sock, then this one). Serving it
+# there means NOTHING has to be exported — an exported variable that reached
+# one shell and not the one running `just` is how this failed after the
+# socket itself was already working.
+#
+# The SSH port CAN change across `podman machine start` (observed 65441 ->
+# 62004; a later restart kept it), so it is derived here rather than written
+# down. Re-run this after a reboot or a machine restart: the forward dies
+# with the machine even when the port survives. Idempotent — it probes the
+# existing socket and rebuilds only when the API does not answer, which is
+# what a restart leaves behind.
+#
+#   just podman-docker-socket      # then just test-integration, no exports
+podman-docker-socket:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sock="$HOME/.docker/run/docker.sock"
+    mkdir -p "$(dirname "$sock")"
+    key="$HOME/.local/share/containers/podman/machine/machine"
+    if [[ ! -f "$key" ]]; then
+      echo "no podman machine key at $key — is this a podman machine setup?" >&2
+      exit 1
+    fi
+    # An existing forward to a DEAD machine leaves a stale socket behind, so
+    # probe it and only rebuild when it does not answer.
+    if [[ -S "$sock" ]] && curl -s --max-time 3 --unix-socket "$sock" \
+         http://d/v1.41/version >/dev/null 2>&1; then
+      echo "already serving at $sock (no DOCKER_HOST needed)"
+      exit 0
+    fi
+    uri=$(podman system connection list --format json \
+          | python3 -I -c 'import json,sys; print(next(c["URI"] for c in json.load(sys.stdin) if c.get("Default")))')
+    eval "$(python3 -I -c "
+    import urllib.parse as u
+    p = u.urlparse('$uri')
+    print(f'port={p.port}; rsock={p.path}; ruser={p.username}; rhost={p.hostname}')
+    ")"
+    rm -f "$sock"
+    ssh -fN -p "$port" -i "$key" \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -L "$sock:$rsock" "$ruser@$rhost"
+    sleep 1
+    if ! curl -s --max-time 5 --unix-socket "$sock" http://d/v1.41/version >/dev/null; then
+      echo "forwarded $sock but the Docker API did not answer" >&2
+      exit 1
+    fi
+    echo "serving the podman socket at $sock (no DOCKER_HOST needed)"
+
 
 # DB-dependent integration tests gated on `--features integration_tests`.
 # Spins up the test postgres on port 5433 first. Requires one row in

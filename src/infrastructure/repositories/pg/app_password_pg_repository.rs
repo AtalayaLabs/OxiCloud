@@ -162,13 +162,47 @@ impl AppPasswordStoragePort for AppPasswordPgRepository {
     ) -> Result<(), DomainError> {
         let ua = ua.map(AppPassword::truncate_user_agent);
 
+        // The same observation, rolled onto the USER in one statement.
+        //
+        // Without this, "last connection" on the admin users list never moves
+        // for an app-password-only account: `LastSeenTracker` keys on a JWT
+        // session id (`claims.sid`), and the NextCloud Basic-auth path has no
+        // session to stamp. So a desktop client syncing nightly over WebDAV
+        // updated this row and nothing else — and NextCloud clients are the
+        // stated customer target, making it the case most likely to be wrong
+        // in practice. Found by checking which auth paths stamp, not by a
+        // test.
+        //
+        // Free, as writes go: this runs on an auth-cache MISS only, so at
+        // most once per ~5 minutes per credential — the same bound the
+        // rollup's own guard imposes, which is why that guard is repeated
+        // here rather than feared.
+        //
+        // **Two clocks in one column, deliberately.** `NOW()` is the
+        // database's, where `LastSeenTracker` writes the app's. The guard
+        // threshold is five minutes and `greatest` refuses to go backwards,
+        // so sub-second skew cannot matter — but anyone comparing
+        // `last_seen_at` with something else must know, and the column
+        // comment in the migration says so.
         sqlx::query(
             r#"
-            UPDATE auth.app_passwords
-               SET last_used_at = NOW(),
-                   last_used_ip = COALESCE($2, last_used_ip),
-                   last_used_ua = COALESCE($3, last_used_ua)
-             WHERE id = $1
+            WITH touched AS (
+                UPDATE auth.app_passwords
+                   SET last_used_at = NOW(),
+                       last_used_ip = COALESCE($2, last_used_ip),
+                       last_used_ua = COALESCE($3, last_used_ua)
+                 WHERE id = $1
+                RETURNING user_id, last_used_at, last_used_ip
+            )
+            UPDATE auth.users AS u
+               SET last_seen_at = greatest(u.last_seen_at, t.last_used_at),
+                   last_seen_ip = COALESCE(t.last_used_ip, u.last_seen_ip)
+              FROM touched t
+             WHERE u.id = t.user_id
+               AND (
+                     u.last_seen_at IS NULL
+                     OR t.last_used_at > u.last_seen_at + interval '5 minutes'
+                   )
             "#,
         )
         .bind(id)
@@ -471,6 +505,23 @@ mod integration_tests {
         unused_days: 15,
     };
 
+    /// Serialises the tests that touch the janitor's GLOBAL sweeps.
+    ///
+    /// `delete_idle` is a whole-table `DELETE … WHERE last_used_at < NOW() -
+    /// (idle_days + grace_days)` — unscoped by user, as a sweep must be. So
+    /// any test seeding a long-quiet credential has its own fixture deleted
+    /// out from under it by a sibling's sweep, since `#[tokio::test]`
+    /// functions in one binary run concurrently. That is not hypothetical:
+    /// `the_lifecycle_lookup_sees_what_auth_hides` seeds a credential last
+    /// used 200 days ago against `idle_days: 180`, and it failed exactly
+    /// this way.
+    ///
+    /// Per-test user scoping — which every fixture here already does — cannot
+    /// help, because the sweep does not look at `user_id`. Holding this
+    /// while either sweeping or seeding something sweepable is the remedy.
+    static SWEEP: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
     async fn repo() -> AppPasswordPgRepository {
         let pool = PgPoolOptions::new()
             .max_connections(2)
@@ -563,6 +614,100 @@ mod integration_tests {
             .ok();
     }
 
+    /// `touch_last_used` rolls the observation onto the USER row.
+    ///
+    /// The gap this closes: `LastSeenTracker` keys on a JWT session id, and
+    /// the NextCloud Basic-auth path has no session, so an app-password-only
+    /// account — a desktop client syncing over WebDAV, which is the stated
+    /// customer target — left `auth.users.last_seen_at` NULL forever while
+    /// the admin users list claimed "last connection: never".
+    ///
+    /// Pinned HERE rather than in Hurl on purpose. An HTTP test would have to
+    /// mint the credential, which needs an interactive login first, whose
+    /// session stamp then flushes onto the user row and trips the
+    /// five-minute guard below — so the outcome would depend on whether the
+    /// flush landed before the app-password call. That is a race, and a race
+    /// is not a test.
+    #[tokio::test]
+    async fn touching_a_credential_updates_the_user_last_seen() {
+        let repo = repo().await;
+        let user_id = Uuid::new_v4();
+        seed_user(&repo, user_id).await;
+        let cred = seed_credential(&repo, user_id, 1, None, true).await;
+
+        repo.touch_last_used(cred, Some("198.51.100.7"), Some("nc-desktop/3.0"))
+            .await
+            .expect("touch");
+
+        let (seen_at, seen_ip): (Option<DateTime<Utc>>, Option<String>) =
+            sqlx::query_as("SELECT last_seen_at, last_seen_ip FROM auth.users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(repo.pool.as_ref())
+                .await
+                .expect("read the user row");
+
+        assert!(
+            seen_at.is_some(),
+            "an app-password authentication is activity: the user row must move"
+        );
+        assert_eq!(seen_ip.as_deref(), Some("198.51.100.7"));
+
+        cleanup(&repo, user_id).await;
+    }
+
+    /// The five-minute guard applies to this path too.
+    ///
+    /// It is what keeps the write rate bounded — at the 10k target an
+    /// unguarded rollup rewrites every active user's row on every
+    /// observation. The cost is up to five minutes of staleness on one
+    /// column, and this pins that the guard is actually in the statement
+    /// rather than assumed: a fresh observation from a NEW address must not
+    /// move a row written moments ago.
+    #[tokio::test]
+    async fn the_guard_holds_a_row_written_moments_ago() {
+        let repo = repo().await;
+        let user_id = Uuid::new_v4();
+        seed_user(&repo, user_id).await;
+        let cred = seed_credential(&repo, user_id, 1, None, true).await;
+
+        sqlx::query(
+            "UPDATE auth.users SET last_seen_at = now(), last_seen_ip = '203.0.113.9' WHERE id = $1",
+        )
+        .bind(user_id)
+        .execute(repo.pool.as_ref())
+        .await
+        .expect("seed a recent observation");
+
+        repo.touch_last_used(cred, Some("198.51.100.7"), None)
+            .await
+            .expect("touch");
+
+        let seen_ip: Option<String> =
+            sqlx::query_scalar("SELECT last_seen_ip FROM auth.users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(repo.pool.as_ref())
+                .await
+                .expect("read the user row");
+
+        assert_eq!(
+            seen_ip.as_deref(),
+            Some("203.0.113.9"),
+            "inside the five-minute window the row must not move"
+        );
+
+        // The credential's own columns are NOT guarded — they are the precise
+        // record, and the user row is the coarse projection of it.
+        let cred_ip: Option<String> =
+            sqlx::query_scalar("SELECT last_used_ip FROM auth.app_passwords WHERE id = $1")
+                .bind(cred)
+                .fetch_one(repo.pool.as_ref())
+                .await
+                .expect("read the credential");
+        assert_eq!(cred_ip.as_deref(), Some("198.51.100.7"));
+
+        cleanup(&repo, user_id).await;
+    }
+
     /// **The most important pin in this module.**
     ///
     /// A disabled credential that is old and HAS been used must survive.
@@ -572,6 +717,8 @@ mod integration_tests {
     /// choice, never evidence of garbage.
     #[tokio::test]
     async fn disabled_but_recently_used_is_kept() {
+        // See `SWEEP`: the janitor deletes across the whole table.
+        let _sweep = SWEEP.lock().await;
         let repo = repo().await;
         let user_id = Uuid::new_v4();
         seed_user(&repo, user_id).await;
@@ -596,6 +743,8 @@ mod integration_tests {
     /// or rotate, rather than finding the row gone.
     #[tokio::test]
     async fn quiet_is_collected_only_after_the_grace() {
+        // See `SWEEP`: the janitor deletes across the whole table.
+        let _sweep = SWEEP.lock().await;
         let repo = repo().await;
         let user_id = Uuid::new_v4();
         seed_user(&repo, user_id).await;
@@ -626,6 +775,8 @@ mod integration_tests {
     /// authenticated has no client to inconvenience.
     #[tokio::test]
     async fn never_used_is_collected_without_grace() {
+        // See `SWEEP`: the janitor deletes across the whole table.
+        let _sweep = SWEEP.lock().await;
         let repo = repo().await;
         let user_id = Uuid::new_v4();
         seed_user(&repo, user_id).await;
@@ -657,6 +808,8 @@ mod integration_tests {
     /// candidate at all.
     #[tokio::test]
     async fn the_auth_lookup_hides_a_quiet_credential() {
+        // See `SWEEP`: the janitor deletes across the whole table.
+        let _sweep = SWEEP.lock().await;
         let repo = repo().await;
         let user_id = Uuid::new_v4();
         seed_user(&repo, user_id).await;
@@ -689,6 +842,8 @@ mod integration_tests {
     /// not revoke, delete or rotate.
     #[tokio::test]
     async fn the_lifecycle_lookup_sees_what_auth_hides() {
+        // See `SWEEP`: the janitor deletes across the whole table.
+        let _sweep = SWEEP.lock().await;
         let repo = repo().await;
         let user_id = Uuid::new_v4();
         seed_user(&repo, user_id).await;

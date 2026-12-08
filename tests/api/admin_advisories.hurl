@@ -91,6 +91,13 @@ HTTP 200
 jsonpath "$.storage_cache_recommended" isBoolean
 jsonpath "$.notification_sink_missing" isBoolean
 jsonpath "$.opaque_migration_recommended" isBoolean
+# Present and boolean whether or not a database is configured. The suite
+# DOES configure one (run.sh points at the committed fixture), and the
+# fixture's build_epoch is fixed at 2026-12-01 — so this value becomes
+# `true` once that is 35 days in the past, which is correct behaviour and
+# the reason only the TYPE is pinned here. Asserting `false` would turn a
+# working advisory into a failing test in January.
+jsonpath "$.geoip_database_stale" isBoolean
 # Values matching tests/common/server.env:
 #   - active backend is local_main (first entry) → not remote → false
 jsonpath "$.storage_cache_recommended" == false

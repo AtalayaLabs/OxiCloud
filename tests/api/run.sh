@@ -385,6 +385,24 @@ THEME_FIXTURE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/oxicloud-themes.XXXXXX")
 mkdir -p "$THEME_FIXTURE_ROOT/hurl-sober"
 printf ':root { --color-accent: \043123456; }\n.theme-smoke { border-radius: 2rem !important; }\n' > "$THEME_FIXTURE_ROOT/hurl-sober/index.css"
 export OXICLOUD_THEMES_PATH="$THEME_FIXTURE_ROOT"
+
+# IP→country, against a 688-byte fixture of documentation ranges
+# (8.8.8.0/24 US, 198.51.100.0/24 FR; 203.0.113.0/24 absent on purpose).
+# With the spoofing that server.env enables, this is what makes resolution
+# testable end to end — see auth_session_ip_columns.hurl.
+#
+# Exported here rather than written in server.env because the server is
+# launched with no `cd`, so a relative path there would resolve against the
+# CALLER's directory and only work when run.sh is invoked from the repo
+# root. $REPO_ROOT does not care. Same reason the themes fixture above is
+# exported and not written in the env file.
+#
+# NOTE: the service fail-fasts on a path it cannot use, so a missing or
+# corrupt fixture stops the server booting and fails every scenario, not
+# only the one asserting countries. Regenerate with
+# scripts/helpers/make-geoip-fixture.py; its contents are pinned by the
+# unit test `the_committed_fixture_holds_what_the_api_scenario_expects`.
+export OXICLOUD_GEOIP_DATABASE_PATH="$REPO_ROOT/tests/fixtures/geoip-country-test.mmdb"
 log "Starting OxiCloud server ($BUILD_TARGET) on port $SERVER_PORT..."
 # `--config` pins the env file the binary reads AND suppresses the default
 # `.env` probe in main.rs, so a developer's repo-root `.env` can never leak

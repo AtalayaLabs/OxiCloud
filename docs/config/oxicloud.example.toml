@@ -15,6 +15,13 @@
 # Optional operator-managed theme folders (read-only).
 # themes_path = "/srv/oxicloud/themes"
 # force_default_theme = false
+# Resolve a session IP to a country (off unless set). You supply the file —
+# `oxicloud geoip update` fetches DB-IP Lite, or point at a MaxMind GeoLite2
+# you already refresh yourself. An unopenable path fails the boot.
+# geoip_database_path = "/var/lib/oxicloud/dbip-country-lite.mmdb"
+# Days before the admin panel advises an update (default 35, 0 silences it).
+# Raise it if your source publishes less often than monthly.
+# geoip_stale_after_days = 35
 server_host = "0.0.0.0"
 server_port = 8086
 # Serve the whole app under a URL prefix (reverse-proxy subpath deployments).

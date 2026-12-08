@@ -160,7 +160,7 @@ pub async fn merge_people(
     post,
     path = "/api/people/recluster",
     responses(
-        (status = 200, description = "Recluster complete", body = serde_json::Value),
+        (status = 200, description = "Recluster complete", body = Object),
         (status = 404, description = "People feature disabled", body = crate::interfaces::errors::ApiErrorBody),
     ),
     tag = "people"
