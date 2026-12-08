@@ -2,6 +2,7 @@
 
 // Export the main project modules
 pub mod application;
+pub mod application_host;
 pub mod common;
 pub mod domain;
 pub mod infrastructure;
