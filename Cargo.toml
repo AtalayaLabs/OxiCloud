@@ -1251,3 +1251,7 @@ opt-level = 2
 lto = "fat"
 codegen-units = 1
 opt-level = 3
+
+[target.'cfg(windows)'.dependencies]
+cap-std = "=4.0.3"
+cap-fs-ext = "=4.0.3"
