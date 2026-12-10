@@ -19,12 +19,166 @@ use super::transaction_utils::retry_on_deadlock;
 use crate::application::dtos::folder_dto::{
     FolderOrderBy, FolderResourceCursor, FolderResourceRow,
 };
-use crate::common::errors::DomainError;
+use crate::common::errors::{DomainError, ErrorKind};
 use crate::domain::entities::folder::Folder;
 use crate::domain::repositories::folder_repository::FolderRepository;
 use crate::domain::services::authorization::ResourceKind;
 use crate::domain::services::name_conflict::{ConflictPolicy, NameKind};
 use crate::domain::services::path_service::{StoragePath, normalize_storage_name_owned};
+
+/// What [`FolderDbRepository::remove_subtree`] does to the subtree.
+#[derive(Debug, Clone, Copy)]
+enum SubtreeRemoval {
+    Delete,
+    Trash { caller_id: Uuid },
+}
+
+/// Outcome of the conditional-removal check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubtreeGuard {
+    Holds,
+    Missing,
+    Changed,
+}
+
+/// Lock the subtree of `folder_id`, then report whether it is unchanged
+/// since the ETag with `expected_tree_etag` seconds was served.
+///
+/// Locking comes first so the check sees every write that could still
+/// land: a writer already inside the subtree holds a row lock we wait
+/// for, and once we hold the locks no new one can start.
+///   * Folder rows `FOR UPDATE`: an insert or move INTO the subtree runs
+///     the FK check on its parent (`FOR KEY SHARE`), which conflicts.
+///   * File rows `FOR UPDATE`: a content write updates the file row.
+///
+/// The check runs as a fresh statement, so under READ COMMITTED it sees
+/// what those writers committed. Two ways to fail:
+///   * the stored tree clock moved;
+///   * a bump for the subtree is still queued in `storage.tree_etag_dirty`
+///     (by captured `lpath` or by `folder_id`, the flusher's two keys). The
+///     flusher applies queued bumps asynchronously, so a served ETag can
+///     lag a committed change; refusing is fail-closed, and the next ETag
+///     the client reads after the flush is new (each flush moves the
+///     clock at least a second).
+async fn lock_and_check_subtree(
+    tx: &mut sqlx::PgConnection,
+    folder_id: &str,
+    expected_tree_etag: i64,
+    live_only: bool,
+) -> Result<SubtreeGuard, sqlx::Error> {
+    sqlx::query(
+        "SELECT f.id FROM storage.folders f \
+          WHERE f.lpath <@ (SELECT lpath FROM storage.folders WHERE id = $1::uuid) \
+          ORDER BY f.id FOR UPDATE",
+    )
+    .bind(folder_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "SELECT fi.id FROM storage.files fi \
+          WHERE fi.folder_id IN ( \
+              SELECT f.id FROM storage.folders f \
+               WHERE f.lpath <@ (SELECT lpath FROM storage.folders WHERE id = $1::uuid) \
+          ) \
+          ORDER BY fi.id FOR UPDATE",
+    )
+    .bind(folder_id)
+    .execute(&mut *tx)
+    .await?;
+
+    // Same rounding as every ETag read (`EXTRACT(EPOCH …)::bigint`).
+    let root: Option<(i64, bool)> = sqlx::query_as(
+        "SELECT EXTRACT(EPOCH FROM tree_modified_at)::bigint, is_trashed \
+           FROM storage.folders WHERE id = $1::uuid",
+    )
+    .bind(folder_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    match root {
+        None => return Ok(SubtreeGuard::Missing),
+        Some((_, true)) if live_only => return Ok(SubtreeGuard::Missing),
+        Some((secs, _)) if secs != expected_tree_etag => return Ok(SubtreeGuard::Changed),
+        Some(_) => {}
+    }
+
+    let pending: bool = sqlx::query_scalar(
+        "WITH subtree AS ( \
+             SELECT f.id, f.lpath FROM storage.folders f \
+              WHERE f.lpath <@ (SELECT lpath FROM storage.folders WHERE id = $1::uuid) \
+         ) \
+         SELECT EXISTS ( \
+             SELECT 1 FROM storage.tree_etag_dirty d \
+              WHERE d.lpath <@ (SELECT lpath FROM storage.folders WHERE id = $1::uuid) \
+                 OR d.folder_id IN (SELECT id FROM subtree) \
+         )",
+    )
+    .bind(folder_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    Ok(if pending {
+        SubtreeGuard::Changed
+    } else {
+        SubtreeGuard::Holds
+    })
+}
+
+/// Soft-delete a folder subtree in one statement. `$1` folder id, `$2`
+/// caller id. Returns the number of roots trashed (0 or 1).
+///
+/// The root flips `is_trashed` and records `original_parent_id` so
+/// restore knows where to put it back; every descendant (folder or file)
+/// that wasn't already in trash flips `is_trashed` too but leaves the
+/// `original_*` column NULL. That NULL is the marker the restore path
+/// uses to tell "cascade-trashed with the root" from "independently
+/// trashed earlier" — the latter must stay in trash even when the root is
+/// restored.
+///
+/// Without this cascade, descendants used to remain `is_trashed = false`
+/// and stay directly addressable by their full path (PROPFIND on
+/// `/g9-tree/file.txt` still resolved 207 even though the parent
+/// collection was gone) — a class of data-integrity drift that confused
+/// desktop-sync tree walks.
+///
+/// §14: all three CTE branches stamp `updated_by = $2` (caller_id). The
+/// cascade is "the caller trashed this subtree", not "each owner trashed
+/// their own row".
+const TRASH_SUBTREE_SQL: &str = r#"
+    WITH trash_root AS (
+        UPDATE storage.folders
+           SET is_trashed = TRUE,
+               trashed_at = NOW(),
+               original_parent_id = parent_id,
+               updated_at = NOW(),
+               updated_by = $2
+         WHERE id = $1::uuid AND NOT is_trashed
+        RETURNING id, lpath
+    ),
+    trash_descendant_folders AS (
+        UPDATE storage.folders f
+           SET is_trashed = TRUE,
+               trashed_at = NOW(),
+               updated_at = NOW(),
+               updated_by = $2
+          FROM trash_root tr
+         WHERE f.lpath <@ tr.lpath
+           AND f.id != tr.id
+           AND NOT f.is_trashed
+        RETURNING 1
+    ),
+    trash_descendant_files AS (
+        UPDATE storage.files fi
+           SET is_trashed = TRUE,
+               trashed_at = NOW(),
+               updated_at = NOW(),
+               updated_by = $2
+          FROM trash_root tr
+          JOIN storage.folders f ON f.lpath <@ tr.lpath
+         WHERE fi.folder_id = f.id
+           AND NOT fi.is_trashed
+        RETURNING 1
+    )
+    SELECT COUNT(*) FROM trash_root
+"#;
 
 /// Type alias for folder metadata rows from SQL queries.
 /// Tuple order: id, name, path, parent_id, drive_id, created_at,
@@ -273,6 +427,82 @@ impl FolderDbRepository {
         self.pool
             .as_deref()
             .expect("FolderDbRepository: pool not available (stub instance)")
+    }
+
+    /// Delete or trash the subtree rooted at `folder_id` in one
+    /// transaction, refusing a changed subtree when `expected_tree_etag`
+    /// is set (see `FolderRepository::delete_folder`).
+    ///
+    /// Retried whole on deadlock: the lock pass and the tree-ETag flusher
+    /// both lock folder rows in id order, but other writers do not.
+    async fn remove_subtree(
+        &self,
+        folder_id: &str,
+        removal: SubtreeRemoval,
+        expected_tree_etag: Option<i64>,
+    ) -> Result<(), DomainError> {
+        let op = match removal {
+            SubtreeRemoval::Delete => "folders.delete",
+            SubtreeRemoval::Trash { .. } => "folders.trash",
+        };
+        let outcome = retry_on_deadlock(op, || async {
+            let mut tx = self.pool().begin().await?;
+            if let Some(expected) = expected_tree_etag {
+                let live_only = matches!(removal, SubtreeRemoval::Trash { .. });
+                let guard = lock_and_check_subtree(&mut tx, folder_id, expected, live_only).await?;
+                if guard != SubtreeGuard::Holds {
+                    return Ok(guard); // dropping `tx` rolls back and unlocks
+                }
+            }
+            let removed = match removal {
+                SubtreeRemoval::Delete => {
+                    // Files first: the folder CASCADE covers descendant
+                    // folders, and the subtree's files go by ltree `<@`.
+                    sqlx::query(
+                        "DELETE FROM storage.files \
+                          WHERE folder_id IN ( \
+                              SELECT id FROM storage.folders \
+                               WHERE lpath <@ (SELECT lpath FROM storage.folders WHERE id = $1::uuid) \
+                          )",
+                    )
+                    .bind(folder_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query("DELETE FROM storage.folders WHERE id = $1::uuid")
+                        .bind(folder_id)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected()
+                        > 0
+                }
+                SubtreeRemoval::Trash { caller_id } => {
+                    sqlx::query_scalar::<_, i64>(TRASH_SUBTREE_SQL)
+                        .bind(folder_id)
+                        .bind(caller_id)
+                        .fetch_one(&mut *tx)
+                        .await?
+                        > 0
+                }
+            };
+            tx.commit().await?;
+            Ok(if removed {
+                SubtreeGuard::Holds
+            } else {
+                SubtreeGuard::Missing
+            })
+        })
+        .await
+        .map_err(|e| DomainError::internal_error("FolderDb", format!("{op}: {e}")))?;
+
+        match outcome {
+            SubtreeGuard::Holds => Ok(()),
+            SubtreeGuard::Missing => Err(DomainError::not_found("Folder", folder_id)),
+            SubtreeGuard::Changed => Err(DomainError::new(
+                ErrorKind::PreconditionFailed,
+                "Folder",
+                format!("folder {folder_id} changed since its ETag was validated"),
+            )),
+        }
     }
 
     // ── helpers ──────────────────────────────────────────────────
@@ -1164,39 +1394,13 @@ impl FolderRepository for FolderDbRepository {
         )
     }
 
-    async fn delete_folder(&self, id: &str) -> Result<(), DomainError> {
-        // Delete all files whose folder is anywhere in the subtree.
-        // Uses the GiST-indexed ltree `<@` operator — O(log N) vs the
-        // O(depth × N) recursive CTE it replaces.
-        // Both statements retried on deadlock vs the tree-ETag flusher's
-        // id-ordered ancestor bump (multi-row exclusive locks).
-        retry_on_deadlock("folders.delete_files", || {
-            sqlx::query(
-                "DELETE FROM storage.files \
-                  WHERE folder_id IN ( \
-                      SELECT id FROM storage.folders \
-                       WHERE lpath <@ (SELECT lpath FROM storage.folders WHERE id = $1::uuid) \
-                  )",
-            )
-            .bind(id)
-            .execute(self.pool())
-        })
-        .await
-        .map_err(|e| DomainError::internal_error("FolderDb", format!("delete files: {e}")))?;
-
-        // Then delete the folder (CASCADE will remove descendant folders)
-        let result = retry_on_deadlock("folders.delete", || {
-            sqlx::query("DELETE FROM storage.folders WHERE id = $1::uuid")
-                .bind(id)
-                .execute(self.pool())
-        })
-        .await
-        .map_err(|e| DomainError::internal_error("FolderDb", format!("delete: {e}")))?;
-
-        if result.rows_affected() == 0 {
-            return Err(DomainError::not_found("Folder", id));
-        }
-        Ok(())
+    async fn delete_folder(
+        &self,
+        id: &str,
+        expected_tree_etag: Option<i64>,
+    ) -> Result<(), DomainError> {
+        self.remove_subtree(id, SubtreeRemoval::Delete, expected_tree_etag)
+            .await
     }
 
     async fn folder_exists(
@@ -1236,77 +1440,20 @@ impl FolderRepository for FolderDbRepository {
 
     // ── Trash operations ──
 
-    async fn move_to_trash(&self, folder_id: &str, caller_id: Uuid) -> Result<(), DomainError> {
-        // Soft-delete the whole subtree in one statement: the root flips
-        // `is_trashed` and records `original_parent_id` so restore knows
-        // where to put it back; every descendant (folder or file) that
-        // wasn't already in trash flips `is_trashed` too but leaves the
-        // `original_*` column NULL. That NULL is the marker the restore
-        // path uses to tell "cascade-trashed with the root" from
-        // "independently trashed earlier" — the latter must stay in
-        // trash even when the root is restored.
-        //
-        // Without this cascade, descendants used to remain `is_trashed = false`
-        // and stay directly addressable by their full path (PROPFIND on
-        // `/g9-tree/file.txt` still resolved 207 even though the parent
-        // collection was gone) — a class of data-integrity drift that
-        // confused desktop-sync tree walks.
-        //
-        // §14: all three CTE branches stamp `updated_by = $2`
-        // (caller_id). The cascade is "the caller trashed this
-        // subtree", not "each owner trashed their own row".
-        let result = retry_on_deadlock("folders.trash", || {
-            sqlx::query_scalar::<_, i64>(
-                r#"
-                WITH trash_root AS (
-                    UPDATE storage.folders
-                       SET is_trashed = TRUE,
-                           trashed_at = NOW(),
-                           original_parent_id = parent_id,
-                           updated_at = NOW(),
-                           updated_by = $2
-                     WHERE id = $1::uuid AND NOT is_trashed
-                    RETURNING id, lpath
-                ),
-                trash_descendant_folders AS (
-                    UPDATE storage.folders f
-                       SET is_trashed = TRUE,
-                           trashed_at = NOW(),
-                           updated_at = NOW(),
-                           updated_by = $2
-                      FROM trash_root tr
-                     WHERE f.lpath <@ tr.lpath
-                       AND f.id != tr.id
-                       AND NOT f.is_trashed
-                    RETURNING 1
-                ),
-                trash_descendant_files AS (
-                    UPDATE storage.files fi
-                       SET is_trashed = TRUE,
-                           trashed_at = NOW(),
-                           updated_at = NOW(),
-                           updated_by = $2
-                      FROM trash_root tr
-                      JOIN storage.folders f ON f.lpath <@ tr.lpath
-                     WHERE fi.folder_id = f.id
-                       AND NOT fi.is_trashed
-                    RETURNING 1
-                )
-                SELECT COUNT(*) FROM trash_root
-                "#,
-            )
-            .bind(folder_id)
-            .bind(caller_id)
-            .fetch_one(self.pool())
-        })
+    async fn move_to_trash(
+        &self,
+        folder_id: &str,
+        caller_id: Uuid,
+        expected_tree_etag: Option<i64>,
+    ) -> Result<(), DomainError> {
+        // One statement, `TRASH_SUBTREE_SQL`: the root and every
+        // descendant flip `is_trashed` together.
+        self.remove_subtree(
+            folder_id,
+            SubtreeRemoval::Trash { caller_id },
+            expected_tree_etag,
+        )
         .await
-        .map_err(|e| DomainError::internal_error("FolderDb", format!("trash: {e}")))?;
-
-        if result == 0 {
-            return Err(DomainError::not_found("Folder", folder_id));
-        }
-
-        Ok(())
     }
 
     async fn restore_from_trash(
@@ -2696,5 +2843,218 @@ mod tree_etag_immediate_bump_tests {
             .execute(&pool)
             .await
             .expect("cleanup");
+    }
+}
+
+// Conditional folder DELETE: the If-Match check in the WebDAV handlers
+// ran before the delete and compared a tree clock the async flusher may
+// not have bumped yet, so a write inside the subtree (committed but
+// unflushed, or committed between check and delete) was deleted with
+// the folder. These pins drive `remove_subtree`'s lock-then-check guard
+// against a real database with no flusher running.
+#[cfg(all(test, feature = "integration_tests"))]
+mod conditional_subtree_removal_tests {
+    use super::FolderDbRepository;
+    use crate::common::errors::ErrorKind;
+    use crate::domain::repositories::folder_repository::FolderRepository;
+    use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
+    use sqlx::PgPool;
+    use sqlx::postgres::PgPoolOptions;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    async fn test_pool() -> PgPool {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&test_db_url())
+            .await
+            .expect("connect to test DB — run tests/common/spawn-db.sh first");
+        ensure_clean_test_db(&pool).await;
+        pool
+    }
+
+    /// A fresh `top/child` tree in a seeded user's drive, with no bump
+    /// queued for it: `(user, drive, top, child)`.
+    async fn seed_tree(pool: &PgPool, tag: &str) -> (Uuid, Uuid, Uuid, Uuid) {
+        let (user, drive, root): (Uuid, Uuid, Uuid) = sqlx::query_as(
+            "SELECT u.id, d.id, d.root_folder_id
+               FROM auth.users u
+               JOIN storage.drives d ON d.default_for_user = u.id
+              LIMIT 1",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("auth.users + storage.drives must be seeded (init-test-schema.sh)");
+        let name = format!("rust-test-cond-{tag}-{}", &Uuid::new_v4().to_string()[..8]);
+        let top = create(pool, &name, root, drive, user).await;
+        let child = create(pool, "child", top, drive, user).await;
+        // Stand in for the flusher: nothing queued for this subtree.
+        sqlx::query(
+            "DELETE FROM storage.tree_etag_dirty d
+              USING storage.folders t
+              WHERE t.id = $1 AND d.lpath <@ t.lpath",
+        )
+        .bind(top)
+        .execute(pool)
+        .await
+        .expect("clear queue");
+        (user, drive, top, child)
+    }
+
+    async fn create(pool: &PgPool, name: &str, parent: Uuid, drive: Uuid, user: Uuid) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO storage.folders (name, parent_id, drive_id, created_by, updated_by)
+             VALUES ($1, $2, $3, $4, $4) RETURNING id",
+        )
+        .bind(name)
+        .bind(parent)
+        .bind(drive)
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .expect("create folder")
+    }
+
+    /// The seconds the folder's ETag carries (`Folder::compute_etag`).
+    async fn etag_secs(pool: &PgPool, id: Uuid) -> i64 {
+        sqlx::query_scalar(
+            "SELECT EXTRACT(EPOCH FROM tree_modified_at)::bigint FROM storage.folders WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("read tree_modified_at")
+    }
+
+    /// `(exists, is_trashed)` of a folder row.
+    async fn state(pool: &PgPool, id: Uuid) -> (bool, bool) {
+        let trashed: Option<bool> =
+            sqlx::query_scalar("SELECT is_trashed FROM storage.folders WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .expect("read folder");
+        (trashed.is_some(), trashed.unwrap_or(false))
+    }
+
+    async fn cleanup(pool: &PgPool, top: Uuid) {
+        sqlx::query("DELETE FROM storage.folders WHERE id = $1")
+            .bind(top)
+            .execute(pool)
+            .await
+            .expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_stale_tree_etag_refuses_delete_and_trash() {
+        let pool = test_pool().await;
+        let repo = FolderDbRepository::new(Arc::new(pool.clone()));
+        let (user, _, top, _) = seed_tree(&pool, "stale").await;
+        let stale = etag_secs(&pool, top).await - 1;
+        let id = top.to_string();
+
+        let err = repo.delete_folder(&id, Some(stale)).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::PreconditionFailed);
+        let err = repo
+            .move_to_trash(&id, user, Some(stale))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::PreconditionFailed);
+        assert_eq!(
+            state(&pool, top).await,
+            (true, false),
+            "folder must survive"
+        );
+
+        let current = etag_secs(&pool, top).await;
+        repo.move_to_trash(&id, user, Some(current))
+            .await
+            .expect("an unchanged subtree trashes");
+        assert_eq!(state(&pool, top).await, (true, true));
+        cleanup(&pool, top).await;
+    }
+
+    /// The lag case: a write inside the subtree has committed but its bump
+    /// is still queued, so the folder's ETag has not moved. The current
+    /// ETag must not license the delete until the queue drains.
+    #[tokio::test]
+    async fn a_queued_bump_refuses_until_it_is_flushed() {
+        let pool = test_pool().await;
+        let repo = FolderDbRepository::new(Arc::new(pool.clone()));
+        let (_, drive, top, child) = seed_tree(&pool, "queued").await;
+        let secs = etag_secs(&pool, top).await;
+        let id = top.to_string();
+
+        // What a file upload into `child` enqueues.
+        sqlx::query(
+            "INSERT INTO storage.tree_etag_dirty (lpath, folder_id, drive_id)
+             SELECT lpath, id, $2 FROM storage.folders WHERE id = $1",
+        )
+        .bind(child)
+        .bind(drive)
+        .execute(&pool)
+        .await
+        .expect("enqueue bump");
+
+        let err = repo.delete_folder(&id, Some(secs)).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::PreconditionFailed);
+        assert_eq!(
+            state(&pool, top).await,
+            (true, false),
+            "folder must survive"
+        );
+
+        sqlx::query("DELETE FROM storage.tree_etag_dirty WHERE folder_id = $1")
+            .bind(child)
+            .execute(&pool)
+            .await
+            .expect("drain");
+        repo.delete_folder(&id, Some(secs))
+            .await
+            .expect("an unchanged subtree deletes");
+        assert_eq!(state(&pool, top).await, (false, false));
+        assert_eq!(state(&pool, child).await, (false, false), "subtree gone");
+    }
+
+    /// The race: a writer inside the subtree is mid-transaction when the
+    /// guarded delete starts. The delete must wait for it and then see
+    /// its change, not delete it unseen.
+    #[tokio::test]
+    async fn a_write_in_flight_in_the_subtree_is_seen() {
+        let pool = test_pool().await;
+        let repo = Arc::new(FolderDbRepository::new(Arc::new(pool.clone())));
+        let (user, drive, top, child) = seed_tree(&pool, "race").await;
+        let secs = etag_secs(&pool, top).await;
+
+        let mut writer = pool.begin().await.expect("begin writer");
+        sqlx::query(
+            "INSERT INTO storage.folders (name, parent_id, drive_id, created_by, updated_by)
+             VALUES ('late', $1, $2, $3, $3)",
+        )
+        .bind(child)
+        .bind(drive)
+        .bind(user)
+        .execute(&mut *writer)
+        .await
+        .expect("insert under the subtree");
+
+        let delete = tokio::spawn({
+            let repo = repo.clone();
+            let id = top.to_string();
+            async move { repo.delete_folder(&id, Some(secs)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!delete.is_finished(), "the delete must wait for the writer");
+
+        writer.commit().await.expect("commit writer");
+        let err = delete.await.expect("join").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::PreconditionFailed);
+        assert_eq!(
+            state(&pool, top).await,
+            (true, false),
+            "folder must survive"
+        );
+        cleanup(&pool, top).await;
     }
 }

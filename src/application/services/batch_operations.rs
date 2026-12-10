@@ -348,7 +348,7 @@ impl BatchOperationService {
             let mgmt = self.file_management.clone();
 
             async move {
-                let delete_result = mgmt.delete_file_with_perms(&file_id, user_id).await;
+                let delete_result = mgmt.delete_file_with_perms(&file_id, user_id, None).await;
                 let id_for_result = file_id.clone();
                 (file_id, delete_result.map(|_| id_for_result))
             }
@@ -469,7 +469,7 @@ impl BatchOperationService {
 
             async move {
                 let delete_result = folder_service
-                    .delete_folder_with_perms(&folder_id, user_id)
+                    .delete_folder_with_perms(&folder_id, user_id, None)
                     .await;
                 let id_for_result = folder_id.clone();
                 (folder_id, delete_result.map(|_| id_for_result))

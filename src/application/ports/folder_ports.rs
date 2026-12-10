@@ -128,8 +128,18 @@ pub trait FolderUseCase: Send + Sync + 'static {
         caller_id: Uuid,
     ) -> Result<FolderDto, DomainError>;
 
-    /// Deletes a folder (ownership verified against caller_id)
-    async fn delete_folder_with_perms(&self, id: &str, caller_id: Uuid) -> Result<(), DomainError>;
+    /// Deletes a folder (ownership verified against caller_id).
+    ///
+    /// `expected_tree_etag` is the conditional-DELETE guard: the
+    /// `tree_modified_at` epoch seconds the caller validated `If-Match`
+    /// against. See `FolderRepository::delete_folder`. A mount child
+    /// ignores it.
+    async fn delete_folder_with_perms(
+        &self,
+        id: &str,
+        caller_id: Uuid,
+        expected_tree_etag: Option<i64>,
+    ) -> Result<(), DomainError>;
 
     /// Lists every folder in a subtree rooted at `folder_id` (inclusive),
     /// ordered by path.  Uses ltree `<@` — single GiST-indexed query.

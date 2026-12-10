@@ -650,6 +650,7 @@ HURL_FILES=( \
   "$API_DIR/caldav_vtodo.hurl" \
   "$API_DIR/caldav_calendar_query.hurl" \
   "$API_DIR/calendar_sync_collection.hurl" \
+  "$API_DIR/dav_preconditions.hurl" \
   "$API_DIR/playlists.hurl" \
   # Adjacent to playlists.hurl because it drives the same
   # /api/playlists/audio-metadata endpoint — but it is about the
@@ -714,6 +715,8 @@ HURL_FILES=( \
   "$API_DIR/webdav_quota_properties.hurl" \
   "$API_DIR/nc_webdav_quota_properties.hurl" \
   "$API_DIR/webdav_patch.hurl" \
+  "$API_DIR/webdav_conditional_delete.hurl" \
+  "$API_DIR/webdav_put_preconditions.hurl" \
   "$API_DIR/nc_webdav_patch.hurl" \
   "$API_DIR/webdav_encoded_slash.hurl" \
   "$API_DIR/webdav_patch_consistency.hurl" \

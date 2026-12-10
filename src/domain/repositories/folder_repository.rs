@@ -156,8 +156,21 @@ pub trait FolderRepository: Send + Sync + 'static {
         caller_id: Uuid,
     ) -> Result<Folder, DomainError>;
 
-    /// Deletes a folder
-    async fn delete_folder(&self, id: &str) -> Result<(), DomainError>;
+    /// Deletes a folder and its whole subtree, in one transaction.
+    ///
+    /// `expected_tree_etag` is the compare-and-swap guard of a conditional
+    /// DELETE: the `tree_modified_at` epoch seconds the folder's ETag was
+    /// computed from (`Folder::compute_etag`). With `Some`, every folder
+    /// and file row of the subtree is locked first, so no write can land
+    /// in it until the delete commits, and the delete is refused with
+    /// `PreconditionFailed` when the stored seconds differ or a tree-ETag
+    /// bump for the subtree is still queued (the served ETag lags a
+    /// committed change).
+    async fn delete_folder(
+        &self,
+        id: &str,
+        expected_tree_etag: Option<i64>,
+    ) -> Result<(), DomainError>;
 
     /// Checks if a folder exists at the given path within a drive.
     ///
@@ -176,8 +189,14 @@ pub trait FolderRepository: Send + Sync + 'static {
 
     /// Moves a folder to the trash. `caller_id` is stamped into
     /// `updated_by` for the root row and every cascade-trashed
-    /// descendant (§14 provenance).
-    async fn move_to_trash(&self, folder_id: &str, caller_id: Uuid) -> Result<(), DomainError>;
+    /// descendant (§14 provenance). `expected_tree_etag` is the same
+    /// guard as on [`Self::delete_folder`].
+    async fn move_to_trash(
+        &self,
+        folder_id: &str,
+        caller_id: Uuid,
+        expected_tree_etag: Option<i64>,
+    ) -> Result<(), DomainError>;
 
     /// Restores a folder from the trash to its original location.
     /// `caller_id` is stamped into `updated_by` for the root row and
