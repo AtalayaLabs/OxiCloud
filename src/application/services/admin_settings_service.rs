@@ -12,7 +12,7 @@ use crate::infrastructure::repositories::pg::SettingsPgRepository;
 use crate::infrastructure::services::oidc_service::OidcService;
 
 /// Env var → admin-panel field it pins.
-const OIDC_ENV_FIELDS: [(&str, &str); 10] = [
+const OIDC_ENV_FIELDS: [(&str, &str); 12] = [
     ("OXICLOUD_OIDC_ENABLED", "enabled"),
     ("OXICLOUD_OIDC_ISSUER_URL", "issuer_url"),
     ("OXICLOUD_OIDC_CLIENT_ID", "client_id"),
@@ -24,6 +24,8 @@ const OIDC_ENV_FIELDS: [(&str, &str); 10] = [
         "auto_link_email_match",
     ),
     ("OXICLOUD_OIDC_ADMIN_GROUPS", "admin_groups"),
+    ("OXICLOUD_OIDC_GROUPS_CLAIM", "groups_claim"),
+    ("OXICLOUD_OIDC_ALLOWED_GROUPS", "allowed_groups"),
     (
         "OXICLOUD_OIDC_DISABLE_PASSWORD_LOGIN",
         "disable_password_login",
@@ -105,6 +107,12 @@ impl AdminSettingsService {
         if std::env::var("OXICLOUD_OIDC_ADMIN_GROUPS").is_ok() {
             config.admin_groups = e.admin_groups.clone();
         }
+        if std::env::var("OXICLOUD_OIDC_GROUPS_CLAIM").is_ok() {
+            config.groups_claim = e.groups_claim.clone();
+        }
+        if std::env::var("OXICLOUD_OIDC_ALLOWED_GROUPS").is_ok() {
+            config.allowed_groups = e.allowed_groups.clone();
+        }
         if std::env::var("OXICLOUD_OIDC_DISABLE_PASSWORD_LOGIN").is_ok() {
             config.disable_password_login = e.disable_password_login;
         }
@@ -140,6 +148,14 @@ impl AdminSettingsService {
                 .get("oidc.admin_groups")
                 .cloned()
                 .unwrap_or(d.admin_groups),
+            groups_claim: db
+                .get("oidc.groups_claim")
+                .cloned()
+                .unwrap_or(d.groups_claim),
+            allowed_groups: db
+                .get("oidc.allowed_groups")
+                .cloned()
+                .unwrap_or(d.allowed_groups),
             disable_password_login: db
                 .get("oidc.disable_password_login")
                 .and_then(|v| v.parse().ok())
@@ -195,6 +211,8 @@ impl AdminSettingsService {
             scopes: effective.scopes,
             auto_provision: effective.auto_provision,
             admin_groups: effective.admin_groups,
+            groups_claim: effective.groups_claim,
+            allowed_groups: effective.allowed_groups,
             disable_password_login: effective.disable_password_login,
             provider_name: effective.provider_name,
             callback_url,
@@ -221,6 +239,8 @@ impl AdminSettingsService {
             "scopes" => text(&dto.scopes, &e.scopes),
             "auto_provision" => dto.auto_provision.is_some_and(|v| v != e.auto_provision),
             "admin_groups" => text(&dto.admin_groups, &e.admin_groups),
+            "groups_claim" => text(&dto.groups_claim, &e.groups_claim),
+            "allowed_groups" => text(&dto.allowed_groups, &e.allowed_groups),
             "disable_password_login" => dto
                 .disable_password_login
                 .is_some_and(|v| v != e.disable_password_login),
@@ -247,6 +267,16 @@ impl AdminSettingsService {
                 format!(
                     "{var} is set in the server environment and overrides this setting; change it there"
                 ),
+            ));
+        }
+        // #1001: refuse a bad path here, not at the next login.
+        if let Some(ref v) = dto.groups_claim
+            && let Err(msg) = crate::common::config::ClaimPath::parse(v)
+        {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "OidcSettings",
+                msg,
             ));
         }
         let cat = "oidc";
@@ -282,6 +312,16 @@ impl AdminSettingsService {
         if let Some(ref v) = dto.admin_groups {
             self.settings_repo
                 .set("oidc.admin_groups", v, cat, false, by)
+                .await?;
+        }
+        if let Some(ref v) = dto.groups_claim {
+            self.settings_repo
+                .set("oidc.groups_claim", v.trim(), cat, false, by)
+                .await?;
+        }
+        if let Some(ref v) = dto.allowed_groups {
+            self.settings_repo
+                .set("oidc.allowed_groups", v, cat, false, by)
                 .await?;
         }
         if let Some(v) = dto.disable_password_login {

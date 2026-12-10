@@ -4205,6 +4205,10 @@ export type OidcProviderDto = {
  */
 export type OidcSettingsDto = {
     admin_groups: string;
+    /**
+     * Comma-separated; non-empty restricts OIDC login to these groups (#1001).
+     */
+    allowed_groups: string;
     auto_provision: boolean;
     /**
      * Auto-generated callback URL the admin must register in their IdP
@@ -4227,6 +4231,10 @@ export type OidcSettingsDto = {
      * Field names overridden by environment variables (read-only in UI)
      */
     env_overrides: Array<string>;
+    /**
+     * Claim path to the group names, e.g. `realm_access.roles` (#1001).
+     */
+    groups_claim: string;
     issuer_url: string;
     provider_name: string;
     scopes: string;
@@ -5361,6 +5369,7 @@ export type SaveEventRequest = {
  */
 export type SaveOidcSettingsDto = {
     admin_groups?: string | null;
+    allowed_groups?: string | null;
     auto_provision?: boolean | null;
     client_id: string;
     /**
@@ -5369,6 +5378,7 @@ export type SaveOidcSettingsDto = {
     client_secret?: string | null;
     disable_password_login?: boolean | null;
     enabled: boolean;
+    groups_claim?: string | null;
     issuer_url: string;
     provider_name?: string | null;
     scopes?: string | null;
@@ -9107,6 +9117,10 @@ export type SaveOidcSettingsData = {
 };
 
 export type SaveOidcSettingsErrors = {
+    /**
+     * Invalid groups claim path
+     */
+    400: ApiErrorBody;
     /**
      * Unauthorized
      */

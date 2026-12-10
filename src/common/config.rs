@@ -1931,6 +1931,10 @@ pub struct OidcConfig {
     pub auto_provision: bool,
     /// Comma-separated list of OIDC groups that map to admin role
     pub admin_groups: String,
+    /// Path to the group names in the claims, see [`ClaimPath`] (#1001).
+    pub groups_claim: String,
+    /// Comma-separated; non-empty = OIDC login only for members of one of these groups (#1001).
+    pub allowed_groups: String,
     /// Whether to disable password-based login entirely
     pub disable_password_login: bool,
     /// OIDC provider display name (shown in UI)
@@ -1958,6 +1962,8 @@ impl Default for OidcConfig {
             frontend_url: "http://localhost:8086".to_string(),
             auto_provision: true,
             admin_groups: String::new(),
+            groups_claim: "groups".to_string(),
+            allowed_groups: String::new(),
             disable_password_login: false,
             provider_name: "SSO".to_string(),
             auto_link_email_match: true,
@@ -1994,6 +2000,11 @@ pub fn normalize_origin(scheme: &str, host: &str) -> Option<String> {
 }
 
 impl OidcConfig {
+    /// Parsed `groups_claim`; startup refuses an invalid one (#1001).
+    pub fn groups_claim_path(&self) -> Result<ClaimPath, String> {
+        ClaimPath::parse(&self.groups_claim)
+    }
+
     /// Parse `redirect_uri` as a comma-separated list. The first entry is the
     /// primary and keeps `frontend_url`; the others derive theirs from the
     /// entry. Errors name the bad entry so startup can refuse it.
@@ -2054,6 +2065,103 @@ impl OidcConfig {
                 frontend_url: self.frontend_url.trim_end_matches('/').to_string(),
                 is_primary: true,
             })
+    }
+}
+
+/// One step of a [`ClaimPath`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimPathSegment {
+    /// Object key.
+    Key(String),
+    /// Every element of an array (`[]`).
+    Each,
+}
+
+/// Where the group names sit in the OIDC claims (#1001): `.` = object key,
+/// `[]` = every array element, e.g. `groups`, `realm_access.roles`,
+/// `roles[].group_name`. Keys containing `.` or `[]` cannot be addressed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimPath(pub Vec<ClaimPathSegment>);
+
+impl ClaimPath {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let mut segments = Vec::new();
+        for part in raw.trim().split('.') {
+            let mut key = part;
+            let mut each = 0;
+            while let Some(k) = key.strip_suffix("[]") {
+                key = k;
+                each += 1;
+            }
+            if key.is_empty() || key.contains(['[', ']']) {
+                return Err(format!(
+                    "OXICLOUD_OIDC_GROUPS_CLAIM '{raw}': invalid segment '{part}'"
+                ));
+            }
+            segments.push(ClaimPathSegment::Key(key.to_string()));
+            segments.extend(std::iter::repeat_n(ClaimPathSegment::Each, each));
+        }
+        Ok(Self(segments))
+    }
+}
+
+#[cfg(test)]
+mod oidc_groups_config_tests {
+    use super::*;
+    use ClaimPathSegment::{Each, Key};
+
+    #[test]
+    fn claim_path_parses_the_documented_shapes() {
+        let k = |s: &str| Key(s.to_string());
+        assert_eq!(ClaimPath::parse("groups").unwrap().0, vec![k("groups")]);
+        assert_eq!(
+            ClaimPath::parse("realm_access.roles").unwrap().0,
+            vec![k("realm_access"), k("roles")]
+        );
+        assert_eq!(
+            ClaimPath::parse("roles[].group_name").unwrap().0,
+            vec![k("roles"), Each, k("group_name")]
+        );
+        assert_eq!(
+            ClaimPath::parse("urn:zitadel:iam:org:project:roles")
+                .unwrap()
+                .0,
+            vec![k("urn:zitadel:iam:org:project:roles")]
+        );
+    }
+
+    #[test]
+    fn claim_path_refuses_bad_syntax() {
+        for bad in [
+            "", " ", "a..b", ".a", "a.", "[]", "a.[]", "a[", "a]b", "a[0]",
+        ] {
+            assert!(ClaimPath::parse(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn env_sets_groups_claim_and_allowed_groups() {
+        const VARS: [&str; 2] = ["OXICLOUD_OIDC_GROUPS_CLAIM", "OXICLOUD_OIDC_ALLOWED_GROUPS"];
+        // SAFETY: only this test touches these two keys.
+        unsafe {
+            std::env::set_var(VARS[0], "realm_access.roles");
+            std::env::set_var(VARS[1], "staff, admins");
+        }
+        let cfg = OidcConfig::from_env();
+        unsafe {
+            std::env::set_var(VARS[0], "roles[]x");
+        }
+        let bad = OidcConfig::from_env();
+        unsafe {
+            for v in VARS {
+                std::env::remove_var(v);
+            }
+        }
+        assert_eq!(cfg.groups_claim, "realm_access.roles");
+        assert_eq!(cfg.allowed_groups, "staff, admins");
+        assert!(cfg.groups_claim_path().is_ok());
+        assert!(bad.groups_claim_path().is_err());
+        assert_eq!(OidcConfig::default().groups_claim, "groups");
     }
 }
 
@@ -2366,6 +2474,12 @@ impl OidcConfig {
         }
         if let Ok(v) = env::var("OXICLOUD_OIDC_ADMIN_GROUPS") {
             cfg.admin_groups = v;
+        }
+        if let Ok(v) = env::var("OXICLOUD_OIDC_GROUPS_CLAIM") {
+            cfg.groups_claim = v;
+        }
+        if let Ok(v) = env::var("OXICLOUD_OIDC_ALLOWED_GROUPS") {
+            cfg.allowed_groups = v;
         }
         if let Ok(v) = env::var("OXICLOUD_OIDC_DISABLE_PASSWORD_LOGIN") {
             cfg.disable_password_login = v.parse::<bool>().unwrap_or(false);
@@ -5604,6 +5718,12 @@ impl AppConfig {
         }
         if let Ok(v) = env::var("OXICLOUD_OIDC_ADMIN_GROUPS") {
             config.oidc.admin_groups = v;
+        }
+        if let Ok(v) = env::var("OXICLOUD_OIDC_GROUPS_CLAIM") {
+            config.oidc.groups_claim = v;
+        }
+        if let Ok(v) = env::var("OXICLOUD_OIDC_ALLOWED_GROUPS") {
+            config.oidc.allowed_groups = v;
         }
         if let Ok(v) = env::var("OXICLOUD_OIDC_DISABLE_PASSWORD_LOGIN") {
             config.oidc.disable_password_login = v.parse::<bool>().unwrap_or(false);

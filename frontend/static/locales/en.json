@@ -953,6 +953,8 @@
     "login_error_callback_failed": "SSO sign-in couldn't complete. Please try again.",
     "login_error_email_not_verified_at_idp": "Your identity provider reports that your email address is not verified. Confirm your email at your identity provider, then try signing in again.",
     "login_error_email_verification_required": "This server requires a verified email. Your identity provider did not include an email-verification claim. Contact your administrator.",
+    "login_error_group_not_allowed": "Your account is not in a group that may sign in to this server. Contact your administrator.",
+    "login_error_groups_claim_missing": "Your identity provider did not send the group membership this server requires. Contact your administrator.",
     "login_error_generic": "SSO sign-in was refused. Please try again."
   },
   "storage": {
@@ -1360,6 +1362,8 @@
     "no_plugins": "No plugins installed.",
     "oidc": "OIDC / SSO",
     "oidc_admin_groups": "Admin groups",
+    "oidc_groups_claim": "Groups claim path",
+    "oidc_allowed_groups": "Allowed groups (empty = everyone)",
     "oidc_auth_endpoint": "Auth endpoint",
     "oidc_auto_provision": "Auto-provision users on first login",
     "oidc_callback": "Callback URL",

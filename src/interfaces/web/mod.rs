@@ -480,6 +480,7 @@ fn web_routes_embedded(shell: Option<Arc<AppShell>>) -> Router<Arc<AppState>> {
 ///   the error rather than looping straight back to the failing IdP.
 /// - `?oidc_code=…` — the callback landing carries the exchange code; the SPA
 ///   must handle it, not another authorize round-trip.
+/// - `?login_error=…` — a refused callback (#1001); redirecting would loop.
 async fn oidc_standalone_login_redirect(
     State(state): State<Arc<AppState>>,
     req: Request,
@@ -490,8 +491,11 @@ async fn oidc_standalone_login_redirect(
             .uri()
             .query()
             .map(|q| {
-                q.split('&')
-                    .any(|p| p.starts_with("error=") || p.starts_with("oidc_code="))
+                q.split('&').any(|p| {
+                    p.starts_with("error=")
+                        || p.starts_with("oidc_code=")
+                        || p.starts_with("login_error=")
+                })
             })
             .unwrap_or(false);
 
