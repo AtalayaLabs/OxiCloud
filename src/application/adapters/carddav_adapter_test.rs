@@ -14,6 +14,7 @@ mod tests {
     fn sample_address_book() -> AddressBookDto {
         AddressBookDto {
             id: "ab-001".to_string(),
+            dav_uri: "ab-001".to_string(),
             name: "My Contacts".to_string(),
             owner_id: "user-001".to_string(),
             description: Some("Personal address book".to_string()),
@@ -283,6 +284,7 @@ mod tests {
             &addressbooks,
             &request,
             "/carddav",
+            "",
         );
 
         assert!(
@@ -565,6 +567,7 @@ mod tests {
             &addressbooks,
             &request,
             "/carddav/",
+            "",
         );
 
         assert!(result.is_ok());

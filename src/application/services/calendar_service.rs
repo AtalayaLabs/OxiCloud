@@ -128,6 +128,16 @@ impl CalendarService {
 }
 
 impl CalendarUseCase for CalendarService {
+    async fn resolve_dav_uri(
+        &self,
+        dav_uri: &str,
+        user_id: Uuid,
+    ) -> Result<Option<Uuid>, DomainError> {
+        self.calendar_storage
+            .find_calendar_id_by_dav_uri(user_id, dav_uri)
+            .await
+    }
+
     async fn create_calendar(
         &self,
         calendar: CreateCalendarDto,
@@ -759,6 +769,7 @@ impl DefaultCalendarLifecycleHook {
         // read a cache hit, matching the pattern in
         // `CalendarService::create_calendar`.
         let dto = CreateCalendarDto {
+            dav_uri: None,
             name: self.default_name.clone(),
             description: None,
             color: None,

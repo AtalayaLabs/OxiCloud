@@ -185,8 +185,8 @@ async fn section_provisioning(pool: &PgPool) {
     .expect("seed owner");
     for i in 0..cals {
         sqlx::query(
-            "INSERT INTO caldav.calendars (id, name, owner_id, description, color)
-             VALUES (gen_random_uuid(), $1, $2, $3, '#3b82f6')",
+            "INSERT INTO caldav.calendars (id, dav_uri, name, owner_id, description, color)
+             SELECT g, g::text, $1, $2, $3, '#3b82f6' FROM gen_random_uuid() AS g",
         )
         .bind(format!("Cal {i}"))
         .bind(owner)

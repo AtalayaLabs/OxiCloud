@@ -258,8 +258,8 @@ async fn section_calendar_narrow(pool: &Arc<PgPool>, passes: usize) {
     println!("[2] CalDAV update/delete gate — event row width");
     let s = seed_base(pool, "cal").await;
     let cal: Uuid = sqlx::query_scalar(
-        "INSERT INTO caldav.calendars (id, name, owner_id)
-         VALUES (gen_random_uuid(), 'Bench', $1) RETURNING id",
+        "INSERT INTO caldav.calendars (id, dav_uri, name, owner_id)
+         SELECT g, g::text, 'Bench', $1 FROM gen_random_uuid() AS g RETURNING id",
     )
     .bind(s.owner)
     .fetch_one(pool.as_ref())
@@ -311,8 +311,8 @@ async fn section_group_count(pool: &Arc<PgPool>, passes: usize) {
     println!("[3] contact-group summary — members count");
     let s = seed_base(pool, "group").await;
     let book: Uuid = sqlx::query_scalar(
-        "INSERT INTO carddav.address_books (id, name, owner_id)
-         VALUES (gen_random_uuid(), 'Bench', $1) RETURNING id",
+        "INSERT INTO carddav.address_books (id, dav_uri, name, owner_id)
+         SELECT g, g::text, 'Bench', $1 FROM gen_random_uuid() AS g RETURNING id",
     )
     .bind(s.owner)
     .fetch_one(pool.as_ref())

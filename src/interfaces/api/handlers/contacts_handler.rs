@@ -352,6 +352,7 @@ pub async fn create_address_book(
     Json(body): Json<CreateAddressBookRequest>,
 ) -> impl IntoResponse {
     let dto = CreateAddressBookDto {
+        dav_uri: None,
         name: body.name,
         owner_id: auth_user.id.to_string(),
         description: body.description,

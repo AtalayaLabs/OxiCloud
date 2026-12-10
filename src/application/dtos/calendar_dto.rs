@@ -10,6 +10,10 @@ use std::collections::HashMap;
 pub struct CalendarDto {
     pub id: String,
     pub name: String,
+    /// DAV URI segment (`Calendar::dav_uri`): the owner's listing href.
+    /// Not part of the REST wire shape.
+    #[serde(skip)]
+    pub dav_uri: String,
     pub owner_id: String,
     pub description: Option<String>,
     pub color: Option<String>,
@@ -23,6 +27,7 @@ impl Default for CalendarDto {
         Self {
             id: String::new(),
             name: String::new(),
+            dav_uri: String::new(),
             owner_id: String::new(),
             description: None,
             color: None,
@@ -30,6 +35,13 @@ impl Default for CalendarDto {
             updated_at: Utc::now(),
             custom_properties: HashMap::new(),
         }
+    }
+}
+
+impl CalendarDto {
+    /// See [`super::dav_href::href_segment`].
+    pub fn dav_href_segment(&self, caller_id: &str) -> &str {
+        super::dav_href::href_segment(&self.id, &self.owner_id, &self.dav_uri, caller_id)
     }
 }
 
@@ -42,6 +54,7 @@ impl From<Calendar> for CalendarDto {
         Self {
             id: p.id.to_string(),
             name: p.name,
+            dav_uri: p.dav_uri,
             owner_id: p.owner_id.to_string(),
             description: p.description,
             color: p.color,
@@ -55,6 +68,11 @@ impl From<Calendar> for CalendarDto {
 /// DTO for calendar creation
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreateCalendarDto {
+    /// DAV URI segment a DAV create places the collection at (see
+    /// `at_dav_uri` on the entity). `None` (REST, provisioning) addresses
+    /// it by its id. Never read from a request body.
+    #[serde(skip)]
+    pub dav_uri: Option<String>,
     pub name: String,
     pub description: Option<String>,
     pub color: Option<String>,

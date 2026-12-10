@@ -100,6 +100,11 @@ pub struct UpsertObjectsResult {
 /// Port for external calendar storage mechanisms
 pub trait CalendarStoragePort: Send + Sync + 'static {
     // Calendar operations
+    async fn find_calendar_id_by_dav_uri(
+        &self,
+        owner_id: Uuid,
+        dav_uri: &str,
+    ) -> Result<Option<Uuid>, DomainError>;
     async fn create_calendar(
         &self,
         calendar: CreateCalendarDto,
@@ -265,6 +270,15 @@ pub trait CalendarStoragePort: Send + Sync + 'static {
 /// and passes it through.
 pub trait CalendarUseCase: Send + Sync + 'static {
     // Calendar operations
+    /// The collection the caller OWNS at DAV URI segment `dav_uri` (the name
+    /// it was created at), if any. Owner-scoped by construction, so it needs
+    /// no grant check and reveals nothing about other users' collections; the
+    /// operation the caller then runs on the id is gated as usual.
+    async fn resolve_dav_uri(
+        &self,
+        dav_uri: &str,
+        user_id: Uuid,
+    ) -> Result<Option<Uuid>, DomainError>;
     async fn create_calendar(
         &self,
         calendar: CreateCalendarDto,

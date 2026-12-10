@@ -37,6 +37,11 @@ pub trait ContactStoragePort: Send + Sync + 'static {
     ) -> Result<AddressBook, DomainError>;
     async fn delete_address_book(&self, id: &Uuid) -> Result<(), DomainError>;
     async fn get_address_book_by_id(&self, id: &Uuid) -> Result<Option<AddressBook>, DomainError>;
+    async fn find_address_book_id_by_dav_uri(
+        &self,
+        owner_id: Uuid,
+        dav_uri: &str,
+    ) -> Result<Option<Uuid>, DomainError>;
 
     /// Batch sibling of [`Self::get_address_book_by_id`]: hydrate a page
     /// of grant-derived ids in ONE storage round-trip. Missing rows drop
@@ -120,6 +125,15 @@ pub trait ContactStoragePort: Send + Sync + 'static {
 
 pub trait AddressBookUseCase: Send + Sync + 'static {
     // Address Book operations
+    /// The collection the caller OWNS at DAV URI segment `dav_uri` (the name
+    /// it was created at), if any. Owner-scoped by construction, so it needs
+    /// no grant check and reveals nothing about other users' collections; the
+    /// operation the caller then runs on the id is gated as usual.
+    async fn resolve_dav_uri(
+        &self,
+        dav_uri: &str,
+        user_id: Uuid,
+    ) -> Result<Option<Uuid>, DomainError>;
     async fn create_address_book(
         &self,
         dto: CreateAddressBookDto,

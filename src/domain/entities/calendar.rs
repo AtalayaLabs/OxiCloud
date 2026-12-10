@@ -30,6 +30,9 @@ pub struct Calendar {
     /// Display name of the calendar
     name: String,
 
+    /// DAV URI segment the calendar is addressed by (see [`Calendar::at_dav_uri`]).
+    dav_uri: String,
+
     /// ID of the user who owns this calendar
     owner_id: Uuid,
 
@@ -56,6 +59,7 @@ pub struct Calendar {
 pub struct CalendarParts {
     pub id: Uuid,
     pub name: String,
+    pub dav_uri: String,
     pub owner_id: Uuid,
     pub description: Option<String>,
     pub color: Option<String>,
@@ -71,6 +75,7 @@ impl Calendar {
         let Calendar {
             id,
             name,
+            dav_uri,
             owner_id,
             description,
             color,
@@ -81,6 +86,7 @@ impl Calendar {
         CalendarParts {
             id,
             name,
+            dav_uri,
             owner_id,
             description,
             color,
@@ -121,9 +127,11 @@ impl Calendar {
         }
 
         let now = Utc::now();
+        let id = Uuid::new_v4();
 
         Ok(Self {
-            id: Uuid::new_v4(),
+            id,
+            dav_uri: id.to_string(),
             name,
             owner_id,
             description,
@@ -147,9 +155,11 @@ impl Calendar {
      * @param updated_at Time when the calendar was last modified
      * @return Result containing the new Calendar or a domain error
      */
+    #[allow(clippy::too_many_arguments)]
     pub fn with_id(
         id: Uuid,
         name: String,
+        dav_uri: String,
         owner_id: Uuid,
         description: Option<String>,
         color: Option<String>,
@@ -172,6 +182,7 @@ impl Calendar {
         Ok(Self {
             id,
             name,
+            dav_uri,
             owner_id,
             description,
             color,
@@ -183,9 +194,27 @@ impl Calendar {
 
     // Getters
 
+    /// Sets the collection's DAV URI segment: the last path segment the client
+    /// created it at (RFC 4918 §9.3), stored percent-encoded as it appears in a
+    /// URI. A UUID-shaped segment also becomes the id, so `dav_uri` and `id`
+    /// can never name two different collections; it is kept as sent (Apple
+    /// sends uppercase) so the listing echoes the client's exact href.
+    pub fn at_dav_uri(mut self, dav_uri: String) -> Self {
+        if let Ok(id) = Uuid::parse_str(&dav_uri) {
+            self.id = id;
+        }
+        self.dav_uri = dav_uri;
+        self
+    }
+
     /// Returns the calendar's unique identifier
     pub fn id(&self) -> &Uuid {
         &self.id
+    }
+
+    /// Returns the calendar's DAV URI segment
+    pub fn dav_uri(&self) -> &str {
+        &self.dav_uri
     }
 
     /// Returns the calendar's display name
