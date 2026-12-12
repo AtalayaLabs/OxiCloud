@@ -6649,6 +6649,21 @@ impl AuthApplicationService {
             }
         };
 
+        let user = if let Some(role) = oidc_login_role(
+            user.role(),
+            user.is_external(),
+            &claims.groups,
+            &oidc_config,
+        ) {
+            self.user_storage
+                .change_role(user.id(), role.as_str())
+                .await?;
+            self.user_flags_cache.invalidate(&user.id()).await;
+            self.user_storage.get_user_by_id(user.id()).await?
+        } else {
+            user
+        };
+
         // A pairing no longer branches here. It used to return EARLY — before
         // the session issuance below — so an SSO pairing never got a browser
         // session and the server minted the credential itself on a GET, with
@@ -6773,22 +6788,68 @@ impl AuthApplicationService {
     /// act on. Ownership is claimed at setup or assigned by the CLI — both
     /// require access to the instance itself.
     fn map_oidc_role(&self, groups: &[String], config: &OidcConfig) -> UserRole {
-        if config.admin_groups.is_empty() {
-            return UserRole::User;
-        }
-        let admin_groups: Vec<&str> = config.admin_groups.split(',').map(|s| s.trim()).collect();
-        for group in groups {
-            if admin_groups.iter().any(|ag| ag.eq_ignore_ascii_case(group)) {
-                return UserRole::Admin;
-            }
-        }
-        UserRole::User
+        oidc_login_role(UserRole::User, false, groups, config).unwrap_or(UserRole::User)
     }
 
     // `create_personal_folder` was removed in PR 3 of the
     // UserLifecycleHook migration — home-folder provisioning is now
     // owned by `PersonalDriveLifecycleHook` in folder_service.rs and runs
     // via `dispatch_created` / `dispatch_login`.
+}
+
+fn oidc_login_role(
+    current: UserRole,
+    external: bool,
+    groups: &[String],
+    config: &OidcConfig,
+) -> Option<UserRole> {
+    if current == UserRole::Owner || external || config.admin_groups.trim().is_empty() {
+        return None;
+    }
+    let administrator = groups.iter().any(|group| {
+        config
+            .admin_groups
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .any(|name| name.eq_ignore_ascii_case(group))
+    });
+    let role = if administrator {
+        UserRole::Admin
+    } else {
+        UserRole::User
+    };
+    (role != current).then_some(role)
+}
+
+#[cfg(test)]
+mod oidc_role_sync_tests {
+    use super::*;
+    #[test]
+    fn signed_group_mapping_updates_returning_accounts_and_preserves_local_owner() {
+        let config = OidcConfig {
+            admin_groups: "example-admins".into(),
+            ..Default::default()
+        };
+        let groups = vec!["example-admins".into()];
+        assert_eq!(
+            oidc_login_role(UserRole::User, false, &groups, &config),
+            Some(UserRole::Admin)
+        );
+        assert_eq!(
+            oidc_login_role(UserRole::Admin, false, &[], &config),
+            Some(UserRole::User)
+        );
+        assert_eq!(oidc_login_role(UserRole::Owner, false, &[], &config), None);
+        assert_eq!(
+            oidc_login_role(UserRole::User, true, &groups, &config),
+            None
+        );
+        assert_eq!(
+            oidc_login_role(UserRole::Admin, false, &[], &OidcConfig::default()),
+            None
+        );
+    }
 }
 
 /// URL-safe base64 encoding without padding (RFC 4648 §5)
