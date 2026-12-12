@@ -171,7 +171,10 @@ pub struct UpdateUserQuotaDto {
 #[derive(Debug, Serialize, Deserialize, Clone, ToSchema)]
 pub struct AdminCreateUserDto {
     pub username: String,
+    #[serde(default)]
     pub password: String,
+    #[serde(default)]
+    pub sso_pending: bool,
     /// Optional — if omitted, a placeholder email is generated
     pub email: Option<String>,
     /// Role for the new account. Defaults to `UserRoleDto::User` when

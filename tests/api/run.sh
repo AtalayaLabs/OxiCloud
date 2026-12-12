@@ -510,6 +510,7 @@ log "Running Hurl tests..."
 HURL_FILES=( \
   "$API_DIR/setup.hurl" \
   "$API_DIR/auth_login.hurl" \
+  "$API_DIR/sso_preprovision.hurl" \
   "$API_DIR/opaque_substrate.hurl" \
   "$API_DIR/user_ui_preferences.hurl" \
   "$API_DIR/auth_session_lifecycle.hurl" \

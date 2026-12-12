@@ -18226,8 +18226,7 @@
         "type": "object",
         "description": "Request body for admin-created users",
         "required": [
-          "username",
-          "password"
+          "username"
         ],
         "properties": {
           "active": {
@@ -18272,6 +18271,9 @@
                 "description": "Role for the new account. Defaults to `UserRoleDto::User` when\nomitted. The service refuses `UserRoleDto::Owner` here — admin-\ncreate is for provisioning peers, not transferring ownership."
               }
             ]
+          },
+          "sso_pending": {
+            "type": "boolean"
           },
           "username": {
             "type": "string"
@@ -22082,6 +22084,7 @@
           "storage_quota_bytes",
           "storage_used_bytes",
           "has_password",
+          "sso_pending",
           "opaque_registered",
           "opaque_migrated"
         ],
@@ -22159,6 +22162,9 @@
               "null"
             ],
             "description": "Subject's own locale preference. Only THEY or an admin managing\nthem needs this — other callers use their own locale."
+          },
+          "sso_pending": {
+            "type": "boolean"
           },
           "storage_quota_bytes": {
             "type": "integer",

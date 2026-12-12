@@ -4999,6 +4999,18 @@ impl AuthApplicationService {
         caller_id: Uuid,
         dto: crate::application::dtos::settings_dto::AdminCreateUserDto,
     ) -> Result<FullUserDto, DomainError> {
+        if dto.sso_pending
+            && dto
+                .email
+                .as_ref()
+                .is_none_or(|email| email.trim().is_empty())
+        {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "User",
+                "SSO users require an email",
+            ));
+        }
         // Normalise the username up-front — trim + lowercase — and use
         // the canonical form for every downstream check + generated
         // value below. `User::new` also normalises internally, but the
@@ -5041,7 +5053,9 @@ impl AuthApplicationService {
         }
 
         // Validate password
-        self.require_password_length(&dto.password)?;
+        if !dto.sso_pending {
+            self.require_password_length(&dto.password)?;
+        }
 
         // Determine role. Omitting `role` means "regular user" — the
         // documented default. Every typed variant is allowed to pass
@@ -5089,6 +5103,13 @@ impl AuthApplicationService {
         }
 
         let is_external = dto.is_external.unwrap_or(false);
+        if dto.sso_pending && (role != UserRole::User || is_external || !dto.password.is_empty()) {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "User",
+                "SSO pre-provisioning requires an internal regular user without a password",
+            ));
+        }
 
         // Forbid external + admin combo. The DB `users_external_not_admin`
         // CHECK constraint would catch this too, but a 400 with an
@@ -5117,10 +5138,11 @@ impl AuthApplicationService {
             dto.quota_bytes.unwrap_or_else(|| self.capped_quota(&role))
         };
 
-        // Hash password (kept for both internal and external users — for
-        // external users it's currently unused since they authenticate via
-        // magic-link / OIDC, but the DB column is NOT NULL).
-        let password_hash = self.password_hasher.hash_password(&dto.password).await?;
+        let password_hash = if dto.sso_pending {
+            None
+        } else {
+            Some(self.password_hasher.hash_password(&dto.password).await?)
+        };
 
         // Create domain entity. External users are created with
         // is_external=true and role forced to User (the admin+external
@@ -5131,7 +5153,7 @@ impl AuthApplicationService {
             User::new(
                 email,
                 Some(username.clone()),
-                Some(password_hash),
+                password_hash,
                 None, // federation_kind: admin-created external, no federation link yet
                 None, // federation_issuer
                 None, // federation_subject
@@ -5143,7 +5165,7 @@ impl AuthApplicationService {
             User::new(
                 email,
                 Some(username.clone()),
-                Some(password_hash),
+                password_hash,
                 None, // federation_kind: admin-created local user
                 None, // federation_issuer
                 None, // federation_subject
@@ -5171,7 +5193,11 @@ impl AuthApplicationService {
         user.mark_email_verified();
 
         // Persist
-        let created = self.user_storage.create_user(user).await?;
+        let created = if dto.sso_pending {
+            self.user_storage.create_sso_pending_user(user).await?
+        } else {
+            self.user_storage.create_user(user).await?
+        };
 
         // Deactivate if requested (User::new always sets active=true)
         if let Some(false) = dto.active {
@@ -6375,7 +6401,7 @@ impl AuthApplicationService {
                     .unwrap_or_default();
 
                 if candidates.len() > 1 {
-                    tracing::info!(
+                    tracing::warn!(
                         target: "audit",
                         event = "federation.auto_link_refused",
                         reason = "email_ambiguous",
@@ -6391,19 +6417,28 @@ impl AuthApplicationService {
                 if let Some(matched) = candidates.into_iter().next() {
                     // Auto-link decision tree — see
                     // docs/plan/oidc-account-linking.md § Auto-link.
-                    let can_auto_link = oidc_config.auto_link_email_match
-                        && claims.email_verified == Some(true)
-                        && matched.federation_kind().is_none();
+                    // An admin's pending SSO approval is independent of local
+                    // credentials. Adding a fallback password must not revoke it.
+                    let pending_sso = self.user_storage.is_sso_pending(matched.id()).await?
+                        && matched.role() == UserRole::User
+                        && matched.is_active()
+                        && !matched.is_external();
+                    let can_auto_link = oidc_email_link_allowed(
+                        oidc_config.auto_link_email_match,
+                        pending_sso,
+                        claims.email_verified,
+                        matched.federation_kind().is_none(),
+                    );
 
                     if !can_auto_link {
-                        let reason = if !oidc_config.auto_link_email_match {
+                        let reason = if !oidc_config.auto_link_email_match && !pending_sso {
                             "auto_link_disabled"
                         } else if claims.email_verified != Some(true) {
                             "auto_link_email_not_verified"
                         } else {
                             "already_linked_elsewhere"
                         };
-                        tracing::info!(
+                        tracing::warn!(
                             target: "audit",
                             event = "federation.auto_link_refused",
                             user_id = %matched.id(),
@@ -6426,9 +6461,25 @@ impl AuthApplicationService {
                     // the same login-side effects as the "existing user"
                     // arm above (lifecycle dispatch, register_login,
                     // avatar/verification sync).
-                    self.user_storage
-                        .link_federation_identity(matched.id(), "oidc", &claims.iss, &claims.sub)
-                        .await?;
+                    if pending_sso {
+                        self.user_storage
+                            .claim_sso_pending_identity(
+                                matched.id(),
+                                &claims.iss,
+                                &claims.sub,
+                                &normalized,
+                            )
+                            .await?;
+                    } else {
+                        self.user_storage
+                            .link_federation_identity(
+                                matched.id(),
+                                "oidc",
+                                &claims.iss,
+                                &claims.sub,
+                            )
+                            .await?;
+                    }
                     tracing::info!(
                         target: "audit",
                         event = "federation.auto_linked",
@@ -7128,5 +7179,29 @@ mod phase4_gate_integration_tests {
             .execute(&*pool)
             .await
             .expect("clean up");
+    }
+}
+
+fn oidc_email_link_allowed(
+    auto_link: bool,
+    pending: bool,
+    verified: Option<bool>,
+    unlinked: bool,
+) -> bool {
+    (auto_link || pending) && verified == Some(true) && unlinked
+}
+
+#[cfg(test)]
+mod sso_preprovision_policy_tests {
+    use super::oidc_email_link_allowed;
+    #[test]
+    fn pending_invitation_requires_verified_email_and_unlinked_identity() {
+        assert!(oidc_email_link_allowed(false, true, Some(true), true));
+        for verified in [None, Some(false)] {
+            assert!(!oidc_email_link_allowed(false, true, verified, true));
+        }
+        assert!(!oidc_email_link_allowed(false, false, Some(true), true));
+        assert!(!oidc_email_link_allowed(false, true, Some(true), false));
+        assert!(oidc_email_link_allowed(true, false, Some(true), true));
     }
 }

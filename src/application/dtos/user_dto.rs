@@ -242,6 +242,7 @@ pub struct FullUserDto {
     /// (`password_hash IS NOT NULL`). Kept off `PublicUserDto` because
     /// per-user auth adoption leaks through directory endpoints.
     pub has_password: bool,
+    pub sso_pending: bool,
     /// TRUE when the user has an OPAQUE envelope on file.
     pub opaque_registered: bool,
     /// TRUE when the user has completed ≥1 successful OPAQUE login.
@@ -403,6 +404,7 @@ impl FullUserDto {
             storage_quota_bytes: p.storage_quota_bytes,
             storage_used_bytes: p.storage_used_bytes,
             has_password: flags.has_password,
+            sso_pending: flags.sso_pending,
             opaque_registered: flags.opaque_registered,
             opaque_migrated: flags.opaque_migrated,
         }
@@ -844,6 +846,7 @@ mod three_layer_quarantine {
                 storage_quota_bytes: 0,
                 storage_used_bytes: 0,
                 has_password: true,
+                sso_pending: false,
                 opaque_registered: false,
                 opaque_migrated: false,
             },
@@ -928,11 +931,13 @@ mod three_layer_quarantine {
             storage_quota_bytes: 10_737_418_240,
             storage_used_bytes: 0,
             has_password: true,
+            sso_pending: false,
             opaque_registered: false,
             opaque_migrated: false,
         };
         let json: Value = serde_json::to_value(&full).expect("FullUserDto serialises");
         for k in [
+            "sso_pending",
             "has_password",
             "opaque_registered",
             "opaque_migrated",
@@ -997,6 +1002,7 @@ mod wire_shape_tests {
             storage_quota_bytes: 0,
             storage_used_bytes: 0,
             has_password: true,
+            sso_pending: false,
             opaque_registered: false,
             opaque_migrated: false,
         }
