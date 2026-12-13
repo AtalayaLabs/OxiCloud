@@ -201,8 +201,8 @@ impl NextcloudChunkedUploadService {
             entries.push(name);
         }
 
-        // Sort chunks numerically (Nextcloud sends them as "00001", "00002", ...).
-        entries.sort();
+        // Sort chunks by assembly position (see `compare_chunk_names`).
+        entries.sort_by(|a, b| compare_chunk_names(a, b));
 
         Ok(entries.iter().map(|n| session_dir.join(n)).collect())
     }
@@ -288,7 +288,7 @@ impl NextcloudChunkedUploadService {
         // Sort by chunk name so PROPFIND output is deterministic
         // (clients don't strictly require this, but reproducible
         // listings make debugging from logs much easier).
-        chunks.sort_by(|a, b| a.name.cmp(&b.name));
+        chunks.sort_by(|a, b| compare_chunk_names(&a.name, &b.name));
 
         Ok(Some(SessionListing {
             session_mtime,
@@ -312,6 +312,21 @@ pub struct ChunkInfo {
 pub struct SessionListing {
     pub session_mtime: u64,
     pub chunks: Vec<ChunkInfo>,
+}
+
+/// Assembly order of two chunk names. NextCloud chunking v2 names chunks
+/// by their integer position (`1`..`10000`); the desktop client zero-pads
+/// them but other clients send `1`, `2`, … `10`, `11`, where a plain string
+/// sort would assemble `1, 10, 11, 2, …` and silently corrupt the file.
+/// Integer names therefore compare numerically, ahead of any non-integer
+/// name; ties (`1` vs `01`) and non-integer names fall back to string order.
+fn compare_chunk_names(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y).then_with(|| a.cmp(b)),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
 }
 
 #[cfg(test)]
@@ -383,6 +398,42 @@ mod tests {
 
         // Chunks were stored in order 3,1,2 but must concatenate as "ABC".
         assert_eq!(concat_chunks(&svc, "alice", "upload-003").await, b"ABC");
+    }
+
+    /// #907: unpadded chunk names `1..11` were string-sorted, so the file
+    /// was assembled as `1,10,11,2,…,9` and the MOVE still answered 201.
+    #[tokio::test]
+    async fn test_unpadded_chunk_names_assemble_in_numeric_order() {
+        let (svc, _dir) = test_service();
+        svc.create_session("alice", "upload-006").await.unwrap();
+
+        for i in 1..=11 {
+            svc.store_chunk(
+                "alice",
+                "upload-006",
+                &i.to_string(),
+                format!("[{i}]").as_bytes(),
+            )
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(
+            concat_chunks(&svc, "alice", "upload-006").await,
+            b"[1][2][3][4][5][6][7][8][9][10][11]"
+        );
+
+        let listed: Vec<String> = svc
+            .list_chunks("alice", "upload-006")
+            .await
+            .unwrap()
+            .unwrap()
+            .chunks
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        let expected: Vec<String> = (1..=11).map(|i| i.to_string()).collect();
+        assert_eq!(listed, expected);
     }
 
     #[tokio::test]
