@@ -26,13 +26,16 @@ use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::application::ports::trash_ports::TrashUseCase;
 use crate::common::di::AppState;
 use crate::common::mime_detect::filename_from_path;
+use crate::domain::errors::ErrorKind;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::path_service::normalize_storage_name;
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
 use crate::infrastructure::services::webdav_dead_property_store::ResourceRef;
+use crate::interfaces::api::handlers::dav_preconditions::DavPreconditions;
 use crate::interfaces::api::handlers::webdav_handler::{
-    PROPFIND_BATCH_SIZE, cas_write_patch, dead_props_for, enforce_native_lock, file_dead_props,
-    files_dead_props_map, folder_dead_props, folders_dead_props_map, if_match_precondition_fails,
+    DeletePrecondition, PROPFIND_BATCH_SIZE, absent_if_not_found, cas_write_patch, dead_props_for,
+    delete_preconditions, enforce_native_lock, file_dead_props, files_dead_props_map,
+    folder_dead_props, folders_dead_props_map, if_match_precondition_fails,
     if_none_match_precondition_fails, mount_file_get_response, parse_update_range,
     splice_patch_streams,
 };
@@ -279,7 +282,7 @@ pub async fn handle_nc_webdav(
         "PUT" => handle_put(state, req, &session, &subpath).await,
         "PATCH" => handle_patch(state, req, &session, &subpath).await,
         "MKCOL" => handle_mkcol(state, &session, &subpath).await,
-        "DELETE" => handle_delete(state, &session, &subpath).await,
+        "DELETE" => handle_delete(state, &session, &subpath, req.headers()).await,
         "MOVE" => handle_move(state, req, &session, &subpath).await,
         "HEAD" => handle_head(state, &session, &subpath).await,
         "PROPPATCH" => handle_proppatch(state, req, &session, &subpath).await,
@@ -894,32 +897,25 @@ async fn handle_put(
         .get("If")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    // Shared parsing with DELETE, the native PUT and the CalDAV / CardDAV
+    // writes: a list split over several header lines is read whole, and a
+    // non-ASCII value fails closed (412) instead of turning the PUT into
+    // an unconditional overwrite.
+    let preconditions = DavPreconditions::from_headers(req.headers());
 
     // ── Conditional preconditions (RFC 7232 §3.1 / §3.2) ─────────────
     // Evaluated BEFORE body ingestion so a rejected PUT doesn't waste
     // bandwidth or disk I/O on a body the server is going to throw away.
     // The lookup is reused for the create-vs-update distinction below,
     // so this is also free of an extra DB hit.
-    let existing = file_service
-        .get_file_by_path(&internal_path, chroot.drive_id)
-        .await
-        .ok();
+    let existing = absent_if_not_found(
+        file_service
+            .get_file_by_path(&internal_path, chroot.drive_id)
+            .await,
+    )?;
     let current_etag = existing.as_ref().map(|f| f.etag.as_str());
 
-    if let Some(value) = req
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        && if_none_match_precondition_fails(value, current_etag)
-    {
-        return Ok(precondition_failed_response());
-    }
-    if let Some(value) = req
-        .headers()
-        .get(header::IF_MATCH)
-        .and_then(|v| v.to_str().ok())
-        && if_match_precondition_fails(value, current_etag)
-    {
+    if preconditions.check(current_etag).is_err() {
         return Ok(precondition_failed_response());
     }
 
@@ -997,6 +993,14 @@ async fn handle_put(
     // Distinguish create (201) vs update (204) for the response status,
     // using the lookup already done above for the precondition check.
     let existed = existing.is_some();
+    // Carry a specific validator's pre-body snapshot into the row-swap CAS.
+    // `If-Match: *` only asserts that the resource exists, and unconditional
+    // PUT remains last-write-wins.
+    let expected_hash = if preconditions.pins_version() {
+        existing.as_ref().map(|file| file.content_hash.as_str())
+    } else {
+        None
+    };
 
     // ── Quota enforcement ─────────────────────────────────────────────
     if let Some(storage_svc) = state.storage_usage_service.as_ref()
@@ -1035,7 +1039,7 @@ async fn handle_put(
             &content_type,
             oc_mtime,
             session.user.id,
-            None,
+            expected_hash,
         )
         .await
         .map_err(AppError::from)?;
@@ -1395,6 +1399,7 @@ async fn handle_delete(
     state: Arc<AppState>,
     session: &crate::interfaces::nextcloud::session::NcSession,
     subpath: &str,
+    headers: &axum::http::HeaderMap,
 ) -> Result<Response<Body>, AppError> {
     let user = &session.user;
     let chroot = session.require_chroot()?;
@@ -1423,22 +1428,34 @@ async fn handle_delete(
                     Resource::Folder(folder_uuid),
                 )
                 .await?;
+            let precondition =
+                delete_preconditions(&state, headers, user.id, &folder.id, true, &folder.etag)
+                    .await?;
+            if precondition == DeletePrecondition::Failed {
+                return Ok(precondition_failed_response());
+            }
+            let expected_tree_etag = precondition.expected_tree_etag(&folder);
             // AuthZ audit #8 (2026-07-12): route service errors through
             // `AppError::from` so authz denials surface as 404 (the
             // anti-enum shape) instead of a `map_err → internal_error`
             // 500 that gives a probing caller an "exists-but-denied"
-            // oracle. `move_to_trash` and `delete_folder_with_perms`
+            // oracle. `move_folder_to_trash` and `delete_folder_with_perms`
             // both return `DomainError` and both call `authz.require`.
-            if let Some(trash_svc) = state.trash_service.as_ref() {
+            let deleted = if let Some(trash_svc) = state.trash_service.as_ref() {
                 trash_svc
-                    .move_to_trash(&folder.id, "folder", user.id)
+                    .move_folder_to_trash(&folder.id, user.id, expected_tree_etag)
                     .await
-                    .map_err(AppError::from)?;
             } else {
                 folder_service
-                    .delete_folder_with_perms(&folder.id, user.id)
+                    .delete_folder_with_perms(&folder.id, user.id, expected_tree_etag)
                     .await
-                    .map_err(AppError::from)?;
+            };
+            match deleted {
+                Ok(()) => {}
+                Err(e) if e.kind == ErrorKind::PreconditionFailed => {
+                    return Ok(precondition_failed_response());
+                }
+                Err(e) => return Err(AppError::from(e)),
             }
         }
         ResolvedResource::File(file) => {
@@ -1452,18 +1469,31 @@ async fn handle_delete(
                     Resource::File(file_uuid),
                 )
                 .await?;
+            let precondition =
+                delete_preconditions(&state, headers, user.id, &file.id, false, &file.etag).await?;
+            if precondition == DeletePrecondition::Failed {
+                return Ok(precondition_failed_response());
+            }
+            // Pinned when If-Match named a version: the trash/delete
+            // statement refuses if a write landed after the check above.
+            let expected_blob_hash = precondition.expected_blob_hash(&file.content_hash);
             // AuthZ audit #8 (2026-07-12): same anti-enum fix as folder branch above.
-            if let Some(trash_svc) = state.trash_service.as_ref() {
+            let deleted = if let Some(trash_svc) = state.trash_service.as_ref() {
                 trash_svc
-                    .move_to_trash(&file.id, "file", user.id)
+                    .move_file_to_trash(&file.id, user.id, expected_blob_hash)
                     .await
-                    .map_err(AppError::from)?;
             } else {
                 let file_mgmt = &state.applications.file_management_service;
                 file_mgmt
-                    .delete_file_with_perms(&file.id, user.id)
+                    .delete_file_with_perms(&file.id, user.id, expected_blob_hash)
                     .await
-                    .map_err(AppError::from)?;
+            };
+            match deleted {
+                Ok(()) => {}
+                Err(e) if e.kind == ErrorKind::PreconditionFailed => {
+                    return Ok(precondition_failed_response());
+                }
+                Err(e) => return Err(AppError::from(e)),
             }
         }
     }
@@ -1594,7 +1624,7 @@ async fn handle_move(
                     )
                     .await?;
                 folder_service
-                    .delete_folder_with_perms(&existing_folder.id, user.id)
+                    .delete_folder_with_perms(&existing_folder.id, user.id, None)
                     .await
                     .map_err(AppError::from)?;
             }

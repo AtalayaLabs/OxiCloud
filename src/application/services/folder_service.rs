@@ -316,6 +316,7 @@ impl FolderService {
                 &self,
                 _id: &str,
                 _caller_id: Uuid,
+                _expected_tree_etag: Option<i64>,
             ) -> Result<(), DomainError> {
                 Ok(())
             }
@@ -1138,9 +1139,15 @@ impl FolderUseCase for FolderService {
     /// without this, file-id-keyed lifecycle data (e.g. `ext-{file_id}.jpg`
     /// video thumbnails, moka cache entries) leaks past the cascade.
     /// Same shape `clear_trash_in` uses (`trash_service.rs:804-846`).
-    async fn delete_folder_with_perms(&self, id: &str, caller_id: Uuid) -> Result<(), DomainError> {
+    async fn delete_folder_with_perms(
+        &self,
+        id: &str,
+        caller_id: Uuid,
+        expected_tree_etag: Option<i64>,
+    ) -> Result<(), DomainError> {
         // External mount: delete on the provider (permanent — mounts have no
         // trash). The mount root is a real folder row and is not deletable here.
+        // A provider has no tree clock, so `expected_tree_etag` does not apply.
         match self.mount_router.classify(id) {
             ResolvedId::Regular => {}
             ResolvedId::MountRoot { .. } => {
@@ -1186,12 +1193,17 @@ impl FolderUseCase for FolderService {
                 Some((folder_uuid, parent_uuid))
             });
 
-        self.folder_storage.delete_folder(id).await.map_err(|e| {
-            DomainError::internal_error(
-                "FolderStorage",
-                format!("Failed to delete folder with ID: {}: {}", id, e),
-            )
-        })?;
+        self.folder_storage
+            .delete_folder(id, expected_tree_etag)
+            .await
+            .map_err(|e| match e.kind {
+                // A lost compare-and-swap is the caller's answer (412).
+                ErrorKind::PreconditionFailed => e,
+                _ => DomainError::internal_error(
+                    "FolderStorage",
+                    format!("Failed to delete folder with ID: {}: {}", id, e),
+                ),
+            })?;
 
         for file_id in &cascaded_file_ids {
             self.file_lifecycle.on_file_deleted(file_id);
@@ -2593,7 +2605,7 @@ mod mount_authz_integration {
         );
 
         // delete (permanent — mounts have no trash).
-        fs.delete_folder_with_perms(&renamed.id, owner)
+        fs.delete_folder_with_perms(&renamed.id, owner, None)
             .await
             .expect("owner may delete");
         assert!(!host.path().join("papers").exists());
@@ -2650,14 +2662,14 @@ mod mount_authz_integration {
         // Stranger may not delete.
         let stranger = make_user(&pool, "stranger").await;
         assert!(
-            mgmt.delete_file_with_perms(&renamed.id, stranger)
+            mgmt.delete_file_with_perms(&renamed.id, stranger, None)
                 .await
                 .is_err()
         );
         assert!(host.path().join("b.txt").exists());
 
         // Owner deletes (permanent — no trash).
-        mgmt.delete_file_with_perms(&renamed.id, p.owner_id)
+        mgmt.delete_file_with_perms(&renamed.id, p.owner_id, None)
             .await
             .expect("owner may delete");
         assert!(!host.path().join("b.txt").exists());
@@ -3353,7 +3365,7 @@ mod cascade_hook_integration_tests {
 
         // Act — the production code path under test.
         service
-            .delete_folder_with_perms(parent.id(), user_id)
+            .delete_folder_with_perms(parent.id(), user_id, None)
             .await
             .expect("delete_folder_with_perms");
 

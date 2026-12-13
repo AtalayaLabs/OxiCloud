@@ -6,10 +6,11 @@
  * perform file operations over HTTP, including reading, writing, and manipulating
  * files and directories.
  */
+use super::dav_preconditions::DavPreconditions;
 use axum::{
     Router,
     body::{self, Body},
-    http::{HeaderName, Request, StatusCode, header},
+    http::{HeaderMap, HeaderName, Request, StatusCode, header},
     response::Response,
 };
 use bytes::{Buf, Bytes};
@@ -34,6 +35,7 @@ use crate::application::services::file_retrieval_service::FileRetrievalService;
 use crate::application::services::file_upload_service::FileUploadService;
 use crate::application::services::folder_service::FolderService;
 use crate::common::di::AppState;
+use crate::domain::errors::{DomainError, ErrorKind};
 use crate::domain::repositories::drive_repository::DriveRepository;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::path_service::normalize_storage_name;
@@ -1939,16 +1941,11 @@ async fn handle_put(
         .get("If")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let if_none_match = req
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
-    let if_match = req
-        .headers()
-        .get(header::IF_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
+    // Captured before the body is consumed. Shared parsing with DELETE and
+    // the CalDAV / CardDAV writes: a list split over several header lines
+    // is read whole, and a non-ASCII value fails closed (412) instead of
+    // turning the PUT into an unconditional overwrite.
+    let preconditions = DavPreconditions::from_headers(req.headers());
     let content_type = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -1975,9 +1972,10 @@ async fn handle_put(
     // defence-in-depth existence-proof (see project_webdav_authz_second_audit).
     let mut file_existed = false;
     let mut current_etag: Option<String> = None;
+    let mut current_content_hash: Option<String> = None;
     if let Some(resolver) = &state.path_resolver {
-        match resolver.resolve_path_in_drive(&path, drive_id).await {
-            Ok(ResolvedResource::File(f)) => {
+        match absent_if_not_found(resolver.resolve_path_in_drive(&path, drive_id).await)? {
+            Some(ResolvedResource::File(f)) => {
                 let file_uuid = Uuid::parse_str(&f.id)
                     .map_err(|_| AppError::not_found(format!("File not found: {}", path)))?;
                 state
@@ -1990,21 +1988,22 @@ async fn handle_put(
                     .await?;
                 file_existed = true;
                 current_etag = Some(f.etag.clone());
+                current_content_hash = Some(f.content_hash.clone());
             }
-            Ok(ResolvedResource::Folder(_)) => {
+            Some(ResolvedResource::Folder(_)) => {
                 return Err(AppError::bad_request("Cannot PUT to a directory"));
             }
-            Err(_) => {
+            None => {
                 // File doesn't exist — verify parent. RFC 4918 §9.7.1: missing
                 // parent MUST produce 409 Conflict, not 404.
                 let parent_path = path.rfind('/').map(|i| &path[..i]).unwrap_or("");
                 if !parent_path.is_empty() {
-                    let parent = resolver
-                        .resolve_path_in_drive(parent_path, drive_id)
-                        .await
-                        .map_err(|_| {
-                            AppError::conflict(format!("Parent folder not found: {}", parent_path))
-                        })?;
+                    let parent = absent_if_not_found(
+                        resolver.resolve_path_in_drive(parent_path, drive_id).await,
+                    )?
+                    .ok_or_else(|| {
+                        AppError::conflict(format!("Parent folder not found: {}", parent_path))
+                    })?;
                     if let ResolvedResource::Folder(folder) = parent {
                         let folder_uuid = Uuid::parse_str(&folder.id).map_err(|_| {
                             AppError::conflict(format!("Parent folder not found: {}", parent_path))
@@ -2051,21 +2050,20 @@ async fn handle_put(
 
     // ── RFC 7232 conditional preconditions ────────────────────────────
     // Evaluated before ingesting the body to save bandwidth on doomed requests.
-    // Shared with `handle_patch` (both surfaces) — handles comma-separated
-    // multi-value lists and the weak/strong distinction the previous
-    // hand-rolled single-tag comparison here didn't.
-    if let Some(ref value) = if_none_match
-        && if_none_match_precondition_fails(value, current_etag.as_deref())
-    {
-        return Err(AppError::precondition_failed(
-            "If-None-Match — resource already exists with that ETag",
-        ));
-    }
-    if let Some(ref value) = if_match
-        && if_match_precondition_fails(value, current_etag.as_deref())
-    {
-        return Err(AppError::precondition_failed("If-Match — ETag mismatch"));
-    }
+    // Same RFC 7232 comparison as `handle_patch` (both surfaces):
+    // comma-separated lists and the weak/strong distinction.
+    preconditions.check(current_etag.as_deref())?;
+
+    // Preserve the pre-ingest content snapshot for a specific If-Match
+    // validator. The repository checks it in the same transaction as the
+    // row swap, so concurrent writers cannot both pass the earlier ETag test.
+    // `If-Match: *` only asserts existence; unconditional PUT remains
+    // last-write-wins.
+    let expected_hash = if preconditions.pins_version() {
+        current_content_hash.as_deref()
+    } else {
+        None
+    };
 
     // ── Streaming ingest ──────────────────────────────────────────────
     let filename = crate::common::mime_detect::filename_from_path(&path).to_string();
@@ -2112,7 +2110,7 @@ async fn handle_put(
             &content_type,
             None,
             user.id,
-            None,
+            expected_hash,
         )
         .await;
 
@@ -2233,6 +2231,139 @@ pub(crate) fn if_match_precondition_fails(header: &str, current_etag: Option<&st
     !v.split(',').any(|tag| {
         let (is_weak, parsed) = parse_etag_value(tag);
         !is_weak && !parsed.is_empty() && parsed == current
+    })
+}
+
+/// A lookup result where only `NotFound` means "the resource is absent".
+///
+/// PUT decides from its existence lookup whether it creates or
+/// overwrites, and which ETag its preconditions compare against. Mapping
+/// EVERY error to "absent" (`.ok()`, `Err(_) =>`) turns a failed read —
+/// a dropped connection, a pool timeout — into "no such file": `If-Match`
+/// then fails with a misleading 412, `If-None-Match: *` passes on a file
+/// that exists, and a missing parent becomes 409. A read failure is never
+/// proof of absence (AGENTS.md § Resilience), so any other error is
+/// returned and surfaces as a 5xx.
+///
+/// `pub(crate)` so both WebDAV surfaces classify the same way.
+pub(crate) fn absent_if_not_found<T>(
+    lookup: Result<T, DomainError>,
+) -> Result<Option<T>, AppError> {
+    match lookup {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(AppError::from(e)),
+    }
+}
+
+/// Outcome of [`delete_preconditions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeletePrecondition {
+    /// Refuse the delete with `412 Precondition Failed`.
+    Failed,
+    /// Go ahead. `pin_version`: `If-Match` named a specific version, so a
+    /// file delete must carry the content hash it was validated against
+    /// (`expected_blob_hash`), which the store checks in the same
+    /// statement as the delete. See [`DeletePrecondition::expected_blob_hash`].
+    Holds { pin_version: bool },
+}
+
+impl DeletePrecondition {
+    /// The compare-and-delete guard for a file whose resolved content
+    /// hash is `content_hash`: `Some` only when the version is pinned.
+    /// An empty hash (a row the resolver could not hash, e.g. an
+    /// external-mount child) is never pinned, since it would refuse
+    /// every delete.
+    pub(crate) fn expected_blob_hash(self, content_hash: &str) -> Option<&str> {
+        match self {
+            DeletePrecondition::Holds { pin_version: true } if !content_hash.is_empty() => {
+                Some(content_hash)
+            }
+            _ => None,
+        }
+    }
+
+    /// The compare-and-delete guard for a folder: the `tree_modified_at`
+    /// epoch seconds its resolved ETag was computed from
+    /// (`Folder::compute_etag`), `Some` only when the version is pinned.
+    /// The store re-checks it under a lock on the whole subtree, together
+    /// with any tree-ETag bump still queued for it.
+    pub(crate) fn expected_tree_etag(self, folder: &FolderDto) -> Option<i64> {
+        match self {
+            DeletePrecondition::Holds { pin_version: true } => {
+                Some(folder.tree_modified_at.timestamp())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// RFC 7232 §3.1/§3.2 preconditions on DELETE (`If-Match` /
+/// `If-None-Match`).
+///
+/// `pub(crate)` so the plain and NextCloud-surface DELETE handlers share
+/// one implementation. Ordering rules that make it safe to call:
+///
+/// - The caller has already resolved the resource. A MISSING resource
+///   never reaches here and keeps its `404`: RFC 7232 §5 says
+///   preconditions are ignored when the unconditional response would not
+///   be 2xx.
+/// - `Permission::Delete` is required BEFORE the ETag comparison. A
+///   caller who may not delete gets the unconditional answer, `403` as a
+///   reader or `404` without access, so a `412` would tell a non-reader
+///   the resource exists (anti-enumeration).
+/// - Passing here is a check, not a lock. For a FILE the handler passes
+///   [`DeletePrecondition::expected_blob_hash`] into the delete, which
+///   then refuses (412) if a write landed after this check — the same
+///   compare-and-swap PUT and PATCH use. For a FOLDER it passes
+///   [`DeletePrecondition::expected_tree_etag`]: the store locks the
+///   subtree and refuses when the tree clock moved or a bump for the
+///   subtree is still queued (`TreeEtagFlushService` applies them
+///   asynchronously, so the served ETag can lag a committed change).
+///   Not guarded is a specific `If-None-Match` (delete unless it is version X):
+///   no client relies on it, and it would need a not-equal guard.
+///
+/// Header parsing and comparison are `DavPreconditions`, shared with the
+/// CalDAV / CardDAV object writes, so every DAV surface reads a list split
+/// over several header lines the same way, and a non-ASCII value fails
+/// closed instead of being treated as absent.
+///
+/// Requests carrying neither header return early, so unconditional
+/// DELETEs pay no extra authz round trip and never parse the id.
+///
+/// `id` is the resolved resource id: a UUID, or an external-mount child
+/// id (`ext:<mount>:<token>`), which is gated on its mount root exactly
+/// as `FileManagementService::require_mount_perm` gates the delete.
+pub(crate) async fn delete_preconditions(
+    state: &AppState,
+    headers: &HeaderMap,
+    caller_id: Uuid,
+    id: &str,
+    is_folder: bool,
+    current_etag: &str,
+) -> Result<DeletePrecondition, AppError> {
+    let preconditions = DavPreconditions::from_headers(headers);
+    if preconditions.is_empty() {
+        return Ok(DeletePrecondition::Holds { pin_version: false });
+    }
+    let resource = match Uuid::parse_str(id) {
+        Ok(uuid) if is_folder => Resource::Folder(uuid),
+        Ok(uuid) => Resource::File(uuid),
+        Err(_) => match crate::domain::services::external_mount_id::parse_child_id(id) {
+            Some(child) => Resource::Folder(child.mount_id),
+            None => return Err(AppError::not_found("Resource not found")),
+        },
+    };
+    state
+        .authorization
+        .require(Subject::User(caller_id), Permission::Delete, resource)
+        .await?;
+    Ok(if preconditions.check(Some(current_etag)).is_err() {
+        DeletePrecondition::Failed
+    } else {
+        DeletePrecondition::Holds {
+            pin_version: preconditions.pins_version(),
+        }
     })
 }
 
@@ -2861,14 +2992,44 @@ async fn handle_delete(
     // through the standard error mapping.
     match resolve_or_legacy(&state, &path, drive_id).await {
         Some(ResolvedResource::Folder(folder)) => {
+            let precondition = delete_preconditions(
+                &state,
+                req.headers(),
+                user.id,
+                &folder.id,
+                true,
+                &folder.etag,
+            )
+            .await?;
+            if precondition == DeletePrecondition::Failed {
+                return Err(AppError::precondition_failed(
+                    "DELETE precondition (If-Match / If-None-Match) failed",
+                ));
+            }
             folder_service
-                .delete_folder_with_perms(&folder.id, user.id)
+                .delete_folder_with_perms(
+                    &folder.id,
+                    user.id,
+                    precondition.expected_tree_etag(&folder),
+                )
                 .await
                 .map_err(AppError::from)?;
         }
         Some(ResolvedResource::File(file)) => {
+            let precondition =
+                delete_preconditions(&state, req.headers(), user.id, &file.id, false, &file.etag)
+                    .await?;
+            if precondition == DeletePrecondition::Failed {
+                return Err(AppError::precondition_failed(
+                    "DELETE precondition (If-Match / If-None-Match) failed",
+                ));
+            }
             file_management_service
-                .delete_file_with_perms(&file.id, user.id)
+                .delete_file_with_perms(
+                    &file.id,
+                    user.id,
+                    precondition.expected_blob_hash(&file.content_hash),
+                )
                 .await
                 .map_err(AppError::from)?;
         }
@@ -3036,13 +3197,13 @@ async fn handle_move(
         match resolve_or_legacy(&state, &destination_path, dst_drive_id).await {
             Some(ResolvedResource::Folder(f)) => {
                 folder_service
-                    .delete_folder_with_perms(&f.id, user.id)
+                    .delete_folder_with_perms(&f.id, user.id, None)
                     .await
                     .map_err(AppError::from)?;
             }
             Some(ResolvedResource::File(f)) => {
                 file_management_service
-                    .delete_file_with_perms(&f.id, user.id)
+                    .delete_file_with_perms(&f.id, user.id, None)
                     .await
                     .map_err(AppError::from)?;
             }
@@ -3337,13 +3498,13 @@ async fn handle_copy(
         match resolve_or_legacy(&state, &destination_path, dst_drive_id).await {
             Some(ResolvedResource::Folder(f)) => {
                 folder_service
-                    .delete_folder_with_perms(&f.id, user.id)
+                    .delete_folder_with_perms(&f.id, user.id, None)
                     .await
                     .map_err(AppError::from)?;
             }
             Some(ResolvedResource::File(f)) => {
                 file_management_service
-                    .delete_file_with_perms(&f.id, user.id)
+                    .delete_file_with_perms(&f.id, user.id, None)
                     .await
                     .map_err(AppError::from)?;
             }
@@ -3786,6 +3947,29 @@ async fn handle_unlock(
 
 #[cfg(test)]
 mod tests {
+    /// Regression pin: the NextCloud PUT took its existence lookup as
+    /// `get_file_by_path(..).ok()` and the native PUT matched `Err(_)`,
+    /// so a failed read (pool timeout, dropped connection) meant "no such
+    /// file" — `If-None-Match: *` then passed on a file that exists, and
+    /// a failed parent read became 409. Only `NotFound` is absence.
+    #[test]
+    fn only_not_found_counts_as_absent() {
+        assert_eq!(
+            absent_if_not_found(Ok::<_, DomainError>(7)).ok(),
+            Some(Some(7))
+        );
+        assert_eq!(
+            absent_if_not_found(Err::<u8, _>(DomainError::not_found("File", "/x"))).ok(),
+            Some(None)
+        );
+        let err = absent_if_not_found(Err::<u8, _>(DomainError::internal_error(
+            "PathResolver",
+            "pool timed out",
+        )))
+        .expect_err("a failed read is not absence");
+        assert!(err.status_code.is_server_error(), "got {}", err.status_code);
+    }
+
     use super::*;
 
     // #315: `/webdav/a%2Fb` was decoded before splitting and resolved as

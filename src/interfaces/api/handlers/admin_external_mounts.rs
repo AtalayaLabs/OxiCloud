@@ -203,7 +203,7 @@ pub async fn delete_external_mount(
     state
         .repositories
         .folder_repository
-        .delete_folder(&id.to_string())
+        .delete_folder(&id.to_string(), None)
         .await
         .map_err(AppError::from)?;
 
