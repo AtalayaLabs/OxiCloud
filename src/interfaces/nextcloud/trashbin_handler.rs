@@ -221,15 +221,20 @@ async fn handle_empty_trash(
     session: &crate::interfaces::nextcloud::session::NcSession,
 ) -> Result<Response<Body>, AppError> {
     let user = &session.user;
+    // Scope to the chroot's drive: the trashbin PROPFIND only lists this
+    // drive's items, so `empty_trash(user.id)` would also purge trash in
+    // every other drive the caller can Delete in, unseen (#908).
+    // `AppError::from` keeps the graduated 403/404 of the authz denial.
+    let chroot = session.require_chroot()?;
     let trash_svc = state
         .trash_service
         .as_ref()
         .ok_or_else(|| AppError::internal_error("Trash service not available"))?;
 
     trash_svc
-        .empty_trash(user.id)
+        .empty_trash_for_drive(user.id, chroot.drive_id)
         .await
-        .map_err(|e| AppError::internal_error(format!("Failed to empty trash: {}", e)))?;
+        .map_err(AppError::from)?;
 
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
