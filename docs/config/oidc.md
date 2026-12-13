@@ -56,6 +56,14 @@ OXICLOUD_OIDC_PROVIDER_NAME="Authentik"
 If `OXICLOUD_OIDC_ENABLED=true` but `issuer_url`, `client_id`, or `client_secret` are empty, OIDC is automatically disabled with an error log.
 :::
 
+### Admin-group roles
+
+When `OXICLOUD_OIDC_ADMIN_GROUPS` is configured, the mapping is applied on every
+successful SSO sign-in, including returning users. A matching group grants the
+Admin role; users without a match receive the User role. Instance owners and
+external accounts are not remapped. Leaving the setting empty preserves manually
+assigned roles on existing accounts.
+
 ### Multiple origins
 
 When the same instance is reached under more than one origin (e.g. a public

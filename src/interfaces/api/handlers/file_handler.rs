@@ -2323,7 +2323,10 @@ pub async fn delete_file(
     put,
     path = "/api/files/{id}/rename",
     params(("id" = String, Path, description = "File ID")),
-    request_body(content_type = "application/json", description = r#"{"name": "new-name.txt"}"#),
+    // Was `request_body(content_type = …)` with no schema at all, which
+    // publishes an EMPTY schema — `any` to every SDK consumer, for a body
+    // that has always been exactly `{ "name": … }`.
+    request_body = crate::application::dtos::file_dto::RenameFileDto,
     responses(
         (status = 200, description = "Renamed file", body = FileDto),
         (status = 404, description = "File not found", body = crate::interfaces::errors::ApiErrorBody),

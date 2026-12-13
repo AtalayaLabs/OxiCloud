@@ -15,8 +15,8 @@ function row(over: Partial<SessionSummary> = {}): SessionSummary {
 		user_id: 'user-1',
 		created_at: '2026-11-01T10:00:00Z',
 		expires_at: '2026-12-01T10:00:00Z',
-		created_ip: '10.0.0.1',
-		last_seen_ip: '10.0.0.1',
+		created_ip: { ip: '10.0.0.1' },
+		last_seen_ip: { ip: '10.0.0.1' },
 		last_seen_at: '2026-11-30T09:59:00Z',
 		user_agent: 'Mozilla/5.0 (Macintosh) Chrome/140',
 		origin: 'password',
@@ -102,13 +102,123 @@ it('offers no revoke on an already-revoked session', () => {
 // roaming phone that always matched would train everyone to ignore it.
 it('shows the used-from address only when it differs from the created-from one', () => {
 	const { unmount } = render(SessionsTable, {
-		props: { rows: [row({ last_seen_ip: '10.0.0.1' })], onRevoke: vi.fn() }
+		props: { rows: [row({ last_seen_ip: { ip: '10.0.0.1' } })], onRevoke: vi.fn() }
 	});
 	expect(screen.queryByTestId('sessions-ip-roamed-sess-1')).toBeNull();
 	unmount();
 
 	render(SessionsTable, {
-		props: { rows: [row({ last_seen_ip: '203.0.113.9' })], onRevoke: vi.fn() }
+		props: { rows: [row({ last_seen_ip: { ip: '203.0.113.9' } })], onRevoke: vi.fn() }
 	});
 	expect(screen.getByTestId('sessions-ip-roamed-sess-1').textContent).toContain('203.0.113.9');
+});
+
+// The columns Ed asked to merge. IP and User agent each carried one line, and
+// a "Last used" cell carries all three facts — the shape the app-password list
+// already used. Asserting the two are GONE is what stops them creeping back
+// beside their replacement.
+it('merges IP and user agent into one Last Used column', () => {
+	render(SessionsTable, { props: { rows: [row()], onRevoke: vi.fn() } });
+
+	const headers = screen.getAllByRole('columnheader').map((h) => h.textContent?.trim());
+	expect(headers).toContain('Last Used');
+	expect(headers).not.toContain('IP');
+	expect(headers).not.toContain('User agent');
+});
+
+// Each cell carries facts observed at the SAME moment. `user_agent` is
+// stamped once at session creation — `last_seen_tracker` re-observes only
+// `last_seen_at` and `last_seen_ip` — so putting the agent under Last Used
+// would assert a freshness it does not have. These two tests are the pin on
+// that split, and they are what would fail if someone "tidied" the agent
+// back into the last-used cell to match the app-password list, where
+// `last_used_ua` genuinely IS re-sampled.
+it('puts the agent and the created-from address in the Created cell', () => {
+	render(SessionsTable, {
+		props: {
+			rows: [
+				row({ created_ip: { ip: '10.0.0.1' }, user_agent: 'Mozilla/5.0 (Macintosh) Chrome/140' })
+			],
+			onRevoke: vi.fn()
+		}
+	});
+
+	const cell = document.querySelector('td[data-area="created"]');
+	// When, from where, with what — all three from session creation.
+	expect(cell?.textContent).toContain('Chrome');
+	expect(cell?.textContent).toContain('10.0.0.1');
+
+	// ORDER is load-bearing, not cosmetic: both time cells are top-aligned so
+	// their lines register against each other, which puts the created-from and
+	// last-used-from addresses side by side on one row. That only works while
+	// the address is the SECOND line in each — swap it with the agent and the
+	// comparison the roam tint points at stops lining up.
+	const lines = [...(cell?.querySelectorAll('span, small') ?? [])].map((el) =>
+		el.textContent?.trim()
+	);
+	expect(lines[1]).toBe('10.0.0.1');
+	expect(lines[2]).toContain('Chrome');
+});
+
+it('leaves Last Used with only what the tracker re-observes', () => {
+	render(SessionsTable, {
+		props: {
+			rows: [
+				row({
+					last_seen_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+					last_seen_ip: { ip: '203.0.113.9' },
+					user_agent: 'Mozilla/5.0 (Macintosh) Chrome/140'
+				})
+			],
+			onRevoke: vi.fn()
+		}
+	});
+
+	const cell = document.querySelector('td[data-area="lastused"]');
+	expect(cell?.textContent).toMatch(/min ago/);
+	expect(cell?.textContent).toContain('203.0.113.9');
+	// NOT the agent: it is not a last-used fact.
+	expect(cell?.textContent).not.toContain('Chrome');
+});
+
+// Card mode places cells by `data-area`, not by position. It used to use
+// `nth-child` against a fixed nine-column order, which silently mis-laid out
+// the profile listing the moment the user column became conditional.
+it('labels every cell with its card-mode area, in both shapes', () => {
+	const areas = () =>
+		[...document.querySelectorAll('tbody td[data-area]')].map((td) => td.getAttribute('data-area'));
+
+	const { unmount } = render(SessionsTable, {
+		props: { rows: [row()], onRevoke: vi.fn() }
+	});
+	expect(areas()).toEqual([
+		'origin',
+		'created',
+		'lastused',
+		'expires',
+		'bound',
+		'status',
+		'actions'
+	]);
+	unmount();
+
+	render(SessionsTable, { props: { rows: [row()], showUser: true, onRevoke: vi.fn() } });
+	expect(areas()[0]).toBe('who');
+});
+
+// The state chip must stay on the cell's FIRST line, with "you" beneath it:
+// that first line is what a reader scans down the column, and inline the
+// badge pushed the dot and chip off-centre on the one row that has it.
+it('keeps the state on the first line and "you" under it', () => {
+	render(SessionsTable, { props: { rows: [row({ is_current: true })], onRevoke: vi.fn() } });
+
+	const cell = document.querySelector('td[data-area="status"]');
+	// The badge is wrapped in its own block, not sitting inline beside the
+	// state chip.
+	const self = cell?.querySelector('.session-self-line');
+	expect(self).toBeTruthy();
+	expect(self?.textContent?.trim()).toBe('you');
+	// …and the state chip is NOT inside that wrapper, i.e. it stays above.
+	expect(self?.querySelector('.section-chip--active')).toBeNull();
+	expect(cell?.querySelector('.section-chip--active')).toBeTruthy();
 });

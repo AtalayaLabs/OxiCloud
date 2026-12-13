@@ -297,7 +297,9 @@
     "manage_groups": "Gérer les groupes",
     "admin": "Admin",
     "mit_license": "Licence MIT",
-    "title": "Menu utilisateur"
+    "title": "Menu utilisateur",
+    "credits": "Crédits et licences",
+    "geoip_database": "Base de géolocalisation IP"
   },
   "share": {
     "dialogTitle": "Lien de partage",
@@ -1033,7 +1035,7 @@
     "callback_url": "URL de rappel",
     "callback_url_hint": "(enregistrer dans votre IdP)",
     "advanced_settings": "Paramètres avancés",
-    "scopes": "Portées",
+    "scopes": "Scopes",
     "auto_provision": "Provisionner automatiquement les utilisateurs",
     "admin_groups": "Groupes admin",
     "admin_groups_hint": "Noms de groupes OIDC séparés par des virgules",
@@ -1157,7 +1159,7 @@
     "oidc_client_id": "Identifiant client",
     "oidc_disable_pw": "Désactiver la connexion par mot de passe (OIDC uniquement)",
     "oidc_issuer": "URL de l'émetteur",
-    "oidc_scopes": "Portées",
+    "oidc_scopes": "Scopes",
     "password": "Mot de passe",
     "quotas": "Quotas",
     "reset_pw_for": "Nouveau mot de passe pour",
@@ -1661,7 +1663,12 @@
       "refreshed": "Fichiers des thèmes rechargés. Rechargez la page pour appliquer les modifications CSS.",
       "recovery": "L’opérateur a forcé le thème intégré pour récupérer l’interface. La sélection enregistrée est conservée."
     },
-    "oidc_callbacks": "URL de rappel"
+    "oidc_callbacks": "URL de rappel",
+    "last_seen": "Dernière connexion",
+    "last_seen_login_fallback": "Affichage de la dernière authentification : elle est plus récente que la dernière requête observée.",
+    "geoip_database_stale_title": "Mettre à jour la base de géolocalisation IP",
+    "geoip_database_stale_body": "La base de géolocalisation IP est absente ou plus ancienne que la fenêtre de fraîcheur de ce serveur : les pays peuvent être absents ou obsolètes à côté des adresses de session.",
+    "geoip_database_stale_howto": "Lancez `oxicloud geoip update` : la commande vérifie le téléchargement avant de le mettre en place, conserve le fichier précédent en .old, et le serveur en cours d’exécution le prend en compte en quelques minutes sans redémarrage."
   },
   "profile": {
     "page_title": "Profil",
@@ -1784,7 +1791,7 @@
     "enable": "Activer",
     "expired": "Expiré",
     "origin_client": "client",
-    "scopes_edit": "Portées",
+    "scopes_edit": "Scopes",
     "scopes_edit_title": "Accès de ce mot de passe d'application",
     "scopes_none": "Aucun",
     "section_account": "Compte",
@@ -2093,7 +2100,7 @@
     "grant_subtitle_client": "Connexion de",
     "home": "Personnel",
     "other_browser": "Cette demande a été lancée ailleurs. Ne continuez que si elle vient de vous.",
-    "scopes_restriction": "Restriction des portées",
+    "scopes_restriction": "Restriction des scopes",
     "scopes_restriction_help": "Ce client ne pourra accéder qu'aux domaines listés ici.",
     "sign_out_here": "Se déconnecter de ce navigateur",
     "unknown_client": "Un client",
@@ -2331,7 +2338,7 @@
   },
   "time": {
     "never": "Jamais",
-    "just_now": "tout à l' heure",
+    "just_now": "à l'instant",
     "min_ago": "il y a {{n}} min",
     "hour_ago": "il y a {{n}} h",
     "day_ago": "il y a {{n}} j"

@@ -231,7 +231,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `migrate-nfc-filenames` binaries in v0.9.0 so the release tarball
     // ships one executable. See docs/plan/bundled-binary.md § 1b.
     if let Some(first) = std::env::args().nth(1)
-        && matches!(first.as_str(), "opaque" | "migrate" | "storage" | "user")
+        && oxicloud::cli::is_domain(&first)
     {
         // Load `.env` from CWD before dispatching so subcommands see the
         // same `DATABASE_URL` / `OXICLOUD_*` variables the server-startup
@@ -425,6 +425,18 @@ fn print_help() {
     println!("                        Cleanup for databases populated before the June 2026");
     println!("                        write-time fix; new installs never need it. Flag:");
     println!("                        --dry-run to preview without writing.");
+    println!();
+    println!("  geoip <action>        IP\u{2192}country database management.");
+    println!("      update            Download a fresh database, verify it by OPENING it");
+    println!("                        with the server's own reader, and swap it in");
+    println!("                        atomically \u{2014} keeping one previous generation as");
+    println!("                        <path>.old. A running server picks the new file up");
+    println!("                        within ~5 minutes; no restart. A bad download");
+    println!("                        leaves the working database untouched. Defaults to");
+    println!("                        DB-IP Lite (CC BY 4.0) and to");
+    println!("                        OXICLOUD_GEOIP_DATABASE_PATH; --url takes a mirror");
+    println!("                        or a MaxMind file, --path a one-off target. Run it");
+    println!("                        from cron \u{2014} OxiCloud never downloads on its own.");
     println!();
     println!("  storage <action>      Storage-config repair + crypto helpers.");
     println!("      select <name>     Set the active storage-entry backend and exit. Use to");

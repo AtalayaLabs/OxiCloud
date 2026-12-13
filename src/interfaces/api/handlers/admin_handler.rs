@@ -333,7 +333,22 @@ pub async fn get_oidc_settings(
     put,
     path = "/api/admin/settings/oidc",
     responses(
-        (status = 200, body = SessionsPageDto, description = "OIDC settings saved"),
+        // Was `SessionsPageDto`, which this endpoint has never returned —
+        // a copy-paste that made the spec, and the TS SDK generated from
+        // it, promise a page of sessions for a settings save. Surfaced by
+        // the geolocation work: the breaking-change report attributed
+        // session ADDRESS changes to this operation, which is how the lie
+        // came to light.
+        //
+        // `Object` rather than a new typed DTO: the body is an ad-hoc
+        // `{ "message": … }`, and 30-odd handlers return the same shape
+        // untyped already. Typing all of them is worth doing and is not
+        // this change.
+        (
+            status = 200,
+            body = Object,
+            description = "OIDC settings saved and applied — `{ message }`"
+        ),
         (status = 401, description = "Unauthorized", body = crate::interfaces::errors::ApiErrorBody),
         (status = 403, description = "Admin required", body = crate::interfaces::errors::ApiErrorBody),
         (status = 409, description = "A changed field is pinned by an OXICLOUD_OIDC_* env var", body = crate::interfaces::errors::ApiErrorBody),
@@ -1680,6 +1695,34 @@ pub async fn get_dashboard_stats(
                 .is_method_allowed(AuthMethod::Password)
                 && state.core.config.opaque.mode == OpaqueMode::Off
         },
+        // Stale geo database. Asks the service for the loaded file's own
+        // build date, so this says nothing when the feature is off.
+        geoip_database_stale: state.ip_geolocation.as_ref().is_some_and(|g| {
+            // A path configured with NOTHING loaded also wants the banner,
+            // and it is the more urgent case: the operator asked for
+            // countries and is getting none. Boot used to panic on this, so
+            // it could not be missed; now that it warns and serves, the
+            // panel is where it must be visible. Reported through the same
+            // flag because the remedy is identical — run the update.
+            if !g.is_loaded() {
+                return true;
+            }
+            // Operator-configurable, because the VENDOR's release cadence is
+            // not ours to assume: 35 days suits DB-IP's monthly publication,
+            // GeoLite2 differs, and a vendor is free to slow down. A fixed
+            // threshold would then fire forever with nothing an operator
+            // could do about it, which is how a banner earns a permanent
+            // dismissal. `0` silences it outright.
+            let stale_after_days = i64::from(state.core.config.geoip_stale_after_days);
+            if stale_after_days == 0 {
+                return false;
+            }
+            let built = g.build_epoch() as i64;
+            // A zero or future epoch is not evidence of staleness — a
+            // database that lies about its build date should not produce
+            // a banner the operator cannot act on.
+            built > 0 && chrono::Utc::now().timestamp() - built > stale_after_days * 24 * 60 * 60
+        }),
         // No notification sink configured — see
         // [`compute_notification_sink_missing`] for the rule.
         notification_sink_missing: compute_notification_sink_missing(
@@ -1768,7 +1811,7 @@ pub async fn list_users(
     // internal-only variant is used by system address book / sharee
     // search, where surfacing externals would leak identities. See
     // `auth_application_service::list_users` doc for the split.
-    let users = auth
+    let mut users = auth
         .auth_application_service
         .list_user_summaries_including_external_with_perms(
             state.authorization.as_ref(),
@@ -1778,6 +1821,14 @@ pub async fn list_users(
         )
         .await
         .map_err(AppError::from)?;
+
+    // The fourth surface carrying an address, and the one where the dedupe
+    // earns most: a page of 100 users in one office shares a handful of
+    // egress addresses.
+    crate::application::ports::geolocation_ports::resolve_countries(
+        state.ip_geolocation.as_deref().map(|g| g as _),
+        users.iter_mut().filter_map(|u| u.last_seen_ip.as_mut()),
+    );
 
     let total = auth
         .auth_application_service
@@ -1926,7 +1977,7 @@ pub async fn list_sessions(
         session_id: auth_user.token.session_id,
     };
 
-    let sessions = auth
+    let mut sessions = auth
         .auth_application_service
         .admin_list_sessions_with_perms(
             state.authorization.as_ref(),
@@ -1954,6 +2005,16 @@ pub async fn list_sessions(
     //
     // Removed rather than zeroed: a field meaning "no delay" is a field
     // every client still has to interpret. No UI read it.
+    // Same one-pass enrichment as the self listing — the two render through
+    // one component, so they must carry the same fields.
+    crate::application::ports::geolocation_ports::resolve_countries(
+        state.ip_geolocation.as_deref().map(|g| g as _),
+        sessions
+            .iter_mut()
+            .flat_map(|s| [s.created_ip.as_mut(), s.last_seen_ip.as_mut()])
+            .flatten(),
+    );
+
     Ok(Json(SessionsPageDto {
         sessions,
         limit,
@@ -2315,6 +2376,10 @@ pub async fn admin_promote_external_to_internal(
 #[utoipa::path(
     put,
     path = "/api/admin/settings/registration",
+    // Declared, because an ABSENT request_body on a handler that takes
+    // `Json<serde_json::Value>` emits an empty schema — indistinguishable
+    // from "we did not say", and a consumer cannot tell a body is required.
+    request_body = Object,
     responses(
         (status = 200, body = Object, description = "Registration setting updated"),
         (status = 400, description = "Missing field", body = crate::interfaces::errors::ApiErrorBody),
@@ -3015,7 +3080,8 @@ pub struct SetPolicyDefaultsQuery {
     put,
     path = "/api/admin/drive-policies/defaults/{kind}",
     params(("kind" = String, Path, description = "personal | shared"), SetPolicyDefaultsQuery),
-    request_body = serde_json::Value,
+    // `Object` rather than `serde_json::Value`, which emits an EMPTY schema.
+    request_body = Object,
     responses(
         (status = 200, body = Object, description = "Stored defaults, or the impact preview when dry_run=true"),
         (status = 400, description = "Unknown kind, unknown knob, or a knob that cannot be defaulted", body = crate::interfaces::errors::ApiErrorBody),

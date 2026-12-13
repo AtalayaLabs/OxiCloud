@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { relativeTimeAgo } from './time';
+import { relativeTimeAgo, latestActivity } from './time';
 
 describe('relativeTimeAgo', () => {
 	beforeEach(() => {
@@ -35,5 +35,57 @@ describe('relativeTimeAgo', () => {
 
 	it('falls back to seconds for very recent timestamps', () => {
 		expect(relativeTimeAgo(Date.now() - 5_000)).toMatch(/second/);
+	});
+});
+
+// The rollup's five-minute guard can leave `last_seen_at` BEHIND
+// `last_login_at`, so preferring it unconditionally showed the staler of two
+// known facts — a user who had just signed in read as "3 minutes ago". Found
+// in a real payload, not in review. These pin the branch, not just the call.
+describe('latestActivity', () => {
+	it('prefers last_seen_at when it is the more recent fact', () => {
+		const r = latestActivity('2026-12-05T15:40:00Z', '2026-12-05T15:35:07Z');
+		expect(r).toEqual({ at: '2026-12-05T15:40:00Z', isLogin: false });
+	});
+
+	it('prefers the SIGN-IN when the guard left last_seen_at behind', () => {
+		// The exact shape of the reported payload: seen 15:32, login 15:35.
+		const r = latestActivity('2026-12-05T15:32:03Z', '2026-12-05T15:35:07Z');
+		expect(r).toEqual({ at: '2026-12-05T15:35:07Z', isLogin: true });
+	});
+
+	it('falls back to the sign-in when nothing was ever observed', () => {
+		// Every row predating the migration: the column is NULL with no
+		// backfill, deliberately.
+		expect(latestActivity(null, '2026-10-16T20:10:11Z')).toEqual({
+			at: '2026-10-16T20:10:11Z',
+			isLogin: true
+		});
+	});
+
+	it('uses last_seen_at when there is no sign-in on record', () => {
+		expect(latestActivity('2026-12-05T15:32:03Z', null)).toEqual({
+			at: '2026-12-05T15:32:03Z',
+			isLogin: false
+		});
+	});
+
+	it('returns nothing for a user with neither', () => {
+		expect(latestActivity(null, null)).toBe(null);
+		expect(latestActivity(undefined, undefined)).toBe(null);
+	});
+
+	// A malformed timestamp must not win by producing NaN comparisons that
+	// silently favour it.
+	it('ignores an unparseable value in favour of the other', () => {
+		expect(latestActivity('not-a-date', '2026-12-05T15:35:07Z')).toEqual({
+			at: '2026-12-05T15:35:07Z',
+			isLogin: true
+		});
+		expect(latestActivity('2026-12-05T15:32:03Z', 'not-a-date')).toEqual({
+			at: '2026-12-05T15:32:03Z',
+			isLogin: false
+		});
+		expect(latestActivity('not-a-date', 'also-not')).toBe(null);
 	});
 });

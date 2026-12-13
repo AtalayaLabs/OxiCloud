@@ -395,7 +395,9 @@
     "manage_groups": "Manage groups",
     "admin": "Admin",
     "mit_license": "MIT License",
-    "title": "User menu"
+    "title": "User menu",
+    "credits": "Credits & licences",
+    "geoip_database": "IP geolocation database"
   },
   "share": {
     "dialogTitle": "Share Link",
@@ -1762,7 +1764,12 @@
       "refresh": "Refresh",
       "refreshed": "Theme files reloaded. Reload the page to apply CSS changes.",
       "recovery": "The operator has forced the built-in theme for recovery. The saved selection is preserved."
-    }
+    },
+    "last_seen": "Last connection",
+    "last_seen_login_fallback": "Showing the last sign-in: it is more recent than the last observed request.",
+    "geoip_database_stale_title": "Update the IP geolocation database",
+    "geoip_database_stale_body": "The IP geolocation database is missing or older than this server's freshness window, so countries may be absent or out of date beside session addresses.",
+    "geoip_database_stale_howto": "Run `oxicloud geoip update` — it verifies the download before swapping it in, keeps the previous file as .old, and the running server picks it up within minutes with no restart."
   },
   "profile": {
     "page_title": "Profile",

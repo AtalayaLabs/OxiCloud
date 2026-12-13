@@ -279,3 +279,21 @@ mod wire_shape_tests {
         assert_eq!(json["modified_at"], "1970-01-01T00:00:00Z");
     }
 }
+
+/// DTO for file rename requests.
+///
+/// Spec-only, deliberately: `rename_file_impl` still takes
+/// `Json<serde_json::Value>`, so the error shape for a malformed body is
+/// unchanged. The declaration exists because the endpoint previously
+/// published `request_body(content_type = "application/json")` with NO
+/// schema — an empty schema, which tells an SDK consumer nothing, where the
+/// body has always been exactly `{ "name": … }`.
+///
+/// Sibling of `RenameFolderDto`, not a reuse of it: the same shape for a
+/// different resource, and a folder DTO on a file endpoint would misname
+/// what a client is sending.
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+pub struct RenameFileDto {
+    /// New name for the file, including its extension.
+    pub name: String,
+}

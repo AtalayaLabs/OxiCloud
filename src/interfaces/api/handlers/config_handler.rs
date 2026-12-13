@@ -338,6 +338,20 @@ pub struct FeaturesDto {
     /// `docs/plan/message-bus-via-shared-worker.md` for the rollout
     /// story and fallback matrix.
     pub shared_worker_bus: bool,
+    /// What the loaded IP→country database calls itself, or absent when no
+    /// database is configured.
+    ///
+    /// Published for ATTRIBUTION, not for behaviour. DB-IP's CC BY 4.0
+    /// obliges crediting them when their data is in use — and crediting
+    /// them when the operator loaded MaxMind's would be a false statement,
+    /// so the About dialog needs to know which it is. Absent means no data
+    /// is in use and nothing is owed.
+    ///
+    /// Never branch on this value for anything else: the reader is
+    /// deliberately vendor-neutral, and `docs/plan/ip-geolocation.md`
+    /// § Nothing in the reader may be provider-specific is why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geoip_database: Option<String>,
 }
 
 /// `GET /api/config` — return the public server-configuration
@@ -450,6 +464,9 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> Json<ServerConfig
             nextcloud: f.enable_nextcloud,
             markdown_collab: f.enable_markdown_collab,
             shared_worker_bus: f.enable_shared_worker_bus,
+            // Named so the About dialog credits the vendor whose data is
+            // ACTUALLY loaded, rather than the one we happen to document.
+            geoip_database: state.ip_geolocation.as_ref().map(|g| g.database_type()),
         },
         auth: AuthDto {
             min_password_length: state.core.config.auth.min_password_length,

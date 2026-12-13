@@ -49,6 +49,8 @@ pub const KNOWN: &[(&str, &str)] = &[
     // ── [server] ─────────────────────────────────────────────────────────
     ("server", "OXICLOUD_BASE_PATH"),
     ("server", "OXICLOUD_THEMES_PATH"),
+    ("server", "OXICLOUD_GEOIP_DATABASE_PATH"),
+    ("server", "OXICLOUD_GEOIP_STALE_AFTER_DAYS"),
     ("server", "OXICLOUD_FORCE_DEFAULT_THEME"),
     ("server", "OXICLOUD_BASE_URL"),
     ("server", "OXICLOUD_DEFAULT_LOCALE"),

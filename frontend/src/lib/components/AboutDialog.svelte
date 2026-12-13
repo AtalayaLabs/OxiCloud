@@ -2,10 +2,16 @@
 	import { apiFetch } from '$lib/api/client';
 	import Icon from '$lib/icons/Icon.svelte';
 	import { t } from '$lib/i18n/index.svelte';
+	import { serverConfig } from '$lib/stores/serverConfig.svelte';
+	import { CREDITS, geoCredit } from '$lib/credits';
 
 	let { open = $bindable(false) }: { open?: boolean } = $props();
 
 	let appVersion = $state('');
+	// Credit the vendor whose data is ACTUALLY loaded. Absent means no
+	// database is configured, so no geo data is in use and nothing is owed —
+	// which is why this is read from the server rather than hardcoded.
+	const geo = $derived(geoCredit(serverConfig.features.geoip_database));
 
 	$effect(() => {
 		if (!open || appVersion) return;
@@ -76,6 +82,48 @@
 					{t('user_menu.mit_license', 'MIT License')}
 				</a>
 			</div>
+			<!--
+			  Folded, because a credits list is an obligation to DISCHARGE, not
+			  something anyone opens the About box to read. Collapsed keeps the
+			  dialog the compact card it is; `<details>` is keyboard- and
+			  screen-reader-navigable with no JS, and it stays in the DOM when
+			  closed, so the attribution is present in the page either way.
+			-->
+			<details class="about-modal__credits" data-testid="appshell-about-credits">
+				<summary>{t('user_menu.credits', 'Credits & licences')}</summary>
+				<!--
+				  The rule guards SvelteKit route resolution; every href below is
+				  an absolute third-party URL from the credits record, which has
+				  no route to resolve. Disabled for the block, matching how
+				  MobileNav does it rather than per line.
+				-->
+				<!-- eslint-disable svelte/no-navigation-without-resolve -->
+				<ul class="about-modal__credit-list">
+					{#each CREDITS as credit (credit.name)}
+						<li>
+							<a href={credit.url} target="_blank" rel="noopener">{credit.name}</a>
+							<span class="about-modal__credit-licence">{credit.licence}</span>
+						</li>
+					{/each}
+					{#if geo}
+						<!-- Chosen from what the server reports is loaded: DB-IP's
+						     CC BY 4.0 requires the credit, and making it over
+						     someone else's database would be false. -->
+						{#if geo.url}
+							<li>
+								<a href={geo.url} target="_blank" rel="noopener">{geo.name}</a>
+								<span class="about-modal__credit-licence">{geo.licence}</span>
+							</li>
+						{:else}
+							<li>
+								{t('user_menu.geoip_database', 'IP geolocation database')}
+								<span class="about-modal__credit-licence">{geo.name}</span>
+							</li>
+						{/if}
+					{/if}
+				</ul>
+				<!-- eslint-enable svelte/no-navigation-without-resolve -->
+			</details>
 			<button
 				class="about-modal__close"
 				data-testid="appshell-about-close-btn"
@@ -88,6 +136,34 @@
 {/if}
 
 <style>
+	.about-modal__credits {
+		width: 100%;
+		text-align: start;
+		font-size: var(--text-xs);
+		color: var(--color-text-muted);
+	}
+
+	.about-modal__credits summary {
+		cursor: pointer;
+		text-align: center;
+		color: var(--color-text-subtle);
+	}
+
+	.about-modal__credit-list {
+		margin: var(--space-2) 0 0;
+		padding-inline-start: var(--space-4);
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+	}
+
+	/* The licence sits beside the name, dimmer: the name is the credit, the
+	   licence is the reason it is here. */
+	.about-modal__credit-licence {
+		margin-inline-start: var(--space-2);
+		color: var(--color-text-subtle);
+	}
+
 	.about-overlay {
 		position: fixed;
 		inset: 0;

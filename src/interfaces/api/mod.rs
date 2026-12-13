@@ -492,6 +492,7 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
             PreflightExistingFolderDto,
             PreflightExistingFileDto,
             PreflightKindConflictDto,
+            crate::application::dtos::file_dto::RenameFileDto,
             RenameFolderDto,
             MoveFolderDto,
             FolderListingDto,
@@ -594,6 +595,9 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
             // the DTO was the right fix rather than deleting it. That fix is
             // now applied — to BOTH listings, since `/api/auth/sessions`
             // documented `body = Object` too and returns the same rows.
+            // The address-plus-country value that replaced the bare string on
+            // three wire fields; see docs/plan/ip-geolocation.md.
+            crate::application::dtos::ip_geoloc_dto::IpGeoLocDto,
             crate::application::dtos::session_dto::SessionSummaryDto,
             crate::application::dtos::session_dto::SessionsPageDto,
             crate::domain::entities::session::SessionOrigin,

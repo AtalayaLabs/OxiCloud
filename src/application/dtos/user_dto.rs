@@ -213,6 +213,24 @@ pub struct FullUserDto {
     pub updated_at: DateTime<Utc>,
     /// Activity signal — private to the subject; admin sees it too.
     pub last_login_at: Option<DateTime<Utc>>,
+    /// Last observed request from this user, from ANY session, and where
+    /// from. Distinct from `last_login_at`: this moves whenever the account
+    /// does anything, that only on an interactive sign-in — so a desktop
+    /// client syncing nightly keeps this fresh and that stale.
+    ///
+    /// Written by `LastSeenTracker`'s batched flush, so it lags by up to its
+    /// 30 s window, and it comes from the APP clock while `last_login_at`
+    /// comes from the database's. Don't subtract one from the other.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<DateTime<Utc>>,
+    /// Omitted when absent rather than serialised as null, so the spec can
+    /// declare this as the TYPE directly instead of a `oneOf` union with
+    /// null — which OpenAPI 3.1 encodes correctly but which a diff tool can
+    /// only describe as `any`, and an untyped field is worse for a client
+    /// than an absent one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = crate::application::dtos::ip_geoloc_dto::IpGeoLocDto)]
+    pub last_seen_ip: Option<crate::application::dtos::ip_geoloc_dto::IpGeoLocDto>,
     /// Account-active flag — a deactivated user couldn't reach `/me`
     /// anyway, but admin needs to see it.
     pub active: bool,
@@ -224,6 +242,7 @@ pub struct FullUserDto {
     /// (`password_hash IS NOT NULL`). Kept off `PublicUserDto` because
     /// per-user auth adoption leaks through directory endpoints.
     pub has_password: bool,
+    pub sso_pending: bool,
     /// TRUE when the user has an OPAQUE envelope on file.
     pub opaque_registered: bool,
     /// TRUE when the user has completed ≥1 successful OPAQUE login.
@@ -373,10 +392,19 @@ impl FullUserDto {
             created_at: p.created_at,
             updated_at: p.updated_at,
             last_login_at: p.last_login_at,
+            last_seen_at: flags.last_seen_at,
+            // Unresolved here; the handler fills the country in one pass per
+            // response, so a page of users costs one lookup per DISTINCT
+            // address rather than one per row.
+            last_seen_ip: flags
+                .last_seen_ip
+                .clone()
+                .map(crate::application::dtos::ip_geoloc_dto::IpGeoLocDto::unresolved),
             active: p.active,
             storage_quota_bytes: p.storage_quota_bytes,
             storage_used_bytes: p.storage_used_bytes,
             has_password: flags.has_password,
+            sso_pending: flags.sso_pending,
             opaque_registered: flags.opaque_registered,
             opaque_migrated: flags.opaque_migrated,
         }
@@ -812,10 +840,13 @@ mod three_layer_quarantine {
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
                 last_login_at: None,
+                last_seen_at: None,
+                last_seen_ip: None,
                 active: true,
                 storage_quota_bytes: 0,
                 storage_used_bytes: 0,
                 has_password: true,
+                sso_pending: false,
                 opaque_registered: false,
                 opaque_migrated: false,
             },
@@ -894,15 +925,19 @@ mod three_layer_quarantine {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             last_login_at: None,
+            last_seen_at: None,
+            last_seen_ip: None,
             active: true,
             storage_quota_bytes: 10_737_418_240,
             storage_used_bytes: 0,
             has_password: true,
+            sso_pending: false,
             opaque_registered: false,
             opaque_migrated: false,
         };
         let json: Value = serde_json::to_value(&full).expect("FullUserDto serialises");
         for k in [
+            "sso_pending",
             "has_password",
             "opaque_registered",
             "opaque_migrated",
@@ -955,10 +990,19 @@ mod wire_shape_tests {
             created_at: epoch_to_datetime(1_700_000_000),
             updated_at: epoch_to_datetime(1_700_086_400),
             last_login_at: Some(epoch_to_datetime(1_700_000_300)),
+            last_seen_at: Some(epoch_to_datetime(1_700_086_000)),
+            // Resolved, so the serialisation test covers the populated
+            // shape: an admin list is the one surface where this is a
+            // nested object rather than a bare string.
+            last_seen_ip: Some(crate::application::dtos::ip_geoloc_dto::IpGeoLocDto {
+                ip: "198.51.100.7".into(),
+                country: Some("FR".into()),
+            }),
             active: true,
             storage_quota_bytes: 0,
             storage_used_bytes: 0,
             has_password: true,
+            sso_pending: false,
             opaque_registered: false,
             opaque_migrated: false,
         }

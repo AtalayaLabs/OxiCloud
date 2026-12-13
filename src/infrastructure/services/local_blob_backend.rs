@@ -102,7 +102,13 @@ async fn fsync_paths_parallel(paths: Vec<PathBuf>, strict: bool) -> Result<(), D
         tasks.push(tokio::task::spawn_blocking(
             move || -> Result<(), (PathBuf, std::io::Error)> {
                 for path in &group {
-                    let result = std::fs::File::open(path).and_then(|f| f.sync_all());
+                    let mut options = std::fs::OpenOptions::new();
+                    options.read(true);
+                    #[cfg(windows)]
+                    if strict {
+                        options.write(true);
+                    }
+                    let result = options.open(path).and_then(|f| f.sync_all());
                     if let Err(e) = result {
                         if strict {
                             return Err((path.clone(), e));
@@ -967,6 +973,17 @@ mod tests {
     use super::*;
     use futures::StreamExt;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn strict_sync_sweep_flushes_file_contents() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("chunk.blob");
+        std::fs::write(&path, b"durable chunk").unwrap();
+        fsync_paths_parallel(vec![path.clone()], true)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"durable chunk");
+    }
 
     /// 64-char fake hash with the given 2-char prefix (selects the prefix dir).
     fn fake_hash(prefix: &str) -> String {

@@ -15,6 +15,7 @@ pub mod folder_listing_dto;
 pub mod geo_dto;
 pub mod grant_dto;
 pub mod i18n_dto;
+pub mod ip_geoloc_dto;
 pub mod pagination;
 pub mod people_dto;
 pub mod photos_dto;

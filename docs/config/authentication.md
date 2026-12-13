@@ -364,3 +364,15 @@ token` in the DAV client. See
 - [OIDC / SSO](/config/oidc)
 - [Admin Settings](/config/admin-settings)
 - [Environment Variables](/config/env)
+
+## Administrator pre-provisioned SSO users
+
+An administrator may create an internal regular user with an email and
+`sso_pending: true`, omitting the password. This reserves the canonical user UUID
+so drive/group assignments can precede the first OIDC sign-in. A verified email
+from the configured provider must match exactly one active, internal, regular,
+unlinked pending user. Claiming the approval atomically adds the federation
+identity and consumes the pending flag; it does not replace credentials or IDs.
+A fallback password added before first SSO login therefore remains usable.
+Unapproved email matches still follow `auto_link_email_match`; this feature does
+not enable unrestricted email-based linking. Existing users default to not pending.

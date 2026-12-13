@@ -118,3 +118,34 @@ export function coarseTimeAgo(dateStr?: string | null): string {
 export function lastSeenAgo(value: string | null | undefined): string {
 	return relativeTimeAgo(value, { empty: t('time.never', 'Never'), invalidAsString: true });
 }
+
+/**
+ * Which of a user's two activity facts to show, and which one it is.
+ *
+ * `last_seen_at` is written by the server's batched rollup, which only
+ * advances a user's row when the new observation is more than five minutes
+ * newer — a cap on write amplification at the 10k-user target. The cost is
+ * that `last_seen_at` can be STALER than `last_login_at`: a sign-in inside
+ * that window is suppressed, so a user who just signed in reads as "3
+ * minutes ago" while `last_login_at` says "now".
+ *
+ * Showing `last_seen_at` unconditionally therefore displays the older of two
+ * known facts, which is how this was first shipped and what a real payload
+ * exposed. A sign-in IS an observation, so the later of the two is always
+ * the honest answer.
+ *
+ * Returns `null` when neither is known — a user who has never signed in.
+ */
+export function latestActivity(
+	lastSeenAt: string | null | undefined,
+	lastLoginAt: string | null | undefined
+): { at: string; isLogin: boolean } | null {
+	const seen = lastSeenAt ? Date.parse(lastSeenAt) : NaN;
+	const login = lastLoginAt ? Date.parse(lastLoginAt) : NaN;
+	const seenOk = !Number.isNaN(seen);
+	const loginOk = !Number.isNaN(login);
+
+	if (seenOk && (!loginOk || seen >= login)) return { at: lastSeenAt as string, isLogin: false };
+	if (loginOk) return { at: lastLoginAt as string, isLogin: true };
+	return null;
+}

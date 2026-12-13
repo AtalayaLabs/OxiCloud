@@ -42,12 +42,19 @@ interface AdminAdvisoryState {
 	 *  with no password login at all, where OPAQUE has nothing to
 	 *  replace. Drives the "move password login to OPAQUE" banner. */
 	opaqueMigrationRecommended: boolean;
+	/** `geoip_database_stale` from the dashboard DTO. True when a
+	 *  database IS loaded and its own build date is over 35 days old, so
+	 *  at least one monthly release has been missed. False when none is
+	 *  configured — the feature is simply off. Drives the "update the
+	 *  geolocation database" banner. */
+	geoipDatabaseStale: boolean;
 }
 
 const state = $state<AdminAdvisoryState>({
 	cacheRecommended: false,
 	notificationSinkMissing: false,
-	opaqueMigrationRecommended: false
+	opaqueMigrationRecommended: false,
+	geoipDatabaseStale: false
 });
 
 /** Reactive accessor — subscribe from a Svelte component via
@@ -67,6 +74,11 @@ export function setCacheRecommended(value: boolean): void {
 /** Mirror the `notification_sink_missing` flag — see field doc. */
 export function setNotificationSinkMissing(value: boolean): void {
 	if (state.notificationSinkMissing !== value) state.notificationSinkMissing = value;
+}
+
+/** Mirror the `geoip_database_stale` flag — see field doc. */
+export function setGeoipDatabaseStale(value: boolean): void {
+	if (state.geoipDatabaseStale !== value) state.geoipDatabaseStale = value;
 }
 
 /** Mirror the `opaque_migration_recommended` flag — see field doc. */
