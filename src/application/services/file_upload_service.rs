@@ -496,11 +496,7 @@ impl FileUploadService {
         )
         .map_err(|e| DomainError::internal_error("FileUpload", format!("rebuild entity: {e}")))?;
         let dto = FileDto::from(updated);
-        self.apply_storage_usage_delta(
-            blob.size as i64 - old_size as i64,
-            &dto.folder_id,
-            caller_id,
-        );
+        self.apply_storage_usage_delta(blob.size as i64 - old_size as i64, &dto.folder_id);
         if let Some(hook) = &self.file_lifecycle_hook {
             hook.on_file_updated(
                 file_id,
@@ -524,14 +520,12 @@ impl FileUploadService {
     /// O(N²) for a bulk upload). Drift — e.g. deletes, which don't decrement —
     /// is reconciled by the periodic sweep.
     ///
-    /// Post-D7: `file.owner_id` is now nullable and unpopulated on new
-    /// rows, so the envelope owner comes from `caller_id` (the user who
-    /// just did the upload). The user-side delta is guarded by
-    /// `add_user_storage_usage_delta_if_personal` — it only fires when
-    /// the target drive is `kind='personal'`, so a shared-drive upload
-    /// still doesn't touch any user envelope.
-    fn maybe_update_storage_usage(&self, file: &FileDto, caller_id: Uuid) {
-        self.apply_storage_usage_delta(file.size as i64, &file.folder_id, caller_id);
+    /// The user-side delta goes to the owner of the target Personal drive,
+    /// not the uploader: a grantee (or an external) writing into someone
+    /// else's folder must not be charged (#970). Shared drives touch no
+    /// user envelope.
+    fn maybe_update_storage_usage(&self, file: &FileDto) {
+        self.apply_storage_usage_delta(file.size as i64, &file.folder_id);
     }
 
     /// Same as [`Self::maybe_update_storage_usage`] but takes an explicit
@@ -539,7 +533,7 @@ impl FileUploadService {
     /// (`update_file_streaming_with_perms`) needs `new_size - old_size`,
     /// not the new size added a second time on top of what the old
     /// content already contributed.
-    fn apply_storage_usage_delta(&self, delta: i64, folder_id: &Option<String>, caller_id: Uuid) {
+    fn apply_storage_usage_delta(&self, delta: i64, folder_id: &Option<String>) {
         let Some(storage_service) = &self.storage_usage_service else {
             return;
         };
@@ -547,7 +541,6 @@ impl FileUploadService {
             return;
         }
 
-        let owner = Some(caller_id);
         let folder = folder_id.as_deref().and_then(|s| Uuid::parse_str(s).ok());
 
         // Per-user delta — only when the target drive is `kind='personal'`.
@@ -561,15 +554,15 @@ impl FileUploadService {
         // the unconditional delta. Without a folder id (root-level
         // upload — folder service refuses these) the user-side delta is
         // simply skipped; the sweep reconciles regardless.
-        if let (Some(owner), Some(folder)) = (owner, folder) {
+        if let Some(folder) = folder {
             let service_clone = Arc::clone(storage_service);
             tokio::spawn(
                 async move {
                     if let Err(e) = service_clone
-                        .add_user_storage_usage_delta_if_personal(owner, folder, delta)
+                        .add_user_storage_usage_delta_if_personal(folder, delta)
                         .await
                     {
-                        warn!("Failed to bump user storage for {owner} (folder {folder}): {e}");
+                        warn!("Failed to bump owner storage (folder {folder}): {e}");
                     }
                 }
                 .in_current_span(),
@@ -735,7 +728,7 @@ impl FileUploadService {
             "📡 STREAMING UPLOAD: {} ({} bytes, ID: {})",
             dto.name, blob.size, dto.id
         );
-        self.maybe_update_storage_usage(&dto, caller_id);
+        self.maybe_update_storage_usage(&dto);
         if let Some(hook) = &self.file_lifecycle_hook {
             hook.on_file_created(&dto.id, &dto.content_hash, &dto.mime_type, blob.is_new_blob);
         }
@@ -930,11 +923,7 @@ impl FileUploadUseCase for FileUploadService {
                     DomainError::internal_error("FileUpload", format!("rebuild entity: {e}"))
                 })?;
                 let dto = FileDto::from(updated);
-                self.apply_storage_usage_delta(
-                    blob.size as i64 - old_size as i64,
-                    &dto.folder_id,
-                    caller_id,
-                );
+                self.apply_storage_usage_delta(blob.size as i64 - old_size as i64, &dto.folder_id);
                 if let Some(hook) = &self.file_lifecycle_hook {
                     hook.on_file_updated(
                         &file_id,
@@ -972,7 +961,7 @@ impl FileUploadUseCase for FileUploadService {
             )
             .await?;
         let dto = FileDto::from(created);
-        self.maybe_update_storage_usage(&dto, caller_id);
+        self.maybe_update_storage_usage(&dto);
         if let Some(hook) = &self.file_lifecycle_hook {
             hook.on_file_created(&dto.id, &dto.content_hash, content_type, is_new_blob);
         }
