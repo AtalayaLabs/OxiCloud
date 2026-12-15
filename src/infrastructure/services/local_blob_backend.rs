@@ -370,8 +370,12 @@ impl BlobStorageBackend for LocalBlobBackend {
                 })?
                 .len();
 
-            // Idempotent: if blob already exists, just remove the source
-            if fs::try_exists(&blob_path).await.unwrap_or(false) {
+            // Idempotent: if blob already exists, just remove the source.
+            // Only NotFound means absent; other I/O errors propagate (#918).
+            if fs::try_exists(&blob_path)
+                .await
+                .map_err(DomainError::from)?
+            {
                 let _ = fs::remove_file(&source_path).await;
                 return Ok(file_size);
             }
@@ -686,7 +690,11 @@ impl BlobStorageBackend for LocalBlobBackend {
         let hash = hash.to_owned();
         Box::pin(async move {
             let blob_path = self.blob_path(&hash);
-            Ok(fs::try_exists(&blob_path).await.unwrap_or(false))
+            // `try_exists` maps only NotFound to false; any other I/O error is
+            // not proof of absence and must reach the caller (#918).
+            fs::try_exists(&blob_path).await.map_err(|e| {
+                DomainError::internal_error("Blob", format!("Failed to check blob {hash}: {e}"))
+            })
         })
     }
 
@@ -1093,6 +1101,23 @@ mod tests {
     ///
     /// Nothing covered enumeration before this, so both properties were
     /// accidental.
+    /// #918: an I/O error from the existence probe read as "absent", so
+    /// backend_migration counted it `source_missing` and flipped the backend.
+    /// A NUL byte gives a portable non-NotFound error (InvalidInput).
+    #[tokio::test]
+    async fn blob_exists_propagates_io_errors_other_than_not_found() {
+        let dir = TempDir::new().unwrap();
+        let backend = LocalBlobBackend::new(dir.path());
+        backend.initialize().await.unwrap();
+
+        assert!(!backend.blob_exists(&fake_hash("ab")).await.unwrap());
+        let res = backend.blob_exists("ab\0bad").await;
+        assert!(
+            res.is_err(),
+            "non-NotFound I/O error must be Err, got {res:?}"
+        );
+    }
+
     #[tokio::test]
     async fn list_blob_hashes_is_ordered_and_hash_cursor_resumes() {
         let dir = TempDir::new().unwrap();

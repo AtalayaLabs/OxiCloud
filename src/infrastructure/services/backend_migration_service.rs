@@ -1178,10 +1178,11 @@ impl BackendMigrationService {
     ) -> RunOutcome {
         // ── Failure gate ───────────────────────────────────────────
         // Refuse to flip the active backend if ANY blob failed to
-        // migrate. Flipping to a partial target strands live traffic
-        // on incomplete data — reads for the missing hashes would
-        // 404. Findings are already recorded per-blob in the batch
-        // loop; operator inspects, then either:
+        // migrate or was missing on the source (#918). Flipping to a
+        // partial target strands live traffic on incomplete data —
+        // reads for the missing hashes would 404. Findings are already
+        // recorded per-blob in the batch loop; operator inspects, then
+        // either:
         //   - retries (walk short-circuits on already-present blobs,
         //     so the retry costs only the failed ones), OR
         //   - fixes the source, retries, OR
@@ -1192,7 +1193,7 @@ impl BackendMigrationService {
         // active backend, and users shouldn't be locked out because
         // of a partial run. Progress snapshot cleared too so the
         // header middleware stops emitting.
-        if failed > 0 {
+        if let Some(reason) = cutover_refusal(failed, source_missing) {
             let readonly_persisted = persist_migration_readonly(self.pool.as_ref(), false)
                 .await
                 .is_ok();
@@ -1223,7 +1224,7 @@ impl BackendMigrationService {
             tracing::info!(
                 target: "audit",
                 event = "backend_migration.aborted",
-                reason = "blobs_failed",
+                reason = reason,
                 run_id = %store.run_id(),
                 active_backend_name = previous_active,
                 target_name = target_name,
@@ -1231,13 +1232,14 @@ impl BackendMigrationService {
                 skipped = skipped,
                 failed = failed,
                 source_missing = source_missing,
-                "🛑 backend_migration aborted — {failed} blob(s) failed, active backend left at \
-                 `{previous_active}`, readonly cleared. Inspect findings and retry, or accept \
+                "🛑 backend_migration aborted — {failed} blob(s) failed, {source_missing} missing \
+                 on source, active backend left at `{previous_active}`, readonly cleared. Inspect findings and retry, or accept \
                  the partial migration via `oxicloud storage select {target_name}`."
             );
             return RunOutcome::Failed {
                 message: format!(
-                    "{failed} blob(s) failed to migrate — active backend NOT switched \
+                    "{failed} blob(s) failed to migrate, {source_missing} missing on source — \
+                     active backend NOT switched \
                      (still `{previous_active}`). Retry the run (short-circuits on already-copied \
                      blobs) or accept the partial migration manually via \
                      `oxicloud storage select {target_name}`."
@@ -1329,6 +1331,18 @@ impl BackendMigrationService {
     }
 }
 
+/// Why the cutover must not flip, if it must not. A skipped blob is never
+/// success: `source_missing` blocks like `failed` (#918).
+fn cutover_refusal(failed: u64, source_missing: u64) -> Option<&'static str> {
+    if failed > 0 {
+        Some("blobs_failed")
+    } else if source_missing > 0 {
+        Some("source_missing")
+    } else {
+        None
+    }
+}
+
 /// Physical-storage identity string for a `NamedStorageEntry`. Two
 /// entries with the same identity point at the same physical
 /// location (same disk dir, same S3 bucket, same Azure container)
@@ -1416,4 +1430,18 @@ async fn collect_stream_bytes(
         buf.extend_from_slice(&bytes);
     }
     Ok(buf.freeze())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cutover_refusal;
+
+    /// #918: a run with only `source_missing` blobs (failed = 0) passed the
+    /// gate and flipped the active backend onto a target missing them.
+    #[test]
+    fn source_missing_refuses_the_cutover() {
+        assert_eq!(cutover_refusal(0, 18), Some("source_missing"));
+        assert_eq!(cutover_refusal(2, 18), Some("blobs_failed"));
+        assert_eq!(cutover_refusal(0, 0), None);
+    }
 }
