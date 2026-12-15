@@ -110,6 +110,25 @@ it('shows an Edit button for a WOPI-editable document', async () => {
 	await screen.findByTestId('file-viewer-dialog');
 	await waitFor(() => expect(screen.getByTestId('file-viewer-edit-btn')).toBeTruthy());
 });
+it('opens an office document straight in the editor, but not when read-only', async () => {
+	cw.mockResolvedValue(true);
+	const odt = file({
+		name: 'a.odt',
+		mime_type: 'application/vnd.oasis.opendocument.text',
+		category: 'Other'
+	});
+	const editable = render(FileViewer, { props: { open: true, file: odt } });
+	await screen.findByTestId('wopi-editor-dialog');
+	editable.unmount();
+
+	cw.mockClear();
+	render(FileViewer, { props: { open: true, file: odt, readOnly: true } });
+	await screen.findByTestId('file-viewer-dialog');
+	await waitFor(() => expect(cw).toHaveBeenCalled());
+	await Promise.resolve();
+	expect(screen.queryByTestId('wopi-editor-dialog')).toBeNull();
+	expect(screen.getByTestId('file-viewer-download-link')).toBeTruthy();
+});
 it('exposes download and open-in-new-tab links', async () => {
 	render(FileViewer, { props: { open: true, file: file() } });
 	await screen.findByTestId('file-viewer-dialog');
