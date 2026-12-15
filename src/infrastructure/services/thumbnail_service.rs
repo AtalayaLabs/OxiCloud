@@ -23,6 +23,7 @@ use tokio::fs;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
+use crate::application::ports::dedup_ports::DerivedBlobRef;
 use crate::application::ports::thumbnail_ports::{
     ThumbnailFormat, ThumbnailPort, ThumbnailSize as PortThumbnailSize, ThumbnailStatsDto,
 };
@@ -746,20 +747,14 @@ impl ThumbnailService {
     /// row yet falls through to the source-keyed form, so those bytes keep
     /// today's coarse validator until the import backfills the row. No worse
     /// than current behaviour, and it disappears with the migration.
-    pub async fn thumbnail_content_id(
-        &self,
-        file_id: &str,
+    pub fn thumbnail_content_id(
         blob_hash: &str,
         size: ThumbnailSize,
         format: ThumbnailFormat,
-        dedup: Option<&BlobHandler>,
+        attached: Option<&DerivedBlobRef>,
     ) -> String {
-        if let Some(dedup) = dedup
-            && let Some(attached) = dedup
-                .find_attached_blob(file_id, "preview", size.dir_name())
-                .await
-        {
-            return attached.blob_hash;
+        if let Some(attached) = attached {
+            return attached.blob_hash.clone();
         }
         format!(
             "thumb-{}-{}-{}",
@@ -767,6 +762,18 @@ impl ThumbnailService {
             size.dir_name(),
             format.as_str()
         )
+    }
+
+    /// The preview the user attached to `file_id`, if any. Resolve once per
+    /// request and pass it to both the ETag and the read path (#921).
+    pub async fn find_attached_preview(
+        dedup: &BlobHandler,
+        file_id: &str,
+        size: ThumbnailSize,
+    ) -> Option<DerivedBlobRef> {
+        dedup
+            .find_attached_blob(file_id, "preview", size.dir_name())
+            .await
     }
 
     /// Drain a blob through the dedup stack into memory.
@@ -813,6 +820,9 @@ impl ThumbnailService {
         // not dyn-compatible anyway. `None` means sidecar-only — exactly
         // today's behaviour, which is what the port impl wants.
         dedup: Option<&BlobHandler>,
+        // From [`Self::find_attached_preview`]; resolved by the caller so a
+        // request does the lookup once, not once per call (#921).
+        attached: Option<&DerivedBlobRef>,
     ) -> Option<Bytes> {
         // A file-specific override beats anything derived from the content,
         // and that has to hold at EVERY tier — including RAM. Checking the
@@ -862,9 +872,7 @@ impl ThumbnailService {
         // silently falls back to a rendered thumbnail, or to none at all for
         // a PDF that has no server-side render path.
         if let Some(dedup) = dedup
-            && let Some(attached) = dedup
-                .find_attached_blob(file_id, "preview", size.dir_name())
-                .await
+            && let Some(attached) = attached
             && let Some(bytes) =
                 Self::read_blob_to_bytes(dedup, &attached.blob_hash, file_id, size).await
         {
@@ -2008,8 +2016,15 @@ impl ThumbnailPort for ThumbnailService {
         // `None` — the abstract port has no BlobHandler handle, so it stays
         // sidecar-only. Callers wanting the tier-3 fallback use the concrete
         // method, which both handlers already do.
-        self.get_cached_thumbnail(file_id, blob_hash, size.into(), ThumbnailFormat::Webp, None)
-            .await
+        self.get_cached_thumbnail(
+            file_id,
+            blob_hash,
+            size.into(),
+            ThumbnailFormat::Webp,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn store_external_thumbnail(
@@ -2257,7 +2272,7 @@ mod tier_selection_tests {
 
         assert!(svc.legacy_tier_active());
         let got = svc
-            .get_cached_thumbnail(FILE_ID, Some(HASH), SIZE, FMT, None)
+            .get_cached_thumbnail(FILE_ID, Some(HASH), SIZE, FMT, None, None)
             .await;
         assert_eq!(got.as_deref(), Some(&b"legacy"[..]));
     }
@@ -2274,7 +2289,7 @@ mod tier_selection_tests {
         svc.legacy_sidecars.store(false, Ordering::Relaxed);
 
         let got = svc
-            .get_cached_thumbnail(FILE_ID, Some(HASH), SIZE, FMT, None)
+            .get_cached_thumbnail(FILE_ID, Some(HASH), SIZE, FMT, None, None)
             .await;
         assert!(got.is_none(), "inert tier must not touch the filesystem");
     }
@@ -2301,7 +2316,7 @@ mod tier_selection_tests {
             .await;
 
         let got = svc
-            .get_cached_thumbnail(FILE_ID, Some(HASH), SIZE, FMT, None)
+            .get_cached_thumbnail(FILE_ID, Some(HASH), SIZE, FMT, None, None)
             .await;
         assert_eq!(got.as_deref(), Some(&b"uploaded-by-user"[..]));
     }
@@ -2322,7 +2337,7 @@ mod tier_selection_tests {
         write_ext_sidecar(tmp.path(), b"uploaded-on-disk").await;
 
         let got = svc
-            .get_cached_thumbnail(FILE_ID, Some(HASH), SIZE, FMT, None)
+            .get_cached_thumbnail(FILE_ID, Some(HASH), SIZE, FMT, None, None)
             .await;
         assert_eq!(got.as_deref(), Some(&b"uploaded-on-disk"[..]));
     }
@@ -2343,7 +2358,7 @@ mod tier_selection_tests {
             .await;
 
         let got = svc
-            .get_cached_thumbnail(FILE_ID, Some(HASH), SIZE, FMT, None)
+            .get_cached_thumbnail(FILE_ID, Some(HASH), SIZE, FMT, None, None)
             .await;
         assert_eq!(got.as_deref(), Some(&b"in-ram"[..]));
     }
@@ -2359,7 +2374,7 @@ mod tier_selection_tests {
         write_blob_sidecar(tmp.path(), b"only-on-disk").await;
 
         let got = svc
-            .get_cached_thumbnail(FILE_ID, Some(HASH), SIZE, FMT, None)
+            .get_cached_thumbnail(FILE_ID, Some(HASH), SIZE, FMT, None, None)
             .await;
         assert_eq!(got.as_deref(), Some(&b"only-on-disk"[..]));
     }
@@ -2375,7 +2390,7 @@ mod tier_selection_tests {
         let svc = service(tmp.path());
         write_ext_sidecar(tmp.path(), b"uploaded").await;
 
-        svc.get_cached_thumbnail(FILE_ID, Some(HASH), SIZE, FMT, None)
+        svc.get_cached_thumbnail(FILE_ID, Some(HASH), SIZE, FMT, None, None)
             .await;
 
         assert_eq!(
@@ -2406,7 +2421,7 @@ mod tier_selection_tests {
 
         write_blob_sidecar(tmp.path(), b"content-keyed").await;
         assert!(
-            svc.get_cached_thumbnail(FILE_ID, None, SIZE, FMT, None)
+            svc.get_cached_thumbnail(FILE_ID, None, SIZE, FMT, None, None)
                 .await
                 .is_none(),
             "without a hash the content tiers are unreachable"
@@ -2414,7 +2429,7 @@ mod tier_selection_tests {
 
         write_ext_sidecar(tmp.path(), b"per-file").await;
         assert_eq!(
-            svc.get_cached_thumbnail(FILE_ID, None, SIZE, FMT, None)
+            svc.get_cached_thumbnail(FILE_ID, None, SIZE, FMT, None, None)
                 .await
                 .as_deref(),
             Some(&b"per-file"[..]),
@@ -2457,12 +2472,31 @@ mod tier_selection_tests {
         write_blob_sidecar(tmp.path(), b"real-bytes").await;
 
         let got = svc
-            .get_cached_thumbnail(FILE_ID, Some(HASH), SIZE, FMT, None)
+            .get_cached_thumbnail(FILE_ID, Some(HASH), SIZE, FMT, None, None)
             .await;
         assert_eq!(
             got.as_deref(),
             Some(&b"real-bytes"[..]),
             "a negative entry must fall through, not be served"
+        );
+    }
+
+    /// #921: the attached-preview lookup ran once for the ETag and again in
+    /// the read path. It is now resolved once and passed in; the ETag must
+    /// name the passed-in preview, not ignore it and fall back to the source.
+    #[test]
+    fn content_id_uses_the_passed_in_attached_preview() {
+        let attached = DerivedBlobRef {
+            blob_hash: "attached-hash".into(),
+            content_type: "image/jpeg".into(),
+        };
+        assert_eq!(
+            ThumbnailService::thumbnail_content_id(HASH, SIZE, FMT, Some(&attached)),
+            "attached-hash"
+        );
+        assert_eq!(
+            ThumbnailService::thumbnail_content_id(HASH, SIZE, FMT, None),
+            format!("thumb-{HASH}-{}-{}", SIZE.dir_name(), FMT.as_str())
         );
     }
 }

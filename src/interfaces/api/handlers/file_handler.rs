@@ -26,6 +26,7 @@ use crate::common::di::AppState;
 use crate::domain::errors::DomainError;
 use crate::domain::services::external_mount_id::{NodeId, virtual_file_etag};
 use crate::domain::services::name_conflict::ConflictPolicy;
+use crate::infrastructure::services::thumbnail_service::ThumbnailService;
 use crate::interfaces::errors::AppError;
 use crate::interfaces::middleware::auth::{AuthUser, CallerSubjects};
 use crate::interfaces::range_requests::not_modified_response;
@@ -894,17 +895,21 @@ impl FileHandler {
         // same tier precedence the read path uses — an uploaded preview's own
         // hash, else a derived thumbnail's own hash, else the source-keyed
         // form. See `ThumbnailService::thumbnail_content_id`.
+        // Looked up once and shared with every read below (#921).
+        let attached = ThumbnailService::find_attached_preview(
+            &state.core.blob_handler,
+            &id,
+            thumb_size.into(),
+        )
+        .await;
         let etag = format!(
             "\"{}\"",
-            thumbnail_service
-                .thumbnail_content_id(
-                    &id,
-                    &blob_hash,
-                    thumb_size.into(),
-                    format,
-                    Some(&state.core.blob_handler),
-                )
-                .await
+            ThumbnailService::thumbnail_content_id(
+                &blob_hash,
+                thumb_size.into(),
+                format,
+                attached.as_ref(),
+            )
         );
         if let Some(if_none_match) = headers.get(header::IF_NONE_MATCH)
             && let Ok(val) = if_none_match.to_str()
@@ -932,6 +937,7 @@ impl FileHandler {
                 thumb_size.into(),
                 format,
                 Some(&state.core.blob_handler),
+                attached.as_ref(),
             )
             .await
         {
@@ -987,6 +993,7 @@ impl FileHandler {
                 thumb_size.into(),
                 format,
                 Some(&state.core.blob_handler),
+                attached.as_ref(),
             )
             .await
         {
@@ -1019,6 +1026,7 @@ impl FileHandler {
                     thumb_size.into(),
                     ThumbnailFormat::Webp,
                     Some(&state.core.blob_handler),
+                    attached.as_ref(),
                 )
                 .await
             {
