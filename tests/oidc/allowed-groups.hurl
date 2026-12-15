@@ -68,8 +68,8 @@ GET {{base_url}}/api/admin/users?limit=500
 
 HTTP 200
 [Asserts]
-jsonpath "$.users[?(@.username=='oidc_user')]" count == 1
-jsonpath "$.users[?(@.username=='oidcnopicture')]" count == 0
+jsonpath "$.users[*].user.username" contains "oidc_user"
+jsonpath "$.users[*].user.username" not contains "oidcnopicture"
 
 
 # Control: the same user in the allowed group is provisioned, so the
