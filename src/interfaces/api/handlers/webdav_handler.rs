@@ -1067,6 +1067,7 @@ async fn handle_proppatch(
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
         if_header_owned.as_deref(),
+        drive_id,
         &path,
         None,
     ) {
@@ -1818,27 +1819,15 @@ fn evaluate_if_header(
 pub(crate) fn enforce_native_lock(
     lock_store: &crate::infrastructure::services::webdav_lock_service::WebDavLockStore,
     if_header: Option<&str>,
+    drive_id: Uuid,
     path: &str,
     current_etag: Option<&str>,
 ) -> Option<Response<Body>> {
-    // Check the exact path, then walk up parent collections for depth-infinity
-    // locks (RFC 4918 §6.1: a lock on a collection with Depth: infinity also
-    // covers all descendant members).
-    let entry = lock_store.get_by_path(path).or_else(|| {
-        let mut p = path;
-        loop {
-            let idx = p.rfind('/')?;
-            p = &p[..idx];
-            if p.is_empty() {
-                return None;
-            }
-            if let Some(e) = lock_store.get_by_path(p)
-                && e.info.depth.eq_ignore_ascii_case("infinity")
-            {
-                return Some(e);
-            }
-        }
-    });
+    // Check the exact (drive_id, path), then walk up parent collections
+    // within the SAME drive for depth-infinity locks (RFC 4918 §6.1: a
+    // lock on a collection with Depth: infinity also covers all
+    // descendant members, scoped to its drive — #915).
+    let entry = lock_store.get_effective_lock(drive_id, path);
 
     let active_lock_token = entry.as_ref().map(|e| e.info.token.as_str());
     let locked = entry.is_some();
@@ -2043,6 +2032,7 @@ async fn handle_put(
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
         if_header_owned.as_deref(),
+        drive_id,
         &path,
         current_etag.as_deref(),
     ) {
@@ -2452,6 +2442,7 @@ async fn handle_patch(
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
         if_header_owned.as_deref(),
+        drive_id,
         &path,
         Some(&file.etag),
     ) {
@@ -2834,6 +2825,7 @@ async fn handle_delete(
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
         if_header_owned.as_deref(),
+        drive_id,
         &path,
         None,
     ) {
@@ -2969,11 +2961,12 @@ async fn handle_move(
 
     // Active-lock guard on the SOURCE (RFC 4918 §9.10.4): the move
     // removes the source resource, which counts as modifying it. The
-    // guard runs AFTER scope resolution so its lookup keys on the DB
-    // path — same key `handle_lock` used when it registered the lock.
+    // guard runs AFTER scope resolution so its lookup keys on the
+    // `(drive_id, db_path)` pair that `handle_lock` registered.
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
         if_header_owned.as_deref(),
+        src_drive_id,
         &source_path,
         None,
     ) {
@@ -2986,6 +2979,7 @@ async fn handle_move(
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
         if_header_owned.as_deref(),
+        dst_drive_id,
         &destination_path,
         None,
     ) {
@@ -3275,6 +3269,7 @@ async fn handle_copy(
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
         if_header_owned.as_deref(),
+        dst_drive_id,
         &destination_path,
         None,
     ) {
@@ -3466,37 +3461,33 @@ async fn handle_lock(
     path: String,
 ) -> Result<Response<Body>, AppError> {
     let user = extract_user(&req)?;
+    let client_path = path.trim_matches('/').to_string();
 
-    // Scope resolution BEFORE the collection probe so `path` becomes
-    // the drive-scoped DB path everywhere downstream — critically the
-    // `lock_store.acquire(&path, …)` call must use the SAME key that
-    // `enforce_native_lock` will look up from the write verbs
-    // (PUT/DELETE/MOVE/COPY/PROPPATCH), all of which pass the DB path.
-    // Locking the URL path here and looking up the DB path in PUT
-    // would silently defeat the lock — that's the regression this
-    // shape prevents.
-    let (drive_id, path) = if path.is_empty() || path == "/" {
-        (Uuid::nil(), path)
-    } else {
-        let scope = resolve_webdav_scope_or_405(&state, user.id, &path).await?;
-        (scope.drive_id, scope.db_path)
-    };
+    // Scope resolution BEFORE the collection probe so every lock key
+    // carries BOTH `(drive_id, db_path)` — matching what
+    // `enforce_native_lock` looks up from PUT/PATCH/DELETE/MOVE/COPY/
+    // PROPPATCH on both WebDAV surfaces (#915). Resolving bare `/webdav/`
+    // through `resolve_webdav_scope_or_405` maps it to the caller's
+    // default drive root in Mode B and returns 405 on the synthetic
+    // drive-listing pseudo-root in Mode A.
+    let scope = resolve_webdav_scope_or_405(&state, user.id, &path).await?;
+    let drive_id = scope.drive_id;
+    let path = scope.db_path;
 
-    // Determine collection-vs-file for href shape AND resolve the
-    // target for AuthZ. Root + known folders → collection; existing
-    // files → file; missing path → lock-null (RFC 4918 §7.3 /
-    // §9.10.1, used by Office save flows). AuthZ per case:
-    //   * Existing folder / file → `Update` on the resource.
-    //   * Lock-null (target doesn't exist yet) → `Create` on the
-    //     parent folder (the lock reserves the URL for a future PUT
-    //     that would need `Create` anyway; deny here so a Viewer
-    //     can't create a lock-null placeholder on someone else's
-    //     namespace).
-    // Denial routes through `NotFound` (anti-enum), matching the
-    // rest of the WebDAV surface.
-    let (is_collection, lockable_resource) = if path.is_empty() {
-        (true, None)
-    } else if let Ok(folder) = state
+    // Determine collection-vs-file for href shape, whether the target is
+    // currently unmapped (RFC 4918 §9.10.4), and enforce AuthZ:
+    //   * Existing folder / file → `Update` on the resource (status 200).
+    //   * Unmapped URL → `Create` on the parent folder (or drive root);
+    //     acquiring a new lock creates an empty resource and returns 201.
+    // Denial routes through `NotFound` (anti-enum), matching the rest of
+    // the WebDAV surface.
+    enum LockTarget {
+        ExistingFolder,
+        ExistingFile,
+        Unmapped { parent_folder_id: Option<String> },
+    }
+
+    let target = if let Ok(folder) = state
         .applications
         .folder_service
         .get_folder_by_path(&path, drive_id)
@@ -3512,7 +3503,7 @@ async fn handle_lock(
                 Resource::Folder(uuid),
             )
             .await?;
-        (true, Some(Resource::Folder(uuid)))
+        LockTarget::ExistingFolder
     } else if let Ok(file) = state
         .applications
         .file_retrieval_service
@@ -3529,21 +3520,18 @@ async fn handle_lock(
                 Resource::File(uuid),
             )
             .await?;
-        (false, Some(Resource::File(uuid)))
+        LockTarget::ExistingFile
     } else {
-        // Lock-null: authorise on the parent folder. The last `/` in
-        // `path` splits parent from name; empty parent means the drive
-        // root (which itself was already resolved above — the caller
-        // must have Read on it to have gotten this far via
-        // `resolve_webdav_scope`).
+        // Unmapped URL (RFC 4918 §9.10.4): parent collection MUST exist
+        // (409 Conflict otherwise) and caller MUST have Create permission.
         let parent_path = path.rfind('/').map(|i| &path[..i]).unwrap_or("");
-        if !parent_path.is_empty() {
+        let parent_folder_id = if !parent_path.is_empty() {
             let parent = state
                 .applications
                 .folder_service
                 .get_folder_by_path(parent_path, drive_id)
                 .await
-                .map_err(|_| AppError::conflict("Parent folder not found for lock-null"))?;
+                .map_err(|_| AppError::conflict("Parent folder not found for LOCK"))?;
             let parent_uuid = Uuid::parse_str(&parent.id).map_err(|e| {
                 AppError::internal_error(format!("Parent folder id is not a UUID: {e}"))
             })?;
@@ -3555,12 +3543,22 @@ async fn handle_lock(
                     Resource::Folder(parent_uuid),
                 )
                 .await?;
-        }
-        // No resource to authorise directly — the lock reserves the URL,
-        // downstream PUT will re-authorise via its own Create/Update.
-        (false, None)
+            Some(parent.id)
+        } else {
+            state
+                .authorization
+                .require(
+                    Subject::User(user.id),
+                    Permission::Create,
+                    Resource::Drive(drive_id),
+                )
+                .await?;
+            None
+        };
+        LockTarget::Unmapped { parent_folder_id }
     };
-    let _ = lockable_resource;
+
+    let is_collection = matches!(target, LockTarget::ExistingFolder);
 
     // Get the headers that we need
     let depth = req
@@ -3604,6 +3602,23 @@ async fn handle_lock(
             .trim_end_matches(">)")
             .to_string();
 
+        // RFC 4918 §9.10.2: the Request-URI MUST fall within the scope of
+        // the lock identified by the token (same drive + matching path or
+        // Depth: infinity ancestor), and only the lock owner may refresh.
+        let existing = lock_store.get_by_token(&token).ok_or_else(|| {
+            AppError::precondition_failed(format!("Lock token not found or expired: {}", token))
+        })?;
+        if !existing.covers(drive_id, &path)
+            || existing
+                .caller_user_id
+                .is_some_and(|owner_id| owner_id != user.id)
+        {
+            return Err(AppError::precondition_failed(format!(
+                "Lock token does not apply to this resource: {}",
+                token
+            )));
+        }
+
         // Refresh the lock in the store (extends TTL)
         let entry = lock_store
             .refresh(&token, timeout.as_deref())
@@ -3613,9 +3628,9 @@ async fn handle_lock(
 
         // Generate response — collection vs file href chosen above.
         let href = if is_collection {
-            webdav_collection_href(&path)
+            webdav_collection_href(&client_path)
         } else {
-            webdav_href(&path)
+            webdav_href(&client_path)
         };
         let mut response_body = Vec::new();
         WebDavAdapter::generate_lock_response(&mut response_body, &entry.info, &href).map_err(
@@ -3643,11 +3658,12 @@ async fn handle_lock(
             type_,
         };
 
-        // Try to acquire the lock (conflict detection via moka store).
-        // `caller_user_id` is stamped on the entry so `handle_unlock`
-        // can enforce RFC 4918 §9.11's owner-only rule.
+        // Try to acquire the lock (conflict detection via moka store,
+        // scoped to `(drive_id, path)`). `caller_user_id` is stamped on
+        // the entry so `handle_unlock` and refresh can enforce RFC 4918
+        // §9.11's owner-only rule.
         let entry = lock_store
-            .acquire(&path, lock_info, Some(user.id))
+            .acquire(drive_id, &path, lock_info, Some(user.id))
             .map_err(|existing| {
                 AppError::locked(format!(
                     "Resource already locked by token {}",
@@ -3655,11 +3671,56 @@ async fn handle_lock(
                 ))
             })?;
 
+        // RFC 4918 §9.10.4 / §7.3: LOCK on an unmapped URL creates an
+        // empty resource and responds with 201 Created instead of 200 OK.
+        // Roll back the lock if creating the empty resource fails so no
+        // phantom lock is left on a missing URL.
+        let status = match target {
+            LockTarget::Unmapped { parent_folder_id } => {
+                let filename = crate::common::mime_detect::filename_from_path(&path).to_string();
+                let max_upload = state.core.config.storage.direct_put_max_bytes;
+                let ingested = match crate::interfaces::upload_ingest::ingest_body_to_cas(
+                    Body::empty(),
+                    &state.core.blob_handler,
+                    &filename,
+                    "application/octet-stream",
+                    max_upload,
+                )
+                .await
+                {
+                    Ok(ingested) => ingested,
+                    Err(e) => {
+                        lock_store.release(&entry.info.token);
+                        return Err(e);
+                    }
+                };
+                let content_type = ingested.content_type.clone();
+                if let Err(e) = state
+                    .applications
+                    .file_upload_service
+                    .upload_file_streaming_with_perms(
+                        filename,
+                        parent_folder_id,
+                        content_type,
+                        ingested.stored(),
+                        user.id,
+                        None,
+                    )
+                    .await
+                {
+                    lock_store.release(&entry.info.token);
+                    return Err(AppError::from(e));
+                }
+                StatusCode::CREATED
+            }
+            LockTarget::ExistingFolder | LockTarget::ExistingFile => StatusCode::OK,
+        };
+
         // Generate response — collection vs file href chosen above.
         let href = if is_collection {
-            webdav_collection_href(&path)
+            webdav_collection_href(&client_path)
         } else {
-            webdav_href(&path)
+            webdav_href(&client_path)
         };
         let mut response_body = Vec::new();
         WebDavAdapter::generate_lock_response(&mut response_body, &entry.info, &href).map_err(
@@ -3667,7 +3728,7 @@ async fn handle_lock(
         )?;
 
         Ok(Response::builder()
-            .status(StatusCode::OK)
+            .status(status)
             .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
             .header(HEADER_LOCK_TOKEN, format!("<{}>", entry.info.token))
             .body(Body::from(response_body))
@@ -4133,5 +4194,93 @@ mod tests {
             r#"W/"aaa", "bbb""#,
             Some("aaa")
         ));
+    }
+
+    // ── #915: Drive-scoped WebDAV lock enforcement ──────────────────
+    //
+    // Pre-fix, `enforce_native_lock` looked up locks by bare DB path
+    // (`"Personal/lk.txt"`), so one user locking a file in their personal
+    // drive caused 423 Locked on the same relative path in every other
+    // user's drive.
+    #[test]
+    fn enforce_native_lock_isolates_drives() {
+        use crate::application::adapters::webdav_adapter::{LockScope, LockType};
+        use crate::infrastructure::services::webdav_lock_service::WebDavLockStore;
+
+        let store = WebDavLockStore::new(16);
+        let drive_admin = Uuid::new_v4();
+        let drive_bob = Uuid::new_v4();
+
+        store
+            .acquire(
+                drive_bob,
+                "Personal/lk.txt",
+                LockInfo {
+                    token: "opaquelocktoken:bob-file".to_owned(),
+                    owner: Some("bob".to_owned()),
+                    depth: "0".to_owned(),
+                    timeout: Some("Second-600".to_owned()),
+                    scope: LockScope::Exclusive,
+                    type_: LockType::Write,
+                },
+                None,
+            )
+            .expect("bob acquires lock");
+
+        // Admin's drive has the same relative DB path and MUST NOT be blocked.
+        assert!(
+            enforce_native_lock(&store, None, drive_admin, "Personal/lk.txt", None).is_none(),
+            "lock in bob's drive must not block admin's drive"
+        );
+
+        // Bob's drive IS blocked without the lock token, and allowed with it.
+        let blocked = enforce_native_lock(&store, None, drive_bob, "Personal/lk.txt", None)
+            .expect("bob's drive must be locked");
+        assert_eq!(blocked.status(), StatusCode::LOCKED);
+        assert!(
+            enforce_native_lock(
+                &store,
+                Some("(<opaquelocktoken:bob-file>)"),
+                drive_bob,
+                "Personal/lk.txt",
+                None,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn enforce_native_lock_depth_infinity_root_scoped_to_drive() {
+        use crate::application::adapters::webdav_adapter::{LockScope, LockType};
+        use crate::infrastructure::services::webdav_lock_service::WebDavLockStore;
+
+        let store = WebDavLockStore::new(16);
+        let drive_admin = Uuid::new_v4();
+        let drive_bob = Uuid::new_v4();
+
+        store
+            .acquire(
+                drive_bob,
+                "Personal",
+                LockInfo {
+                    token: "opaquelocktoken:bob-root".to_owned(),
+                    owner: Some("bob".to_owned()),
+                    depth: "infinity".to_owned(),
+                    timeout: Some("Second-600".to_owned()),
+                    scope: LockScope::Exclusive,
+                    type_: LockType::Write,
+                },
+                None,
+            )
+            .expect("bob acquires root lock");
+
+        assert!(
+            enforce_native_lock(&store, None, drive_admin, "Personal/lk.txt", None).is_none(),
+            "root lock in bob's drive must not bleed into admin's drive"
+        );
+
+        let blocked = enforce_native_lock(&store, None, drive_bob, "Personal/lk.txt", None)
+            .expect("bob's descendant must be covered by bob's root Depth: infinity lock");
+        assert_eq!(blocked.status(), StatusCode::LOCKED);
     }
 }
