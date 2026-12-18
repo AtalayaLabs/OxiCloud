@@ -216,7 +216,11 @@ pdf-extract = "0.12.0"
 # cargo builds two copies of it.
 lopdf = "0.42.0"
 nom-exif = "3.6.1"
-extism = { version = "1.41", optional = true }
+# 1.42 is a SECURITY bump, not a routine one: 1.41 pinned `wasmtime = "49"`,
+# an unsupported line that accumulated 14 advisories with no patched 49.x
+# possible. 1.42 moves to `wasmtime = "50.0.4"`, which resolves to the patched
+# 50.0.5. See the `plugins` feature comment below and `.cargo/audit.toml`.
+extism = { version = "1.42", optional = true }
 toml = "1.1.2"
 file-rotate = { version = "0.7.6", optional = true }
 ort = { version = "2.0.0-rc.12", default-features = false, features = ["load-dynamic", "ndarray", "tracing", "api-24"], optional = true }
@@ -262,18 +266,22 @@ dev = ["plugins", "dev_tools", "test_utils"]
 # WASM plugin runtime (Extism). Opt-in: bundles wasmtime, a large engine most
 # deployments won't use. Activation also requires OXICLOUD_ENABLE_PLUGINS=true.
 #
-# ⚠️ SECURITY, as of 2026-12-06: enabling this links wasmtime 49.0.4, which
-# carries 14 advisories disclosed 2026-12-04 — including RUSTSEC-2026-0634 at
-# 9.8, plus guest-triggerable memory-safety and sandbox bugs. There is NO
-# patched 49.x and there will not be: extism 1.41.0 (the latest) pins
-# `wasmtime = "49"`, while wasmtime backports only to its supported lines
-# (48, 50, 51). Default builds, the Docker image and the release binaries do
-# NOT enable this feature, so shipped artefacts are unaffected.
+# SECURITY HISTORY, resolved 2026-12-18. Between 2026-12-04 and this bump,
+# enabling the feature linked wasmtime 49.0.4 — 14 advisories, including
+# RUSTSEC-2026-0634 at 9.8, plus guest-triggerable memory-safety and sandbox
+# bugs. No patched 49.x was possible: extism 1.41 pinned `wasmtime = "49"`,
+# an unsupported line, while wasmtime backports only to 48, 50 and 51.
 #
-# If you enable it, treat every plugin binary as trusted code running with
-# the server's privileges — the sandbox it would normally give you is the
-# part that is unpatched. Rationale, the per-advisory reasoning and the
-# un-ignore trigger are in `.cargo/audit.toml`.
+# extism 1.42 moves to `wasmtime = "50.0.4"`, which resolves to **50.0.5** —
+# inside the patched range for every one of those advisories and for the three
+# disclosed since (RUSTSEC-2026-0691/0692/0693). The sandbox is a sandbox
+# again, so the "treat every plugin as trusted code" warning that stood here
+# no longer applies.
+#
+# Shipped artefacts were never affected either way: default builds, the Docker
+# image (`cargo build --release --bin enoiko`) and the release binaries
+# (`--features bundled-assets`) do not enable this feature. Per-advisory
+# reasoning lives in `.cargo/audit.toml`.
 plugins = ["dep:extism", "dep:file-rotate"]
 # Empty marker feature that gates the `load-seed` binary so it isn't built
 # by default (and skipped in prod Docker builds). Kept separate from
