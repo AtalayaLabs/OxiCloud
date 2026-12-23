@@ -251,21 +251,14 @@ impl DriveManagementService {
         )
         .await?;
 
-        // Demotion of the last owner = last-owner protection trips. A fresh
-        // owner-role write or any non-owner subject is fine; only the case
-        // "this subject is currently the only owner AND the new role is not
-        // owner" is refused. Applies to admin-bypass too: orphaning a
-        // shared drive is the same category error regardless of who fires
-        // the request.
-        if !matches!(role, Role::Owner) {
-            self.refuse_if_last_owner_change(drive_id, subject, caller_id)
-                .await?;
-        }
-
+        // Last-owner protection, checked and written in one transaction. An
+        // expiry on the last owner counts too: it orphans the drive later.
+        // Applies to admin-bypass as well.
         let grant = self
             .authz
-            .set_role(caller_id, subject, role, resource, expires_at)
-            .await?;
+            .set_drive_role_keeping_owner(caller_id, drive_id, subject, role, expires_at)
+            .await?
+            .ok_or_else(|| last_owner_refused(drive_id, subject, caller_id))?;
 
         // Drop the entire drive-role cache for this drive so the new
         // grant is visible on the very next `check` — without this, a
@@ -345,10 +338,13 @@ impl DriveManagementService {
         )
         .await?;
 
-        self.refuse_if_last_owner_change(drive_id, subject, caller_id)
-            .await?;
-
-        self.authz.clear_role(subject, resource).await?;
+        if !self
+            .authz
+            .clear_drive_role_keeping_owner(drive_id, subject)
+            .await?
+        {
+            return Err(last_owner_refused(drive_id, subject, caller_id));
+        }
 
         // Mirror of `set_member_role`'s cache invalidation: after
         // clearing a role we MUST drop the `drive_role_cache` entries
@@ -801,48 +797,23 @@ impl DriveManagementService {
             },
         )
     }
+}
 
-    /// Refuse the change if `subject` is currently the sole `Owner` on the
-    /// drive and the operation would remove or demote them. A shared drive
-    /// must always have at least one Owner — otherwise it becomes orphaned
-    /// (no one can ever grant permissions again).
-    async fn refuse_if_last_owner_change(
-        &self,
-        drive_id: Uuid,
-        subject: Subject,
-        caller_id: Uuid,
-    ) -> Result<(), DomainError> {
-        let resource = Resource::Drive(drive_id);
-        let grants = self.authz.list_grants_on_resource(resource).await?;
-
-        // `subject` must currently BE an owner — otherwise no demotion risk.
-        let subject_is_owner = grants
-            .iter()
-            .any(|g| g.subject == subject && matches!(g.role, Role::Owner));
-        if !subject_is_owner {
-            return Ok(());
-        }
-
-        let owner_count = grants
-            .iter()
-            .filter(|g| matches!(g.role, Role::Owner))
-            .count();
-        if owner_count <= 1 {
-            tracing::info!(
-                target: "audit",
-                event = "drive_membership.rejected",
-                reason = "last_owner",
-                drive_id = %drive_id,
-                caller_id = %caller_id,
-                subject_type = subject.type_str(),
-                subject_id = %subject.id(),
-                "👮🏻‍♂️ refused last-owner removal on drive {drive_id}",
-            );
-            return Err(DomainError::validation_error(
-                "A shared drive must keep at least one Owner — promote another \
-                 member to Owner first, or delete the drive.",
-            ));
-        }
-        Ok(())
-    }
+/// Audit + error for a change that would leave a shared drive without an
+/// Owner (no one could ever grant permissions again).
+fn last_owner_refused(drive_id: Uuid, subject: Subject, caller_id: Uuid) -> DomainError {
+    tracing::info!(
+        target: "audit",
+        event = "drive_membership.rejected",
+        reason = "last_owner",
+        drive_id = %drive_id,
+        caller_id = %caller_id,
+        subject_type = subject.type_str(),
+        subject_id = %subject.id(),
+        "👮🏻‍♂️ refused last-owner removal on drive {drive_id}",
+    );
+    DomainError::validation_error(
+        "A shared drive must keep at least one Owner — promote another \
+         member to Owner first, or delete the drive.",
+    )
 }
