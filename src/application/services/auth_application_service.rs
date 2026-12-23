@@ -642,7 +642,8 @@ pub enum OidcCallbackResult {
     /// Auto-link decision refused during the OIDC LOGIN callback path
     /// (existing local user matched by email but the decision tree
     /// rejected). `reason` is one of `auto_link_disabled`,
-    /// `auto_link_email_not_verified`, `already_linked_elsewhere`;
+    /// `auto_link_email_not_verified`, `auto_link_local_email_unverified`,
+    /// `already_linked_elsewhere`;
     /// the handler maps each to a distinct CamelCase `error_type`
     /// on the 409 response so the login page can switch on it.
     /// See docs/plan/oidc-account-linking.md § Auto-link.
@@ -6381,6 +6382,7 @@ impl AuthApplicationService {
                     .await?;
                 existing_user
             }
+            Err(e) if e.kind != ErrorKind::NotFound => return Err(e),
             Err(_) => {
                 // User doesn't exist by federation subject — try to
                 // match by email under the same normalization the
@@ -6394,11 +6396,34 @@ impl AuthApplicationService {
                 //     mean we can't safely pick one to auto-link;
                 //     admin must resolve.
                 let normalized = crate::common::text::normalize_email_for_link(&oidc_email);
-                let candidates = self
+                let mut candidates = Vec::new();
+                for user in self
                     .user_storage
                     .list_users_by_normalized_email(&normalized)
-                    .await
-                    .unwrap_or_default();
+                    .await?
+                {
+                    // An admin's pending SSO approval is independent of local
+                    // credentials. Adding a fallback password must not revoke it.
+                    let pending_sso = self.user_storage.is_sso_pending(user.id()).await?
+                        && user.role() == UserRole::User
+                        && user.is_active()
+                        && !user.is_external();
+                    let trusted = pending_sso
+                        || local_email_trusted(
+                            &user,
+                            self.user_storage.is_opaque_registered(user.id()).await?,
+                        );
+                    candidates.push(LinkCandidate {
+                        user,
+                        pending_sso,
+                        trusted,
+                    });
+                }
+                // A squatter's unverified `victim+x@` row must not make the
+                // victim's own account ambiguous.
+                if candidates.iter().any(|c| c.trusted) {
+                    candidates.retain(|c| c.trusted);
+                }
 
                 if candidates.len() > 1 {
                     tracing::warn!(
@@ -6414,30 +6439,21 @@ impl AuthApplicationService {
                     });
                 }
 
-                if let Some(matched) = candidates.into_iter().next() {
+                if let Some(LinkCandidate {
+                    user: matched,
+                    pending_sso,
+                    trusted,
+                }) = candidates.into_iter().next()
+                {
                     // Auto-link decision tree — see
                     // docs/plan/oidc-account-linking.md § Auto-link.
-                    // An admin's pending SSO approval is independent of local
-                    // credentials. Adding a fallback password must not revoke it.
-                    let pending_sso = self.user_storage.is_sso_pending(matched.id()).await?
-                        && matched.role() == UserRole::User
-                        && matched.is_active()
-                        && !matched.is_external();
-                    let can_auto_link = oidc_email_link_allowed(
+                    if let Some(reason) = auto_link_refusal(
                         oidc_config.auto_link_email_match,
                         pending_sso,
                         claims.email_verified,
                         matched.federation_kind().is_none(),
-                    );
-
-                    if !can_auto_link {
-                        let reason = if !oidc_config.auto_link_email_match && !pending_sso {
-                            "auto_link_disabled"
-                        } else if claims.email_verified != Some(true) {
-                            "auto_link_email_not_verified"
-                        } else {
-                            "already_linked_elsewhere"
-                        };
+                        trusted,
+                    ) {
                         tracing::warn!(
                             target: "audit",
                             event = "federation.auto_link_refused",
@@ -7252,9 +7268,89 @@ fn oidc_email_link_allowed(
     (auto_link || pending) && verified == Some(true) && unlinked
 }
 
+/// A local account whose email matches the IdP's.
+struct LinkCandidate {
+    user: User,
+    pending_sso: bool,
+    trusted: bool,
+}
+
+/// May the local account's own email claim be believed? Anyone can register
+/// a stranger's address, so it counts only once proven, or while nobody has
+/// ever held a way into the account.
+fn local_email_trusted(user: &User, opaque_registered: bool) -> bool {
+    user.is_email_verified()
+        || (!user.has_password() && !opaque_registered && user.last_login_at().is_none())
+}
+
+/// Reason key when the matched account must not be linked, `None` to link.
+fn auto_link_refusal(
+    auto_link: bool,
+    pending: bool,
+    verified: Option<bool>,
+    unlinked: bool,
+    local_trusted: bool,
+) -> Option<&'static str> {
+    if oidc_email_link_allowed(auto_link, pending, verified, unlinked) {
+        // Refused rather than linked with the credentials wiped: grants and
+        // shares the squatter planted would outlive the wipe.
+        (!local_trusted).then_some("auto_link_local_email_unverified")
+    } else if !auto_link && !pending {
+        Some("auto_link_disabled")
+    } else if verified != Some(true) {
+        Some("auto_link_email_not_verified")
+    } else {
+        Some("already_linked_elsewhere")
+    }
+}
+
 #[cfg(test)]
 mod sso_preprovision_policy_tests {
-    use super::oidc_email_link_allowed;
+    use super::{User, UserRole, auto_link_refusal, local_email_trusted, oidc_email_link_allowed};
+
+    fn local_user(password: Option<&str>) -> User {
+        User::new(
+            "victim@example.com".into(),
+            Some("squatter".into()),
+            password.map(Into::into),
+            None,
+            None,
+            None,
+            UserRole::User,
+            0,
+            false,
+        )
+        .expect("valid user")
+    }
+
+    /// Anyone could register the victim's address with their own password and
+    /// wait: the victim's first SSO login was linked to that account while
+    /// the attacker's credentials kept working.
+    #[test]
+    fn unverified_local_account_with_credentials_is_not_auto_linked() {
+        let refusal = |user: &User, opaque| {
+            auto_link_refusal(
+                true,
+                false,
+                Some(true),
+                true,
+                local_email_trusted(user, opaque),
+            )
+        };
+        let unverified = Some("auto_link_local_email_unverified");
+
+        let mut squatted = local_user(Some("$argon2id$hash"));
+        assert_eq!(refusal(&squatted, false), unverified);
+        assert_eq!(refusal(&local_user(None), true), unverified);
+        let mut was_logged_in = local_user(None);
+        was_logged_in.register_login();
+        assert_eq!(refusal(&was_logged_in, false), unverified);
+
+        assert_eq!(refusal(&local_user(None), false), None);
+        squatted.mark_email_verified();
+        assert_eq!(refusal(&squatted, false), None);
+    }
+
     #[test]
     fn pending_invitation_requires_verified_email_and_unlinked_identity() {
         assert!(oidc_email_link_allowed(false, true, Some(true), true));

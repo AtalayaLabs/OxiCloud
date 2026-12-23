@@ -48,6 +48,13 @@ describe('loginErrorMessage', () => {
 		expect(msg).toMatch(/verify|verified/i);
 	});
 
+	it('auto_link_local_email_unverified → self-service link or admin', () => {
+		const msg = loginErrorMessage('auto_link_local_email_unverified');
+		expect(msg).toMatch(/never confirmed/i);
+		expect(msg).toMatch(/profile/i);
+		expect(msg).toMatch(/administrator/i);
+	});
+
 	it('already_linked_elsewhere → admin escalation', () => {
 		expect(loginErrorMessage('already_linked_elsewhere')).toMatch(/administrator/i);
 	});

@@ -28,6 +28,11 @@ export function loginErrorMessage(key: string): string {
 				'auth.login_error_auto_link_email_not_verified',
 				'Your SSO provider did not confirm your email address. Verify your email at your identity provider, then try again.'
 			);
+		case 'auto_link_local_email_unverified':
+			return t(
+				'auth.login_error_auto_link_local_email_unverified',
+				'An account with your email address already exists, but the address was never confirmed. If it is yours, sign in to it and connect SSO from your profile. Otherwise, contact your administrator.'
+			);
 		case 'already_linked_elsewhere':
 			return t(
 				'auth.login_error_already_linked_elsewhere',
