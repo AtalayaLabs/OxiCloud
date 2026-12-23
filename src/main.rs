@@ -1489,6 +1489,14 @@ async fn run(config: common::config::AppConfig) -> Result<(), Box<dyn std::error
                     app_state.clone(),
                     oxicloud::interfaces::middleware::policy::policy_gate_layer,
                 ))
+                .layer(axum::middleware::from_fn_with_state(
+                    app_state.clone(),
+                    require_no_password_change_pending_layer,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    app_state.clone(),
+                    require_dpop_layer,
+                ))
                 .layer(axum::middleware::from_fn(csrf_middleware))
                 .layer(axum::middleware::from_fn_with_state(
                     app_state.clone(),
