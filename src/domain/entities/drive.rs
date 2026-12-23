@@ -530,7 +530,7 @@ impl DrivePolicies {
     }
 
     /// `require_public_link_password` gate, for every write that creates a
-    /// link or clears its password.
+    /// link, re-grants its token or clears its password.
     pub fn refuse_passwordless_link(
         &self,
         ctx: PublicLinkGateContext,
@@ -595,10 +595,8 @@ impl DrivePolicies {
     /// sharing of individual files; access happens through drive
     /// membership only."
     ///
-    /// Enforced at `grant_handler::create_grant` for File / Folder
-    /// resources. The Drive-resource branch of `/api/grants` and the
-    /// `/api/drives/{id}/members` routes deliberately don't call this
-    /// gate.
+    /// Enforced at `DriveManagementService::refuse_grant_by_policy` for
+    /// File / Folder resources; it deliberately skips this gate for Drive.
     ///
     /// Returns `Ok(())` when the policy is off; emits a
     /// `grant.rejected` audit line and returns `OperationNotSupported`
@@ -704,14 +702,10 @@ impl DrivePolicies {
     }
 
     /// D5 `forbid_external_sharing` gate, shared by every entry point
-    /// that creates a grant on a resource in this drive
-    /// (`grant_handler::create_grant`,
-    /// `DriveManagementService::set_member_role`). Each caller
-    /// resolves `is_external` from whichever source naturally fits
-    /// (the just-created `User` entity in the email path, a
-    /// `get_user_flags` probe in the user-by-id path); the gate
-    /// itself owns the decision + audit + canonical error so the
-    /// shape stays in lockstep across surfaces. See `docs/plan/drive.md` §8.
+    /// that writes a grant on a resource in this drive, through
+    /// `DriveManagementService::refuse_grant_by_policy`. The gate itself
+    /// owns the decision + audit + canonical error. See
+    /// `docs/plan/drive.md` §8.
     ///
     /// Returns `Ok(())` when the subject is allowed (policy off, subject
     /// is not a User, or the User is not external). Returns
@@ -897,8 +891,8 @@ mod public_link_gate_tests {
         );
     }
 
-    /// Both rules lived inline in link creation, so editing the link
-    /// afterwards skipped them (#912).
+    /// Both rules lived inline in link creation, so granting a link's token
+    /// through `/api/grants` or editing the link afterwards skipped them (#912).
     #[test]
     fn password_rule_refuses_only_links_without_one() {
         let p = DrivePolicies {
