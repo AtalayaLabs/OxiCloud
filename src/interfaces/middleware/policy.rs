@@ -162,13 +162,16 @@ fn method_static(method: &str) -> &'static str {
         // first sighting for no reason.
         "SEARCH" => "SEARCH",
         "MKCALENDAR" => "MKCALENDAR",
-        // Anything else falls back to the interner. It MUST still produce
-        // an `Op`: `op_from_parts` returning `None` makes the gate pass
-        // the request THROUGH, so returning `None` for an unrecognised
-        // method would let an exotic one skip the gate entirely. An
-        // unknown method matches no declaration and so compiles to the
-        // default policy, which is what refuses it — the same as before.
-        other => leak(other),
+        // Anything else shares one placeholder. It MUST still produce an
+        // `Op`: `op_from_parts` returning `None` makes the gate pass the
+        // request THROUGH, so returning `None` for an unrecognised method
+        // would let an exotic one skip the gate entirely. The placeholder
+        // matches no per-verb declaration and counts as a write, exactly
+        // as the name itself would.
+        //
+        // Never interned: the method is client-chosen, so interning it
+        // would leak one allocation per name a client invents.
+        _ => "UNKNOWN",
     }
 }
 
@@ -391,11 +394,10 @@ mod tests {
     #[test]
     fn an_unrecognised_method_still_yields_an_op() {
         let op = op_from_parts("WEIRD", "/api/files/{id}");
-        assert!(
-            matches!(op, Some(Op::Rest("WEIRD", "/api/files/{id}"))),
-            "an unknown method must still produce an Op so the gate \
-             applies: {op:?}"
-        );
+        // One shared Op for every unknown name: interning the name itself
+        // leaked memory per request to anyone who varied it.
+        assert_eq!(op, Some(Op::Rest("UNKNOWN", "/api/files/{id}")));
+        assert_eq!(op, op_from_parts("OTHER", "/api/files/{id}"));
 
         // And the policy it compiles to must demand a user, not nothing.
         let policy = declarations()
