@@ -7,7 +7,8 @@
 //! | Body | Policy |
 //! |---|---|
 //! | user-uploaded file (has `Content-Disposition`) | [`crate::interfaces::user_content`] — sandboxed unless it is media |
-//! | `text/html` | none of ours; the SPA shell's hash-based `<meta>` governs, and a handler that set its own keeps it |
+//! | `text/html` we produced ([`mark_app_html`]) | none of ours; the SPA shell's hash-based `<meta>` governs, and a handler that set its own keeps it |
+//! | any other `text/html` | sandboxed, unless the handler set one |
 //! | everything else | [`APP_CSP`], unless the handler set one |
 //!
 //! Lived in `main.rs` until it outgrew the composition root. Moving it
@@ -66,6 +67,17 @@ const APP_CSP: &str = "default-src 'self'; \
      frame-ancestors 'none'; \
      base-uri 'self'; \
      form-action 'self'";
+
+/// Response marker: this HTML is ours, not stored bytes.
+#[derive(Clone, Copy)]
+struct AppHtml;
+
+/// Exempt HTML this server produced from the user-content sandbox. Only for
+/// the SPA router and server-rendered templates, never for stored bytes.
+pub fn mark_app_html<B>(mut res: axum::http::Response<B>) -> axum::http::Response<B> {
+    res.extensions_mut().insert(AppHtml);
+    res
+}
 
 /// Stamp the security headers on the way out.
 pub async fn security_headers_layer(req: Request, next: Next) -> Response {
@@ -146,7 +158,10 @@ pub async fn security_headers_layer(req: Request, next: Next) -> Response {
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("text/html"));
+        .is_some_and(|v| {
+            v.get(..9)
+                .is_some_and(|t| t.eq_ignore_ascii_case("text/html"))
+        });
 
     if is_html {
         // `no-store` (not just `no-cache`) on the SPA shell: Chrome/Firefox/
@@ -162,6 +177,19 @@ pub async fn security_headers_layer(req: Request, next: Next) -> Response {
         // stuck behind the boot spinner until a hard reload.
         res.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+        // Fail closed: a handler that serves stored bytes and forgets the
+        // disposition must not inherit the shell's exemption.
+        if res.extensions().get::<AppHtml>().is_none()
+            && !res.headers().contains_key(header::CONTENT_SECURITY_POLICY)
+        {
+            res.headers_mut().insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    crate::interfaces::user_content::CSP_USER_CONTENT_SANDBOXED,
+                ),
+            );
+        }
 
         // No CSP header on the SPA shell — the shell's own hash-based
         // <meta> policy governs it (see `kit.csp` in
@@ -292,6 +320,50 @@ mod tests {
         // Content-Type alone cannot tell the shell from an upload.
         let res = res_with(&[(header::CONTENT_TYPE, "text/html")]);
         assert_eq!(user_content_mime(&res), None);
+    }
+
+    /// `/api/dedup/blob/{hash}` served an uploaded .html with no disposition
+    /// and so got the SPA shell's "no CSP" treatment: stored XSS. HTML nobody
+    /// vouched for is now sandboxed; the shell and own-policy pages are not.
+    #[tokio::test]
+    async fn html_without_the_app_marker_is_sandboxed() {
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        const HTML: [(HeaderName, &str); 1] = [(header::CONTENT_TYPE, "Text/HTML; charset=utf-8")];
+        let shell = axum::Router::new()
+            .route("/shell", get(|| async { (HTML, "shell") }))
+            .layer(axum::middleware::map_response(
+                |response: axum::response::Response| async { mark_app_html(response) },
+            ));
+        let app = axum::Router::new()
+            .route("/stored", get(|| async { (HTML, "<script>") }))
+            .route(
+                "/own",
+                get(|| async {
+                    (
+                        HTML,
+                        [(header::CONTENT_SECURITY_POLICY, "default-src 'self'")],
+                        "own",
+                    )
+                }),
+            )
+            .merge(shell)
+            .layer(axum::middleware::from_fn(security_headers_layer));
+
+        let csp = async |path: &str| {
+            let req = Request::builder().uri(path).body(axum::body::Body::empty());
+            let res = app.clone().oneshot(req.unwrap()).await.unwrap();
+            res.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+        assert_eq!(
+            csp("/stored").await.as_deref(),
+            Some(CSP_USER_CONTENT_SANDBOXED)
+        );
+        assert_eq!(csp("/shell").await, None);
+        assert_eq!(csp("/own").await.as_deref(), Some("default-src 'self'"));
     }
 
     #[test]
