@@ -450,7 +450,8 @@ impl StorageUsageService {
             return Ok(());
         }
 
-        let additional = additional_bytes as i64;
+        // A plain cast would turn a huge size negative and pass the gate.
+        let additional = i64::try_from(additional_bytes).unwrap_or(i64::MAX);
 
         // Case 1: the single file alone exceeds the entire quota
         if additional > quota {
@@ -463,7 +464,7 @@ impl StorageUsageService {
         }
 
         // Case 2: the upload would push usage over the quota
-        if used + additional > quota {
+        if used.saturating_add(additional) > quota {
             let available = (quota - used).max(0);
             let avail_fmt = format_bytes(available);
             let file_fmt = format_bytes(additional);
@@ -905,6 +906,16 @@ mod tests {
         let err = StorageUsageService::eval_write_quotas(&personal(OWNER, 60, 100), OWNER, 41)
             .unwrap_err();
         assert!(err.message.contains("available: 40 B"), "{}", err.message);
+    }
+
+    /// `u64 as i64` made a size above `i64::MAX` negative, so it passed.
+    #[test]
+    fn a_huge_size_does_not_wrap_past_the_envelope() {
+        assert!(StorageUsageService::eval_user_envelope(0, 1000, u64::MAX).is_err());
+        assert!(StorageUsageService::eval_user_envelope(0, i64::MAX, u64::MAX).is_ok());
+        assert!(StorageUsageService::eval_user_envelope(1, i64::MAX - 1, u64::MAX).is_err());
+        assert!(StorageUsageService::eval_user_envelope(400, 1000, 600).is_ok());
+        assert!(StorageUsageService::eval_user_envelope(400, 1000, 601).is_err());
     }
 
     #[test]
