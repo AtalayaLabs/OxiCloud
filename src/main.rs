@@ -218,6 +218,12 @@ fn make_socket(addr: &SocketAddr, reuse_port: bool) -> std::io::Result<Socket> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The PDF extractor child: before anything reads `.env` or the config.
+    use oxicloud::infrastructure::services::search_index::pdf_child;
+    if std::env::args_os().nth(1).as_deref() == Some(pdf_child::CHILD_ARG.as_ref()) {
+        std::process::exit(pdf_child::run_child());
+    }
+
     // ── Operator subcommand dispatch ─────────────────────────────────
     //
     // If argv[1] matches a known subcommand domain, hand off to the

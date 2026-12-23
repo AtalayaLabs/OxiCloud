@@ -38,6 +38,8 @@ use tracing::{debug, error, info, instrument, warn};
 use uuid::Uuid;
 
 use crate::infrastructure::services::blob_handler::BlobHandler;
+use crate::infrastructure::services::document_format::{self, DocumentFormat};
+use crate::infrastructure::services::search_index::pdf_child;
 use crate::infrastructure::services::search_index::tantivy_content_index::{
     EXTRACTOR_VERSION, IndexDocRecord, TantivyContentIndex,
 };
@@ -379,12 +381,17 @@ impl ContentIndexWorker {
         };
 
         self.begin_extraction(blob_hash).await?;
-        let (name, mime, max_text) = (name.to_owned(), mime.to_owned(), self.max_text_bytes);
-        let outcome = tokio::task::spawn_blocking(move || {
-            text_extractor::extract(&name, &mime, &bytes, max_text)
-        })
-        .await
-        .unwrap_or_else(|e| ExtractedText::Failed(format!("join: {e}")));
+        let max_text = self.max_text_bytes;
+        let outcome = if document_format::classify(name, mime) == Some(DocumentFormat::Pdf) {
+            pdf_child::extract(&bytes, max_text).await
+        } else {
+            let (name, mime) = (name.to_owned(), mime.to_owned());
+            tokio::task::spawn_blocking(move || {
+                text_extractor::extract(&name, &mime, &bytes, max_text)
+            })
+            .await
+            .unwrap_or_else(|e| ExtractedText::Failed(format!("join: {e}")))
+        };
 
         Ok(match outcome {
             ExtractedText::Text(text) => {
@@ -401,6 +408,11 @@ impl ContentIndexWorker {
                 None
             }
             ExtractedText::Unsupported => {
+                self.forget_extraction(blob_hash).await;
+                None
+            }
+            ExtractedText::Interrupted(reason) => {
+                warn!("Text extraction of blob {blob_hash} did not run: {reason}");
                 self.forget_extraction(blob_hash).await;
                 None
             }
