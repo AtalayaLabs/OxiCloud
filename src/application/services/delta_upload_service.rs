@@ -24,11 +24,12 @@
 //! its facts from the chunk store, and the GC reclaims anything a client
 //! abandons mid-protocol.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -44,7 +45,7 @@ use crate::common::mime_detect::{MAGIC_BYTES_LEN, refine_content_type};
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::name_conflict::ConflictPolicy;
 use crate::infrastructure::repositories::pg::FileBlobReadRepository;
-use crate::infrastructure::services::blob_handler::{BlobHandler, CDC_MAX_CHUNK};
+use crate::infrastructure::services::blob_handler::{BlobHandler, CDC_MAX_CHUNK, CDC_MIN_CHUNK};
 use crate::infrastructure::services::pg_acl_engine::PgAclEngine;
 
 // ── Wire DTOs ────────────────────────────────────────────────────────────────
@@ -186,6 +187,99 @@ pub struct DeltaUploadService {
     /// Per-request ceiling for batched chunk downloads — same budget as
     /// the chunk-upload requests (`chunk_max_bytes`).
     max_download_batch: u64,
+    /// Per-caller bytes uploaded but not committed yet.
+    // ponytail: in memory, so a restart forgets it (the GC still reclaims the
+    // chunks) and each replica counts alone; move to a table if that matters.
+    loose_chunks: moka::sync::Cache<Uuid, Arc<Mutex<LooseChunks>>>,
+}
+
+/// How long an uncommitted chunk counts: the GC grace plus slack for the
+/// sweep that follows it.
+const LOOSE_CHUNK_TTL: Duration = Duration::from_secs(2 * BlobHandler::GC_ORPHAN_GRACE_SECS as u64);
+
+/// Uncommitted bytes one caller may hold. Two whole files, because the web
+/// client uploads two at a time; less when their quota could never take it.
+/// A refused client falls back to a plain upload, so the cap is not a dead end.
+fn loose_chunk_cap(max_file_size: u64, user_quota: i64) -> u64 {
+    let two_files = max_file_size.saturating_mul(2);
+    match u64::try_from(user_quota) {
+        Ok(quota) if quota > 0 => two_files.min(quota),
+        _ => two_files,
+    }
+}
+
+/// Uploaded-but-uncommitted chunks of one caller.
+#[derive(Default)]
+struct LooseChunks {
+    chunks: HashMap<String, (u64, Instant)>,
+    total: u64,
+}
+
+impl LooseChunks {
+    /// Count one chunk; `false` when it would exceed `cap`. A chunk already
+    /// counted is free (a retried PUT stores nothing new). Small chunks count
+    /// as `CDC_MIN_CHUNK`, which also bounds rows and this map.
+    fn charge(&mut self, hash: String, size: u64, cap: u64, now: Instant) -> bool {
+        let live = |at: &Instant| now.saturating_duration_since(*at) < LOOSE_CHUNK_TTL;
+        if self.chunks.get(&hash).is_some_and(|(_, at)| live(at)) {
+            return true;
+        }
+        let size = size.max(CDC_MIN_CHUNK as u64);
+        if self.total.saturating_add(size) > cap {
+            self.chunks.retain(|_, (_, at)| live(at));
+            self.total = self.chunks.values().map(|(s, _)| s).sum();
+            if self.total.saturating_add(size) > cap {
+                return false;
+            }
+        }
+        if let Some((old, _)) = self.chunks.insert(hash, (size, now)) {
+            self.total -= old;
+        }
+        self.total += size;
+        true
+    }
+
+    fn release(&mut self, hashes: &[String]) {
+        for hash in hashes {
+            if let Some((size, _)) = self.chunks.remove(hash) {
+                self.total -= size;
+            }
+        }
+    }
+}
+
+/// Charge every frame before it is stored, so an aborted request counts too.
+fn meter_frames<S>(
+    frames: S,
+    budget: Arc<Mutex<LooseChunks>>,
+    cap: u64,
+    caller_id: Uuid,
+) -> impl Stream<Item = Result<Bytes, DomainError>> + Send
+where
+    S: Stream<Item = Result<Bytes, DomainError>> + Send,
+{
+    frames.map(move |frame| {
+        let data = frame?;
+        let hash = blake3::hash(&data).to_hex().to_string();
+        let accepted = budget
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .charge(hash, data.len() as u64, cap, Instant::now());
+        if accepted {
+            return Ok(data);
+        }
+        tracing::info!(
+            target: "audit",
+            event = "delta_upload.rejected",
+            reason = "uncommitted_chunks_over_cap",
+            caller_id = %caller_id,
+            cap_bytes = cap,
+            "👮🏻‍♂️ Delta chunks rejected: too many uploaded bytes wait for a commit",
+        );
+        Err(DomainError::quota_exceeded(
+            "Too many uploaded chunks are waiting for a commit",
+        ))
+    })
 }
 
 impl DeltaUploadService {
@@ -207,6 +301,9 @@ impl DeltaUploadService {
             authz,
             max_total_size,
             max_download_batch,
+            loose_chunks: moka::sync::Cache::builder()
+                .time_to_idle(LOOSE_CHUNK_TTL)
+                .build(),
         }
     }
 
@@ -276,10 +373,21 @@ impl DeltaUploadService {
 
     /// Step 2: store uploaded chunk frames. Hashes are computed
     /// server-side; chunks land as unreferenced orphans awaiting a commit.
-    pub async fn receive_chunks<S>(&self, frames: S) -> Result<DeltaChunksResponse, DomainError>
+    ///
+    /// No file row exists yet, so no drive can be charged; what is bounded
+    /// is how much the caller may have waiting for a commit.
+    pub async fn receive_chunks<S>(
+        &self,
+        caller_id: Uuid,
+        frames: S,
+    ) -> Result<DeltaChunksResponse, DomainError>
     where
         S: Stream<Item = Result<Bytes, DomainError>> + Send,
     {
+        let (_, quota) = self.quota.get_user_storage_info(caller_id).await?;
+        let cap = loose_chunk_cap(self.max_total_size, quota);
+        let budget = self.loose_chunks.get_with(caller_id, Default::default);
+        let frames = meter_frames(frames, budget, cap, caller_id);
         let received = self.dedup.store_loose_chunks(frames).await?;
         Ok(DeltaChunksResponse {
             received: received
@@ -544,6 +652,16 @@ impl DeltaUploadService {
                 request.expected_hash.as_deref(),
             )
             .await?;
+        // Only a new manifest keeps these chunks: when the content already
+        // existed, a differently cut upload stays an orphan until the GC.
+        if !attached.was_deduplicated()
+            && let Some(loose) = self.loose_chunks.get(&caller_id)
+        {
+            loose
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .release(&distinct);
+        }
         Ok(DeltaCommitOutcome::Done {
             file,
             created: matches!(mode, CommitMode::Create { .. }),
@@ -881,6 +999,60 @@ mod delta_commit_validation_tests {
             expected_hash: Some("not-blake3".into()),
         };
         assert!(resolve_commit_mode(&update_with_bad_hash).is_err());
+    }
+
+    /// Chunk uploads took no caller at all, so anyone could fill the disk
+    /// with chunks that never become a file.
+    #[tokio::test]
+    async fn uncommitted_chunks_are_refused_over_the_cap() {
+        const CHUNK: usize = CDC_MIN_CHUNK;
+        let budget = Arc::new(Mutex::new(LooseChunks::default()));
+        let cap = 2 * CHUNK as u64;
+        let send = |fills: &[u8]| {
+            let frames: Vec<Result<Bytes, DomainError>> = fills
+                .iter()
+                .map(|b| Ok(Bytes::from(vec![*b; CHUNK])))
+                .collect();
+            meter_frames(
+                futures::stream::iter(frames),
+                budget.clone(),
+                cap,
+                Uuid::nil(),
+            )
+            .collect::<Vec<_>>()
+        };
+
+        assert!(send(&[1, 2]).await.iter().all(Result::is_ok));
+        // A retried PUT is free, one more chunk is not.
+        let retry = send(&[1, 2, 3]).await;
+        assert!(retry[0].is_ok() && retry[1].is_ok());
+        assert_eq!(
+            retry[2].as_ref().unwrap_err().kind,
+            crate::common::errors::ErrorKind::QuotaExceeded
+        );
+
+        // A commit frees its chunks for the next file.
+        let committed = blake3::hash(&[1; CHUNK]).to_hex().to_string();
+        budget.lock().unwrap().release(&[committed]);
+        assert!(send(&[3]).await[0].is_ok());
+    }
+
+    #[test]
+    fn uncommitted_chunks_expire_and_tiny_ones_count_as_the_minimum() {
+        let min = CDC_MIN_CHUNK as u64;
+        let start = Instant::now();
+        let mut loose = LooseChunks::default();
+        assert!(loose.charge("a".into(), 1, min, start));
+        assert!(!loose.charge("b".into(), 1, min, start));
+        assert!(loose.charge("b".into(), 1, min, start + LOOSE_CHUNK_TTL));
+        assert_eq!(loose.total, min);
+    }
+
+    #[test]
+    fn the_cap_leaves_room_for_two_parallel_files() {
+        assert_eq!(loose_chunk_cap(100, 0), 200);
+        assert_eq!(loose_chunk_cap(100, 1000), 200);
+        assert_eq!(loose_chunk_cap(100, 150), 150);
     }
 
     #[test]

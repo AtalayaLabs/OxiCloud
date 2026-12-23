@@ -2144,9 +2144,18 @@ impl BlobHandler {
         // hex ↔ digest is bijective, so membership is identical to the old
         // `HashSet<String>`.
         let mut seen: HashSet<[u8; 32]> = HashSet::new();
+        let mut stream_error = None;
 
         while let Some(frame) = frames.next().await {
-            let data = frame?;
+            let data = match frame {
+                Ok(data) => data,
+                // The chunks written so far still get their rows below:
+                // without one the GC could never reclaim them.
+                Err(e) => {
+                    stream_error = Some(e);
+                    break;
+                }
+            };
             if data.len() > CDC_MAX_CHUNK {
                 return Err(DomainError::validation_error(format!(
                     "Chunk frame of {} bytes exceeds the {CDC_MAX_CHUNK}-byte maximum",
@@ -2193,7 +2202,10 @@ impl BlobHandler {
             })?;
         }
 
-        Ok(received)
+        match stream_error {
+            Some(e) => Err(e),
+            None => Ok(received),
+        }
     }
 
     /// Verification read for the delta commit: stream the proposed chunk
