@@ -1149,13 +1149,13 @@ async fn handle_proppatch(
                 results.push((name, false));
             }
             PropPatchOp::Set(pv) => {
-                dead_props
+                let stored = dead_props
                     .set(resource_ref, pv.name.clone(), pv.value.clone())
                     .await
                     .map_err(|e| {
                         AppError::internal_error(format!("Failed to store dead property: {e}"))
                     })?;
-                results.push((&pv.name, true));
+                results.push((&pv.name, stored));
             }
             PropPatchOp::Remove(name) => {
                 dead_props.remove(resource_ref, name).await.map_err(|e| {

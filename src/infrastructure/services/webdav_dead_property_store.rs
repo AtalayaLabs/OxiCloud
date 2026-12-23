@@ -56,6 +56,19 @@ pub enum ResourceRef {
     File(Uuid),
 }
 
+/// Dead properties one file or folder may hold, and the size of each value.
+/// Both as planned for the REST side (`docs/plan/extra-metadata.md` § 2).
+const MAX_PROPS_PER_RESOURCE: i64 = 100;
+const MAX_VALUE_BYTES: usize = 64 * 1024;
+/// Namespace plus local name. Both are in a unique index, where PostgreSQL
+/// refuses an entry over ~2.7 kB with an error.
+const MAX_NAME_BYTES: usize = 2048;
+
+fn within_size_limits(name: &QualifiedName, value: Option<&str>) -> bool {
+    name.namespace.len() + name.name.len() <= MAX_NAME_BYTES
+        && value.map_or(0, str::len) <= MAX_VALUE_BYTES
+}
+
 pub struct DeadPropertyStore {
     pool: Arc<PgPool>,
 }
@@ -66,6 +79,10 @@ impl DeadPropertyStore {
     }
 
     /// Upsert a dead property. `value = None` means an empty XML element.
+    ///
+    /// `Ok(false)` when it is over a limit and was not stored; the caller
+    /// reports that for the one property. A resource already at the count
+    /// limit can still update what it has.
     ///
     /// The two SQL branches are deliberately kept separate so each
     /// ON CONFLICT clause can target the matching partial unique
@@ -78,52 +95,61 @@ impl DeadPropertyStore {
         r: ResourceRef,
         name: QualifiedName,
         value: Option<String>,
-    ) -> Result<(), DomainError> {
-        match r {
-            ResourceRef::Folder(folder_id) => {
-                sqlx::query(
-                    r#"
+    ) -> Result<bool, DomainError> {
+        if !within_size_limits(&name, value.as_deref()) {
+            return Ok(false);
+        }
+        let done = match r {
+            ResourceRef::Folder(folder_id) => sqlx::query(
+                r#"
                     INSERT INTO storage.webdav_dead_properties
                         (folder_id, namespace, local_name, value)
-                    VALUES ($1, $2, $3, $4)
+                    SELECT $1, $2, $3, $4
+                     WHERE (SELECT COUNT(*) FROM storage.webdav_dead_properties
+                             WHERE folder_id = $1) < $5
+                        OR EXISTS (SELECT 1 FROM storage.webdav_dead_properties
+                                    WHERE folder_id = $1 AND namespace = $2 AND local_name = $3)
                     ON CONFLICT (folder_id, namespace, local_name)
                         WHERE folder_id IS NOT NULL
                     DO UPDATE SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP
                     "#,
-                )
-                .bind(folder_id)
-                .bind(&*name.namespace)
-                .bind(&name.name)
-                .bind(&value)
-                .execute(&*self.pool)
-                .await
-                .map_err(|e| {
-                    DomainError::internal_error("DeadPropertyStore", format!("set folder: {e}"))
-                })?;
-            }
-            ResourceRef::File(file_id) => {
-                sqlx::query(
-                    r#"
+            )
+            .bind(folder_id)
+            .bind(&*name.namespace)
+            .bind(&name.name)
+            .bind(&value)
+            .bind(MAX_PROPS_PER_RESOURCE)
+            .execute(&*self.pool)
+            .await
+            .map_err(|e| {
+                DomainError::internal_error("DeadPropertyStore", format!("set folder: {e}"))
+            })?,
+            ResourceRef::File(file_id) => sqlx::query(
+                r#"
                     INSERT INTO storage.webdav_dead_properties
                         (file_id, namespace, local_name, value)
-                    VALUES ($1, $2, $3, $4)
+                    SELECT $1, $2, $3, $4
+                     WHERE (SELECT COUNT(*) FROM storage.webdav_dead_properties
+                             WHERE file_id = $1) < $5
+                        OR EXISTS (SELECT 1 FROM storage.webdav_dead_properties
+                                    WHERE file_id = $1 AND namespace = $2 AND local_name = $3)
                     ON CONFLICT (file_id, namespace, local_name)
                         WHERE file_id IS NOT NULL
                     DO UPDATE SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP
                     "#,
-                )
-                .bind(file_id)
-                .bind(&*name.namespace)
-                .bind(&name.name)
-                .bind(&value)
-                .execute(&*self.pool)
-                .await
-                .map_err(|e| {
-                    DomainError::internal_error("DeadPropertyStore", format!("set file: {e}"))
-                })?;
-            }
-        }
-        Ok(())
+            )
+            .bind(file_id)
+            .bind(&*name.namespace)
+            .bind(&name.name)
+            .bind(&value)
+            .bind(MAX_PROPS_PER_RESOURCE)
+            .execute(&*self.pool)
+            .await
+            .map_err(|e| {
+                DomainError::internal_error("DeadPropertyStore", format!("set file: {e}"))
+            })?,
+        };
+        Ok(done.rows_affected() > 0)
     }
 
     /// Delete a specific dead property. No-op if not present.
@@ -261,4 +287,103 @@ fn row_to_prop(r: sqlx::postgres::PgRow) -> (QualifiedName, Option<String>) {
 
 pub fn create_dead_property_store(pool: Arc<PgPool>) -> Arc<DeadPropertyStore> {
     Arc::new(DeadPropertyStore::new(pool))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A PROPPATCH stored whatever fitted the request body, once per name.
+    /// The stub pool cannot connect, so `Ok(false)` also proves the refusal
+    /// comes before the database.
+    #[tokio::test]
+    async fn oversized_names_and_values_are_refused_not_stored() {
+        let pool = sqlx::pool::PoolOptions::<sqlx::Postgres>::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://invalid:5432/none")
+            .unwrap();
+        let store = DeadPropertyStore::new(Arc::new(pool));
+        let set = |name: usize, value: usize| {
+            let name = QualifiedName::new("urn:x", "n".repeat(name));
+            store.set(
+                ResourceRef::File(Uuid::nil()),
+                name,
+                Some("v".repeat(value)),
+            )
+        };
+        assert!(matches!(set(4, MAX_VALUE_BYTES + 1).await, Ok(false)));
+        assert!(matches!(set(MAX_NAME_BYTES, 1).await, Ok(false)));
+        // At the limit it goes on to the (here unreachable) database.
+        assert!(set(4, MAX_VALUE_BYTES).await.is_err());
+    }
+}
+
+#[cfg(all(test, feature = "integration_tests"))]
+#[allow(dead_code)]
+mod integration_tests {
+    use super::*;
+    use crate::integration_test_support::test_db_url;
+
+    /// Nothing limited how many properties one resource could collect, and
+    /// every PROPFIND over its parent reads them all. At the limit a new name
+    /// is refused while an existing one can still be updated.
+    #[tokio::test]
+    async fn a_full_resource_takes_updates_but_no_new_names() {
+        let pool = Arc::new(PgPool::connect(&test_db_url()).await.unwrap());
+        // One transaction: the no-orphan-root trigger is deferred to COMMIT.
+        let mut tx = pool.begin().await.unwrap();
+        let drive: Uuid = sqlx::query_scalar(
+            "INSERT INTO storage.drives (kind, default_for_user, quota_bytes, used_bytes)
+             VALUES ('personal', NULL, NULL, 0) RETURNING id",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let root: Uuid = sqlx::query_scalar(
+            "INSERT INTO storage.folders (name, parent_id, drive_id, created_by, updated_by)
+             SELECT 'dead-props-root', NULL, $1, id, id FROM auth.users LIMIT 1 RETURNING id",
+        )
+        .bind(drive)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE storage.drives SET root_folder_id = $1 WHERE id = $2")
+            .bind(root)
+            .bind(drive)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let store = DeadPropertyStore::new(pool.clone());
+        let set = |i: i64, value: &str| {
+            let name = QualifiedName::new("urn:x", format!("p{i}"));
+            store.set(ResourceRef::Folder(root), name, Some(value.to_owned()))
+        };
+        let mut filled = true;
+        for i in 0..MAX_PROPS_PER_RESOURCE {
+            filled &= set(i, "a").await.unwrap();
+        }
+        let extra = set(MAX_PROPS_PER_RESOURCE, "a").await.unwrap();
+        let update = set(0, "b").await.unwrap();
+        let first = store
+            .get(
+                ResourceRef::Folder(root),
+                &QualifiedName::new("urn:x", "p0"),
+            )
+            .await
+            .unwrap();
+
+        for sql in [
+            "UPDATE storage.drives SET root_folder_id = NULL WHERE id = $1",
+            "DELETE FROM storage.folders WHERE drive_id = $1",
+            "DELETE FROM storage.drives WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(drive).execute(&*pool).await;
+        }
+        assert!(filled);
+        assert!(!extra, "a name over the limit was stored");
+        assert!(update);
+        assert_eq!(first, Some(Some("b".to_owned())));
+    }
 }
