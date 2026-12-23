@@ -35,8 +35,8 @@
 //! 2. **Bearer token** (`Authorization: Bearer <jwt>`) — the
 //!    programmatic-client path used by `rt-hurl-helper` in api-test.
 //!    Verified against `AuthServices::token_service`. DPoP-bound
-//!    tokens are rejected on this path to preserve the substrate's
-//!    proof-of-possession invariant.
+//!    tokens follow `OXICLOUD_DPOP_MODE` as on REST: refused under
+//!    `required`, since no proof can be verified here.
 //!
 //! Neither → 401. Order matters: ticket first (short-lived, tied to
 //! a proofed HTTP round-trip), bearer second.
@@ -72,6 +72,7 @@ use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::application::ports::message_bus_ports::{
     AuthzCheck, BusResource, MessageBus, MessageBusEvent, ParseTopicErr, Topic, error_code,
 };
+use crate::common::config::DpopMode;
 use crate::common::di::AppState;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::infrastructure::services::rt_ticket_store::SUBPROTOCOL_PREFIX;
@@ -307,6 +308,23 @@ async fn authenticate_upgrade(
         if bearer_role_forbidden(&claims.role) {
             return Err("anonymous_forbidden");
         }
+        if let Some(jkt) = claims.dpop_jkt.as_deref() {
+            let mode = state.core.config.auth.dpop_mode;
+            if bound_bearer_forbidden(mode) {
+                return Err("dpop_proof_missing");
+            }
+            if mode == DpopMode::Opportunistic {
+                // Same telemetry line REST emits for an unproofed request.
+                tracing::info!(
+                    target: "audit",
+                    event = "dpop.header_missing_but_session_bound",
+                    caller_id = %claims.sub_id,
+                    dpop_jkt = %jkt,
+                    path = "/api/rt/ws",
+                    "⚠️  DPoP: bound session opened a WebSocket without a proof",
+                );
+            }
+        }
         return Ok(UpgradeAuth {
             caller_id: claims.sub_id,
             // Straight off the claim this path just validated. A token
@@ -353,6 +371,13 @@ fn extract_ticket_subprotocol(headers: &HeaderMap) -> Option<String> {
 fn bearer_role_forbidden(claim_role: &str) -> bool {
     crate::domain::entities::user::UserRole::from_session(claim_role)
         .is_none_or(|r| r.is_anonymous())
+}
+
+/// Whether a DPoP-bound bearer is refused at the upgrade. No proof can be
+/// checked here, so it is the REST "bound session, no proof" case; a bound
+/// client gets its proof verified at `POST /api/rt/ticket` instead.
+fn bound_bearer_forbidden(mode: DpopMode) -> bool {
+    mode == DpopMode::Required
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
@@ -1961,6 +1986,15 @@ mod tests {
 
         assert!(!bearer_role_forbidden("user"));
         assert!(!bearer_role_forbidden("admin"));
+    }
+
+    /// The upgrade sits outside the DPoP middleware and dropped the token's
+    /// key binding, so a stolen bound bearer opened a socket under `required`.
+    #[test]
+    fn bound_bearer_needs_a_proof_only_when_required() {
+        assert!(bound_bearer_forbidden(DpopMode::Required));
+        assert!(!bound_bearer_forbidden(DpopMode::Opportunistic));
+        assert!(!bound_bearer_forbidden(DpopMode::Off));
     }
 
     fn live_sub() -> Sub {
