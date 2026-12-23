@@ -14,7 +14,7 @@ use std::io::{BufReader, Read, Write};
 use crate::application::adapters::param_encoding::render_param_value;
 use crate::application::adapters::sync_collection_xml;
 use crate::application::adapters::webdav_adapter::{
-    PropFindRequest, PropFindType, QualifiedName, Result, WebDavAdapter, WebDavError,
+    NsScope, PropFindRequest, PropFindType, QualifiedName, Result, WebDavError,
 };
 use crate::application::dtos::address_book_dto::AddressBookDto;
 use crate::application::dtos::contact_dto::ContactDto;
@@ -39,9 +39,9 @@ fn write_quoted_etag<W: Write>(xml_writer: &mut Writer<W>, etag: &str) -> Result
 /// CardDAV). Used for the catch-all arms of the requested-property writers so
 /// the prefix mapping lives in exactly one place.
 fn carddav_prop_name(prop: &QualifiedName) -> String {
-    if prop.namespace == "urn:ietf:params:xml:ns:carddav" {
+    if &*prop.namespace == "urn:ietf:params:xml:ns:carddav" {
         format!("CR:{}", prop.name)
-    } else if prop.namespace == "DAV:" {
+    } else if &*prop.namespace == "DAV:" {
         format!("D:{}", prop.name)
     } else {
         prop.name.clone()
@@ -89,12 +89,12 @@ impl CardDavAdapter {
         let mut in_sync_token = false;
         let mut in_sync_level = false;
         let mut sync_level: Option<String> = None;
-        let mut ns_map = std::collections::HashMap::<String, String>::new();
+        let mut ns = NsScope::default();
 
         loop {
             match xml_reader.read_event_into(&mut buffer) {
                 Ok(Event::Start(ref e)) => {
-                    WebDavAdapter::collect_ns_decls(e, &mut ns_map);
+                    ns.open(e)?;
                     let name = e.name();
                     let name_str = std::str::from_utf8(name.as_ref()).unwrap_or("");
 
@@ -120,8 +120,7 @@ impl CardDavAdapter {
                             sync_level.get_or_insert_with(String::new);
                         }
                         _ if in_prop => {
-                            let qname = WebDavAdapter::resolve_name(name_str, &ns_map);
-                            props.push(qname);
+                            ns.select(name_str, &mut props)?;
                         }
                         _ => {}
                     }
@@ -137,6 +136,7 @@ impl CardDavAdapter {
                     }
                 }
                 Ok(Event::End(ref e)) => {
+                    ns.close();
                     let name = e.name();
                     let name_str = std::str::from_utf8(name.as_ref()).unwrap_or("");
 
@@ -153,11 +153,10 @@ impl CardDavAdapter {
                     }
                 }
                 Ok(Event::Empty(ref e)) if in_prop => {
-                    WebDavAdapter::collect_ns_decls(e, &mut ns_map);
+                    ns.declare(e)?;
                     let name = e.name();
                     let name_str = std::str::from_utf8(name.as_ref()).unwrap_or("");
-                    let qname = WebDavAdapter::resolve_name(name_str, &ns_map);
-                    props.push(qname);
+                    ns.select(name_str, &mut props)?;
                 }
                 Ok(Event::Eof) => break,
                 Err(e) => return Err(WebDavError::XmlError(e)),
@@ -487,7 +486,7 @@ impl CardDavAdapter {
         props: &[QualifiedName],
     ) -> Result<()> {
         for prop in props {
-            match (prop.namespace.as_str(), prop.name.as_str()) {
+            match (&*prop.namespace, prop.name.as_str()) {
                 ("DAV:", "resourcetype") => {
                     xml_writer.write_event(Event::Start(BytesStart::new("D:resourcetype")))?;
                     xml_writer.write_event(Event::Empty(BytesStart::new("D:collection")))?;
@@ -628,7 +627,7 @@ impl CardDavAdapter {
             }
             PropFindType::Prop(props) => {
                 for prop in props {
-                    match (prop.namespace.as_str(), prop.name.as_str()) {
+                    match (&*prop.namespace, prop.name.as_str()) {
                         ("DAV:", "resourcetype") => {
                             xml_writer
                                 .write_event(Event::Start(BytesStart::new("D:resourcetype")))?;
@@ -687,7 +686,7 @@ impl CardDavAdapter {
         props: &[QualifiedName],
     ) -> Result<()> {
         for prop in props {
-            match (prop.namespace.as_str(), prop.name.as_str()) {
+            match (&*prop.namespace, prop.name.as_str()) {
                 ("DAV:", "resourcetype") => {
                     xml_writer.write_event(Event::Start(BytesStart::new("D:resourcetype")))?;
                     xml_writer.write_event(Event::Empty(BytesStart::new("D:collection")))?;
@@ -827,7 +826,7 @@ impl CardDavAdapter {
             xml_writer.write_event(Event::End(BytesEnd::new("CR:address-data")))?;
         } else {
             for prop in props {
-                match (prop.namespace.as_str(), prop.name.as_str()) {
+                match (&*prop.namespace, prop.name.as_str()) {
                     ("DAV:", "resourcetype") => {
                         xml_writer.write_event(Event::Empty(BytesStart::new("D:resourcetype")))?;
                     }
@@ -874,9 +873,9 @@ impl CardDavAdapter {
                         xml_writer.write_event(Event::End(BytesEnd::new("CR:address-data")))?;
                     }
                     _ => {
-                        let prop_name = if prop.namespace == "urn:ietf:params:xml:ns:carddav" {
+                        let prop_name = if &*prop.namespace == "urn:ietf:params:xml:ns:carddav" {
                             format!("CR:{}", prop.name)
-                        } else if prop.namespace == "DAV:" {
+                        } else if &*prop.namespace == "DAV:" {
                             format!("D:{}", prop.name)
                         } else {
                             prop.name.clone()

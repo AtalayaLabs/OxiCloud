@@ -92,7 +92,7 @@ impl DeadPropertyStore {
                     "#,
                 )
                 .bind(folder_id)
-                .bind(&name.namespace)
+                .bind(&*name.namespace)
                 .bind(&name.name)
                 .bind(&value)
                 .execute(&*self.pool)
@@ -113,7 +113,7 @@ impl DeadPropertyStore {
                     "#,
                 )
                 .bind(file_id)
-                .bind(&name.namespace)
+                .bind(&*name.namespace)
                 .bind(&name.name)
                 .bind(&value)
                 .execute(&*self.pool)
@@ -144,7 +144,7 @@ impl DeadPropertyStore {
                 AND local_name = $3",
         ))
         .bind(id)
-        .bind(&name.namespace)
+        .bind(&*name.namespace)
         .bind(&name.name)
         .execute(&*self.pool)
         .await
@@ -232,7 +232,7 @@ impl DeadPropertyStore {
                 AND local_name = $3",
         ))
         .bind(id)
-        .bind(&name.namespace)
+        .bind(&*name.namespace)
         .bind(&name.name)
         .fetch_optional(&*self.pool)
         .await

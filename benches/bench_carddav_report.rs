@@ -128,7 +128,7 @@ mod before {
             xml_writer.write_event(Event::End(BytesEnd::new("CR:address-data")))?;
         } else {
             for prop in props {
-                match (prop.namespace.as_str(), prop.name.as_str()) {
+                match (&*prop.namespace, prop.name.as_str()) {
                     ("DAV:", "resourcetype") => {
                         xml_writer.write_event(Event::Empty(BytesStart::new("D:resourcetype")))?;
                     }
@@ -163,9 +163,9 @@ mod before {
                         xml_writer.write_event(Event::End(BytesEnd::new("CR:address-data")))?;
                     }
                     _ => {
-                        let prop_name = if prop.namespace == "urn:ietf:params:xml:ns:carddav" {
+                        let prop_name = if &*prop.namespace == "urn:ietf:params:xml:ns:carddav" {
                             format!("CR:{}", prop.name)
-                        } else if prop.namespace == "DAV:" {
+                        } else if &*prop.namespace == "DAV:" {
                             format!("D:{}", prop.name)
                         } else {
                             prop.name.clone()
@@ -364,14 +364,14 @@ fn make_contacts(n: usize) -> Vec<ContactDto> {
 
 fn dav(name: &str) -> QualifiedName {
     QualifiedName {
-        namespace: "DAV:".to_string(),
+        namespace: "DAV:".into(),
         name: name.to_string(),
     }
 }
 
 fn carddav(name: &str) -> QualifiedName {
     QualifiedName {
-        namespace: "urn:ietf:params:xml:ns:carddav".to_string(),
+        namespace: "urn:ietf:params:xml:ns:carddav".into(),
         name: name.to_string(),
     }
 }

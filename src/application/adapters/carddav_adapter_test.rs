@@ -344,11 +344,11 @@ mod tests {
         let request = PropFindRequest {
             prop_find_type: PropFindType::Prop(vec![
                 QualifiedName {
-                    namespace: "DAV:".to_string(),
+                    namespace: "DAV:".into(),
                     name: "current-user-principal".to_string(),
                 },
                 QualifiedName {
-                    namespace: "urn:ietf:params:xml:ns:carddav".to_string(),
+                    namespace: "urn:ietf:params:xml:ns:carddav".into(),
                     name: "addressbook-home-set".to_string(),
                 },
             ]),
@@ -486,11 +486,11 @@ mod tests {
         let report = CardDavReportType::AddressbookQuery {
             props: vec![
                 QualifiedName {
-                    namespace: "DAV:".to_string(),
+                    namespace: "DAV:".into(),
                     name: "getetag".to_string(),
                 },
                 QualifiedName {
-                    namespace: "urn:ietf:params:xml:ns:carddav".to_string(),
+                    namespace: "urn:ietf:params:xml:ns:carddav".into(),
                     name: "address-data".to_string(),
                 },
             ],
