@@ -740,9 +740,9 @@ async fn handle_proppatch(
     // Single-query path resolution — PROPPATCH may target either a
     // folder or a file. Post-D7 the resolver is drive-scoped, so we
     // `authz.require(Read, …)` on the returned resource before
-    // reading its type. The favorite mutation below itself doesn't
-    // require additional authz (favorites are per-user; the caller can
-    // favourite any resource they can see).
+    // reading its type. Favorites need no more than that (they are
+    // per-user; the caller can favourite any resource they can see),
+    // everything else is checked for `Update` once the ops are parsed.
     let (resource_ref, item_id, item_type, is_collection) =
         match nc_resolve_or_fallback(&state, &internal_path, chroot.drive_id).await {
             Some(ResolvedResource::File(file)) => {
@@ -773,11 +773,29 @@ async fn handle_proppatch(
     let ops = WebDavAdapter::parse_proppatch(body_bytes.reader())
         .map_err(|e| AppError::bad_request(format!("Failed to parse PROPPATCH request: {}", e)))?;
 
+    let is_favorite =
+        |name: &QualifiedName| &*name.namespace == OC_FAVORITE_NS && name.name == "favorite";
+
+    // Everything but the caller's own favorite is a write on the resource,
+    // gated like the native `/webdav/` PROPPATCH. Checked for the whole
+    // request first, so a refused one has no partial effect.
+    if ops.iter().any(|op| match op {
+        PropPatchOp::Set(pv) => !is_favorite(&pv.name),
+        PropPatchOp::Remove(name) => !is_favorite(name),
+    }) {
+        let resource = match resource_ref {
+            ResourceRef::Folder(id) => Resource::Folder(id),
+            ResourceRef::File(id) => Resource::File(id),
+        };
+        state
+            .authorization
+            .require(Subject::User(user.id), Permission::Update, resource)
+            .await?;
+    }
+
     let dead_props = &state.webdav_dead_props;
     let mut results: Vec<(&QualifiedName, bool)> = Vec::new();
     for op in &ops {
-        let is_favorite =
-            |name: &QualifiedName| &*name.namespace == OC_FAVORITE_NS && name.name == "favorite";
         match op {
             PropPatchOp::Set(pv) if is_favorite(&pv.name) => {
                 if let Some(fav_svc) = state.favorites_service.as_ref() {
@@ -817,13 +835,13 @@ async fn handle_proppatch(
                 results.push((name, false));
             }
             PropPatchOp::Set(pv) => {
-                dead_props
+                let stored = dead_props
                     .set(resource_ref, pv.name.clone(), pv.value.clone())
                     .await
                     .map_err(|e| {
                         AppError::internal_error(format!("Failed to store dead property: {e}"))
                     })?;
-                results.push((&pv.name, true));
+                results.push((&pv.name, stored));
             }
             PropPatchOp::Remove(name) => {
                 dead_props.remove(resource_ref, name).await.map_err(|e| {
