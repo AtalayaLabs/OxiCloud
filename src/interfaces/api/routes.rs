@@ -973,7 +973,14 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
 
         let calendar_router = GatedRouter::new()
             .route("/", get(calendar_handler::list_calendars))
-            .route("/", post(calendar_handler::create_calendar))
+            // Internal-only, like the address-book create above; the CalDAV
+            // door to the same service method is gated by its area policy.
+            // Listing stays open: a calendar can be shared with a guest.
+            .route(
+                "/",
+                post(calendar_handler::create_calendar)
+                    .policy([Condition::role(MinRole::Internal)]),
+            )
             .route("/{calendar_id}", put(calendar_handler::update_calendar))
             .route("/{calendar_id}", delete(calendar_handler::delete_calendar))
             .route("/{calendar_id}/events", get(calendar_handler::list_events))
@@ -1252,7 +1259,7 @@ pub fn main_api_router(subs: ApiSubRouters) -> GatedRouter<Arc<AppState>> {
 mod tests {
     use super::*;
     use crate::application::dtos::user_dto::CurrentCaller;
-    use crate::application::ports::scope_ports::ScopeSet;
+    use crate::application::ports::scope_ports::{Op, ScopeSet};
     use crate::common::di::{AppServiceFactory, Bootstrap};
     use crate::domain::entities::user::{CallerKind, UserRole};
     use crate::interfaces::middleware::policy::{gate, policy_gate_layer};
@@ -1397,6 +1404,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// REST calendar create had no declaration, so a guest could own
+    /// calendars while MKCALENDAR refused them.
+    #[tokio::test]
+    async fn only_calendar_creation_is_internal_only() {
+        let policies = app_policies(&app_state("").await);
+        let role = |method| {
+            policies
+                .compile_one(Op::Rest(method, "/api/calendars"))
+                .expect("compiles")
+                .role
+        };
+        assert_eq!(role("POST"), Some(MinRole::Internal));
+        assert_eq!(role("GET"), None, "guests still list shared calendars");
     }
 
     async fn text(response: Response) -> String {

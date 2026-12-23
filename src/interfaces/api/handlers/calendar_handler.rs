@@ -659,6 +659,7 @@ pub async fn list_calendars(
     responses(
         (status = 201, body = CalendarResponse, description = "Calendar created"),
         (status = 400, description = "Invalid input"),
+        (status = 403, description = "External users cannot own calendars", body = crate::interfaces::errors::ApiErrorBody),
     ),
     tag = "calendars"
 )]
