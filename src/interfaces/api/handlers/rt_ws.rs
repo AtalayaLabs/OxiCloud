@@ -97,6 +97,12 @@ const OUTBOUND_CHANNEL_CAPACITY: usize = 512;
 /// within a bounded wall-clock.
 const DEFAULT_KEEPALIVE_SECONDS: u64 = 30;
 
+/// How often an open socket re-checks the subscriptions it already holds.
+/// `AuthzChanged` only names direct user grants; access lost through a parent
+/// folder, a drive, a group or an expiry is caught here. Worst case until the
+/// stream stops is this plus the engine's 30 s decision-cache TTL.
+const GRANT_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Read the keepalive interval from env at connection time. Kept as a
 /// function rather than a `LazyLock` so a running server with the env
 /// var flipped picks it up on the NEXT connection without a restart —
@@ -385,23 +391,73 @@ impl Drop for Sub {
 ///   The forwarder task for a `Topic::Collab(file_id)` subscription
 ///   pushes these when the per-file actor broadcasts an update. Main
 ///   loop writes them to the socket as a WS Binary frame.
-/// - `EvictFolders` — internal control signal. The reader for the
+/// - `RecheckGrants` — internal control signal. The reader for the
 ///   session's auto-subscribed `user:{caller}:authz` topic translates
 ///   inbound [`MessageBusEvent::AuthzChanged`] events into this rather
-///   than a client-visible frame. Main loop walks its subs, drops any
-///   whose resource is in the list, and emits one `rt.revoked` frame
-///   per evicted topic.
+///   than a client-visible frame. Main loop re-checks its subs now instead
+///   of on the next [`GRANT_RECHECK_INTERVAL`] tick, and emits one
+///   `rt.revoked` frame per topic the caller lost.
 enum SessionOut {
     Frame(String),
     Binary(Vec<u8>),
-    EvictFolders(Vec<Uuid>),
-    /// Sibling of [`EvictFolders`] for `collab:{file_id}` topics.
-    /// Same shape (list of resource ids), different topic class, same
-    /// wire outcome (`rt.revoked` per topic that was in the sub set).
-    /// Reason on the wire is `grant_revoked` — an inline UPDATE would
-    /// have used `no_edit` via `rt.write_denied`, but a full grant drop
-    /// tears down the subscribe.
-    EvictCollab(Vec<Uuid>),
+    RecheckGrants,
+}
+
+/// Drop every sub whose subscribe-time gate no longer passes and return the
+/// evicted topics. Re-asks the engine rather than matching revoked ids, so
+/// inherited, group and expired access count, and a caller who keeps access
+/// another way keeps the stream.
+async fn evict_lost_subs(
+    subs: &mut HashMap<String, Sub>,
+    authz: &impl AuthorizationEngine,
+    caller_id: Uuid,
+    kind: CallerKind,
+) -> Vec<String> {
+    // An ended reader already told the client why; do not report it twice.
+    subs.retain(|_, sub| !sub.reader.is_finished());
+    let mut lost = Vec::new();
+    for wire in subs.keys() {
+        let Ok(topic) = Topic::parse(wire) else {
+            continue;
+        };
+        let allowed = match topic.required_perm() {
+            AuthzCheck::ResourceRead { resource } => {
+                let resource = domain_resource(resource);
+                match authz
+                    .check(Subject::User(caller_id), Permission::Read, resource)
+                    .await
+                {
+                    Ok(allowed) => allowed,
+                    // No answer is not a revocation: keep it, retry next tick.
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "oxicloud::rt",
+                            topic = %wire,
+                            error = %e,
+                            "message-bus grant re-check failed",
+                        );
+                        true
+                    }
+                }
+            }
+            AuthzCheck::RoleAdmin => kind.role().at_least(UserRole::Admin),
+            AuthzCheck::IdentityMatch { .. } | AuthzCheck::Public => true,
+        };
+        if !allowed {
+            lost.push(wire.clone());
+        }
+    }
+    for wire in &lost {
+        subs.remove(wire);
+    }
+    lost
+}
+
+fn domain_resource(resource: BusResource) -> Resource {
+    match resource {
+        BusResource::Folder(uuid) => Resource::Folder(uuid),
+        BusResource::File(uuid) => Resource::File(uuid),
+    }
 }
 
 /// RAII guard that decrements the live-session counter on ANY exit
@@ -525,7 +581,7 @@ async fn handle_session(
 
     // Outbound queue — every path that produces a client-bound frame
     // enqueues here; the writer half of the select drains. Also
-    // carries internal `EvictFolders` control signals from the
+    // carries internal `RecheckGrants` control signals from the
     // authz reader — the main loop reacts to those without them
     // hitting the socket.
     let (out_tx, mut out_rx) = mpsc::channel::<SessionOut>(OUTBOUND_CHANNEL_CAPACITY);
@@ -539,7 +595,7 @@ async fn handle_session(
     // No AuthZ check (identity-scoped: caller_id == user_id by
     // construction), no client `rt.subscribe` frame. The reader for
     // this topic translates `AuthzChanged` events into
-    // `SessionOut::EvictFolders` signals instead of pushing an
+    // `SessionOut::RecheckGrants` signals instead of pushing an
     // `rt.event` notification the client can see — client-visible
     // effect is the `rt.revoked` per evicted sub.
     install_subscription(
@@ -601,14 +657,25 @@ async fn handle_session(
     // client sending its opening `rt.subscribe` shouldn't race a Ping.
     keepalive.tick().await;
 
+    // Never slower than the keepalive, so the test suites' short setting
+    // exercises it too.
+    let mut grant_recheck = tokio::time::interval(keepalive_interval().min(GRANT_RECHECK_INTERVAL));
+    grant_recheck.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    grant_recheck.tick().await;
+
     loop {
+        let mut recheck = false;
         tokio::select! {
             // biased: process outbound before inbound so an event burst
             // doesn't get overtaken by a control-frame handshake.
             biased;
 
+            // First, so a busy stream cannot starve its own revocation.
+            _ = grant_recheck.tick() => recheck = true,
+
             outbound = out_rx.recv() => {
                 match outbound {
+                    Some(SessionOut::RecheckGrants) => recheck = true,
                     Some(SessionOut::Frame(text)) => {
                         if socket.send(Message::Text(text.into())).await.is_err() {
                             break;
@@ -620,62 +687,6 @@ async fn handle_session(
                         // Ship it verbatim.
                         if socket.send(Message::Binary(bytes.into())).await.is_err() {
                             break;
-                        }
-                    }
-                    Some(SessionOut::EvictFolders(folders)) => {
-                        // Grant-revocation cascade. Walk the sub set;
-                        // drop any Folder(id) whose id is in the list;
-                        // emit one `rt.revoked` frame per eviction so
-                        // the client knows to stop rendering that
-                        // resource. Idempotent: re-evicting an
-                        // already-gone topic is a no-op.
-                        for folder_uuid in folders {
-                            let wire = Topic::Folder(folder_uuid).to_wire_key();
-                            if subs.remove(&wire).is_some() {
-                                let frame = revoked_notification(
-                                    &wire,
-                                    "grant_revoked",
-                                );
-                                if socket
-                                    .send(Message::Text(frame.into()))
-                                    .await
-                                    .is_err()
-                                {
-                                    return; // session dead
-                                }
-                                audit_evicted(caller_id, &wire, "grant_revoked");
-                            }
-                        }
-                    }
-                    Some(SessionOut::EvictCollab(files)) => {
-                        // File-scoped grant-revocation cascade for
-                        // collab topics. Symmetric to `EvictFolders`
-                        // but keyed on `Topic::Collab(file_id)`.
-                        // Removing the sub entry drops the forwarder
-                        // task handle; the actor keeps running for
-                        // other attached sockets (their grants may
-                        // still be valid). `rt.revoked` with reason
-                        // `grant_revoked` tells the client's CollabDoc
-                        // to transition to `disconnected` — read-only
-                        // is stronger than needed here (the caller
-                        // isn't merely dropped to Viewer, they've
-                        // lost Read entirely).
-                        for file_uuid in files {
-                            let wire = Topic::Collab(file_uuid).to_wire_key();
-                            if subs.remove(&wire).is_some() {
-                                let frame = revoked_notification(
-                                    &wire,
-                                    "grant_revoked",
-                                );
-                                if socket
-                                    .send(Message::Text(frame.into()))
-                                    .await
-                                    .is_err()
-                                {
-                                    return; // session dead
-                                }
-                                audit_evicted(caller_id, &wire, "grant_revoked");
-                            }
                         }
                     }
                     None => break, // out_tx dropped — unreachable but safe
@@ -976,6 +987,18 @@ async fn handle_session(
                         // pipe warm regardless.
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                }
+            }
+        }
+
+        if recheck {
+            for wire in
+                evict_lost_subs(&mut subs, state.authorization.as_ref(), caller_id, kind).await
+            {
+                audit_evicted(caller_id, &wire, "grant_revoked");
+                let frame = revoked_notification(&wire, "grant_revoked");
+                if socket.send(Message::Text(frame.into())).await.is_err() {
+                    return; // session dead
                 }
             }
         }
@@ -1366,13 +1389,13 @@ async fn handle_subscribe(
     // variant with a new gate shape is a compile error here.
     match topic.required_perm() {
         AuthzCheck::ResourceRead { resource } => {
-            let domain_resource = match resource {
-                BusResource::Folder(uuid) => Resource::Folder(uuid),
-                BusResource::File(uuid) => Resource::File(uuid),
-            };
             if state
                 .authorization
-                .require(Subject::User(caller.id), Permission::Read, domain_resource)
+                .require(
+                    Subject::User(caller.id),
+                    Permission::Read,
+                    domain_resource(resource),
+                )
                 .await
                 .is_err()
             {
@@ -1502,8 +1525,8 @@ fn handle_unsubscribe(id: Value, params: Value, subs: &mut HashMap<String, Sub>)
 /// The reader interprets bus events differently by topic class:
 ///
 /// - For `Topic::UserAuthz(_)`: an incoming `MessageBusEvent::AuthzChanged`
-///   is translated to `SessionOut::EvictFolders(affected)` — the main
-///   loop then walks the sub set and drops matching topics. Any other
+///   is translated to `SessionOut::RecheckGrants` — the main loop then
+///   re-checks the sub set and drops what the caller lost. Any other
 ///   event kind on this topic is ignored (defensive; shouldn't happen
 ///   in MVP).
 /// - For `Topic::UserNotifications(_)`: an incoming
@@ -1553,31 +1576,9 @@ fn install_subscription(
     let reader = tokio::spawn(async move {
         while let Some(event) = stream.next().await {
             if translate_authz {
-                // AuthzChanged fans out into up to TWO SessionOut
-                // messages — one per non-empty resource class. Sending
-                // both in sequence keeps the main loop's handling
-                // symmetric (each class has its own SessionOut
-                // variant + its own rt.revoked reason). A well-formed
-                // producer sets at least one; both-empty is a no-op.
                 match event {
-                    MessageBusEvent::AuthzChanged {
-                        affected_folders,
-                        affected_files,
-                    } => {
-                        if !affected_folders.is_empty()
-                            && out_tx_task
-                                .send(SessionOut::EvictFolders(affected_folders))
-                                .await
-                                .is_err()
-                        {
-                            break;
-                        }
-                        if !affected_files.is_empty()
-                            && out_tx_task
-                                .send(SessionOut::EvictCollab(affected_files))
-                                .await
-                                .is_err()
-                        {
+                    MessageBusEvent::AuthzChanged { .. } => {
+                        if out_tx_task.send(SessionOut::RecheckGrants).await.is_err() {
                             break;
                         }
                     }
@@ -1960,6 +1961,71 @@ mod tests {
 
         assert!(!bearer_role_forbidden("user"));
         assert!(!bearer_role_forbidden("admin"));
+    }
+
+    fn live_sub() -> Sub {
+        Sub {
+            reader: tokio::spawn(std::future::pending()),
+        }
+    }
+
+    /// Only a direct grant's revoke reached an open socket; access lost
+    /// through a folder, drive, group or expiry kept streaming. The re-check
+    /// asks the engine again, whatever the cause.
+    #[tokio::test]
+    async fn recheck_evicts_subs_the_caller_can_no_longer_read() {
+        use crate::application::ports::authorization_ports::test_support::FakeEngine;
+        let caller = Uuid::new_v4();
+        let folder = Topic::Folder(Uuid::new_v4()).to_wire_key();
+        let collab = Topic::Collab(Uuid::new_v4()).to_wire_key();
+        let own = Topic::UserAuthz(caller).to_wire_key();
+        let job = Topic::Job("thumbs".into()).to_wire_key();
+        let mut subs: HashMap<String, Sub> = [&folder, &collab, &own, &job]
+            .into_iter()
+            .map(|wire| (wire.clone(), live_sub()))
+            .collect();
+
+        // Access intact: nothing is dropped.
+        let granted = FakeEngine::granting(vec![Subject::User(caller)]);
+        let admin = CallerKind::Internal(UserRole::Admin);
+        assert!(
+            evict_lost_subs(&mut subs, &granted, caller, admin)
+                .await
+                .is_empty()
+        );
+        assert_eq!(subs.len(), 4);
+
+        // Access gone and admin demoted: only the identity topic stays.
+        let revoked = FakeEngine::granting(vec![]);
+        let user = CallerKind::Internal(UserRole::User);
+        let mut lost = evict_lost_subs(&mut subs, &revoked, caller, user).await;
+        lost.sort();
+        let mut expected = vec![folder, collab, job];
+        expected.sort();
+        assert_eq!(lost, expected);
+        assert_eq!(subs.keys().collect::<Vec<_>>(), vec![&own]);
+    }
+
+    /// A reader that ended has already sent its own `rt.revoked` (deleted,
+    /// external write, too large); a second one would carry the wrong reason.
+    #[tokio::test]
+    async fn recheck_does_not_report_an_ended_sub_again() {
+        use crate::application::ports::authorization_ports::test_support::FakeEngine;
+        let reader = tokio::spawn(async {});
+        while !reader.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let wire = Topic::Collab(Uuid::new_v4()).to_wire_key();
+        let mut subs = HashMap::from([(wire, Sub { reader })]);
+        let lost = evict_lost_subs(
+            &mut subs,
+            &FakeEngine::granting(vec![]),
+            Uuid::new_v4(),
+            CallerKind::Internal(UserRole::User),
+        )
+        .await;
+        assert!(lost.is_empty());
+        assert!(subs.is_empty());
     }
 
     #[test]
