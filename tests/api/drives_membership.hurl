@@ -520,6 +520,8 @@ GET {{base_url}}/api/drives
 Authorization: Bearer {{bob_token}}
 
 HTTP 200
+[Captures]
+bob_personal_root_id: jsonpath "$[0].root_folder_id"
 [Asserts]
 jsonpath "$[*].id" not contains {{team_drive_id}}
 
@@ -877,6 +879,57 @@ HTTP 201
 editor_created_folder_id: jsonpath "$.id"
 [Asserts]
 jsonpath "$.name" == "editor-created-folder"
+
+
+# 27b — The drive's ROOT folder cannot be moved: an Editor could drag a whole
+#       shared drive into their own personal drive with one PUT. Refused for
+#       the Owner too, on the single and the batch door.
+PUT {{base_url}}/api/folders/{{team_root_folder_id}}/move
+Authorization: Bearer {{bob_token}}
+Content-Type: application/json
+{ "parent_id": "{{bob_personal_root_id}}" }
+
+HTTP 405
+
+POST {{base_url}}/api/batch/folders/move
+Authorization: Bearer {{bob_token}}
+Content-Type: application/json
+{ "folder_ids": ["{{team_root_folder_id}}"], "target_folder_id": "{{bob_personal_root_id}}" }
+
+HTTP 405
+
+PUT {{base_url}}/api/folders/{{team_root_folder_id}}/move
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{ "parent_id": "{{editor_created_folder_id}}" }
+
+HTTP 405
+
+GET {{base_url}}/api/folders/{{team_root_folder_id}}
+Authorization: Bearer {{alice_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.parent_id" == null
+
+# …while an ordinary folder still moves.
+POST {{base_url}}/api/folders
+Authorization: Bearer {{bob_token}}
+Content-Type: application/json
+{ "name": "editor-moved-folder", "parent_id": "{{team_root_folder_id}}" }
+
+HTTP 201
+[Captures]
+editor_moved_folder_id: jsonpath "$.id"
+
+PUT {{base_url}}/api/folders/{{editor_moved_folder_id}}/move
+Authorization: Bearer {{bob_token}}
+Content-Type: application/json
+{ "parent_id": "{{editor_created_folder_id}}" }
+
+HTTP 200
+[Asserts]
+jsonpath "$.parent_id" == "{{editor_created_folder_id}}"
 
 
 # ─────────────────────────────────────────────────────────────
