@@ -712,6 +712,44 @@ HTTP 200
 [Asserts]
 jsonpath "$.message" contains "sign-in link"
 
+# 16d-bis — A made-up token is not "authenticated". Regression: the mere
+#       presence of the header lifted both caps, so anyone could mail-bomb
+#       a known address. Two sends reach the cap, the third must not mail.
+POST {{base_url}}/api/auth/magic-link/send
+Authorization: Bearer forged
+Content-Type: application/json
+{ "email": "bob@externalcompany.com" }
+
+HTTP 200
+
+POST {{base_url}}/api/auth/magic-link/send
+Authorization: Bearer forged
+Content-Type: application/json
+{ "email": "bob@externalcompany.com" }
+
+HTTP 200
+
+GET {{base_url}}/api/admin/smtp/test/captured?to=bob@externalcompany.com
+Authorization: Bearer {{alice_token}}
+
+HTTP 200
+[Captures]
+bob_last_link: jsonpath "$.text_body" regex "/magic/v1/([A-Za-z0-9_-]+)"
+
+POST {{base_url}}/api/auth/magic-link/send
+Authorization: Bearer forged
+Content-Type: application/json
+{ "email": "bob@externalcompany.com" }
+
+HTTP 200
+
+GET {{base_url}}/api/admin/smtp/test/captured?to=bob@externalcompany.com
+Authorization: Bearer {{alice_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.text_body" contains "/magic/v1/{{bob_last_link}}"
+
 # 16e — Authenticated callers bypass both anti-flood caps. Alice
 #       resends to bob with her Bearer token; the per-email and
 #       per-IP counters are not consulted (a logged-in user
@@ -724,6 +762,13 @@ Content-Type: application/json
 HTTP 200
 [Asserts]
 jsonpath "$.message" contains "sign-in link"
+
+GET {{base_url}}/api/admin/smtp/test/captured?to=bob@externalcompany.com
+Authorization: Bearer {{alice_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.text_body" not contains "/magic/v1/{{bob_last_link}}"
 
 
 # ─────────────────────────────────────────────────────────────

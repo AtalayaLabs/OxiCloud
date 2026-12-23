@@ -2132,8 +2132,8 @@ pub struct SendMagicLinkDto {
 /// Both caps return the uniform 200 (never 429 to anonymous callers,
 /// otherwise the status itself becomes an enumeration oracle); the
 /// real reason is recorded in the audit channel.
-/// Authenticated callers (Authorization header or access cookie
-/// present) bypass both limits.
+/// Authenticated callers (a valid token of a live user account) bypass
+/// both limits.
 #[utoipa::path(
     post,
     path = "/api/auth/magic-link/send",
@@ -2173,20 +2173,12 @@ pub async fn send_magic_link(
         ));
     }
 
-    // Authentication signal — presence (not validity) of Bearer header
-    // OR access cookie. We deliberately don't decode the JWT here: a
-    // stale-cookie holder gets a 401 from any other endpoint they
-    // touch, and the worst-case bypass of these anti-flood caps is a
-    // narrow window where an attacker keeps a single expired cookie
-    // alive. False-negatives (a logged-in user being rate-limited
-    // resending to themselves) are the real cost we're avoiding.
-    let headers = req.headers().clone();
-    let is_authenticated = headers.contains_key(axum::http::header::AUTHORIZATION)
-        || crate::interfaces::api::cookie_auth::extract_cookie_value(
-            &headers,
-            crate::interfaces::api::cookie_auth::ACCESS_COOKIE,
-        )
-        .is_some();
+    // Validated, not merely present: any header value used to lift both
+    // anti-flood caps.
+    let is_authenticated =
+        crate::interfaces::middleware::admin::require_authenticated(&state, req.headers())
+            .await
+            .is_ok();
 
     let client_ip = crate::interfaces::middleware::rate_limit::extract_client_ip(&req);
 
@@ -2314,6 +2306,74 @@ pub async fn send_magic_link(
         .map_err(AppError::from)?;
 
     Ok(uniform_ok())
+}
+
+#[cfg(test)]
+mod magic_link_send_limit_tests {
+    use super::*;
+    use crate::common::config::AppConfig;
+    use crate::common::di::{AppServiceFactory, Bootstrap};
+
+    /// Any `Authorization` value or access cookie used to count as "signed
+    /// in" and lift both anti-flood caps, so anyone could mail-bomb a known
+    /// address. The valid-token bypass is pinned in external_users.hurl 16e.
+    #[tokio::test]
+    async fn a_forged_credential_does_not_lift_the_send_caps() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut config = AppConfig {
+            storage_path: dir.path().to_path_buf(),
+            ..AppConfig::default()
+        };
+        config.smtp.mock = true;
+        config.smtp.host = "localhost".into();
+        config.smtp.from = "test@oxicloud.local".into();
+        config.magic_link.send_per_ip_per_hour = 1;
+        config.auth.allowed_auth_methods = vec![crate::common::config::AuthMethod::MagicLink];
+        let lazy = || {
+            sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(std::time::Duration::from_millis(200))
+                .connect_lazy("postgres://none@127.0.0.1:1/none")
+                .expect("lazy pool")
+        };
+        let state = Arc::new(
+            AppServiceFactory::with_config(
+                config.storage_path.clone(),
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("frontend/static/locales"),
+                config,
+            )
+            .build_app_state(
+                Some(crate::infrastructure::db::DbPools {
+                    primary: lazy(),
+                    maintenance: lazy(),
+                }),
+                Bootstrap::SpecOnly,
+            )
+            .await
+            .expect("service graph builds without a database"),
+        );
+
+        for (peer, header, value) in [
+            ("192.0.2.1:1", "authorization", "x"),
+            ("192.0.2.2:1", "authorization", "Bearer forged"),
+            ("192.0.2.3:1", "cookie", "oxicloud_access=forged"),
+        ] {
+            let peer: SocketAddr = peer.parse().expect("socket address");
+            let request = axum::http::Request::post("/")
+                .header(header, value)
+                .extension(ConnectInfo(peer))
+                .body(axum::body::Body::from(r#"{"email":"victim@example.com"}"#))
+                .expect("request");
+            // The outcome past the caps needs a database; only the count matters.
+            let _ = send_magic_link(State(state.clone()), request).await;
+            assert!(
+                state
+                    .magic_link_send_per_ip_rate_limiter
+                    .check_and_increment(&peer.ip().to_string())
+                    .is_err(),
+                "{header}: {value} was not counted against the per-IP cap"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
