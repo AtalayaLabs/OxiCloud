@@ -202,6 +202,7 @@ hurl --variables-file "$OIDC_DIR/test.env" \
      "$OIDC_DIR/magic_link_coaching.hurl" \
      "$OIDC_DIR/nc_pairing_via_magic_link.hurl" \
      "$OIDC_DIR/password_login_coaching.hurl" \
+     "$OIDC_DIR/auto_link_unverified_local.hurl" \
      "$OIDC_DIR/link_unlink.hurl" \
      "$OIDC_DIR/avatar_idp_picture_absent.hurl"
 

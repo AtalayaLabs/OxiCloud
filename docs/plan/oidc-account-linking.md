@@ -34,6 +34,8 @@ Look up user by normalize(claims.email):
   │    → refuse (`auto_link_email_not_verified`)
   ├─ 1 match + already linked to a DIFFERENT identity
   │    → refuse (`already_linked_elsewhere`)
+  ├─ 1 match + local email never verified, credentials or a login exist
+  │    → refuse (`auto_link_local_email_unverified`)
   ├─ >1 match (ambiguous under +alias normalization)
   │    → refuse (`email_ambiguous`)
   └─ 0 matches
@@ -248,7 +250,7 @@ async fn unlink_federation_identity(
   OIDC callback path — NOT by the self-service link flow)
 - `federation.auto_link_refused` — user_id (if resolvable), reason
   (`auto_link_disabled`, `auto_link_email_not_verified`,
-  `email_ambiguous`, `already_linked_elsewhere`)
+  `auto_link_local_email_unverified`, `email_ambiguous`, `already_linked_elsewhere`)
 - `federation.unlinked` — user_id
 - `federation.unlink_refused` — user_id, reason (=`no_alternative_auth`)
 

@@ -109,6 +109,14 @@ Refusal cases (fall through to the standard "email already exists" error):
 - `email_verified=false` on the IdP claims — audit event `federation.auto_link_refused` with `reason=auto_link_email_not_verified`.
 - More than one local user's email normalizes to the same value (rare but possible with `alice@example.com` and `alice+work@example.com`) — refused as `email_ambiguous`.
 - The matched user is already linked to a different OIDC identity — refused as `already_linked_elsewhere`.
+- The local account never proved its email address (`email_verified_at` is empty) but has a password, OPAQUE credential or earlier login — refused as `auto_link_local_email_unverified`. Anyone could have registered it with somebody else's address. Its owner can sign in to it and use "Connect Single Sign-On" on the profile page.
+
+Accounts created before email verification existed can hit the last case. After checking that they belong to the right people, an administrator can confirm them:
+
+```sql
+UPDATE auth.users SET email_verified_at = NOW()
+ WHERE email_verified_at IS NULL AND email IN ('alice@example.com');
+```
 
 Security model: safe under OxiCloud's single-IdP configuration (admin explicitly chose and configured the IdP; the `email_verified` gate means the IdP has vouched for the user's ownership of that email). NOT safe for future multi-IdP federation where any WebFinger-discovered IdP is accepted — deferred to that flow.
 
