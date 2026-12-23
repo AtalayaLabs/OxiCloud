@@ -163,6 +163,15 @@ HTTP 403
 [Asserts]
 jsonpath "$.error_type" == "PasswordChangeRequired"
 
+# `/api/wopi` is mounted beside the main API tree with its own layer
+# stack, which lacked this gate: a temp password could mint editor tokens.
+GET {{base_url}}/api/wopi/editor-url?file_id=00000000-0000-0000-0000-000000000000&action=view
+Authorization: Bearer {{charlie_token_v2}}
+
+HTTP 403
+[Asserts]
+jsonpath "$.error_type" == "PasswordChangeRequired"
+
 
 # Same session, but the allowlisted `/api/auth/me` DOES pass —
 # the SPA needs this to detect the flag and render the mandatory
