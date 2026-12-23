@@ -88,6 +88,12 @@ pub struct FileManagementService {
     >,
 }
 
+/// A file hidden by [`FileManagementService::set_aside_with_perms`].
+pub(crate) struct FileAside {
+    id: String,
+    snapshot: Option<(Uuid, String, Uuid)>,
+}
+
 impl FileManagementService {
     /// Creates a FileManagementService with a trash service, content cache
     /// and the ReBAC authorization engine. File/folder owner lookups (used
@@ -311,6 +317,232 @@ impl FileManagementService {
             .await
     }
 
+    /// Every refusal a move can hit before the row is touched: authz on both
+    /// ends, drive policy, destination quota. Returns the drive pair when the
+    /// move crosses drives. Also run before an overwritten destination is set
+    /// aside (#1015).
+    pub(crate) async fn check_move(
+        &self,
+        file_id: &str,
+        folder_id: Option<&str>,
+        caller_id: Uuid,
+    ) -> Result<Option<(Uuid, Uuid)>, DomainError> {
+        // External mount: moves stay within one mount; cross-backend is forbidden.
+        match self.classify(file_id) {
+            ResolvedId::Regular => {
+                if let Some(dst) = folder_id
+                    && !matches!(self.classify(dst), ResolvedId::Regular)
+                {
+                    return Err(cross_boundary_move_err());
+                }
+            }
+            ResolvedId::MountRoot { .. } => return Err(DomainError::not_found("File", file_id)),
+            ResolvedId::MountChild { cfg, .. } => {
+                self.mount_dest_node(&cfg, folder_id)?;
+                self.require_mount_perm(&cfg, Permission::Update, caller_id)
+                    .await?;
+                self.require_mount_perm(&cfg, Permission::Create, caller_id)
+                    .await?;
+                return Ok(None);
+            }
+        }
+
+        // Move = Update on the file + Create on the target folder (if any).
+        self.require_file_perm(file_id, Permission::Update, caller_id)
+            .await?;
+        self.require_target_folder_perm(folder_id, Permission::Create, caller_id)
+            .await?;
+
+        // D5 `forbid_cross_drive_move` + D6 `resource.moved_between_drives` audit
+        // share the same src/dst drive_id lookup: the gate refuses
+        // before the move; the audit fires after a successful move
+        // when the two drives differ. Silently skipped if the drive
+        // repo isn't wired (stub builders) or the move target is None
+        // (root namespace — same-drive semantics).
+        let mut cross_drive: Option<(Uuid, Uuid)> = None;
+        if let Some(drive_repo) = &self.drive_repo
+            && let Some(target_folder_id) = folder_id
+        {
+            let file_uuid =
+                Uuid::parse_str(file_id).map_err(|_| DomainError::not_found("File", file_id))?;
+            let dst_folder_uuid = Uuid::parse_str(target_folder_id)
+                .map_err(|_| DomainError::not_found("Folder", target_folder_id))?;
+            // Independent point reads — overlapped so the pre-move drive
+            // resolution pays one round-trip, not two (ROUND10).
+            let (src_res, dst_res) = tokio::join!(
+                drive_repo.get_drive_id_and_policies_for_file(file_uuid),
+                drive_repo.drive_id_for_folder(dst_folder_uuid),
+            );
+            let (src_drive_id, src_policies) = src_res.map_err(|e| {
+                DomainError::internal_error("Drive", format!("source drive lookup: {e:?}"))
+            })?;
+            let dst_drive_id = dst_res.map_err(|e| {
+                DomainError::internal_error("Drive", format!("destination drive lookup: {e:?}"))
+            })?;
+            if src_drive_id != dst_drive_id {
+                // #910: leaving the drive removes the file from it — Delete, not just Update.
+                self.require_file_perm(file_id, Permission::Delete, caller_id)
+                    .await?;
+                src_policies.refuse_cross_drive_move(
+                    crate::domain::entities::drive::CrossDriveMoveGateContext {
+                        caller_id,
+                        resource_type: "file",
+                        resource_id: file_uuid,
+                        src_drive_id,
+                        dst_drive_id,
+                    },
+                )?;
+                // Destination drive quota: same pre-write check the
+                // upload path already runs (`file_upload_service.rs`
+                // `check_storage_quota`), applied here so a caller
+                // can't sneak content past the drive cap via MOVE.
+                // Denial → `DomainError::QuotaExceeded` → 507
+                // Insufficient Storage. Skipped when `storage_usage`
+                // isn't wired (stub builders) — same shape as the
+                // upload path's skip semantics.
+                if let Some(storage_usage) = &self.storage_usage
+                    && let Some(size_bytes) = storage_usage.file_bytes(file_uuid).await?
+                    && let Ok(size_u64) = u64::try_from(size_bytes)
+                {
+                    storage_usage
+                        .check_drive_quota(dst_drive_id, size_u64)
+                        .await?;
+                }
+                cross_drive = Some((src_drive_id, dst_drive_id));
+            }
+        }
+        Ok(cross_drive)
+    }
+
+    /// Authz + quota checks of a file copy; see [`Self::check_move`].
+    pub(crate) async fn check_copy(
+        &self,
+        file_id: &str,
+        target_folder_id: Option<&str>,
+        caller_id: Uuid,
+    ) -> Result<(), DomainError> {
+        // Copy = Read on the source file + Create on the target folder.
+        self.require_file_perm(file_id, Permission::Read, caller_id)
+            .await?;
+        self.require_target_folder_perm(target_folder_id, Permission::Create, caller_id)
+            .await?;
+
+        // Destination drive quota: COPY creates a new file row that
+        // counts against the destination drive's `used_bytes` even
+        // though blob dedup means no new bytes hit the store. Same
+        // pre-flight shape the delta-upload path already uses.
+        // Skipped when `storage_usage` isn't wired (stub builders) or
+        // `target_folder_id` is None (root namespace — same-drive
+        // semantics inherit the source's cap coverage). Denial →
+        // `QuotaExceeded` → 507.
+        if let (Some(storage_usage), Some(target_folder)) = (&self.storage_usage, target_folder_id)
+        {
+            let file_uuid =
+                Uuid::parse_str(file_id).map_err(|_| DomainError::not_found("File", file_id))?;
+            let target_folder_uuid = Uuid::parse_str(target_folder)
+                .map_err(|_| DomainError::not_found("Folder", target_folder))?;
+            if let Some(size_bytes) = storage_usage.file_bytes(file_uuid).await?
+                && let Ok(size_u64) = u64::try_from(size_bytes)
+            {
+                storage_usage
+                    .check_drive_quota_by_folder(target_folder_uuid, size_u64)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Authz + quota checks of a folder-tree copy; see [`Self::check_move`].
+    pub(crate) async fn check_copy_tree(
+        &self,
+        source_folder_id: &str,
+        target_parent_id: Option<&str>,
+        caller_id: Uuid,
+    ) -> Result<(), DomainError> {
+        // copy_folder_tree = Read on the source folder + Create on the target parent.
+        self.require_target_folder_perm(Some(source_folder_id), Permission::Read, caller_id)
+            .await?;
+        self.require_target_folder_perm(target_parent_id, Permission::Create, caller_id)
+            .await?;
+
+        // Destination drive quota: sum the subtree's non-trashed files
+        // and refuse if the destination couldn't hold them. Skipped
+        // when `storage_usage` isn't wired or the target is root
+        // (same rationale as `copy_file_with_perms`).
+        if let (Some(storage_usage), Some(target_parent)) = (&self.storage_usage, target_parent_id)
+        {
+            let source_uuid = Uuid::parse_str(source_folder_id)
+                .map_err(|_| DomainError::not_found("Folder", source_folder_id))?;
+            let target_parent_uuid = Uuid::parse_str(target_parent)
+                .map_err(|_| DomainError::not_found("Folder", target_parent))?;
+            let subtree_bytes = storage_usage.folder_subtree_bytes(source_uuid).await?;
+            if let Ok(subtree_u64) = u64::try_from(subtree_bytes) {
+                storage_usage
+                    .check_drive_quota_by_folder(target_parent_uuid, subtree_u64)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hide a file that a MOVE/COPY is about to replace, freeing its name
+    /// without losing it: undo with [`Self::restore_aside`], finish with
+    /// [`Self::discard_aside`] (#1015).
+    pub(crate) async fn set_aside_with_perms(
+        &self,
+        id: &str,
+        caller_id: Uuid,
+    ) -> Result<FileAside, DomainError> {
+        self.require_file_perm(id, Permission::Delete, caller_id)
+            .await?;
+        let snapshot = self.snapshot_for_publish(id).await;
+        self.file_repository.move_to_trash(id, caller_id).await?;
+        Ok(FileAside {
+            id: id.to_owned(),
+            snapshot,
+        })
+    }
+
+    pub(crate) async fn restore_aside(
+        &self,
+        aside: &FileAside,
+        caller_id: Uuid,
+    ) -> Result<(), DomainError> {
+        self.file_repository
+            .restore_from_trash(&aside.id, "", caller_id)
+            .await
+    }
+
+    /// The replacement succeeded: leave the old file in the trash when
+    /// `keep_in_trash` (and trash is enabled), else delete it for good.
+    pub(crate) async fn discard_aside(
+        &self,
+        aside: FileAside,
+        keep_in_trash: bool,
+        caller_id: Uuid,
+    ) -> Result<(), DomainError> {
+        self.evict_collab_sessions(&aside.id).await;
+        if keep_in_trash && self.trash_service.is_some() {
+            if let Some(cc) = &self.content_cache {
+                cc.invalidate(&aside.id).await;
+            }
+        } else {
+            self.delete_file(&aside.id).await?;
+        }
+        self.publish_file_deleted(caller_id, aside.snapshot);
+        Ok(())
+    }
+
+    async fn evict_collab_sessions(&self, id: &str) {
+        if let (Some(collab), Ok(file_uuid)) =
+            (self.collab_session_service.get(), Uuid::parse_str(id))
+        {
+            collab
+                .evict_sessions_for_file(file_uuid, "resource_deleted")
+                .await;
+        }
+    }
+
     //impl FileManagementPrivateUseCase for FileManagementService {
     async fn move_file(
         &self,
@@ -482,92 +714,15 @@ impl FileManagementUseCase for FileManagementService {
         caller_id: Uuid,
         folder_id: Option<String>,
     ) -> Result<FileDto, DomainError> {
-        // External mount: moves stay within one mount; cross-backend is forbidden.
-        match self.classify(file_id) {
-            ResolvedId::Regular => {
-                if let Some(dst) = folder_id.as_deref()
-                    && !matches!(self.classify(dst), ResolvedId::Regular)
-                {
-                    return Err(cross_boundary_move_err());
-                }
-            }
-            ResolvedId::MountRoot { .. } => return Err(DomainError::not_found("File", file_id)),
-            ResolvedId::MountChild { cfg, node_id } => {
-                let dest = self.mount_dest_node(&cfg, folder_id.as_deref())?;
-                self.require_mount_perm(&cfg, Permission::Update, caller_id)
-                    .await?;
-                self.require_mount_perm(&cfg, Permission::Create, caller_id)
-                    .await?;
-                let stat = cfg.provider.move_within(&node_id, &dest).await?;
-                audit_mount_write("move", &cfg, caller_id, stat.node_id.as_str());
-                let parent = mount_parent_id(&cfg, stat.node_id.as_str());
-                return Ok(mount_file_dto(&cfg, &parent, &stat));
-            }
-        }
-
-        // Move = Update on the file + Create on the target folder (if any).
-        self.require_file_perm(file_id, Permission::Update, caller_id)
+        let cross_drive = self
+            .check_move(file_id, folder_id.as_deref(), caller_id)
             .await?;
-        self.require_target_folder_perm(folder_id.as_deref(), Permission::Create, caller_id)
-            .await?;
-
-        // D5 `forbid_cross_drive_move` + D6 `resource.moved_between_drives` audit
-        // share the same src/dst drive_id lookup: the gate refuses
-        // before the move; the audit fires after a successful move
-        // when the two drives differ. Silently skipped if the drive
-        // repo isn't wired (stub builders) or the move target is None
-        // (root namespace — same-drive semantics).
-        let mut cross_drive: Option<(Uuid, Uuid)> = None;
-        if let Some(drive_repo) = &self.drive_repo
-            && let Some(target_folder_id) = folder_id.as_deref()
-        {
-            let file_uuid =
-                Uuid::parse_str(file_id).map_err(|_| DomainError::not_found("File", file_id))?;
-            let dst_folder_uuid = Uuid::parse_str(target_folder_id)
-                .map_err(|_| DomainError::not_found("Folder", target_folder_id))?;
-            // Independent point reads — overlapped so the pre-move drive
-            // resolution pays one round-trip, not two (ROUND10).
-            let (src_res, dst_res) = tokio::join!(
-                drive_repo.get_drive_id_and_policies_for_file(file_uuid),
-                drive_repo.drive_id_for_folder(dst_folder_uuid),
-            );
-            let (src_drive_id, src_policies) = src_res.map_err(|e| {
-                DomainError::internal_error("Drive", format!("source drive lookup: {e:?}"))
-            })?;
-            let dst_drive_id = dst_res.map_err(|e| {
-                DomainError::internal_error("Drive", format!("destination drive lookup: {e:?}"))
-            })?;
-            if src_drive_id != dst_drive_id {
-                // #910: leaving the drive removes the file from it — Delete, not just Update.
-                self.require_file_perm(file_id, Permission::Delete, caller_id)
-                    .await?;
-                src_policies.refuse_cross_drive_move(
-                    crate::domain::entities::drive::CrossDriveMoveGateContext {
-                        caller_id,
-                        resource_type: "file",
-                        resource_id: file_uuid,
-                        src_drive_id,
-                        dst_drive_id,
-                    },
-                )?;
-                // Destination drive quota: same pre-write check the
-                // upload path already runs (`file_upload_service.rs`
-                // `check_storage_quota`), applied here so a caller
-                // can't sneak content past the drive cap via MOVE.
-                // Denial → `DomainError::QuotaExceeded` → 507
-                // Insufficient Storage. Skipped when `storage_usage`
-                // isn't wired (stub builders) — same shape as the
-                // upload path's skip semantics.
-                if let Some(storage_usage) = &self.storage_usage
-                    && let Some(size_bytes) = storage_usage.file_bytes(file_uuid).await?
-                    && let Ok(size_u64) = u64::try_from(size_bytes)
-                {
-                    storage_usage
-                        .check_drive_quota(dst_drive_id, size_u64)
-                        .await?;
-                }
-                cross_drive = Some((src_drive_id, dst_drive_id));
-            }
+        if let ResolvedId::MountChild { cfg, node_id } = self.classify(file_id) {
+            let dest = self.mount_dest_node(&cfg, folder_id.as_deref())?;
+            let stat = cfg.provider.move_within(&node_id, &dest).await?;
+            audit_mount_write("move", &cfg, caller_id, stat.node_id.as_str());
+            let parent = mount_parent_id(&cfg, stat.node_id.as_str());
+            return Ok(mount_file_dto(&cfg, &parent, &stat));
         }
 
         // Snapshot source parent BEFORE the write — after `move_file`
@@ -645,36 +800,8 @@ impl FileManagementUseCase for FileManagementService {
         target_folder_id: Option<String>,
         new_name: Option<String>,
     ) -> Result<FileDto, DomainError> {
-        // Copy = Read on the source file + Create on the target folder.
-        self.require_file_perm(file_id, Permission::Read, caller_id)
+        self.check_copy(file_id, target_folder_id.as_deref(), caller_id)
             .await?;
-        self.require_target_folder_perm(target_folder_id.as_deref(), Permission::Create, caller_id)
-            .await?;
-
-        // Destination drive quota: COPY creates a new file row that
-        // counts against the destination drive's `used_bytes` even
-        // though blob dedup means no new bytes hit the store. Same
-        // pre-flight shape the delta-upload path already uses.
-        // Skipped when `storage_usage` isn't wired (stub builders) or
-        // `target_folder_id` is None (root namespace — same-drive
-        // semantics inherit the source's cap coverage). Denial →
-        // `QuotaExceeded` → 507.
-        if let (Some(storage_usage), Some(target_folder)) =
-            (&self.storage_usage, target_folder_id.as_deref())
-        {
-            let file_uuid =
-                Uuid::parse_str(file_id).map_err(|_| DomainError::not_found("File", file_id))?;
-            let target_folder_uuid = Uuid::parse_str(target_folder)
-                .map_err(|_| DomainError::not_found("Folder", target_folder))?;
-            if let Some(size_bytes) = storage_usage.file_bytes(file_uuid).await?
-                && let Ok(size_u64) = u64::try_from(size_bytes)
-            {
-                storage_usage
-                    .check_drive_quota_by_folder(target_folder_uuid, size_u64)
-                    .await?;
-            }
-        }
-
         self.copy_file(file_id, target_folder_id, new_name.as_deref(), caller_id)
             .await
     }
@@ -795,13 +922,7 @@ impl FileManagementUseCase for FileManagementService {
         // "the file was deleted" instead of "reconnecting…". Best-
         // effort: an unparseable id is impossible here (require_file_perm
         // just accepted it), and no live session is a silent no-op.
-        if let (Some(collab), Ok(file_uuid)) =
-            (self.collab_session_service.get(), Uuid::parse_str(id))
-        {
-            collab
-                .evict_sessions_for_file(file_uuid, "resource_deleted")
-                .await;
-        }
+        self.evict_collab_sessions(id).await;
 
         // Step 1: Try trash (soft delete — file row stays, blob stays referenced)
         if let Some(trash) = &self.trash_service {
@@ -843,31 +964,8 @@ impl FileManagementUseCase for FileManagementService {
         target_parent_id: Option<String>,
         dest_name: Option<String>,
     ) -> Result<CopyFolderTreeResult, DomainError> {
-        // copy_folder_tree = Read on the source folder + Create on the target parent.
-        self.require_target_folder_perm(Some(source_folder_id), Permission::Read, caller_id)
+        self.check_copy_tree(source_folder_id, target_parent_id.as_deref(), caller_id)
             .await?;
-        self.require_target_folder_perm(target_parent_id.as_deref(), Permission::Create, caller_id)
-            .await?;
-
-        // Destination drive quota: sum the subtree's non-trashed files
-        // and refuse if the destination couldn't hold them. Skipped
-        // when `storage_usage` isn't wired or the target is root
-        // (same rationale as `copy_file_with_perms`).
-        if let (Some(storage_usage), Some(target_parent)) =
-            (&self.storage_usage, target_parent_id.as_deref())
-        {
-            let source_uuid = Uuid::parse_str(source_folder_id)
-                .map_err(|_| DomainError::not_found("Folder", source_folder_id))?;
-            let target_parent_uuid = Uuid::parse_str(target_parent)
-                .map_err(|_| DomainError::not_found("Folder", target_parent))?;
-            let subtree_bytes = storage_usage.folder_subtree_bytes(source_uuid).await?;
-            if let Ok(subtree_u64) = u64::try_from(subtree_bytes) {
-                storage_usage
-                    .check_drive_quota_by_folder(target_parent_uuid, subtree_u64)
-                    .await?;
-            }
-        }
-
         self.copy_folder_tree(source_folder_id, target_parent_id, dest_name)
             .await
     }
