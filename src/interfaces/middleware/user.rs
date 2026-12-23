@@ -31,6 +31,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::application::services::auth_application_service::AuthApplicationService;
+use crate::common::config::strip_base_path;
 use crate::common::di::AppState;
 use crate::domain::entities::presented_token::PresentedToken;
 use crate::domain::entities::user::{CallerKind, UserFlags, UserRole};
@@ -440,10 +441,17 @@ fn audit_token_revoked(user_id: Uuid, reason: &'static str) {
 /// on a rate-limited public path that doesn't carry a `CurrentCaller` at
 /// middleware time; the gate never fires on it. If refresh ever moves
 /// under the gate, add `(&Method::POST, "/api/auth/refresh")` here.
-fn is_password_change_pending_allowlisted(method: &axum::http::Method, path: &str) -> bool {
+///
+/// `full_path` carries the deployment's base path; without stripping it
+/// nothing matches and the user is locked out of the reset itself.
+fn is_password_change_pending_allowlisted(
+    method: &axum::http::Method,
+    full_path: &str,
+    base_path: &str,
+) -> bool {
     use axum::http::Method;
     matches!(
-        (method, path),
+        (method, strip_base_path(full_path, base_path)),
         (&Method::GET, "/api/auth/me")
             | (&Method::PUT, "/api/auth/change-password")
             | (&Method::POST, "/api/auth/logout")
@@ -498,7 +506,11 @@ pub async fn require_no_password_change_pending_layer(
         .get::<axum::extract::OriginalUri>()
         .map(|uri| uri.0.path().to_owned())
         .unwrap_or_else(|| request.uri().path().to_owned());
-    if is_password_change_pending_allowlisted(request.method(), &full_path) {
+    if is_password_change_pending_allowlisted(
+        request.method(),
+        &full_path,
+        &state.core.config.base_path,
+    ) {
         return next.run(request).await;
     }
 
@@ -567,6 +579,24 @@ mod tests {
             force_password_change: false,
             sessions_valid_from: None,
             revoked_session_ids: [].into(),
+        }
+    }
+
+    /// Under a base path the allowlist matched nothing, so a user with an
+    /// admin-set temp password could not reach the change-password route.
+    #[test]
+    fn the_password_reset_allowlist_works_under_a_base_path() {
+        use axum::http::Method;
+        for (base, prefix) in [("", ""), ("/oxi", "/oxi")] {
+            let listed = |m: &Method, p: &str| {
+                is_password_change_pending_allowlisted(m, &format!("{prefix}{p}"), base)
+            };
+            assert!(listed(&Method::GET, "/api/auth/me"), "{base:?}");
+            assert!(
+                listed(&Method::PUT, "/api/auth/change-password"),
+                "{base:?}"
+            );
+            assert!(!listed(&Method::GET, "/api/folders"), "{base:?}");
         }
     }
 
