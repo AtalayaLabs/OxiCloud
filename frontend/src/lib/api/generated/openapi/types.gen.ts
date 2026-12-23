@@ -9110,6 +9110,10 @@ export type SaveOidcSettingsData = {
 
 export type SaveOidcSettingsErrors = {
     /**
+     * OIDC callback and frontend URL are on different hosts
+     */
+    400: ApiErrorBody;
+    /**
      * Unauthorized
      */
     401: ApiErrorBody;
@@ -11112,9 +11116,13 @@ export type RefreshTokenData = {
 
 export type RefreshTokenErrors = {
     /**
-     * Refresh token missing, expired, or revoked
+     * Refresh token missing, expired, or revoked, or its key-bound session presented no valid DPoP proof
      */
     401: ApiErrorBody;
+    /**
+     * Request body too large
+     */
+    413: ApiErrorBody;
 };
 
 export type RefreshTokenError = RefreshTokenErrors[keyof RefreshTokenErrors];
@@ -11903,7 +11911,13 @@ export type CreateCalendarErrors = {
      * Invalid input
      */
     400: unknown;
+    /**
+     * External users cannot own calendars
+     */
+    403: ApiErrorBody;
 };
+
+export type CreateCalendarError = CreateCalendarErrors[keyof CreateCalendarErrors];
 
 export type CreateCalendarResponses = {
     /**
@@ -12758,6 +12772,10 @@ export type DeltaUploadChunksErrors = {
      * Rate limited
      */
     429: ApiErrorBody;
+    /**
+     * Too many uploaded chunks are still waiting for a commit
+     */
+    507: ApiErrorBody;
 };
 
 export type DeltaUploadChunksError = DeltaUploadChunksErrors[keyof DeltaUploadChunksErrors];
@@ -13541,6 +13559,10 @@ export type MoveFolderErrors = {
      * Folder or destination not found
      */
     404: ApiErrorBody;
+    /**
+     * Drive root, or a move the drive's policy forbids
+     */
+    405: ApiErrorBody;
 };
 
 export type MoveFolderError = MoveFolderErrors[keyof MoveFolderErrors];
@@ -13722,7 +13744,7 @@ export type CreateGrantErrors = {
      */
     404: ApiErrorBody;
     /**
-     * Drive resource: personal drives have immutable membership
+     * Refused by a drive policy, or drive resource: personal drives have immutable membership
      */
     405: ApiErrorBody;
 };
@@ -13869,7 +13891,7 @@ export type SetRoleErrors = {
      */
     404: ApiErrorBody;
     /**
-     * Drive resource: personal drives have immutable membership
+     * Refused by a drive policy, or drive resource: personal drives have immutable membership
      */
     405: ApiErrorBody;
 };
@@ -13899,9 +13921,21 @@ export type RevokeGrantData = {
 
 export type RevokeGrantErrors = {
     /**
+     * Drive resource: last owner cannot be removed
+     */
+    400: ApiErrorBody;
+    /**
+     * Caller can read the resource but may not revoke grants on it
+     */
+    403: ApiErrorBody;
+    /**
      * Caller lacks Share permission on the underlying resource
      */
     404: ApiErrorBody;
+    /**
+     * Drive resource: personal drives have immutable membership
+     */
+    405: ApiErrorBody;
 };
 
 export type RevokeGrantError = RevokeGrantErrors[keyof RevokeGrantErrors];
@@ -15856,6 +15890,10 @@ export type UpdateSharedLinkErrors = {
      * Share not found
      */
     404: ApiErrorBody;
+    /**
+     * Refused by the drive's public-link policy
+     */
+    405: ApiErrorBody;
 };
 
 export type UpdateSharedLinkError = UpdateSharedLinkErrors[keyof UpdateSharedLinkErrors];
