@@ -1276,10 +1276,15 @@ async fn handle_collab_flush(
     let session = match collab.attach_file(caller_id, file_id).await {
         Ok(s) => s,
         Err(e) => {
+            use crate::application::services::collab_session_service::CollabError;
+            let message = match e {
+                CollabError::DocTooLarge { .. } => "doc_too_large",
+                _ => "internal_error",
+            };
             return error_response(
                 id,
                 error_code::INTERNAL_ERROR,
-                "internal_error",
+                message,
                 Some(serde_json::json!({ "detail": e.to_string() })),
             );
         }
@@ -1699,11 +1704,29 @@ fn spawn_collab_forwarder(
         // The REAL subscriber, not a sentinel. `handle_subscribe` has
         // already checked Read on this resource, so the gate inside
         // `attach_file` passes — the point is that it is now asked.
+        use crate::application::services::collab_session_service::{
+            CONFLICT_REASON, CollabError, INTERNAL_KIND_EVICTED,
+        };
+        let topic_wire = Topic::Collab(file_id).to_wire_key();
         let mut attached = None;
         // Twice: the idle sweep may end the session between the two steps.
         for _ in 0..2 {
             let session = match collab.attach_file(caller_id, file_id).await {
                 Ok(s) => s,
+                Err(CollabError::DocTooLarge { limit_bytes, .. }) => {
+                    tracing::info!(
+                        target: "audit",
+                        event = "collab.doc_too_large",
+                        reason = "doc_too_large",
+                        caller_id = %caller_id,
+                        file_id = %file_id,
+                        limit_bytes = limit_bytes,
+                        "👮🏻‍♂️ collab attach refused: file is over the doc size cap",
+                    );
+                    let frame = revoked_notification(&topic_wire, "doc_too_large");
+                    let _ = out_tx.send(SessionOut::Frame(frame)).await;
+                    return;
+                }
                 Err(e) => {
                     tracing::warn!(
                         target: "oxicloud::collab",
@@ -1730,11 +1753,7 @@ fn spawn_collab_forwarder(
         let Some((session, mut rx)) = attached else {
             return;
         };
-        use crate::application::services::collab_session_service::{
-            CONFLICT_REASON, INTERNAL_KIND_EVICTED,
-        };
         use crate::application::services::collab_wire::encode_binary_frame;
-        let topic_wire = Topic::Collab(file_id).to_wire_key();
         loop {
             match rx.recv().await {
                 Ok((frame_kind, payload)) => {

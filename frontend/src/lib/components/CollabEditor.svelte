@@ -374,8 +374,11 @@
 		 *  rather than in a bar of their own means the editor chrome
 		 *  stays two bars deep, like the office editor's. */
 		toolbar?: Snippet;
+		/** The server will not open this file for co-editing, it is too large.
+		 *  Not called while a message about unsaved text is on screen. */
+		onTooLarge?: () => void;
 	}
-	let { fileId, filename, toolbar }: Props = $props();
+	let { fileId, filename, toolbar, onTooLarge }: Props = $props();
 
 	/** Who else has this file open, from the awareness registry. */
 	interface Peer {
@@ -476,6 +479,7 @@
 	const handledTexts: string[] = [];
 	/** The file shown now; answers for an earlier one are dropped. */
 	let openFileId = '';
+	let rescue: Promise<void> | undefined;
 
 	/** Store what never reached the file as a copy, then let the server drop
 	 *  it. Without the confirmation it is offered again on the next open: a
@@ -694,7 +698,14 @@
 				// reconfigure driven from this callback alone would
 				// leave the editor writable on a doc that never synced.
 				canWrite = caps.canWrite;
-				if (caps.canWrite) void rescueUnsavedTexts(currentFileId, currentFilename);
+				if (caps.canWrite) rescue = rescueUnsavedTexts(currentFileId, currentFilename);
+			},
+			onTooLarge: () => {
+				void (async () => {
+					await rescue;
+					await rescueUnsavedTexts(currentFileId, currentFilename);
+					if (!conflict && !unsaved && openFileId === currentFileId) onTooLarge?.();
+				})();
 			}
 		});
 		collab.connect();

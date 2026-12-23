@@ -197,18 +197,22 @@
 	 * `readOnly`, nor a future route that authenticates differently,
 	 * re-opens the hole on its own.
 	 */
+	/** Refused by the server as too large for co-editing: show the preview. */
+	let tooLargeId = $state<string | null>(null);
 	const collabForFile = $derived(
 		!!file &&
 			!readOnly &&
 			session.isAuthenticated &&
 			serverConfig.loaded &&
 			serverConfig.features.markdown_collab === true &&
+			file.id !== tooLargeId &&
 			(kindOf(file) === 'text' || TEXTY_EXT_RE.test(file.name))
 	);
 
 	function close() {
 		open = false;
 		textContent = '';
+		tooLargeId = null;
 		zoom = 1;
 		pdfError = false;
 		onrefresh?.();
@@ -437,7 +441,11 @@
 					     lands in `kind === 'other'` and would otherwise
 					     miss the text branch. -->
 					<div class="fv__collab">
-						<CollabEditor fileId={file.id} filename={file.name}>
+						<CollabEditor
+							fileId={file.id}
+							filename={file.name}
+							onTooLarge={() => (tooLargeId = file?.id ?? null)}
+						>
 							{#snippet toolbar()}
 								<!-- Icon-only: this row belongs to the document, not to the
 								     chrome, so the tools stay out of the way. Names live in

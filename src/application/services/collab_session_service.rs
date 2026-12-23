@@ -40,8 +40,8 @@
 //!   port is declared; the concrete `FileManagementService` bridge waits
 //!   for the write-content API surface — see
 //!   [`docs/plan/markdown-collab.md`] § Flush-to-blob).
-//! - **Out of scope (later):** WebDAV out-of-band write eviction, oversized-
-//!   file refusal at attach (`max_doc_bytes`), malformed-frame handling.
+//! - **Out of scope (later):** WebDAV out-of-band write eviction,
+//!   malformed-frame handling.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1245,6 +1245,28 @@ pub struct CollabSessionService {
 
 const ATTACH_LOCKS: usize = 64;
 
+/// A file of exactly `max_doc_bytes` encodes to slightly more than that; it
+/// must reopen from its own snapshot.
+const STATE_FRAMING_SLACK: usize = 1024;
+
+/// Collect `stream` into memory, or `None` as soon as it exceeds `max_bytes`.
+pub(crate) async fn collect_capped<E>(
+    stream: impl futures::Stream<Item = Result<bytes::Bytes, E>>,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, E> {
+    use futures::StreamExt;
+    let mut stream = std::pin::pin!(stream);
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if out.len() + chunk.len() > max_bytes {
+            return Ok(None);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Some(out))
+}
+
 impl CollabSessionService {
     pub fn new(
         repo: Arc<dyn DocSessionRepository>,
@@ -1349,12 +1371,18 @@ impl CollabSessionService {
         };
 
         let Some(row) = self.repo.load(file_id).await? else {
-            let content = self.reader.read_content(caller_id, file_id).await?;
+            let content = self.read_file(caller_id, file_id).await?;
+            let content = content.ok_or_else(|| self.too_large(file_id))?;
             return Ok(start(SessionSource::File(content), current));
         };
         let text = doc_text(&doc_from_state(&row.state)?);
         let flushed = is_flushed(&row, &text);
         if row.blob_hash.is_some() && row.blob_hash == current {
+            // From before the limit applied here. Unsaved text still opens, so
+            // that it reaches the file.
+            if flushed && row.state.len() > self.limits.max_doc_bytes + STATE_FRAMING_SLACK {
+                return Err(self.too_large(file_id));
+            }
             // A crash before the flush: finish it, or the file keeps the old
             // text until somebody types.
             let unsaved_by = if flushed {
@@ -1370,25 +1398,42 @@ impl CollabSessionService {
         }
 
         // Another blob, or a row from before `blob_hash` existed.
-        let content = self.reader.read_content(caller_id, file_id).await?;
-        if text.as_bytes() == content {
+        let content = self.read_file(caller_id, file_id).await?;
+        if content.as_deref() == Some(text.as_bytes()) {
             // Our own flush, whose record was lost in a crash.
             self.repo
                 .record_flush(file_id, &text_hash(&text), current.as_deref())
                 .await?;
             return Ok(start(SessionSource::Saved(row), current));
         }
-        if flushed {
-            // Nothing unsaved in it: the file simply moved on.
-            return Ok(start(SessionSource::File(content), current));
-        }
-
         // Unsaved text AND a changed file: the text waits apart, the file opens
-        // as it is now.
-        self.repo
-            .keep_unsaved_text(file_id, &text_hash(&text), &text)
-            .await?;
+        // as it is now. Before the size check: the text must be offered even
+        // when the new file cannot be opened. Without unsaved text the file
+        // simply moved on.
+        if !flushed {
+            self.repo
+                .keep_unsaved_text(file_id, &text_hash(&text), &text)
+                .await?;
+        }
+        let content = content.ok_or_else(|| self.too_large(file_id))?;
         Ok(start(SessionSource::File(content), current))
+    }
+
+    /// `None` when the file is over the limit.
+    async fn read_file(
+        &self,
+        caller_id: Uuid,
+        file_id: Uuid,
+    ) -> Result<Option<Vec<u8>>, CollabError> {
+        let max = self.limits.max_doc_bytes;
+        Ok(self.reader.read_content(caller_id, file_id, max).await?)
+    }
+
+    fn too_large(&self, file_id: Uuid) -> CollabError {
+        CollabError::DocTooLarge {
+            file_id,
+            limit_bytes: self.limits.max_doc_bytes,
+        }
     }
 
     async fn may_write(&self, caller_id: Uuid, file_id: Uuid) -> Option<Uuid> {
@@ -1868,8 +1913,10 @@ mod tests {
             &self,
             _caller_id: Uuid,
             _file_id: Uuid,
-        ) -> Result<Vec<u8>, DomainError> {
-            Ok(self.content.lock().unwrap().clone())
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, DomainError> {
+            let content = self.content.lock().unwrap().clone();
+            Ok((content.len() <= max_bytes).then_some(content))
         }
 
         async fn current_blob_hash(
@@ -3211,6 +3258,97 @@ mod tests {
         assert_eq!(session.get_text().await.unwrap(), "");
     }
 
+    /// The cap was only checked on updates, so opening any file pulled it
+    /// into memory whole. At the limit it opens (and reopens from its own
+    /// snapshot), one byte over it does not.
+    #[tokio::test]
+    async fn attach_refuses_a_file_over_max_doc_bytes() {
+        let limits = CollabLimits {
+            max_doc_bytes: 200,
+            ..CollabLimits::default()
+        };
+        let file_id = Uuid::new_v4();
+
+        let svc = service_with_seed(&"x".repeat(201), limits);
+        assert!(matches!(
+            svc.attach_file(Uuid::nil(), file_id).await,
+            Err(CollabError::DocTooLarge {
+                limit_bytes: 200,
+                ..
+            })
+        ));
+        assert_eq!(svc.live_session_count(), 0);
+
+        let svc = service_with_seed(&"x".repeat(200), limits);
+        svc.attach_file(Uuid::nil(), file_id).await.unwrap();
+        svc.shutdown(file_id).await;
+        let again = svc.attach_file(Uuid::nil(), file_id).await.unwrap();
+        assert_eq!(again.get_text().await.unwrap().len(), 200);
+    }
+
+    /// Reader that counts its calls and yields, so concurrent attaches overlap.
+    #[derive(Default)]
+    struct CountingReader(std::sync::atomic::AtomicUsize);
+    #[async_trait]
+    impl DocContentReader for CountingReader {
+        async fn read_content(
+            &self,
+            _caller_id: Uuid,
+            _file_id: Uuid,
+            _max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, DomainError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok(Some(b"shared".to_vec()))
+        }
+        async fn current_blob_hash(
+            &self,
+            _caller_id: Uuid,
+            _file_id: Uuid,
+        ) -> Result<Option<String>, DomainError> {
+            Ok(None)
+        }
+    }
+
+    /// Twenty clients opening one document at once must read it once.
+    #[tokio::test]
+    async fn concurrent_attaches_read_the_file_once() {
+        let reader = Arc::new(CountingReader::default());
+        let svc = CollabSessionService::new(
+            Arc::new(MemRepo::new()),
+            reader.clone(),
+            Arc::new(StubWriter),
+            Arc::new(AllowAll),
+            CollabLimits::default(),
+        );
+        let file_id = Uuid::new_v4();
+        let attached =
+            futures::future::join_all((0..20).map(|_| svc.attach_file(Uuid::nil(), file_id))).await;
+        for session in attached {
+            assert_eq!(session.unwrap().get_text().await.unwrap(), "shared");
+        }
+        assert_eq!(reader.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A blob longer than its recorded size must not be buffered past the
+    /// cap: the stream is dropped at the first chunk that crosses it.
+    #[tokio::test]
+    async fn collect_capped_stops_at_the_limit() {
+        let polled = std::cell::Cell::new(0);
+        let chunks = |n: usize| {
+            futures::stream::iter((0..n).map(|_| {
+                polled.set(polled.get() + 1);
+                Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"12345"))
+            }))
+        };
+        assert!(collect_capped(chunks(1000), 12).await.unwrap().is_none());
+        assert_eq!(polled.get(), 3);
+        assert_eq!(
+            collect_capped(chunks(2), 10).await.unwrap().as_deref(),
+            Some(&b"1234512345"[..])
+        );
+    }
+
     #[tokio::test]
     async fn apply_update_within_cap_succeeds() {
         // Mirror of the previous test: same tight cap, but the update
@@ -3263,8 +3401,14 @@ mod tests {
     }
     #[async_trait]
     impl DocContentReader for FileStub {
-        async fn read_content(&self, _: Uuid, _: Uuid) -> Result<Vec<u8>, DomainError> {
-            Ok(self.content.lock().unwrap().clone())
+        async fn read_content(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, DomainError> {
+            let content = self.content.lock().unwrap().clone();
+            Ok((content.len() <= max_bytes).then_some(content))
         }
         async fn current_blob_hash(&self, _: Uuid, _: Uuid) -> Result<Option<String>, DomainError> {
             if *self.hash_unreadable.lock().unwrap() {
@@ -3322,6 +3466,13 @@ mod tests {
             self.boot_with(Arc::new(AllowAll))
         }
         fn boot_with(&self, gate: Arc<dyn CollabAuthzGate>) -> CollabSessionService {
+            self.boot_limited(gate, CollabLimits::default().max_doc_bytes)
+        }
+        fn boot_limited(
+            &self,
+            gate: Arc<dyn CollabAuthzGate>,
+            max_doc_bytes: usize,
+        ) -> CollabSessionService {
             CollabSessionService::new(
                 self.repo.clone(),
                 self.file.clone(),
@@ -3331,6 +3482,7 @@ mod tests {
                     debounce_idle: Duration::from_millis(100),
                     debounce_max: Duration::from_millis(500),
                     debounce_tick: Duration::from_millis(20),
+                    max_doc_bytes,
                     ..CollabLimits::default()
                 },
             )
@@ -3410,6 +3562,45 @@ mod tests {
         assert!(diff.len() <= 2, "same document, nothing new: {diff:?}");
         dirty(&session, w.user, "x").await;
         assert!(session.flush_to_blob().await.unwrap());
+    }
+
+    /// The size check must not hide unsaved text: when the new file is too
+    /// large to open, the text still has to be offered.
+    #[tokio::test]
+    async fn unsaved_text_is_offered_when_the_new_file_is_too_large() {
+        let w = World::new("old");
+        let text = w.crash_with_unsaved_text().await;
+        w.file.put(&"x".repeat(5000));
+        let svc = w.boot_limited(Arc::new(AllowAll), 100);
+        assert!(matches!(
+            svc.attach_file(w.user, w.id).await,
+            Err(CollabError::DocTooLarge { .. })
+        ));
+        let offer = svc.unsaved_text_with_perms(w.user, w.id).await.unwrap();
+        assert_eq!(offer.expect("the text is offered").1, text);
+    }
+
+    /// A saved session over the limit, e.g. from before it applied to opening:
+    /// refused while it is all in the file, opened while it holds unsaved text,
+    /// and no obstacle once the file is small again.
+    #[tokio::test]
+    async fn a_saved_session_over_the_limit_never_costs_text_or_the_file() {
+        let small = |w: &World| w.boot_limited(Arc::new(AllowAll), 100);
+
+        let w = World::new(&"x".repeat(5000));
+        w.boot().attach_file(w.user, w.id).await.unwrap();
+        assert!(matches!(
+            small(&w).attach_file(w.user, w.id).await,
+            Err(CollabError::DocTooLarge { .. })
+        ));
+        w.file.put("short");
+        let session = w.open(&small(&w)).await;
+        assert_eq!(session.get_text().await.unwrap(), "short");
+
+        let w = World::new(&"x".repeat(5000));
+        let text = w.crash_with_unsaved_text().await;
+        let session = w.open(&small(&w)).await;
+        assert_eq!(session.get_text().await.unwrap(), text);
     }
 
     /// Unsaved text and a changed file: the file opens as it is, and the text

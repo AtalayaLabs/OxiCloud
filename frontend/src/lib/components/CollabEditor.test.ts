@@ -172,6 +172,32 @@ describe('unsaved text waiting on the server', () => {
 		await waitFor(() => expect(unsaved.confirmUnsavedText).toHaveBeenCalledOnce());
 	});
 
+	// The host then shows the plain preview, which would hide the message.
+	it('is offered before a file that is too large leaves the editor', async () => {
+		const refused = async (onTooLarge: () => void) => {
+			const view = render(CollabEditor, { fileId: FILE_ID, filename: 'README.md', onTooLarge });
+			await waitFor(() => expect(bus.subscribe).toHaveBeenCalled());
+			const [, , revoke] = bus.subscribe.mock.calls.at(-1) as unknown as [
+				string,
+				unknown,
+				(r: { reason: string }) => void
+			];
+			revoke({ reason: 'doc_too_large' });
+			return view;
+		};
+		serverHolds();
+		const hidden = vi.fn();
+		const first = await refused(hidden);
+		await waitFor(() => expect(banner()).not.toBeNull());
+		await waitFor(() => expect(unsaved.confirmUnsavedText).toHaveBeenCalledOnce());
+		expect(hidden).not.toHaveBeenCalled();
+		first.unmount();
+
+		const shown = vi.fn();
+		await refused(shown);
+		await waitFor(() => expect(shown).toHaveBeenCalledOnce());
+	});
+
 	it('is not asked for without write access', async () => {
 		serverHolds();
 		bus.collabCapabilities.mockResolvedValueOnce({ canWrite: false });

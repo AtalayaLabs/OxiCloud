@@ -156,7 +156,15 @@ pub trait DocSessionRepository: Send + Sync + 'static {
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait DocContentReader: Send + Sync + 'static {
-    async fn read_content(&self, caller_id: Uuid, file_id: Uuid) -> Result<Vec<u8>, DomainError>;
+    /// `Ok(None)` when the content is larger than `max_bytes`. Must check the
+    /// recorded size before reading, and must never buffer past the limit
+    /// even when the recorded size is wrong.
+    async fn read_content(
+        &self,
+        caller_id: Uuid,
+        file_id: Uuid,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, DomainError>;
 
     /// The blob hash the file row currently points at, without
     /// streaming the content.

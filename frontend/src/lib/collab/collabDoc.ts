@@ -98,6 +98,8 @@ export interface CollabDocOpts {
 	/** The file was replaced while we were disconnected, and nothing here is
 	 *  unsaved: open it again with a new `CollabDoc`. */
 	onStale?: () => void;
+	/** The file is over the server's size limit for co-editing. */
+	onTooLarge?: () => void;
 }
 
 /** Pause in typing after which receipt is checked. */
@@ -121,6 +123,7 @@ export class CollabDoc {
 	#onExternalWriteConflict?: (unsent: boolean) => void;
 	#onUnsaved?: () => void;
 	#onStale?: () => void;
+	#onTooLarge?: () => void;
 	/** Reconnected, and not sure yet that this is still the server's document.
 	 *  Until then its frames are held back and none of ours are sent. */
 	#resyncing = false;
@@ -171,6 +174,7 @@ export class CollabDoc {
 		this.#onExternalWriteConflict = opts.onExternalWriteConflict;
 		this.#onUnsaved = opts.onUnsaved;
 		this.#onStale = opts.onStale;
+		this.#onTooLarge = opts.onTooLarge;
 		this.doc = new Y.Doc();
 		this.awareness = new awarenessProtocol.Awareness(this.doc);
 	}
@@ -278,6 +282,7 @@ export class CollabDoc {
 					this.#settled();
 				} else {
 					this.#rescue();
+					if (reason === 'doc_too_large') this.#onTooLarge?.();
 				}
 
 				// A revocation always means "you no longer have Update on
