@@ -1981,6 +1981,19 @@ pub struct OidcRedirect {
     pub is_primary: bool,
 }
 
+impl OidcRedirect {
+    /// This entry's own authorize URL when a login starts on another origin:
+    /// the browser-binding cookie must be set on the host the IdP returns to.
+    pub fn authorize_url_if_foreign(&self, request_origin: Option<&str>) -> Option<String> {
+        if request_origin == Some(self.origin.as_str()) {
+            return None;
+        }
+        self.uri
+            .strip_suffix(OIDC_CALLBACK_PATH)
+            .map(|base| format!("{base}/api/auth/oidc/authorize"))
+    }
+}
+
 fn url_origin(url: &url::Url) -> String {
     url.origin().ascii_serialization()
 }
@@ -2139,6 +2152,28 @@ mod oidc_redirect_tests {
         assert_eq!(r.uri, PRIMARY);
         assert!(r.is_primary);
         assert_eq!(c.redirect_for_origin(None).uri, PRIMARY);
+    }
+
+    /// A login opened on an unlisted hostname used to finish on the primary;
+    /// it still must, now that the callback needs a cookie set on that host.
+    #[test]
+    fn a_login_on_another_origin_restarts_on_the_entry_it_returns_to() {
+        let c = cfg(&format!("{PRIMARY},{LAN}"));
+        for origin in [Some("https://alias.example"), None] {
+            assert_eq!(
+                c.redirect_for_origin(origin)
+                    .authorize_url_if_foreign(origin)
+                    .as_deref(),
+                Some("https://cloud.example.com/api/auth/oidc/authorize")
+            );
+        }
+        for origin in [
+            Some("https://cloud.example.com"),
+            Some("http://192.168.1.10:8086"),
+        ] {
+            let entry = c.redirect_for_origin(origin);
+            assert_eq!(entry.authorize_url_if_foreign(origin), None);
+        }
     }
 
     #[test]
