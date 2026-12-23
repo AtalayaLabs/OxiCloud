@@ -435,7 +435,7 @@ header "Content-Security-Policy" not contains "unsafe-inline"
 # from overruling it.
 header "Content-Security-Policy" contains "frame-ancestors 'self'"
 header "X-Frame-Options" == "SAMEORIGIN"
-# The body embeds a freshly minted access token — never cache it.
+# The body embeds an access token — never cache it.
 header "Cache-Control" contains "no-store"
 # The auto-submit script must carry a nonce, or the page's own CSP
 # blocks it and the handshake never fires. Pins that the nonce is
@@ -531,6 +531,74 @@ HTTP 401
 
 DELETE {{base_url}}/api/auth/app-passwords/{{ro_ap_id}}
 Authorization: Bearer {{alice_token}}
+
+HTTP 200
+
+
+# ─────────────────────────────────────────────────────────────
+# A deactivated account loses its WOPI tokens at once. They were
+# checked by signature and expiry only, so a disabled user kept
+# reading and saving, and the host page renewed the token forever.
+# Bob holds a real grant here, so only the account state refuses.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/grants
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user", "id": "{{bob_user_id}}" },
+  "resource": { "type": "file", "id": "{{file_id}}" },
+  "role": "editor"
+}
+
+HTTP 201
+
+
+GET {{base_url}}/wopi/files/{{file_id}}?access_token={{bob_real_edit_token}}
+
+HTTP 200
+
+
+GET {{base_url}}/wopi/edit/{{file_id}}?access_token={{bob_real_edit_token}}
+
+HTTP 200
+
+
+PUT {{base_url}}/api/admin/users/{{bob_user_id}}/active
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{ "active": false }
+
+HTTP 200
+
+
+GET {{base_url}}/wopi/files/{{file_id}}?access_token={{bob_real_edit_token}}
+
+HTTP 401
+
+
+GET {{base_url}}/wopi/files/{{file_id}}/contents?access_token={{bob_real_edit_token}}
+
+HTTP 401
+
+
+POST {{base_url}}/wopi/files/{{file_id}}/contents?access_token={{bob_real_edit_token}}
+Content-Type: application/octet-stream
+```
+a deactivated user still saving
+```
+
+HTTP 401
+
+
+GET {{base_url}}/wopi/edit/{{file_id}}?access_token={{bob_real_edit_token}}
+
+HTTP 401
+
+
+PUT {{base_url}}/api/admin/users/{{bob_user_id}}/active
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{ "active": true }
 
 HTTP 200
 
