@@ -28,6 +28,8 @@ pub enum ExtractedText {
     /// Extractor failed or panicked — terminal for this blob (recorded so it
     /// is never retried until the extractor version bumps).
     Failed(String),
+    /// The extractor never got to the document; nothing is recorded.
+    Interrupted(String),
 }
 
 /// The format registry lives in `document_format` — hoisted out of here so
@@ -45,6 +47,8 @@ pub fn supports(name: &str, mime: &str) -> bool {
 }
 
 /// Extract plain text from `bytes`, capped at `max_text_bytes` of UTF-8.
+///
+/// A PDF can kill the calling process; the server goes through `pdf_child`.
 pub fn extract(name: &str, mime: &str, bytes: &[u8], max_text_bytes: usize) -> ExtractedText {
     let Some(kind) = document_format::classify(name, mime) else {
         return ExtractedText::Unsupported;
