@@ -3483,6 +3483,8 @@ impl AppServiceFactory {
 
             // Load OIDC config from env vars (the snapshot from startup)
             let env_oidc = crate::common::config::OidcConfig::from_env();
+            let hosts_set_in_env = env_oidc.enabled
+                && std::env::var("OXICLOUD_OIDC_FRONTEND_URL").is_ok_and(|v| !v.is_empty());
 
             let admin_svc = Arc::new(AdminSettingsService::new(
                 settings_repo.clone(),
@@ -3508,6 +3510,14 @@ impl AppServiceFactory {
                             "OIDC",
                             format!("Invalid OXICLOUD_OIDC_REDIRECT_URI: {msg}"),
                         ));
+                    }
+                    if let Err(e) = eff.check_frontend_host() {
+                        if hosts_set_in_env {
+                            return Err(e);
+                        }
+                        // OIDC switched on in the panel: refusing to start
+                        // would lock the admin out of switching it off.
+                        tracing::error!("{}", e.message);
                     }
                     let oidc_svc = Arc::new(
                         crate::infrastructure::services::oidc_service::OidcService::new(

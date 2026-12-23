@@ -17,7 +17,7 @@ state: header "Location" regex "[?&]state=([a-f0-9]+)"
 header "Set-Cookie" contains "oxicloud_oidc_"
 header "Set-Cookie" contains "HttpOnly"
 header "Set-Cookie" contains "SameSite=Lax"
-header "Set-Cookie" contains "Path=/api/auth/oidc/callback"
+header "Set-Cookie" contains "Path=/api/auth/oidc;"
 
 # 127.0.0.1 has no cookie for this flow: another browser, same server.
 GET http://127.0.0.1:8087/api/auth/oidc/callback?code=anything&state={{state}}
@@ -59,3 +59,28 @@ location: false
 HTTP 307
 [Asserts]
 header "Location" == "http://localhost:8087/login?oidc_code={{login_code}}"
+
+# The login code is bound too: a planted /login?oidc_code=… link used to sign
+# the victim into the attacker's account. Same answer as for an unknown code…
+POST http://127.0.0.1:8087/api/auth/oidc/exchange
+Content-Type: application/json
+{ "code": "unknown" }
+HTTP 403
+[Captures]
+unknown_code_message: jsonpath "$.message"
+
+POST http://127.0.0.1:8087/api/auth/oidc/exchange
+Content-Type: application/json
+{ "code": "{{login_code}}" }
+HTTP 403
+[Asserts]
+jsonpath "$.message" == {{unknown_code_message}}
+header "Set-Cookie" not exists
+
+# …and the refusal does not use the code up for the browser that earned it.
+POST {{base_url}}/api/auth/oidc/exchange
+Content-Type: application/json
+{ "code": "{{login_code}}" }
+HTTP 200
+[Asserts]
+jsonpath "$.access_token" exists

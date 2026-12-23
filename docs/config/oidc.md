@@ -45,7 +45,7 @@ OXICLOUD_OIDC_PROVIDER_NAME="Authentik"
 | `OXICLOUD_OIDC_CLIENT_SECRET` | — | OAuth client secret |
 | `OXICLOUD_OIDC_REDIRECT_URI` | `http://localhost:8086/api/auth/oidc/callback` | Callback URL registered with the IdP. Comma-separated for multiple origins (first = primary); a login returns to the origin it started on. See [Multiple origins](#multiple-origins). |
 | `OXICLOUD_OIDC_SCOPES` | `openid profile email` | Requested scopes |
-| `OXICLOUD_OIDC_FRONTEND_URL` | `http://localhost:8086` | Where to redirect the browser after auth |
+| `OXICLOUD_OIDC_FRONTEND_URL` | server base URL | Where to redirect the browser after auth. Must be on the same host as the first redirect URI; see [Frontend host](#frontend-host). |
 | `OXICLOUD_OIDC_AUTO_PROVISION` | `true` | Auto-create users on first login |
 | `OXICLOUD_OIDC_AUTO_LINK_EMAIL_MATCH` | `true` | Auto-link existing local users to their OIDC identity when the IdP-returned email (with `email_verified=true`) matches an existing local account. See narrative below. |
 | `OXICLOUD_OIDC_ADMIN_GROUPS` | — | OIDC groups that grant admin role |
@@ -84,6 +84,28 @@ OXICLOUD_OIDC_REDIRECT_URI="https://cloud.example.com/api/auth/oidc/callback,htt
   started on an unlisted hostname cannot restart on the primary and is refused.
 - **Register every entry** in the IdP's allowed redirect URIs — the admin panel
   lists them all. An unparseable list makes the server refuse to start.
+
+### Frontend host
+
+A login finishes only in the browser that started it. The cookie that proves
+this lives on the callback's host, and the web app needs it to pick up the
+session, so `OXICLOUD_OIDC_FRONTEND_URL` and the **first**
+`OXICLOUD_OIDC_REDIRECT_URI` entry must share a host. Ports may differ.
+
+**Upgrading with two hosts** (say the frontend on `app.example.com` and the
+callback on `api.example.com`): put the frontend host's own callback first and
+register it in the IdP before you upgrade.
+
+```sh
+OXICLOUD_OIDC_REDIRECT_URI="https://app.example.com/api/auth/oidc/callback,https://api.example.com/api/auth/oidc/callback"
+OXICLOUD_OIDC_FRONTEND_URL="https://app.example.com"
+```
+
+Otherwise the server refuses to start when both `OXICLOUD_OIDC_ENABLED=true`
+and `OXICLOUD_OIDC_FRONTEND_URL` are set. If OIDC was enabled in the admin
+panel, or the frontend URL comes from the server base URL, it starts and logs
+an error, but SSO logins fail until this is fixed. The admin panel refuses to
+save enabled OIDC settings in that state.
 
 ## API Endpoints
 

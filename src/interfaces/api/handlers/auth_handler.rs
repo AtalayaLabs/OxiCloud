@@ -2036,7 +2036,8 @@ pub async fn oidc_callback(
 /// Exchange a one-time OIDC code for access + refresh tokens.
 ///
 /// The frontend calls this after being redirected back with `?oidc_code=…`.
-/// The exchange code is valid for a single use and expires in 60 s.
+/// The exchange code is valid for a single use, only in the browser that
+/// started the login, and expires in 60 s.
 #[utoipa::path(
     post,
     path = "/api/auth/oidc/exchange",
@@ -2051,6 +2052,7 @@ pub async fn oidc_callback(
 )]
 pub async fn oidc_exchange(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(body): Json<OidcExchangeDto>,
 ) -> Result<Response, AppError> {
     let auth_service = state
@@ -2060,7 +2062,9 @@ pub async fn oidc_exchange(
 
     let auth_response = auth_service
         .auth_application_service
-        .exchange_oidc_token(&body.code)
+        .exchange_oidc_token(&body.code, |flow| {
+            cookie_auth::oidc_flow_nonce(&headers, flow)
+        })
         .map_err(|e| {
             tracing::warn!("OIDC token exchange failed: {}", e);
             AppError::from(e)
