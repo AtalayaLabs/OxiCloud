@@ -1,7 +1,7 @@
-use crate::common::errors::DomainError;
+use crate::common::errors::{DomainError, ErrorKind};
 use crate::domain::entities::app_password::AppPassword;
 use crate::domain::entities::device_code::DeviceCode;
-use crate::domain::entities::session::Session;
+use crate::domain::entities::session::{Session, SessionOrigin};
 use crate::domain::entities::user::User;
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
@@ -117,6 +117,38 @@ pub trait TokenServicePort: Send + Sync + 'static {
         dpop_jkt: Option<&str>,
         scope: Option<&str>,
     ) -> Result<String, DomainError>;
+
+    /// Access token for a stored session, restricted exactly as it is.
+    ///
+    /// A device-flow session is always scoped, and an absent scope means
+    /// "everything", so one without a recorded scope is refused.
+    fn generate_session_access_token(
+        &self,
+        user: &User,
+        session: &Session,
+    ) -> Result<String, DomainError> {
+        if session.origin() == SessionOrigin::Device && session.scope().is_none() {
+            tracing::warn!(
+                target: "audit",
+                event = "auth.token_refused",
+                reason = "device_scope_missing",
+                user_id = %user.id(),
+                session_id = %session.id(),
+                "👮🏻‍♂️ device session has no recorded scope — the device must pair again"
+            );
+            return Err(DomainError::new(
+                ErrorKind::AccessDenied,
+                "Auth",
+                "Session expired or invalid",
+            ));
+        }
+        self.generate_access_token(
+            user,
+            Some(session.id()),
+            session.dpop_jkt(),
+            session.scope(),
+        )
+    }
 
     /// Validate a token and extract its claims.
     ///

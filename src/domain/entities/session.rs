@@ -98,6 +98,9 @@ pub struct Session {
     /// a stolen cookie replay without the private key — the whole point
     /// of the binding is to prevent that.
     dpop_jkt: Option<String>,
+    /// Scope set the credential was granted, in wire form. `None` means
+    /// unrestricted, so a narrowed session must never lose it.
+    scope: Option<String>,
     /// How this row was minted — see [`SessionOrigin`]. Required at
     /// construction so a callsite can't forget to record it (the
     /// admin sessions panel filters on this).
@@ -166,9 +169,45 @@ impl Session {
             oidc_id_token: None,
             oidc_sid: None,
             dpop_jkt: None,
+            scope: None,
             origin,
             last_seen_at: now,
         }
+    }
+
+    /// The session that replaces this one on refresh. Everything that
+    /// restricts or identifies the original login travels with it.
+    pub fn rotated(
+        &self,
+        admitted: &crate::domain::entities::admitted_caller::AdmittedCaller,
+        refresh_token: String,
+        user_agent: Option<String>,
+        expires_in_days: i64,
+    ) -> Self {
+        Self {
+            oidc_id_token: self.oidc_id_token.clone(),
+            oidc_sid: self.oidc_sid.clone(),
+            dpop_jkt: self.dpop_jkt.clone(),
+            scope: self.scope.clone(),
+            ..Self::new(
+                admitted,
+                refresh_token,
+                // Inherited, not re-captured: a mismatch with `last_seen_ip`
+                // is the stolen-credential signal, which a thief's first
+                // refresh would otherwise overwrite.
+                self.created_ip.clone(),
+                user_agent,
+                expires_in_days,
+                self.family_id,
+                self.origin,
+            )
+        }
+    }
+
+    /// Record the scope the session was granted; `None` = unrestricted.
+    pub fn with_scope(mut self, scope: Option<String>) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// Bind the session to a DPoP-Nonce browser keypair. Called by every
@@ -236,6 +275,8 @@ impl Session {
             oidc_id_token,
             oidc_sid,
             dpop_jkt,
+            // Loaded via `with_scope`.
+            scope: None,
             origin,
             last_seen_at,
         }
@@ -301,6 +342,10 @@ impl Session {
 
     pub fn dpop_jkt(&self) -> Option<&str> {
         self.dpop_jkt.as_deref()
+    }
+
+    pub fn scope(&self) -> Option<&str> {
+        self.scope.as_deref()
     }
 
     pub fn origin(&self) -> SessionOrigin {
