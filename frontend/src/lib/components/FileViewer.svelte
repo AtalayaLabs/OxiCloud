@@ -203,6 +203,9 @@
 			session.isAuthenticated &&
 			serverConfig.loaded &&
 			serverConfig.features.markdown_collab === true &&
+			// The server refuses to open a larger document for editing
+			// (`CollabLimits::max_doc_bytes`); the plain preview still works.
+			file.size <= 10 * 1024 * 1024 &&
 			(kindOf(file) === 'text' || TEXTY_EXT_RE.test(file.name))
 	);
 

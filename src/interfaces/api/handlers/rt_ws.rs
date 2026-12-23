@@ -1219,10 +1219,15 @@ async fn handle_collab_flush(
     let session = match collab.attach_file(caller_id, file_id).await {
         Ok(s) => s,
         Err(e) => {
+            use crate::application::services::collab_session_service::CollabError;
+            let message = match e {
+                CollabError::DocTooLarge { .. } => "doc_too_large",
+                _ => "internal_error",
+            };
             return error_response(
                 id,
                 error_code::INTERNAL_ERROR,
-                "internal_error",
+                message,
                 Some(serde_json::json!({ "detail": e.to_string() })),
             );
         }
@@ -1272,8 +1277,12 @@ async fn handle_subscribe(
 
     // Idempotent: re-subscribing to an already-active topic acks with
     // no side effects. Client reconnect logic can replay its topic set
-    // without dedup.
-    if subs.contains_key(&topic_str) {
+    // without dedup. A finished reader (evicted or refused) is not active:
+    // acking it would promise a stream that never delivers.
+    if subs
+        .get(&topic_str)
+        .is_some_and(|sub| !sub.reader.is_finished())
+    {
         return success_response(id, serde_json::json!({ "subscribed": topic_str }));
     }
 
@@ -1617,6 +1626,9 @@ fn spawn_collab_forwarder(
     out_tx: mpsc::Sender<SessionOut>,
     state: &Arc<AppState>,
 ) -> JoinHandle<()> {
+    use crate::application::services::collab_session_service::{
+        CollabError, INTERNAL_KIND_EVICTED,
+    };
     let collab = state.collab_session_service.clone();
     tokio::spawn(async move {
         let Some(collab) = collab else {
@@ -1641,6 +1653,21 @@ fn spawn_collab_forwarder(
         // `attach_file` passes — the point is that it is now asked.
         let session = match collab.attach_file(caller_id, file_id).await {
             Ok(s) => s,
+            Err(CollabError::DocTooLarge { limit_bytes, .. }) => {
+                tracing::info!(
+                    target: "audit",
+                    event = "collab.doc_too_large",
+                    reason = "doc_too_large",
+                    caller_id = %caller_id,
+                    file_id = %file_id,
+                    limit_bytes = limit_bytes,
+                    "👮🏻‍♂️ collab attach refused: file is over the doc size cap",
+                );
+                let topic_wire = Topic::Collab(file_id).to_wire_key();
+                let frame = revoked_notification(&topic_wire, "doc_too_large");
+                let _ = out_tx.send(SessionOut::Frame(frame)).await;
+                return;
+            }
             Err(e) => {
                 tracing::warn!(
                     target: "oxicloud::collab",
@@ -1663,7 +1690,6 @@ fn spawn_collab_forwarder(
                 return;
             }
         };
-        use crate::application::services::collab_session_service::INTERNAL_KIND_EVICTED;
         use crate::application::services::collab_wire::encode_binary_frame;
         let topic_wire = Topic::Collab(file_id).to_wire_key();
         loop {
