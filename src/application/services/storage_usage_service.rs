@@ -492,7 +492,8 @@ impl StorageUsageService {
             return Ok(());
         }
 
-        let additional = additional_bytes as i64;
+        // A plain cast would turn a huge size negative and pass the gate.
+        let additional = i64::try_from(additional_bytes).unwrap_or(i64::MAX);
 
         // Case 1: the single file alone exceeds the entire quota
         if additional > quota {
@@ -505,7 +506,7 @@ impl StorageUsageService {
         }
 
         // Case 2: the upload would push usage over the quota
-        if used + additional > quota {
+        if used.saturating_add(additional) > quota {
             let available = (quota - used).max(0);
             let avail_fmt = format_bytes(available);
             let file_fmt = format_bytes(additional);
@@ -560,6 +561,51 @@ impl StorageUsageService {
             return Err(DomainError::not_found("Drive", drive_id.to_string()));
         }
         Self::eval_drive_cap(dused.unwrap_or(0), dquota, additional_bytes)
+    }
+
+    /// Quota gate for a write into `drive_id`, charged to whoever pays for
+    /// that drive: its own cap, plus the envelope of the owner when it is a
+    /// personal drive (same ownership rule as the usage reconciliation).
+    /// The caller's own envelope is irrelevant — an editor of a shared drive
+    /// must not lose a save because their personal space is full.
+    pub async fn check_drive_write_quota(
+        &self,
+        drive_id: Uuid,
+        additional_bytes: u64,
+    ) -> Result<(), DomainError> {
+        type Row = (i64, Option<i64>, Option<i64>, Option<i64>);
+        let rows: Vec<Row> = sqlx::query_as(
+            r#"
+            SELECT d.used_bytes, d.quota_bytes,
+                   u.storage_used_bytes, u.storage_quota_bytes
+              FROM storage.drives d
+              LEFT JOIN storage.role_grants g
+                ON d.kind = 'personal'
+               AND g.resource_type = 'drive'
+               AND g.resource_id   = d.id
+               AND g.role          = 'owner'
+               AND g.subject_type  = 'user'
+              LEFT JOIN auth.users u ON u.id = g.subject_id
+             WHERE d.id = $1
+            "#,
+        )
+        .bind(drive_id)
+        .fetch_all(self.pool.as_ref())
+        .await
+        .map_err(|e| {
+            DomainError::internal_error("StorageUsage", format!("drive write quota lookup: {e}"))
+        })?;
+
+        if rows.is_empty() {
+            return Err(DomainError::not_found("Drive", drive_id.to_string()));
+        }
+        for (drive_used, drive_quota, owner_used, owner_quota) in rows {
+            if let (Some(used), Some(quota)) = (owner_used, owner_quota) {
+                Self::eval_user_envelope(used, quota, additional_bytes)?;
+            }
+            Self::eval_drive_cap(drive_used, drive_quota, additional_bytes)?;
+        }
+        Ok(())
     }
 
     /// [`Self::check_upload_quotas`] with the drive resolved from a parent
@@ -927,5 +973,20 @@ fn format_bytes(bytes: i64) -> String {
         format!("{:.2} KB", bytes as f64 / KB as f64)
     } else {
         format!("{} B", bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `u64 as i64` made a size above `i64::MAX` negative, so it passed.
+    #[test]
+    fn a_huge_size_does_not_wrap_past_the_envelope() {
+        assert!(StorageUsageService::eval_user_envelope(0, 1000, u64::MAX).is_err());
+        assert!(StorageUsageService::eval_user_envelope(0, i64::MAX, u64::MAX).is_ok());
+        assert!(StorageUsageService::eval_user_envelope(1, i64::MAX - 1, u64::MAX).is_err());
+        assert!(StorageUsageService::eval_user_envelope(400, 1000, 600).is_ok());
+        assert!(StorageUsageService::eval_user_envelope(400, 1000, 601).is_err());
     }
 }
