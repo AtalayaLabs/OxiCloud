@@ -763,7 +763,7 @@ pub struct OidcFlowStart {
     pub authorize_url: String,
     pub state: String,
     pub browser_nonce: String,
-    pub redirect_uri: String,
+    pub redirect: crate::common::config::OidcRedirect,
 }
 
 /// A finished login, kept briefly for a duplicate callback request from the
@@ -784,6 +784,10 @@ enum OidcFlowClaim {
 #[derive(Clone)]
 struct PendingOidcToken {
     auth_response: AuthResponseDto,
+    /// The flow that earned it and its browser binding: a planted
+    /// `/login?oidc_code=…` link must not sign a victim into another account.
+    state: String,
+    browser_nonce: String,
 }
 
 /// Interior state for OIDC — protected by RwLock for hot-reload.
@@ -5703,9 +5707,9 @@ impl AuthApplicationService {
         let browser_nonce = hex::encode(random_hex());
         let pkce_verifier = base64_url_encode(&random_hex());
         let pkce_challenge = base64_url_encode(&Sha256::digest(pkce_verifier.as_bytes()));
-        let redirect_uri = self
+        let redirect = self
             .oidc_config()
-            .map(|c| c.redirect_for_origin(origin).uri)
+            .map(|c| c.redirect_for_origin(origin))
             .ok_or_else(|| {
                 DomainError::new(
                     ErrorKind::InternalError,
@@ -5715,7 +5719,7 @@ impl AuthApplicationService {
             })?;
 
         let authorize_url = oidc
-            .get_authorize_url(&state_token, &nonce, &pkce_challenge, &redirect_uri)
+            .get_authorize_url(&state_token, &nonce, &pkce_challenge, &redirect.uri)
             .await?;
         // Stored only once the URL exists (auto-expires after 10 min via moka TTL).
         self.pending_oidc_flows.insert(
@@ -5725,7 +5729,7 @@ impl AuthApplicationService {
                 nonce,
                 nc_flow_token,
                 intent,
-                redirect_uri: redirect_uri.clone(),
+                redirect_uri: redirect.uri.clone(),
                 browser_nonce: browser_nonce.clone(),
             },
         );
@@ -5733,7 +5737,7 @@ impl AuthApplicationService {
             authorize_url,
             state: state_token,
             browser_nonce,
-            redirect_uri,
+            redirect,
         })
     }
 
@@ -6778,8 +6782,14 @@ impl AuthApplicationService {
         let exchange_code = hex::encode(code_bytes);
 
         // Store auth response (auto-expires after 60 s via moka TTL)
-        self.pending_oidc_tokens
-            .insert(exchange_code.clone(), PendingOidcToken { auth_response });
+        self.pending_oidc_tokens.insert(
+            exchange_code.clone(),
+            PendingOidcToken {
+                auth_response,
+                state: state.to_string(),
+                browser_nonce: browser_nonce.clone(),
+            },
+        );
 
         self.completed_oidc_logins.insert(
             state.to_string(),
@@ -6801,19 +6811,37 @@ impl AuthApplicationService {
 
     /// Exchange a one-time code for the authentication tokens.
     /// The code is single-use and expires after 60 seconds (moka TTL).
-    pub fn exchange_oidc_token(&self, one_time_code: &str) -> Result<AuthResponseDto, DomainError> {
-        let pending = self
-            .pending_oidc_tokens
-            .remove(one_time_code)
-            .ok_or_else(|| {
-                DomainError::new(
-                    ErrorKind::AccessDenied,
-                    "OIDC",
-                    "Invalid or expired exchange code. Please try logging in again.",
-                )
-            })?;
-
-        Ok(pending.auth_response)
+    ///
+    /// `browser_nonce` looks up what the caller's browser holds for a flow's
+    /// `state`. Checked before the code is consumed, so a stranger cannot
+    /// burn it.
+    pub fn exchange_oidc_token<'a>(
+        &self,
+        one_time_code: &str,
+        browser_nonce: impl FnOnce(&str) -> Option<&'a str>,
+    ) -> Result<AuthResponseDto, DomainError> {
+        let reason = match self.pending_oidc_tokens.get(one_time_code) {
+            Some(p) if browser_nonce(&p.state) != Some(p.browser_nonce.as_str()) => {
+                "browser_mismatch"
+            }
+            Some(_) => match self.pending_oidc_tokens.remove(one_time_code) {
+                Some(pending) => return Ok(pending.auth_response),
+                // A concurrent duplicate consumed the code just now.
+                None => "invalid_or_expired_code",
+            },
+            None => "invalid_or_expired_code",
+        };
+        tracing::warn!(
+            target: "audit",
+            event = "oidc.exchange_rejected",
+            reason = reason,
+            "👮🏻‍♂️ OIDC code exchange refused: code unknown, expired, or earned in another browser",
+        );
+        Err(DomainError::new(
+            ErrorKind::AccessDenied,
+            "OIDC",
+            "Invalid or expired exchange code. Please try logging in again.",
+        ))
     }
 
     /// Map OIDC groups to internal role.
@@ -7389,6 +7417,63 @@ mod oidc_browser_binding_tests {
             auth.claim_oidc_flow("done", Some("mine")),
             Ok(OidcFlowClaim::Replay { exchange_code }) if exchange_code == "code"
         ));
+    }
+
+    /// Binding only the callback left login CSRF open: an attacker kept their
+    /// own unused code and had a victim open `/login?oidc_code=…`.
+    #[tokio::test]
+    async fn a_login_code_works_only_in_the_browser_that_earned_it() {
+        let auth = service();
+        let auth_response = serde_json::from_value(serde_json::json!({
+            "user": {
+                "full": {
+                    "user": {
+                        "id": Uuid::nil(), "email": "attacker@example.com",
+                        "role": "user", "is_external": false
+                    },
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "active": true,
+                    "storage_quota_bytes": 0,
+                    "storage_used_bytes": 0,
+                    "sso_pending": false,
+                    "has_password": false,
+                    "opaque_registered": false,
+                    "opaque_migrated": false
+                },
+                "ui_preferences": {},
+                "notify_on_share": false,
+                "is_dpop_bound": false,
+                "force_password_change": false,
+                "can_edit_image": false,
+                "is_upgradable": false
+            },
+            "access_token": "attacker-token",
+            "refresh_token": "r",
+            "token_type": "Bearer",
+            "expires_in": 1
+        }))
+        .expect("auth response");
+        auth.pending_oidc_tokens.insert(
+            "code".into(),
+            PendingOidcToken {
+                auth_response,
+                state: "state".into(),
+                browser_nonce: "mine".into(),
+            },
+        );
+
+        for stranger in [None, Some("theirs")] {
+            assert!(
+                auth.exchange_oidc_token("code", |_| stranger).is_err(),
+                "session handed to a browser presenting {stranger:?}"
+            );
+        }
+        // The refusals above must not have used the owner's code up.
+        let mine = |state: &str| (state == "state").then_some("mine");
+        let session = auth.exchange_oidc_token("code", mine).expect("own browser");
+        assert_eq!(session.access_token, "attacker-token");
+        assert!(auth.exchange_oidc_token("code", mine).is_err());
     }
 }
 

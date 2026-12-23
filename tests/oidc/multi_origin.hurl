@@ -69,7 +69,8 @@ HTTP 307
 header "Location" contains "redirect_uri=http%3A%2F%2F127.0.0.1%3A8087%2Fapi%2Fauth%2Foidc%2Fcallback"
 
 # Exchange the LAN login's one-time code for a real session (fresh cookies).
-POST {{base_url}}/api/auth/oidc/exchange
+# On the LAN origin: the code only works where the login's cookie is.
+POST http://127.0.0.1:8087/api/auth/oidc/exchange
 Content-Type: application/json
 { "code": "{{lan_oidc_code}}" }
 HTTP 200
@@ -80,8 +81,7 @@ lan_csrf: cookie "oxicloud_csrf"
 # THIS origin's post_logout_redirect_uri, not the primary's. Regression: logout
 # hard-coded base_url/login, so a non-primary origin was sent to the primary's
 # login and the IdP (which only allows registered URIs) could refuse it.
-POST {{base_url}}/api/auth/logout
-X-Forwarded-Host: 127.0.0.1:8087
+POST http://127.0.0.1:8087/api/auth/logout
 X-CSRF-Token: {{lan_csrf}}
 Content-Type: application/json
 {}

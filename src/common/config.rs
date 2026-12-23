@@ -2,6 +2,7 @@ use std::env;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::domain::errors::DomainError;
 use crate::infrastructure::services::timeout_blob_backend::TimeoutPolicy;
 
 /// Cache configuration
@@ -1992,6 +1993,18 @@ impl OidcRedirect {
             .strip_suffix(OIDC_CALLBACK_PATH)
             .map(|base| format!("{base}/api/auth/oidc/authorize"))
     }
+
+    /// Path of the browser-binding cookie: it has to reach the callback and
+    /// the code exchange. `/` when a proxy gives the two no common prefix.
+    pub fn flow_cookie_path(&self) -> String {
+        let prefix = || {
+            let callback = url::Url::parse(&self.uri).ok()?;
+            let frontend = callback.join(&self.frontend_url).ok()?;
+            let base = callback.path().strip_suffix(OIDC_CALLBACK_PATH)?;
+            (frontend.path().trim_end_matches('/') == base).then(|| format!("{base}/api/auth/oidc"))
+        };
+        prefix().unwrap_or_else(|| "/".into())
+    }
 }
 
 fn url_origin(url: &url::Url) -> String {
@@ -2050,6 +2063,30 @@ impl OidcConfig {
                 })
             })
             .collect()
+    }
+
+    /// The browser-binding cookie lives on the primary callback's host, and the
+    /// SPA swaps the login code on the frontend's: on two hosts every login
+    /// fails. Hosts only, because cookies ignore ports.
+    pub fn check_frontend_host(&self) -> Result<(), DomainError> {
+        let primary = self.redirect_for_origin(None);
+        let same_host = url::Url::parse(&primary.uri).is_ok_and(|callback| {
+            // Joined like the browser resolves it: empty stays on the host.
+            callback
+                .join(&primary.frontend_url)
+                .is_ok_and(|frontend| frontend.host_str() == callback.host_str())
+        });
+        if same_host {
+            return Ok(());
+        }
+        Err(DomainError::validation_error(format!(
+            "OIDC logins cannot finish: the first OXICLOUD_OIDC_REDIRECT_URI entry ('{}') and the \
+             frontend URL ('{}', from OXICLOUD_OIDC_FRONTEND_URL or else the server base URL) are \
+             on different hosts. Put the frontend host's own callback \
+             (https://<frontend host>{OIDC_CALLBACK_PATH}) first in OXICLOUD_OIDC_REDIRECT_URI and \
+             register it at the identity provider.",
+            primary.uri, primary.frontend_url
+        )))
     }
 
     /// Entry whose origin equals `origin`, else the primary. The request
@@ -2173,6 +2210,33 @@ mod oidc_redirect_tests {
         ] {
             let entry = c.redirect_for_origin(origin);
             assert_eq!(entry.authorize_url_if_foreign(origin), None);
+        }
+    }
+
+    /// A frontend on another host never sends the cookie the code exchange
+    /// needs, so that config must be refused; the vite port split must not be.
+    #[test]
+    fn the_frontend_must_share_the_primary_callbacks_host() {
+        let check = |uris: &str, frontend: &str| {
+            OidcConfig {
+                frontend_url: frontend.into(),
+                ..cfg(uris)
+            }
+            .check_frontend_host()
+        };
+        const DEV: &str = "http://localhost:8086/api/auth/oidc/callback";
+        assert!(check(DEV, "http://localhost:5173").is_ok());
+        assert!(check(PRIMARY, "https://CLOUD.example.com/oxi/").is_ok());
+        assert!(check(PRIMARY, "").is_ok());
+        assert!(OidcConfig::default().check_frontend_host().is_ok());
+        // Later entries bring their own frontend base.
+        assert!(check(&format!("{PRIMARY},{LAN}"), "https://cloud.example.com").is_ok());
+
+        for uris in [PRIMARY.to_string(), format!("{PRIMARY},{LAN}")] {
+            let err = check(&uris, "http://192.168.1.10:8086").unwrap_err();
+            assert_eq!(err.kind, crate::domain::errors::ErrorKind::InvalidInput);
+            assert!(err.message.contains(PRIMARY), "{}", err.message);
+            assert!(err.message.contains("http://192.168.1.10:8086"));
         }
     }
 
