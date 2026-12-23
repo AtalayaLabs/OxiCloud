@@ -203,6 +203,15 @@ pub fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     extract_cookie_str(headers, name).map(str::to_string)
 }
 
+/// The refresh token a request presents: JSON body first (API clients), then
+/// the HttpOnly cookie. Shared by the handler and its DPoP gate.
+pub fn presented_refresh_token(headers: &HeaderMap, body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<crate::application::dtos::user_dto::RefreshTokenDto>(body)
+        .ok()
+        .map(|dto| dto.refresh_token)
+        .or_else(|| extract_cookie_value(headers, REFRESH_COOKIE))
+}
+
 // ────────────────────────────────────────────────────────────
 // CSRF double-submit cookie helpers
 // ────────────────────────────────────────────────────────────
