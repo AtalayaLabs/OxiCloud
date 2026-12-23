@@ -23,6 +23,8 @@
 //!     Terminal outcomes (ok/empty/failed/too_large) are cached in
 //!     `storage.blob_extracted_text`; transient blob-read errors store
 //!     nothing so the next event retries.
+//!   * A document that takes the process down is tried twice, not forever:
+//!     the attempt is recorded before it runs (`begin_extraction`).
 //!
 //! Resource budget: single worker, one extraction at a time inside
 //! `spawn_blocking`, single-threaded Tantivy writer — the pipeline trickles
@@ -290,7 +292,9 @@ impl ContentIndexWorker {
             .fetch_all(self.maintenance_pool.as_ref())
             .await?;
             for (hash, text, status) in cached {
-                text_by_hash.insert(hash, (status == "ok").then_some(text.unwrap_or_default()));
+                if let Some(outcome) = cached_outcome(&status, text) {
+                    text_by_hash.insert(hash, outcome);
+                }
             }
         }
 
@@ -305,7 +309,7 @@ impl ContentIndexWorker {
             } else {
                 let extracted = self
                     .extract_and_cache(&blob_hash, &name, &mime, size as u64)
-                    .await;
+                    .await?;
                 text_by_hash.insert(blob_hash.clone(), extracted.clone());
                 extracted
             };
@@ -350,17 +354,18 @@ impl ContentIndexWorker {
 
     /// Read the blob (already size-capped), run the extractor on the blocking
     /// pool, and persist the terminal outcome keyed by blob hash. Transient
-    /// read failures persist nothing — the next queue event retries.
+    /// read failures persist nothing — the next queue event retries. `Err`
+    /// when the attempt could not be recorded: the queue is then kept.
     async fn extract_and_cache(
         &self,
         blob_hash: &str,
         name: &str,
         mime: &str,
         size: u64,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, sqlx::Error> {
         if size > self.max_extract_file_bytes {
             self.store_extraction(blob_hash, None, "too_large").await;
-            return None;
+            return Ok(None);
         }
 
         let bytes = match self.dedup.read_blob_bytes(blob_hash).await {
@@ -369,10 +374,11 @@ impl ContentIndexWorker {
                 warn!(
                     "Content-index blob read failed for {blob_hash} (will retry on next event): {e}"
                 );
-                return None;
+                return Ok(None);
             }
         };
 
+        self.begin_extraction(blob_hash).await?;
         let (name, mime, max_text) = (name.to_owned(), mime.to_owned(), self.max_text_bytes);
         let outcome = tokio::task::spawn_blocking(move || {
             text_extractor::extract(&name, &mime, &bytes, max_text)
@@ -380,7 +386,7 @@ impl ContentIndexWorker {
         .await
         .unwrap_or_else(|e| ExtractedText::Failed(format!("join: {e}")));
 
-        match outcome {
+        Ok(match outcome {
             ExtractedText::Text(text) => {
                 self.store_extraction(blob_hash, Some(&text), "ok").await;
                 Some(text)
@@ -394,7 +400,39 @@ impl ContentIndexWorker {
                 self.store_extraction(blob_hash, None, "failed").await;
                 None
             }
-            ExtractedText::Unsupported => None,
+            ExtractedText::Unsupported => {
+                self.forget_extraction(blob_hash).await;
+                None
+            }
+        })
+    }
+
+    /// Record the attempt before it runs. A row still 'started' is an attempt
+    /// that never came back: this one is the last, so it is entered as
+    /// 'failed' up front and stays that way unless it reports otherwise.
+    async fn begin_extraction(&self, blob_hash: &str) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO storage.blob_extracted_text AS bet (blob_hash, status, extractor)
+             VALUES ($1, 'started', $2)
+             ON CONFLICT (blob_hash) DO UPDATE SET status = 'failed'
+              WHERE bet.status = 'started'",
+        )
+        .bind(blob_hash)
+        .bind(EXTRACTOR_VERSION)
+        .execute(self.maintenance_pool.as_ref())
+        .await?;
+        Ok(())
+    }
+
+    /// Undo [`Self::begin_extraction`] for an attempt that says nothing about
+    /// the document.
+    async fn forget_extraction(&self, blob_hash: &str) {
+        if let Err(e) = sqlx::query("DELETE FROM storage.blob_extracted_text WHERE blob_hash = $1")
+            .bind(blob_hash)
+            .execute(self.maintenance_pool.as_ref())
+            .await
+        {
+            warn!("Failed to reset extraction for blob {blob_hash}: {e}");
         }
     }
 
@@ -402,7 +440,8 @@ impl ContentIndexWorker {
         if let Err(e) = sqlx::query(
             "INSERT INTO storage.blob_extracted_text (blob_hash, text, status, extractor)
              VALUES ($1, $2, $3, $4)
-             ON CONFLICT (blob_hash) DO NOTHING",
+             ON CONFLICT (blob_hash) DO UPDATE
+                SET text = EXCLUDED.text, status = EXCLUDED.status, extracted_at = NOW()",
         )
         .bind(blob_hash)
         .bind(text)
@@ -437,6 +476,16 @@ impl ContentIndexWorker {
     }
 }
 
+/// What a cached row says about its blob: `None` = extract it (again),
+/// `Some(None)` = there is no text.
+fn cached_outcome(status: &str, text: Option<String>) -> Option<Option<String>> {
+    match status {
+        "started" => None,
+        "ok" => Some(Some(text.unwrap_or_default())),
+        _ => Some(None),
+    }
+}
+
 /// Truncate on a char boundary at most `max_bytes` into `s`.
 fn truncate_on_char(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
@@ -451,7 +500,20 @@ fn truncate_on_char(s: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::truncate_on_char;
+    use super::{cached_outcome, truncate_on_char};
+
+    /// A row left behind by a crash is not an answer: taking it for one would
+    /// cost the document its index over a deploy or a power cut.
+    #[test]
+    fn an_unfinished_attempt_is_not_a_cached_outcome() {
+        assert_eq!(cached_outcome("started", None), None);
+        assert_eq!(cached_outcome("failed", None), Some(None));
+        assert_eq!(cached_outcome("empty", None), Some(None));
+        assert_eq!(
+            cached_outcome("ok", Some("text".to_owned())),
+            Some(Some("text".to_owned()))
+        );
+    }
 
     #[test]
     fn truncates_on_char_boundary() {
@@ -460,5 +522,57 @@ mod tests {
         // ñ:0-1 o:2 ñ:3-4 o:5, so a 4-byte cut falls mid-ñ and yields "ño").
         assert_eq!(truncate_on_char("ñoño", 4), "ño");
         assert_eq!(truncate_on_char("ok", 10), "ok");
+    }
+}
+
+#[cfg(all(test, feature = "integration_tests"))]
+#[allow(dead_code)]
+mod integration_tests {
+    use super::*;
+    use crate::integration_test_support::test_db_url;
+
+    async fn status(worker: &ContentIndexWorker, hash: &str) -> Option<String> {
+        sqlx::query_scalar("SELECT status FROM storage.blob_extracted_text WHERE blob_hash = $1")
+            .bind(hash)
+            .fetch_optional(worker.maintenance_pool.as_ref())
+            .await
+            .unwrap()
+    }
+
+    /// A document that killed the server was drained again after every
+    /// restart, forever. The second attempt that never returns is the last.
+    #[tokio::test]
+    async fn a_document_that_kills_the_process_is_tried_twice() {
+        let pool = Arc::new(PgPool::connect(&test_db_url()).await.unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let (index, _) = TantivyContentIndex::open_or_rebuild(dir.path()).unwrap();
+        let worker = ContentIndexWorker::new(
+            pool.clone(),
+            Arc::new(BlobHandler::new_for_test(pool)),
+            Arc::new(index),
+            1000,
+            1024,
+            1024,
+        );
+        let hash = format!("{:064x}", Uuid::new_v4().as_u128());
+
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            worker.begin_extraction(&hash).await.unwrap();
+            seen.push(status(&worker, &hash).await);
+        }
+        worker.store_extraction(&hash, Some("text"), "ok").await;
+        seen.push(status(&worker, &hash).await);
+        worker.forget_extraction(&hash).await;
+        seen.push(status(&worker, &hash).await);
+
+        let want = [
+            Some("started"),
+            Some("failed"),
+            Some("failed"),
+            Some("ok"),
+            None,
+        ];
+        assert_eq!(seen, want.map(|s| s.map(str::to_owned)));
     }
 }
