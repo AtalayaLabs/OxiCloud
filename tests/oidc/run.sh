@@ -199,6 +199,7 @@ hurl --variables-file "$OIDC_DIR/test.env" \
      --test --jobs 1 \
      "$OIDC_DIR/oidc.hurl" \
      "$OIDC_DIR/multi_origin.hurl" \
+     "$OIDC_DIR/callback_browser_binding.hurl" \
      "$OIDC_DIR/magic_link_coaching.hurl" \
      "$OIDC_DIR/nc_pairing_via_magic_link.hurl" \
      "$OIDC_DIR/password_login_coaching.hurl" \

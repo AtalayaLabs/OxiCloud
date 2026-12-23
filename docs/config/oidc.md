@@ -77,8 +77,11 @@ OXICLOUD_OIDC_REDIRECT_URI="https://cloud.example.com/api/auth/oidc/callback,htt
 - The **first** entry is the primary and uses `OXICLOUD_OIDC_FRONTEND_URL`;
   each other entry's frontend base is the URL before `/api/auth/oidc/callback`.
 - A login started on a listed origin uses that origin's `redirect_uri` and
-  returns there; a request whose origin matches no entry falls back to the
-  primary (it is never echoed into a redirect).
+  returns there; a login whose origin matches no entry restarts on the
+  primary (it is never echoed into a redirect). A login finishes only in the
+  browser that started it: a cookie on that origin binds the two.
+- **List every origin users link accounts from.** "Connect Single Sign-On"
+  started on an unlisted hostname cannot restart on the primary and is refused.
 - **Register every entry** in the IdP's allowed redirect URIs — the admin panel
   lists them all. An unparseable list makes the server refuse to start.
 

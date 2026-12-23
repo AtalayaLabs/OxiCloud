@@ -753,6 +753,31 @@ struct PendingOidcFlow {
     /// `redirect_uri` sent on `/authorize`; the token request must repeat it
     /// (RFC 6749 §4.1.3), so it is fixed per flow, not per config (#117).
     redirect_uri: String,
+    /// Also held as a cookie by the browser that started the flow. Without
+    /// it a valid callback URL could be opened in somebody else's browser.
+    browser_nonce: String,
+}
+
+/// A started OIDC flow: where to send the browser, and the binding to give it.
+pub struct OidcFlowStart {
+    pub authorize_url: String,
+    pub state: String,
+    pub browser_nonce: String,
+    pub redirect_uri: String,
+}
+
+/// A finished login, kept briefly for a duplicate callback request from the
+/// same browser (a stale service worker fetched it twice, #510).
+#[derive(Clone)]
+struct CompletedOidcLogin {
+    exchange_code: String,
+    browser_nonce: String,
+}
+
+/// What a callback's `state` entitles this browser to.
+enum OidcFlowClaim {
+    Fresh(PendingOidcFlow),
+    Replay { exchange_code: String },
 }
 
 /// Tracks a pending one-time token exchange after successful OIDC callback
@@ -807,7 +832,7 @@ pub struct AuthApplicationService {
     /// Pending one-time token codes for secure token delivery after OIDC callback.
     /// Auto-expires after 60 seconds via moka TTL; max 10 000 entries for DoS protection.
     pending_oidc_tokens: Cache<String, PendingOidcToken>,
-    completed_oidc_logins: Cache<String, String>,
+    completed_oidc_logins: Cache<String, CompletedOidcLogin>,
     /// Back-Channel Logout replay guard — dedupes logout_tokens by their
     /// `jti` claim within the token's freshness window (5 min per BCL §2.6).
     /// A cooperative IdP will not re-send a logout_token, but the endpoint
@@ -5716,7 +5741,7 @@ impl AuthApplicationService {
         nc_flow_token: Option<String>,
         intent: FlowIntent,
         origin: Option<&str>,
-    ) -> Result<(String, String), DomainError> {
+    ) -> Result<OidcFlowStart, DomainError> {
         use rand_core::{OsRng, RngCore};
         use sha2::{Digest, Sha256};
         let random_hex = || {
@@ -5726,6 +5751,7 @@ impl AuthApplicationService {
         };
         let state_token = hex::encode(random_hex());
         let nonce = hex::encode(random_hex());
+        let browser_nonce = hex::encode(random_hex());
         let pkce_verifier = base64_url_encode(&random_hex());
         let pkce_challenge = base64_url_encode(&Sha256::digest(pkce_verifier.as_bytes()));
         let redirect_uri = self
@@ -5750,10 +5776,16 @@ impl AuthApplicationService {
                 nonce,
                 nc_flow_token,
                 intent,
-                redirect_uri,
+                redirect_uri: redirect_uri.clone(),
+                browser_nonce: browser_nonce.clone(),
             },
         );
-        Ok((state_token, authorize_url))
+        Ok(OidcFlowStart {
+            authorize_url,
+            state: state_token,
+            browser_nonce,
+            redirect_uri,
+        })
     }
 
     /// Prepare the OIDC authorization flow: generates CSRF state, PKCE pair,
@@ -5772,7 +5804,7 @@ impl AuthApplicationService {
         &self,
         pending_flow: Option<&str>,
         origin: Option<&str>,
-    ) -> Result<String, DomainError> {
+    ) -> Result<OidcFlowStart, DomainError> {
         let oidc = self.oidc_service().ok_or_else(|| {
             DomainError::new(
                 ErrorKind::InternalError,
@@ -5781,7 +5813,7 @@ impl AuthApplicationService {
             )
         })?;
 
-        let (state_token, authorize_url) = self
+        let flow = self
             .begin_oidc_flow(
                 &oidc,
                 pending_flow.map(str::to_string),
@@ -5792,10 +5824,10 @@ impl AuthApplicationService {
 
         tracing::info!(
             "OIDC authorize flow prepared (state={}...)",
-            &state_token[..8]
+            &flow.state[..8]
         );
 
-        Ok(authorize_url)
+        Ok(flow)
     }
 
     /// Prepare an OIDC authorize flow for the SELF-SERVICE LINK path.
@@ -5810,7 +5842,7 @@ impl AuthApplicationService {
         &self,
         user_id: Uuid,
         origin: Option<&str>,
-    ) -> Result<String, DomainError> {
+    ) -> Result<OidcFlowStart, DomainError> {
         let oidc = self.oidc_service().ok_or_else(|| {
             DomainError::new(
                 ErrorKind::InternalError,
@@ -5834,7 +5866,7 @@ impl AuthApplicationService {
             ));
         }
 
-        let (_state_token, authorize_url) = self
+        let flow = self
             .begin_oidc_flow(&oidc, None, FlowIntent::Link { user_id }, origin)
             .await?;
 
@@ -5845,7 +5877,7 @@ impl AuthApplicationService {
             "🔗 self-service OIDC link flow initiated"
         );
 
-        Ok(authorize_url)
+        Ok(flow)
     }
 
     /// Detach the current OIDC identity from a user. Refuses if the
@@ -6063,6 +6095,53 @@ impl AuthApplicationService {
         Ok(())
     }
 
+    /// Resolve a callback's `state` for the browser presenting it.
+    ///
+    /// Checked before the flow is consumed, so a stranger opening the URL
+    /// cannot burn the login of the browser that owns it.
+    fn claim_oidc_flow(
+        &self,
+        state: &str,
+        browser_nonce: Option<&str>,
+    ) -> Result<OidcFlowClaim, DomainError> {
+        let pending = self.pending_oidc_flows.get(state);
+        let completed = self.completed_oidc_logins.get(state);
+        let expected = pending
+            .as_ref()
+            .map(|f| f.browser_nonce.as_str())
+            .or(completed.as_ref().map(|c| c.browser_nonce.as_str()));
+
+        let reason = match expected {
+            None => "invalid_or_expired_state",
+            Some(expected) if browser_nonce != Some(expected) => "browser_mismatch",
+            Some(_) => {
+                if let Some(flow) = self.pending_oidc_flows.remove(state) {
+                    return Ok(OidcFlowClaim::Fresh(flow));
+                }
+                match completed {
+                    Some(done) => {
+                        return Ok(OidcFlowClaim::Replay {
+                            exchange_code: done.exchange_code,
+                        });
+                    }
+                    // A concurrent duplicate consumed the flow just now.
+                    None => "invalid_or_expired_state",
+                }
+            }
+        };
+        tracing::warn!(
+            target: "audit",
+            event = "oidc.callback_rejected",
+            reason = reason,
+            "👮🏻‍♂️ OIDC callback refused: state unknown, expired, or started in another browser",
+        );
+        Err(DomainError::new(
+            ErrorKind::AccessDenied,
+            "OIDC",
+            "Invalid or expired OIDC state — possible CSRF attack. Please try logging in again.",
+        ))
+    }
+
     /// Handle the OIDC callback: validate CSRF state, exchange code with PKCE,
     /// validate ID token nonce, find or create user (JIT provisioning),
     /// issue internal tokens, and return a one-time exchange code.
@@ -6074,51 +6153,39 @@ impl AuthApplicationService {
         &self,
         code: &str,
         state: &str,
+        browser_nonce: Option<&str>,
         locale_registry: &crate::common::locale::LocaleRegistry,
         client_ip: Option<String>,
         user_agent: Option<String>,
     ) -> Result<OidcCallbackResult, DomainError> {
-        // 0. Validate CSRF state and retrieve PKCE verifier + nonce + optional NC token
-        //    (entry is auto-expired by moka TTL — remove returns None if expired)
-        let flow = match self.pending_oidc_flows.remove(state) {
-            Some(flow) => flow,
-            None => {
-                if let Some(exchange_code) = self.completed_oidc_logins.get(state) {
-                    tracing::info!(
-                        target: "audit",
-                        event = "oidc.callback_replayed",
-                        reason = "duplicate_callback",
-                        "👮🏻‍♂️ Replayed a recently-completed OIDC login for a duplicate callback (consumed state)",
-                    );
-                    // No continuation on a REPLAY: the state entry that
-                    // held it was consumed by the first callback, and that
-                    // one already carried it. A replay is a duplicate
-                    // request, so the first response is the real one.
-                    return Ok(OidcCallbackResult::WebLogin {
-                        exchange_code,
-                        pending_flow: None,
-                    });
-                }
-                tracing::warn!(
+        // 0. Validate CSRF state + browser binding and retrieve PKCE verifier,
+        //    nonce and optional NC token
+        let PendingOidcFlow {
+            pkce_verifier,
+            nonce,
+            nc_flow_token,
+            intent,
+            redirect_uri,
+            browser_nonce,
+        } = match self.claim_oidc_flow(state, browser_nonce)? {
+            OidcFlowClaim::Fresh(flow) => flow,
+            OidcFlowClaim::Replay { exchange_code } => {
+                tracing::info!(
                     target: "audit",
-                    event = "oidc.callback_rejected",
-                    reason = "invalid_or_expired_state",
-                    "👮🏻‍♂️ OIDC callback with invalid/expired state token",
+                    event = "oidc.callback_replayed",
+                    reason = "duplicate_callback",
+                    "👮🏻‍♂️ Replayed a recently-completed OIDC login for a duplicate callback (consumed state)",
                 );
-                return Err(DomainError::new(
-                    ErrorKind::AccessDenied,
-                    "OIDC",
-                    "Invalid or expired OIDC state — possible CSRF attack. Please try logging in again.",
-                ));
+                // No continuation on a REPLAY: the state entry that
+                // held it was consumed by the first callback, and that
+                // one already carried it. A replay is a duplicate
+                // request, so the first response is the real one.
+                return Ok(OidcCallbackResult::WebLogin {
+                    exchange_code,
+                    pending_flow: None,
+                });
             }
         };
-        let (pkce_verifier, nonce, nc_flow_token, intent, redirect_uri) = (
-            flow.pkce_verifier,
-            flow.nonce,
-            flow.nc_flow_token,
-            flow.intent,
-            flow.redirect_uri,
-        );
 
         // Clone the Arc and config out of the RwLock so we don't hold the lock across await points
         let (oidc, oidc_config) = {
@@ -6765,8 +6832,13 @@ impl AuthApplicationService {
         self.pending_oidc_tokens
             .insert(exchange_code.clone(), PendingOidcToken { auth_response });
 
-        self.completed_oidc_logins
-            .insert(state.to_string(), exchange_code.clone());
+        self.completed_oidc_logins.insert(
+            state.to_string(),
+            CompletedOidcLogin {
+                exchange_code: exchange_code.clone(),
+                browser_nonce,
+            },
+        );
 
         tracing::info!("OIDC login successful, one-time exchange code generated");
 
@@ -7301,6 +7373,73 @@ fn auto_link_refusal(
         Some("auto_link_email_not_verified")
     } else {
         Some("already_linked_elsewhere")
+    }
+}
+
+#[cfg(test)]
+mod oidc_browser_binding_tests {
+    use super::*;
+
+    /// Only the in-process flow caches are used; the pool never connects.
+    fn service() -> AuthApplicationService {
+        let pool = Arc::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://invalid:5432/none")
+                .expect("lazy pool"),
+        );
+        AuthApplicationService::new(
+            Arc::new(UserPgRepository::new(pool.clone())),
+            Arc::new(SessionPgRepository::new(pool)),
+            Arc::new(Argon2PasswordHasher::new(8, 1, 1)),
+            Arc::new(JwtTokenService::new("secret".to_string(), 3600, 86400)),
+            PathBuf::from("."),
+        )
+    }
+
+    /// `state` alone used to be enough: an attacker could have a victim open
+    /// their callback URL (signing the victim into the attacker's account),
+    /// and anyone replaying a used URL was handed the victim's login code.
+    #[tokio::test]
+    async fn a_callback_works_only_in_the_browser_that_started_the_flow() {
+        let auth = service();
+        auth.pending_oidc_flows.insert(
+            "pending".into(),
+            PendingOidcFlow {
+                pkce_verifier: String::new(),
+                nonce: String::new(),
+                nc_flow_token: None,
+                intent: FlowIntent::Login,
+                redirect_uri: String::new(),
+                browser_nonce: "mine".into(),
+            },
+        );
+        auth.completed_oidc_logins.insert(
+            "done".into(),
+            CompletedOidcLogin {
+                exchange_code: "code".into(),
+                browser_nonce: "mine".into(),
+            },
+        );
+
+        for state in ["pending", "done"] {
+            for stranger in [None, Some("theirs")] {
+                assert!(
+                    auth.claim_oidc_flow(state, stranger).is_err(),
+                    "{state} handed to a browser presenting {stranger:?}"
+                );
+            }
+        }
+        // The refusals above must not have used the owner's flow up.
+        assert!(matches!(
+            auth.claim_oidc_flow("pending", Some("mine")),
+            Ok(OidcFlowClaim::Fresh(_))
+        ));
+        assert!(auth.claim_oidc_flow("pending", Some("mine")).is_err());
+        // The same browser's duplicate request still gets its code (#510).
+        assert!(matches!(
+            auth.claim_oidc_flow("done", Some("mine")),
+            Ok(OidcFlowClaim::Replay { exchange_code }) if exchange_code == "code"
+        ));
     }
 }
 

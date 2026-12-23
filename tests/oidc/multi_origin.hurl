@@ -37,8 +37,20 @@ HTTP 307
 [Asserts]
 header "Location" contains "redirect_uri=http%3A%2F%2Flocalhost%3A8087%2Fapi%2Fauth%2Foidc%2Fcallback"
 
-# Forged Host selects nothing → primary, never evil.example.
-GET {{base_url}}/api/auth/oidc/authorize
+# Forged Host selects nothing → primary, never evil.example. The login first
+# restarts on the primary itself, so the browser-binding cookie is set on the
+# host the IdP returns to; a pending flow comes along.
+GET {{base_url}}/api/auth/oidc/authorize?flow=a%26b
+Host: evil.example
+[Options]
+location: false
+HTTP 307
+[Asserts]
+header "Location" == "http://localhost:8087/api/auth/oidc/authorize?restarted=1&flow=a%26b"
+header "Set-Cookie" not exists
+
+# …once: behind a proxy that hides the real host the origin never matches.
+GET {{base_url}}/api/auth/oidc/authorize?restarted=1
 Host: evil.example
 [Options]
 location: false
