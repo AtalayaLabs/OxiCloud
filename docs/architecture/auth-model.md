@@ -218,7 +218,7 @@ Three rows carry the non-obvious facts, and a paraphrase loses exactly these:
 
 A refresh re-reads the account and applies the same `check_account_admission` as a fresh login. Without that, a session established once would outlive any later tightening: deactivate a user and their client keeps rotating tokens indefinitely.
 
-`auth.sessions.origin` records which credential minted the session (`SessionOrigin { Password, Opaque, MagicLink, Oidc, Device, Unknown }`). It is not yet read at refresh — it becomes load-bearing when phase 2 lands, because the ceiling must come from the credential that minted the session rather than from the refresh itself. Otherwise refreshing a device-flow session would widen it to the interactive ceiling: a privilege escalation reached by waiting an hour.
+`auth.sessions.origin` records which credential minted the session (`SessionOrigin { Password, Opaque, MagicLink, Oidc, Device, Unknown }`). `auth.sessions.scope` records what that credential was granted (`NULL` = unrestricted) and is copied on every rotation: otherwise refreshing a device-flow session would widen it to the interactive ceiling, a privilege escalation reached by waiting an hour. A `device` session without a recorded scope gets no token; the device has to pair again.
 
 ## Admission
 

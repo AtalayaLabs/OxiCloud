@@ -2841,12 +2841,9 @@ impl AuthApplicationService {
         let user = self.user_storage.get_user_by_id(parent.user_id()).await?;
         check_account_admission(&user, self.require_verified_email, "refresh_grace")?;
 
-        let access_token = self.token_service.generate_access_token(
-            &user,
-            Some(child.id()),
-            child.dpop_jkt(),
-            None,
-        )?;
+        let access_token = self
+            .token_service
+            .generate_session_access_token(&user, &child)?;
         let user_dto = self.build_self_user_dto(user.id(), &child).await?;
         let force_password_change = self.read_force_password_change(user.id()).await;
 
@@ -2876,8 +2873,8 @@ impl AuthApplicationService {
     /// `_client_ip` is accepted and deliberately not stored. A rotated
     /// session INHERITS `created_ip` from its parent, so that column keeps
     /// meaning "where this session family was authorised" rather than
-    /// drifting to "where it last refreshed" — see the `Session::new` call
-    /// below. The refresh request's own address is not lost: the ordinary
+    /// drifting to "where it last refreshed" — see
+    /// `Session::rotated`. The refresh request's own address is not lost: the ordinary
     /// per-request stamp records it as `last_seen_ip`, which is exactly what it
     /// is.
     ///
@@ -2965,72 +2962,22 @@ impl AuthApplicationService {
         // used to pay two BEGIN/COMMIT pairs per refresh, and DAV clients
         // rotate constantly (benches/ROUND12.md §4).
         //
-        // The DPoP binding travels with the family: if the parent session
-        // was bound to a browser-held keypair, the refreshed session MUST
-        // be bound to the same one (see `docs/plan/dpop.md` Gate 7). Same
-        // browser → same key → same jkt. Skipping this would let a
-        // refresh silently downgrade the session to unbound, and every
-        // subsequent request would fail DPoP verification once required
-        // mode enforces per-session binding.
+        // DPoP binding, scope, origin, creation IP and OIDC provenance (needed
+        // for RP-initiated and Back-Channel Logout) travel with the family —
+        // see `Session::rotated`.
         let new_refresh_token = self.token_service.generate_refresh_token();
-        let mut new_session = Session::new(
+        let new_session = session.rotated(
             &admitted,
             new_refresh_token.clone(),
-            // `created_ip` is INHERITED, not re-captured from this refresh
-            // — the same reasoning the `origin` argument below gives, and
-            // for a sharper reason.
-            //
-            // Re-capturing would make the column mean "IP at the last
-            // rotation", which for a client refreshing hourly is a moving
-            // value, and it would destroy the pair's whole purpose: a
-            // mismatch between `created_ip` and `last_seen_ip` is the
-            // stolen-credential signal, and a thief who refreshes once
-            // would overwrite the honest value with their own. Inheriting
-            // keeps "where this session family was authorised" stable for
-            // the family's life, which is the question an operator reading
-            // the device list is actually asking.
-            //
-            // `client_ip` of the refresh request is not discarded: it is
-            // observed as `last_seen_ip` by the ordinary per-request stamp.
-            session.created_ip().map(str::to_owned),
             user_agent,
             self.token_service.refresh_token_expiry_days(),
-            session.family_id(),
-            // A rotation doesn't change how the user first authenticated,
-            // so origin is inherited from the parent row. Also keeps the
-            // admin panel's origin column stable across the natural
-            // refresh cycle apiFetch triggers on every 401.
-            session.origin(),
         );
-        if let Some(jkt) = session.dpop_jkt() {
-            new_session = new_session.with_dpop_jkt(jkt.to_string());
-        }
-        // Carry over the OIDC provenance so RP-initiated logout still
-        // works after a refresh. Without this, an OIDC session rotates
-        // into a row with `oidc_id_token = NULL` on the very first
-        // refresh (which apiFetch triggers transparently on any 401),
-        // and the `/api/auth/logout` handler then has no `id_token_hint`
-        // to build the IdP's `end_session_endpoint` URL — user gets a
-        // local-only logout and stays signed in on the IdP.
-        // `oidc_sid` follows the same rule so Back-Channel Logout can
-        // still target this device via the IdP's sid claim after refresh.
-        if let Some(id_token) = session.oidc_id_token() {
-            new_session = new_session.with_oidc_id_token(id_token.to_string());
-        }
-        if let Some(sid) = session.oidc_sid() {
-            new_session = new_session.with_oidc_sid(sid.to_string());
-        }
 
         // Mint the access token AFTER the new session is fully
-        // configured — the `sid` claim points at the new row's id,
-        // and `cnf.jkt` inherits from the parent so DPoP proof
-        // enforcement (Gate 9) still holds across the rotation.
-        let access_token = self.token_service.generate_access_token(
-            user,
-            Some(new_session.id()),
-            session.dpop_jkt(),
-            None,
-        )?;
+        // configured — the `sid` claim points at the new row's id.
+        let access_token = self
+            .token_service
+            .generate_session_access_token(user, &new_session)?;
 
         // Build the SelfUserDto before `new_session` is consumed by
         // the rotate call — the builder reads `session.dpop_jkt()`
