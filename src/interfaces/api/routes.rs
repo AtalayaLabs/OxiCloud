@@ -1,3 +1,4 @@
+use crate::application::dtos::upload_preflight_dto::{MAX_PREFLIGHT_PATH_LEN, MAX_PREFLIGHT_PATHS};
 use crate::application::ports::scope_ports::{Access, Condition, MinRole, Scope};
 use crate::application::services::batch_operations::BatchOperationService;
 use crate::application::services::scope_table::PolicyRegistry;
@@ -54,6 +55,27 @@ use axum::{
 use serde_json::json;
 use std::sync::Arc;
 use utoipa::OpenApi;
+
+/// Body cap for every route that does not state its own. Extractors buffer
+/// the whole body before the handler runs — on public routes before any
+/// credential is checked — so this bounds what one request can allocate.
+///
+/// Handlers that stream a raw `Body` (WebDAV, NextCloud, WOPI and chunk PUTs)
+/// are not covered by it and enforce their own limits.
+pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Multipart file uploads, which are streamed to storage and never buffered.
+#[cfg(target_pointer_width = "64")]
+const UPLOAD_BODY_LIMIT: usize = 10 * 1024 * 1024 * 1024;
+#[cfg(target_pointer_width = "32")]
+const UPLOAD_BODY_LIMIT: usize = 1024 * 1024 * 1024;
+
+/// Delta chunk lists: ~85 bytes per chunk, and a 10 GB file in minimum-size
+/// chunks at the service's 2x headroom is ~330k of them.
+const DELTA_LIST_BODY_LIMIT: usize = 32 * 1024 * 1024;
+
+/// The preflight's own maximum: every path at full length, plus JSON quoting.
+const PREFLIGHT_BODY_LIMIT: usize = MAX_PREFLIGHT_PATHS * (MAX_PREFLIGHT_PATH_LEN + 8);
 
 /// Liveness probe — returns 200 if the process is running, no DB check.
 async fn health() -> impl IntoResponse {
@@ -342,7 +364,10 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
         // on the /files client. Returns caller-visible parents (walk
         // stops at share/drive-membership boundary) + access_source.
         .route("/{id}/ancestors", get(get_folder_ancestors).policy(VISITOR))
-        .route("/{id}/upload-preflight", post(upload_preflight))
+        .route(
+            "/{id}/upload-preflight",
+            post(upload_preflight).layer(DefaultBodyLimit::max(PREFLIGHT_BODY_LIMIT)),
+        )
         .route("/{id}/rename", put(rename_folder))
         .route("/{id}/move", put(move_folder))
         .with_state(app_state.clone());
@@ -364,14 +389,29 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
     // Create file routes for basic operations and trash-enabled delete
     let basic_file_router = GatedRouter::new()
         .route("/", get(list_files_query))
-        .route("/upload", post(upload_file_with_thumbnails))
+        .route(
+            "/upload",
+            post(upload_file_with_thumbnails).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
+        )
         .route("/by-hash", post(create_file_by_hash))
-        .route("/delta/negotiate", post(delta_negotiate))
+        .route(
+            "/delta/negotiate",
+            post(delta_negotiate).layer(DefaultBodyLimit::max(DELTA_LIST_BODY_LIMIT)),
+        )
         .route("/delta/chunks", put(delta_upload_chunks))
-        .route("/delta/commit", post(delta_commit))
-        .route("/delta/download", post(delta_download_chunks))
+        .route(
+            "/delta/commit",
+            post(delta_commit).layer(DefaultBodyLimit::max(DELTA_LIST_BODY_LIMIT)),
+        )
+        .route(
+            "/delta/download",
+            post(delta_download_chunks).layer(DefaultBodyLimit::max(DELTA_LIST_BODY_LIMIT)),
+        )
         .route("/{id}/manifest", get(delta_file_manifest))
-        .route("/{id}/content", put(replace_file_content))
+        .route(
+            "/{id}/content",
+            put(replace_file_content).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
+        )
         // Visitor-reachable, GET only — the DELETE on this same path
         // must NOT be, which is why the declaration names the verb.
         .route("/{id}", get(download_file).policy(VISITOR))
@@ -382,14 +422,6 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
         .route("/{id}/thumbnail/{size}", get(get_thumbnail).policy(VISITOR))
         .route("/{id}/thumbnail/{size}", put(upload_thumbnail))
         .route("/{id}/metadata", get(get_file_metadata).policy(VISITOR))
-        .layer(DefaultBodyLimit::max({
-            // Use architecture-appropriate body limit: 10 GB on 64-bit, 1 GB on 32-bit
-            #[cfg(target_pointer_width = "64")]
-            const FILE_BODY_LIMIT: usize = 10 * 1024 * 1024 * 1024;
-            #[cfg(target_pointer_width = "32")]
-            const FILE_BODY_LIMIT: usize = 1024 * 1024 * 1024;
-            FILE_BODY_LIMIT
-        })) // for file uploads
         .with_state(app_state.clone());
 
     // File operations with trash support
@@ -1364,6 +1396,68 @@ mod tests {
                     assert_eq!(response.status(), expected, "{kind:?} {base}{path}");
                 }
             }
+        }
+    }
+
+    async fn text(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Every route took 10 GB bodies, and `Json` buffers before the handler
+    /// runs, so an anonymous request could exhaust memory.
+    #[tokio::test]
+    async fn bodies_are_small_by_default_and_large_only_on_upload_routes() {
+        let app = gated_api("", USER)
+            .await
+            .layer(DefaultBodyLimit::max(DEFAULT_BODY_LIMIT));
+        let big = "x".repeat(3 * 1024 * 1024);
+        let id = uuid::Uuid::new_v4();
+        let json = "application/json";
+
+        for path in ["/api/auth/login", "/api/auth/device/authorize"] {
+            let body = format!(r#"{{"username":"{big}","password":"x"}}"#);
+            let response = send(&app, "POST", path.into(), json, body).await;
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
+
+        // The body is read in full: the answer is about its last field.
+        let form = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"junk\"\r\n\r\n{big}\r\n\
+             --b\r\nContent-Disposition: form-data; name=\"source_modified_at\"\r\n\r\nnope\r\n--b--\r\n"
+        );
+        for (method, path) in [
+            ("POST", "/api/files/upload".to_string()),
+            ("PUT", format!("/api/files/{id}/content")),
+        ] {
+            let mime = "multipart/form-data; boundary=b";
+            let response = send(&app, method, path.clone(), mime, form.clone()).await;
+            let status = response.status();
+            let body = text(response).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+            assert!(
+                body.contains("source_modified_at must be an integer"),
+                "{path}: {body}"
+            );
+        }
+
+        // Wrong shape on purpose, so the extractor answers 422 once it has
+        // read everything and no handler needs the database.
+        for path in [
+            "/api/files/delta/negotiate".to_string(),
+            "/api/files/delta/commit".to_string(),
+            "/api/files/delta/download".to_string(),
+            format!("/api/folders/{id}/upload-preflight"),
+        ] {
+            let body = format!(r#"{{"unknown":"{big}"}}"#);
+            let response = send(&app, "POST", path.clone(), json, body).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{path}"
+            );
         }
     }
 }

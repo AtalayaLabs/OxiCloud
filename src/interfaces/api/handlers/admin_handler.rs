@@ -176,8 +176,8 @@ pub fn admin_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>> {
         .route("/settings/registration", put(set_registration_setting))
         // Plugin management
         .route("/plugins", get(list_plugins))
-        // Install caps the request body at 32 MiB (overriding the global
-        // multi-GB upload limit) — a plugin bundle is small; the unpack also
+        // Install raises the body limit to 32 MiB (the default is far
+        // smaller) — a plugin bundle is small; the unpack also
         // enforces a 64 MiB decompressed ceiling.
         .route(
             "/plugins",
