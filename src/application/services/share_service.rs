@@ -31,6 +31,7 @@ use crate::{
         config::AppConfig,
         errors::{DomainError, ErrorKind},
     },
+    domain::entities::drive::{DrivePolicies, PublicLinkGateContext},
     domain::entities::share::{Share, ShareItemType},
 };
 
@@ -194,6 +195,35 @@ impl ShareService {
             .await?;
 
         Ok(share)
+    }
+
+    /// Effective policies of the drive holding a link's target, with the
+    /// context its gates log.
+    async fn link_policies(
+        &self,
+        caller_id: Uuid,
+        item_type: &ShareItemType,
+        item_id: Uuid,
+    ) -> Result<(DrivePolicies, PublicLinkGateContext), DomainError> {
+        let (item_type, policies) = match item_type {
+            ShareItemType::File => (
+                "file",
+                self.drive_repository.get_policies_for_file(item_id).await,
+            ),
+            ShareItemType::Folder => (
+                "folder",
+                self.drive_repository.get_policies_for_folder(item_id).await,
+            ),
+        };
+        let policies = policies.map_err(|e| ShareServiceError::Repository(e.to_string()))?;
+        Ok((
+            policies,
+            PublicLinkGateContext {
+                caller_id,
+                item_type,
+                item_id,
+            },
+        ))
     }
 
     /// `allow_password_protected = true` only after the caller's right to
@@ -373,24 +403,8 @@ impl ShareUseCase for ShareService {
         // point (future NC OCS share, etc.) refuses with the same shape.
         let item_uuid = Uuid::parse_str(&dto.item_id)
             .map_err(|_| ShareServiceError::Validation("Invalid item UUID".to_string()))?;
-        let policies = match item_type {
-            ShareItemType::File => self.drive_repository.get_policies_for_file(item_uuid).await,
-            ShareItemType::Folder => {
-                self.drive_repository
-                    .get_policies_for_folder(item_uuid)
-                    .await
-            }
-        }
-        .map_err(|e| ShareServiceError::Repository(e.to_string()))?;
-        let item_type_str: &'static str = match item_type {
-            ShareItemType::File => "file",
-            ShareItemType::Folder => "folder",
-        };
-        policies.refuse_public_links(crate::domain::entities::drive::PublicLinkGateContext {
-            caller_id: user_id,
-            item_type: item_type_str,
-            item_id: item_uuid,
-        })?;
+        let (policies, gate_ctx) = self.link_policies(user_id, &item_type, item_uuid).await?;
+        policies.refuse_public_links(gate_ctx)?;
 
         // A link may exist (checked above) — now: may it be handed out
         // without a secret, and may it outlive the drive's cap?
@@ -401,56 +415,14 @@ impl ShareUseCase for ShareService {
         // expires sooner than they asked for would be a dialog quietly
         // disagreeing with the person using it.
         //
-        // Creation-time only, like every other policy gate. Links minted
+        // Write-time only, like every other policy gate. Links minted
         // before the policy tightened keep working — the consistency job
         // reports them rather than this path revoking them.
-        if policies.require_public_link_password && dto.password.as_deref().unwrap_or("").is_empty()
-        {
-            tracing::info!(
-                target: "audit",
-                event = "drive.public_link_refused",
-                reason = "password_required",
-                caller_id = %user_id,
-                item_type = item_type_str,
-                item_id = %item_uuid,
-                "👮🏻‍♂️ public link refused: drive policy requires a password",
-            );
-            // Same error shape as `refuse_public_links` above — a client
-            // that handles one policy refusal handles all three.
-            return Err(crate::common::errors::DomainError::operation_not_supported(
-                "Drive",
-                "This drive requires public links to have a password.",
-            ));
-        }
-
-        if let Some(cap_days) = policies.max_public_link_days {
-            // `None` expiry means never — the laxest possible value, so an
-            // uncapped request under a capped policy is always a refusal
-            // rather than "no expiry to compare".
-            let requested_secs = dto.expires_at.map(|ts| ts.timestamp());
-            let cap_secs = chrono::Utc::now().timestamp() + (cap_days as i64) * 86_400;
-            let over = match requested_secs {
-                None => true,
-                Some(ts) => ts > cap_secs,
-            };
-            if over {
-                tracing::info!(
-                    target: "audit",
-                    event = "drive.public_link_refused",
-                    reason = "expiry_over_cap",
-                    caller_id = %user_id,
-                    item_type = item_type_str,
-                    item_id = %item_uuid,
-                    cap_days = cap_days,
-                    requested_expires_at = ?requested_secs,
-                    "👮🏻‍♂️ public link refused: expiry exceeds the drive's cap",
-                );
-                return Err(crate::common::errors::DomainError::operation_not_supported(
-                    "Drive",
-                    format!("This drive caps public links at {cap_days} days."),
-                ));
-            }
-        }
+        policies.refuse_passwordless_link(
+            gate_ctx,
+            !dto.password.as_deref().unwrap_or("").is_empty(),
+        )?;
+        policies.refuse_link_expiry(gate_ctx, dto.expires_at)?;
 
         let password_hash = match dto.password {
             Some(p) => Some(self.hash_password_async(&p).await?),
@@ -560,6 +532,23 @@ impl ShareUseCase for ShareService {
     ) -> Result<ShareDto, DomainError> {
         // SECURITY: ownership-verified lookup — prevents IDOR
         let mut share = self.fetch_owned_share(id, requester_id).await?;
+
+        // The drive's link rules bind what this edit changes: a link older
+        // than the rule keeps working, but cannot be loosened further.
+        let clears_password = dto.password.as_deref() == Some("");
+        if clears_password || dto.expires_at.is_some() {
+            let item_id = Uuid::parse_str(share.item_id())
+                .map_err(|_| ShareServiceError::Validation("Invalid item UUID".to_string()))?;
+            let (policies, gate_ctx) = self
+                .link_policies(requester_id, share.item_type(), item_id)
+                .await?;
+            if clears_password {
+                policies.refuse_passwordless_link(gate_ctx, false)?;
+            }
+            if dto.expires_at.is_some() {
+                policies.refuse_link_expiry(gate_ctx, dto.expires_at)?;
+            }
+        }
 
         // Update password if provided (async, semaphore-bounded)
         if let Some(password) = dto.password {

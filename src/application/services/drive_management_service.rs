@@ -24,11 +24,14 @@ use uuid::Uuid;
 
 use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::common::errors::DomainError;
-use crate::domain::entities::drive::DriveKind;
+use crate::domain::entities::drive::{
+    DriveKind, ExternalSharingGateContext, PublicLinkGateContext, SharingGateContext,
+};
 use crate::domain::repositories::drive_repository::{DriveRepository, DriveRepositoryError};
 use crate::domain::repositories::subject_group_repository::SubjectGroupRepository;
 use crate::domain::services::authorization::{Grant, Permission, Resource, Role, Subject};
 use crate::infrastructure::repositories::pg::DrivePgRepository;
+use crate::infrastructure::repositories::pg::SharePgRepository;
 use crate::infrastructure::repositories::pg::SubjectGroupPgRepository;
 use crate::infrastructure::repositories::pg::UserPgRepository;
 use crate::infrastructure::services::pg_acl_engine::PgAclEngine;
@@ -41,11 +44,10 @@ pub struct DriveManagementService {
     /// constructing an orphan-owned drive (the "drive must always have
     /// ≥1 effective Owner-user" invariant from day one).
     group_repo: Arc<SubjectGroupPgRepository>,
-    /// D5: `set_member_role` reads `users.is_external` to enforce
-    /// `forbid_external_sharing` on the drive — closes the gap that the
-    /// `POST /api/drives/{id}/members` route would otherwise open
-    /// (the grant_handler check only catches `POST /api/grants`).
+    /// `users.is_external`, for `forbid_external_sharing`.
     user_repo: Arc<UserPgRepository>,
+    /// Whether a link has a password, for `require_public_link_password`.
+    share_repo: Arc<SharePgRepository>,
     /// Quota given to a shared drive created without one; `0` keeps such
     /// drives unlimited. Env: `OXICLOUD_DEFAULT_SHARED_DRIVE_QUOTA_BYTES`.
     default_shared_drive_quota: i64,
@@ -57,12 +59,14 @@ impl DriveManagementService {
         authz: Arc<PgAclEngine>,
         group_repo: Arc<SubjectGroupPgRepository>,
         user_repo: Arc<UserPgRepository>,
+        share_repo: Arc<SharePgRepository>,
     ) -> Self {
         Self {
             drive_repo,
             authz,
             group_repo,
             user_repo,
+            share_repo,
             default_shared_drive_quota: 0,
         }
     }
@@ -227,14 +231,9 @@ impl DriveManagementService {
 
         self.refuse_if_personal(drive_id, "set_member_role").await?;
 
-        // D5: `forbid_external_sharing` on a shared drive — refuses
-        // grant writes whose User subject is `is_external = true`.
-        // Closes the `POST /api/drives/{id}/members` gap that
-        // grant_handler's same-shaped check (covering `POST /api/grants`
-        // only) doesn't reach. Group/Token subjects can't be external
-        // by construction, so the lookup runs only for User subjects.
-        // See `docs/plan/drive.md` §8.
-        self.refuse_if_forbid_external_sharing(drive_id, subject, caller_id)
+        // Here rather than in the grant handlers, so the member routes
+        // are held to the same policies. See `docs/plan/drive.md` §8.
+        self.refuse_grant_by_policy(caller_id, resource, Some(subject), expires_at)
             .await?;
 
         // D5: `forbid_owner_role_change` — locks the Owner roster
@@ -662,48 +661,98 @@ impl DriveManagementService {
         Ok(persisted)
     }
 
-    /// D5 `forbid_external_sharing` for `set_member_role`. Fetches the
-    /// data this surface has but grant_handler doesn't (drive policies +
-    /// user flags), then defers the decision + audit + canonical error
-    /// to `DrivePolicies::refuse_external_sharing` — the same gate
-    /// `grant_handler::create_grant` runs for File/Folder resources. One
-    /// rejection shape across both entry points.
+    /// Every drive policy that bears on a grant write, for create and update
+    /// alike: `POST /api/grants`, `PUT /api/grants/role` and all drive-member
+    /// routes go through here. A policy tightened after a grant exists leaves
+    /// that grant working, but any later write to it is held to the policy.
     ///
-    /// Group / Token subjects can't be external by construction, so the
-    /// user lookup is skipped (the gate handles those branches too, but
-    /// returning early avoids a wasted SELECT on the drive row).
-    async fn refuse_if_forbid_external_sharing(
+    /// `subject` is `None` for an email recipient not resolved yet, so the
+    /// refusal comes before an external account is provisioned for it.
+    pub async fn refuse_grant_by_policy(
         &self,
-        drive_id: Uuid,
-        subject: Subject,
         caller_id: Uuid,
+        resource: Resource,
+        subject: Option<Subject>,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<(), DomainError> {
-        let Subject::User(uid) = subject else {
-            return Ok(());
-        };
-        let drive = self.drive_repo.get_by_id(drive_id).await.map_err(|e| {
-            DomainError::internal_error("Drive", format!("Failed to fetch drive: {e:?}"))
-        })?;
-        let policies = drive.drive.typed_policies();
-        if !policies.forbid_external_sharing {
-            return Ok(());
+        let policies = match resource {
+            Resource::File(id) => self.drive_repo.get_policies_for_file(id).await,
+            Resource::Folder(id) => self.drive_repo.get_policies_for_folder(id).await,
+            Resource::Drive(id) => self
+                .drive_repo
+                .get_by_id(id)
+                .await
+                .map(|d| d.drive.typed_policies()),
+            // Top-level per user, outside any drive: no policy applies.
+            Resource::Calendar(_) | Resource::AddressBook(_) | Resource::Playlist(_) => {
+                return Ok(());
+            }
         }
-        let flags = self
-            .user_repo
-            .get_user_flags(uid)
-            .await
-            .map_err(|e| DomainError::internal_error("User", format!("flags lookup: {e:?}")))?;
-        policies.refuse_external_sharing(
-            subject,
-            flags.is_external,
-            crate::domain::entities::drive::ExternalSharingGateContext {
+        .map_err(|e| DomainError::internal_error("Drive", format!("policy lookup: {e:?}")))?;
+        let is_drive = matches!(resource, Resource::Drive(_));
+
+        // Drive membership is what `forbid_sharing` leaves open.
+        if !is_drive {
+            policies.refuse_sharing(SharingGateContext {
                 caller_id,
-                stage: "drive_member",
-                drive_id: Some(drive_id),
-                resource_type: None,
-                resource_id: None,
-            },
-        )
+                resource_type: resource.type_str(),
+                resource_id: resource.id(),
+            })?;
+        }
+
+        match subject {
+            // A grant to a link's token IS a public link.
+            Some(Subject::Token(share_id)) => {
+                let ctx = PublicLinkGateContext {
+                    caller_id,
+                    item_type: resource.type_str(),
+                    item_id: resource.id(),
+                };
+                policies.refuse_public_links(ctx)?;
+                if policies.require_public_link_password {
+                    let has_password = self.share_repo.has_password(share_id).await?;
+                    policies.refuse_passwordless_link(ctx, has_password)?;
+                }
+                policies.refuse_link_expiry(ctx, expires_at)
+            }
+            Some(Subject::User(uid)) if policies.forbid_external_sharing => {
+                let flags = self.user_repo.get_user_flags(uid).await.map_err(|e| {
+                    DomainError::internal_error("User", format!("flags lookup: {e:?}"))
+                })?;
+                policies.refuse_external_sharing(
+                    Subject::User(uid),
+                    flags.is_external,
+                    ExternalSharingGateContext {
+                        caller_id,
+                        stage: if is_drive {
+                            "drive_member"
+                        } else {
+                            "late_user"
+                        },
+                        drive_id: is_drive.then_some(resource.id()),
+                        resource_type: (!is_drive).then_some(resource.type_str()),
+                        resource_id: (!is_drive).then_some(resource.id()),
+                    },
+                )
+            }
+            None if policies.forbid_external_sharing => {
+                tracing::info!(
+                    target: "audit",
+                    event = "grant.rejected",
+                    reason = "forbid_external_sharing",
+                    stage = "early_email",
+                    caller_id = %caller_id,
+                    resource_type = resource.type_str(),
+                    resource_id = %resource.id(),
+                    "👮🏻‍♂️ email-grant refused: drive policy forbid_external_sharing",
+                );
+                Err(DomainError::operation_not_supported(
+                    "Grant",
+                    "This drive does not allow external sharing.",
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 
     // ── Business rules ──────────────────────────────────────────────────────
