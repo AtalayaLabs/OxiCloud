@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::application::adapters::sync_collection_xml;
 use crate::application::adapters::webdav_adapter::{
-    PropFindRequest, PropFindType, QualifiedName, Result, WebDavAdapter, WebDavError,
+    NsScope, PropFindRequest, PropFindType, QualifiedName, Result, WebDavError,
 };
 use crate::application::dtos::calendar_dto::{CalendarDto, CalendarEventDto, CalendarTodoDto};
 use crate::application::ports::calendar_ports::{AccessibleCalendar, CalendarAccess};
@@ -462,12 +462,12 @@ impl CalDavAdapter {
         // inner name wins (sibling comp-filters are an OR the query
         // layer doesn't model — documented behaviour).
         let mut comp_filter_name: Option<String> = None;
-        let mut ns_map = std::collections::HashMap::<String, String>::new();
+        let mut ns = NsScope::default();
 
         loop {
             match xml_reader.read_event_into(&mut buffer) {
                 Ok(Event::Start(ref e)) => {
-                    WebDavAdapter::collect_ns_decls(e, &mut ns_map);
+                    ns.open(e)?;
                     let name = e.name();
                     let name_str = std::str::from_utf8(name.as_ref()).unwrap_or("");
 
@@ -524,8 +524,7 @@ impl CalDavAdapter {
                         }
                         s if s == "href" || s.ends_with(":href") => in_href = true,
                         _ if in_prop => {
-                            let qname = WebDavAdapter::resolve_name(name_str, &ns_map);
-                            props.push(qname);
+                            ns.select(name_str, &mut props)?;
                         }
                         _ => { /* Ignore other elements */ }
                     }
@@ -544,6 +543,7 @@ impl CalDavAdapter {
                     }
                 }
                 Ok(Event::End(ref e)) => {
+                    ns.close();
                     let name = e.name();
                     let name_str = std::str::from_utf8(name.as_ref()).unwrap_or("");
 
@@ -564,13 +564,12 @@ impl CalDavAdapter {
                     }
                 }
                 Ok(Event::Empty(ref e)) => {
-                    WebDavAdapter::collect_ns_decls(e, &mut ns_map);
+                    ns.declare(e)?;
                     let name = e.name();
                     let name_str = std::str::from_utf8(name.as_ref()).unwrap_or("");
 
                     if in_prop {
-                        let qname = WebDavAdapter::resolve_name(name_str, &ns_map);
-                        props.push(qname);
+                        ns.select(name_str, &mut props)?;
                     } else if name_str == "time-range" || name_str.ends_with(":time-range") {
                         // Empty-element form: <C:time-range start="..." end="..."/>
                         for attr in e.attributes().flatten() {
@@ -847,7 +846,7 @@ impl CalDavAdapter {
         props: &[QualifiedName],
     ) -> Result<()> {
         for prop in props {
-            match (prop.namespace.as_str(), prop.name.as_str()) {
+            match (&*prop.namespace, prop.name.as_str()) {
                 ("DAV:", "resourcetype") => {
                     xml_writer.write_event(Event::Start(BytesStart::new("D:resourcetype")))?;
                     xml_writer.write_event(Event::Empty(BytesStart::new("D:collection")))?;
@@ -937,7 +936,7 @@ impl CalDavAdapter {
         props: &[QualifiedName],
     ) -> Result<()> {
         for prop in props {
-            match (prop.namespace.as_str(), prop.name.as_str()) {
+            match (&*prop.namespace, prop.name.as_str()) {
                 ("DAV:", "resourcetype") => {
                     xml_writer.write_event(Event::Start(BytesStart::new("D:resourcetype")))?;
                     xml_writer.write_event(Event::Empty(BytesStart::new("D:collection")))?;
@@ -1181,7 +1180,7 @@ impl CalDavAdapter {
         access: CalendarAccess,
     ) -> Result<()> {
         for prop in props {
-            match (prop.namespace.as_str(), prop.name.as_str()) {
+            match (&*prop.namespace, prop.name.as_str()) {
                 // DAV namespace properties
                 ("DAV:", "resourcetype") => {
                     xml_writer.write_event(Event::Start(BytesStart::new("D:resourcetype")))?;
@@ -1620,7 +1619,7 @@ impl CalDavAdapter {
         props: &[QualifiedName],
     ) -> Result<()> {
         for prop in props {
-            match (prop.namespace.as_str(), prop.name.as_str()) {
+            match (&*prop.namespace, prop.name.as_str()) {
                 // DAV namespace properties
                 ("DAV:", "resourcetype") => {
                     xml_writer.write_event(Event::Empty(BytesStart::new("D:resourcetype")))?;

@@ -777,7 +777,7 @@ async fn handle_proppatch(
     let mut results: Vec<(&QualifiedName, bool)> = Vec::new();
     for op in &ops {
         let is_favorite =
-            |name: &QualifiedName| name.namespace == OC_FAVORITE_NS && name.name == "favorite";
+            |name: &QualifiedName| &*name.namespace == OC_FAVORITE_NS && name.name == "favorite";
         match op {
             PropPatchOp::Set(pv) if is_favorite(&pv.name) => {
                 if let Some(fav_svc) = state.favorites_service.as_ref() {

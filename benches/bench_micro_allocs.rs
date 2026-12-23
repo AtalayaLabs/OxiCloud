@@ -252,7 +252,7 @@ mod before_carddav {
                 .write_event(Event::Start(BytesStart::new("D:prop")))
                 .unwrap();
             for prop in &props {
-                match (prop.namespace.as_str(), prop.name.as_str()) {
+                match (&*prop.namespace, prop.name.as_str()) {
                     ("DAV:", "resourcetype") => {
                         xml_writer
                             .write_event(Event::Empty(BytesStart::new("D:resourcetype")))
