@@ -117,6 +117,45 @@ impl LocalFsMountProvider {
         Ok(canonical)
     }
 
+    /// [`Self::resolve_existing`] for ops that remove or move the entry. The
+    /// root is refused by path too: a symlink to `.` has a non-empty id but
+    /// resolves to the root, and deleting it would empty the whole mount.
+    async fn resolve_mutable(&self, node: &NodeId) -> Result<PathBuf, DomainError> {
+        Self::ensure_not_root(node)?;
+        let path = self.resolve_existing(node).await?;
+        if path == self.host_path {
+            return Err(DomainError::operation_not_supported(
+                "ExternalMount",
+                "the mount root itself cannot be modified through the provider",
+            ));
+        }
+        Ok(path)
+    }
+
+    /// Real path an upload to `target` lands on. A symlink that stays inside
+    /// the mount is written through; an escaping or dangling one is refused.
+    async fn resolve_write_target(
+        &self,
+        target: PathBuf,
+        name: &str,
+    ) -> Result<PathBuf, DomainError> {
+        let is_link = tokio::fs::symlink_metadata(&target)
+            .await
+            .is_ok_and(|m| m.file_type().is_symlink());
+        if !is_link {
+            return Ok(target);
+        }
+        self.assert_within(&target, name).await.inspect_err(|_| {
+            tracing::info!(
+                target: "audit",
+                event = "external_mount.write_rejected",
+                reason = "symlink_escape",
+                path = %target.display(),
+                "👮🏻‍♂️ Mount upload rejected: the name is a symlink out of the mount",
+            );
+        })
+    }
+
     /// Refuse mutations on read-only mounts.
     fn ensure_writable(&self) -> Result<(), DomainError> {
         if self.read_only {
@@ -338,14 +377,21 @@ impl ExternalMountProvider for LocalFsMountProvider {
         self.ensure_writable()?;
         validate_name(name)?;
         let parent_path = self.resolve_parent(parent).await?;
-        let target = parent_path.join(name);
+        let target = self
+            .resolve_write_target(parent_path.join(name), name)
+            .await?;
 
-        // Stream to disk; on ANY error (create / stream / write / flush) the
-        // partial file is removed so a retry starts from a clean slate.
+        // Outside the cleanup below: a refused open must not delete anything.
+        let (root, path) = (self.host_path.clone(), target.clone());
+        let file = tokio::task::spawn_blocking(move || open_for_write(&root, &path))
+            .await
+            .map_err(|e| DomainError::internal_error("ExternalMount", format!("open task: {e}")))?
+            .map_err(|e| map_io_err(e, name))?;
+        let mut file = tokio::fs::File::from_std(file);
+
+        // Stream to disk; on ANY error (stream / write / flush) the partial
+        // file is removed so a retry starts from a clean slate.
         let write_result = async {
-            let mut file = tokio::fs::File::create(&target)
-                .await
-                .map_err(|e| map_io_err(e, name))?;
             while let Some(chunk) = body.next().await {
                 let bytes: Bytes = chunk.map_err(|e| {
                     DomainError::internal_error(
@@ -362,6 +408,8 @@ impl ExternalMountProvider for LocalFsMountProvider {
         }
         .await;
 
+        // Closed first: Windows keeps the name of a deleted open file around.
+        drop(file);
         if let Err(e) = write_result {
             let _ = tokio::fs::remove_file(&target).await;
             return Err(e);
@@ -373,9 +421,8 @@ impl ExternalMountProvider for LocalFsMountProvider {
 
     async fn rename(&self, node_id: &NodeId, new_name: &str) -> Result<MountStat, DomainError> {
         self.ensure_writable()?;
-        Self::ensure_not_root(node_id)?;
         validate_name(new_name)?;
-        let from = self.resolve_existing(node_id).await?;
+        let from = self.resolve_mutable(node_id).await?;
         let parent = from.parent().ok_or_else(|| {
             DomainError::operation_not_supported("ExternalMount", "cannot rename mount root")
         })?;
@@ -391,8 +438,7 @@ impl ExternalMountProvider for LocalFsMountProvider {
 
     async fn delete(&self, node_id: &NodeId) -> Result<(), DomainError> {
         self.ensure_writable()?;
-        Self::ensure_not_root(node_id)?;
-        let path = self.resolve_existing(node_id).await?;
+        let path = self.resolve_mutable(node_id).await?;
         let meta = tokio::fs::metadata(&path)
             .await
             .map_err(|e| map_io_err(e, node_id.as_str()))?;
@@ -413,8 +459,7 @@ impl ExternalMountProvider for LocalFsMountProvider {
         dest_parent: &NodeId,
     ) -> Result<MountStat, DomainError> {
         self.ensure_writable()?;
-        Self::ensure_not_root(node_id)?;
-        let from = self.resolve_existing(node_id).await?;
+        let from = self.resolve_mutable(node_id).await?;
         let name = node_name(node_id.as_str()).to_string();
         let dest_dir = self.resolve_parent(dest_parent).await?;
         let to = dest_dir.join(&name);
@@ -424,6 +469,66 @@ impl ExternalMountProvider for LocalFsMountProvider {
         let new_node = Self::child_node_id(dest_parent.as_str(), &name);
         self.stat(&new_node).await
     }
+}
+
+/// Open `path` (already resolved, below `root`) for an upload: created or
+/// truncated, never through a link that appeared after the resolution. Every
+/// component is opened relative to its parent's descriptor with `NOFOLLOW`,
+/// and the file is only truncated once it is known to be a regular file.
+#[cfg(unix)]
+fn open_for_write(root: &Path, path: &Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let rel = path.strip_prefix(root).map_err(std::io::Error::other)?;
+    let name = rel
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("no file name"))?;
+    let mut dir = open(root, dir_flags, Mode::empty())?;
+    for component in rel.parent().into_iter().flat_map(Path::components) {
+        dir = openat(
+            &dir,
+            component.as_os_str(),
+            dir_flags | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
+    }
+    // NONBLOCK so a FIFO fails instead of waiting for a reader.
+    let fd = openat(
+        &dir,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o666),
+    )?;
+    truncate_regular(std::fs::File::from(fd))
+}
+
+/// Windows has no `openat`: only the final component is protected here, the
+/// link itself is opened and then refused by its attribute.
+#[cfg(windows)]
+fn open_for_write(_root: &Path, path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::other("symbolic link refused"));
+    }
+    truncate_regular(file)
+}
+
+fn truncate_regular(file: std::fs::File) -> std::io::Result<std::fs::File> {
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    file.set_len(0)?;
+    Ok(file)
 }
 
 /// Validate a single new name component (mkdir / upload / rename target).
@@ -825,6 +930,133 @@ mod tests {
                 .is_err()
         );
         assert!(dir.path().exists());
+    }
+
+    // ── symlinks on the write path (security) ───────────────────────────────
+
+    fn body(bytes: &'static [u8]) -> MountByteStream<'static> {
+        Box::pin(futures::stream::once(async move {
+            Ok(Bytes::from_static(bytes))
+        }))
+    }
+
+    /// `false` when Windows withholds the symlink privilege; Linux CI always
+    /// runs the tests that need this.
+    fn symlink_file(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+            true
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+    }
+
+    /// The upload was written through the link first and only then answered
+    /// "not found": the file outside the mount already held the new bytes.
+    #[tokio::test]
+    async fn upload_onto_an_escaping_symlink_writes_and_deletes_nothing() {
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("target.txt");
+        std::fs::write(&secret, b"outside").unwrap();
+        let link = dir.path().join("link.txt");
+        if !symlink_file(&secret, &link) {
+            eprintln!("skipped: no symlink privilege");
+            return;
+        }
+        let dangling = outside.path().join("not-yet.txt");
+        assert!(symlink_file(&dangling, &dir.path().join("dangling.txt")));
+
+        let p = provider(dir.path());
+        for name in ["link.txt", "dangling.txt"] {
+            let err = p
+                .write_stream(&NodeId("".into()), name, body(b"evil"))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, crate::domain::errors::ErrorKind::NotFound);
+        }
+        assert_eq!(std::fs::read(&secret).unwrap(), b"outside");
+        assert!(!dangling.exists());
+        assert!(link.symlink_metadata().is_ok(), "the link was deleted");
+    }
+
+    /// The allowed twin: a link that stays inside the mount keeps working and
+    /// stays a link.
+    #[tokio::test]
+    async fn upload_onto_an_inner_symlink_updates_its_target() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        let real = dir.path().join("real/a.txt");
+        std::fs::write(&real, b"old-and-longer").unwrap();
+        let link = dir.path().join("a.txt");
+        if !symlink_file(&real, &link) {
+            eprintln!("skipped: no symlink privilege");
+            return;
+        }
+        let p = provider(dir.path());
+        p.write_stream(&NodeId("".into()), "a.txt", body(b"new"))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&real).unwrap(), b"new");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    /// What `resolve_write_target` cannot see: the link shows up after it ran.
+    #[test]
+    fn open_for_write_refuses_a_link_that_appeared_late() {
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("target.txt");
+        std::fs::write(&secret, b"outside").unwrap();
+        let link = dir.path().join("link.txt");
+        if !symlink_file(&secret, &link) {
+            eprintln!("skipped: no symlink privilege");
+            return;
+        }
+        assert!(open_for_write(dir.path(), &link).is_err());
+        assert_eq!(std::fs::read(&secret).unwrap(), b"outside");
+        assert!(open_for_write(dir.path(), &dir.path().join("new.txt")).is_ok());
+    }
+
+    /// The root guard only looked at the node id, so deleting a link to `.`
+    /// ran `remove_dir_all` on the mount root.
+    #[tokio::test]
+    async fn a_link_to_the_root_cannot_be_deleted_or_moved() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("keep.txt"), b"x").unwrap();
+        std::fs::create_dir(dir.path().join("dest")).unwrap();
+        let link = dir.path().join("self");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        // A junction needs no privilege, unlike a directory symlink.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(dir.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let p = provider(dir.path());
+        let node = NodeId("self".into());
+        let unsupported = crate::domain::errors::ErrorKind::UnsupportedOperation;
+        assert_eq!(p.delete(&node).await.unwrap_err().kind, unsupported);
+        assert_eq!(p.rename(&node, "x").await.unwrap_err().kind, unsupported);
+        assert_eq!(
+            p.move_within(&node, &NodeId("dest".into()))
+                .await
+                .unwrap_err()
+                .kind,
+            unsupported
+        );
+        assert!(dir.path().join("keep.txt").exists());
     }
 
     // ── rename / move semantics ─────────────────────────────────────────────
