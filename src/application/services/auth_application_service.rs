@@ -2743,7 +2743,9 @@ impl AuthApplicationService {
             .await
         {
             Ok(session) => Ok(session.dpop_jkt().map(str::to_owned)),
-            Err(_) => Ok(None),
+            Err(e) if e.kind == ErrorKind::NotFound => Ok(None),
+            // A failed read is not proof that the session is unbound.
+            Err(e) => Err(e),
         }
     }
 

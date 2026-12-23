@@ -685,7 +685,8 @@ pub async fn login(
         description = "Optional — omit when using the HttpOnly cookie"),
     responses(
         (status = 200, description = "New tokens issued", body = AuthResponseDto),
-        (status = 401, description = "Refresh token missing, expired, or revoked", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 401, description = "Refresh token missing, expired, or revoked, or its key-bound session presented no valid DPoP proof", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 413, description = "Request body too large", body = crate::interfaces::errors::ApiErrorBody),
     ),
     // No `bearerAuth` — the caller authenticates with the refresh token
     // (HttpOnly cookie or request body), which is a different credential
@@ -708,10 +709,7 @@ pub async fn refresh_token(
         .ok_or_else(|| AppError::internal_error("Authentication service not configured"))?;
 
     // Try JSON body first (backward compat), then fall back to HttpOnly cookie
-    let refresh_tok = serde_json::from_slice::<RefreshTokenDto>(&body)
-        .ok()
-        .map(|dto| dto.refresh_token)
-        .or_else(|| cookie_auth::extract_cookie_value(&headers, cookie_auth::REFRESH_COOKIE))
+    let refresh_tok = cookie_auth::presented_refresh_token(&headers, &body)
         .ok_or_else(|| AppError::unauthorized("Refresh token required (JSON body or cookie)"))?;
 
     let dto = RefreshTokenDto {
