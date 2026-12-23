@@ -62,7 +62,8 @@ const MAX_SIDE: u32 = 65_535;
 ///
 /// Same value as `Limits::default()`, set explicitly so it is visible here
 /// rather than inherited, and so changing it is a one-line edit in one place.
-const MAX_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
+/// Also the largest encoded image worth reading into memory at all.
+pub const MAX_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Built from `default()` and mutated — `image::Limits` is
 /// `#[non_exhaustive]`, so it cannot be constructed field-by-field. That is
