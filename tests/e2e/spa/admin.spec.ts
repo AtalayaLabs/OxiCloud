@@ -166,7 +166,7 @@ test('toggle a user role and active state', async ({ page }) => {
   await expect(row).toBeVisible();
 });
 
-test('reset a user password', async ({ page }) => {
+test('reset a user password', async ({ page, browser }) => {
   const uname = uniqUser();
   const row = await createUserRow(page, uname);
 
@@ -175,6 +175,15 @@ test('reset a user password', async ({ page }) => {
   await page.getByTestId('admin-reset-password-input').fill('NewPassword1!');
   await page.getByTestId('admin-reset-password-submit-btn').click();
   await expect(page.getByTestId('admin-reset-password-form')).toHaveCount(0, { timeout: 15_000 });
+
+  // The user can sign in with the new password.
+  const userPage = await browser.newPage();
+  await apiLogin(userPage, {
+    username: uname,
+    email: `${uname}@example.test`,
+    password: 'NewPassword1!',
+  });
+  await userPage.close();
 });
 
 test('save a user quota and deactivate the user', async ({ page }) => {
