@@ -96,13 +96,12 @@ pub(crate) async fn nc_creation_times(
     }
 }
 
-/// Parse and validate the NextCloud `X-OC-Mtime` header — the client
+/// Parse and validate the `X-OC-Mtime` header — the client
 /// asserting the source file's POSIX mtime in epoch **seconds**.
 ///
-/// Shared by the two surfaces that accept it, `webdav_handler::handle_put`
-/// and `uploads_handler::handle_assemble`, which had identical copies of
-/// this block. Neither the REST upload endpoints nor the native `/webdav/`
-/// surface accept the header at all.
+/// Shared by every surface that accepts it: `webdav_handler::handle_put`,
+/// `uploads_handler::handle_assemble` and the native `/webdav/` PUT. The REST
+/// upload endpoints take `source_modified_at` instead.
 ///
 /// Three outcomes, and the asymmetry between the last two is deliberate:
 ///

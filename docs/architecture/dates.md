@@ -534,8 +534,8 @@ exactly the case `source_created_at` stays reserved for — see
 paragraph that said so stood for a week after it shipped):
 
 - `X-OC-Mtime` on the two NextCloud surfaces
-  (`nextcloud/webdav_handler::handle_put` and `uploads_handler::handle_assemble`,
-  both via `parse_client_mtime`).
+  (`nextcloud/webdav_handler::handle_put` and `uploads_handler::handle_assemble`)
+  and on the native `/webdav/` `PUT`, all via `parse_client_mtime`.
 - `source_modified_at` on the REST paths — epoch **milliseconds**, validated by
   `validate_client_mtime` and rounded by `millis_to_seconds_rounded`, as a
   multipart field on `POST /api/files/upload` and as a body field on the

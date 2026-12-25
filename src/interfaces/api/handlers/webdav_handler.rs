@@ -1955,6 +1955,9 @@ async fn handle_put(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
+    // Without it an EXIF-less photo sorts by its upload time (#722).
+    let client_mtime =
+        crate::interfaces::nextcloud::parse_client_mtime(req.headers(), "native_webdav_put")?;
     let max_upload = state.core.config.storage.direct_put_max_bytes;
 
     // `drive_id` is the path-lookup scope post-D0 — resolve once from
@@ -2110,7 +2113,7 @@ async fn handle_put(
             drive_id,
             ingested.stored(),
             &content_type,
-            None,
+            client_mtime,
             user.id,
             None,
         )

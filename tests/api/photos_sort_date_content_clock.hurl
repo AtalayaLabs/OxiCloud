@@ -140,9 +140,61 @@ jsonpath "$.items[0].resource.name" == "hurl-mediaclock-renamed.png"
 jsonpath "$.items[0].sort_date" == "2023-11-15T22:13:20Z"
 
 
+# ─────────────────────────────────────────────────────────────
+# Regression #722: the native /webdav/ PUT ignored X-OC-Mtime, so an
+# EXIF-less photo sorted by upload time through that door only.
+# Create, then overwrite: they are separate SQL writes.
+# ─────────────────────────────────────────────────────────────
+PUT {{base_url}}/webdav/hurl-mediaclock-native.png
+Authorization: Bearer {{jwt}}
+Content-Type: image/png
+X-OC-Mtime: 1600000000
+```
+hurl-mediaclock-native create body 722
+```
+
+HTTP 201
+
+
+GET {{base_url}}/api/photos/resources?limit=50&order_by=captured_at&reverse=true
+Authorization: Bearer {{jwt}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.items[0].resource.name" == "hurl-mediaclock-native.png"
+jsonpath "$.items[0].sort_date" == "2020-09-13T12:26:40Z"
+jsonpath "$.items[0].captured_at" not exists
+
+
+PUT {{base_url}}/webdav/hurl-mediaclock-native.png
+Authorization: Bearer {{jwt}}
+Content-Type: image/png
+X-OC-Mtime: 1500000000
+```
+hurl-mediaclock-native overwrite body 722
+```
+
+HTTP 204
+
+
+GET {{base_url}}/api/photos/resources?limit=50&order_by=captured_at&reverse=true
+Authorization: Bearer {{jwt}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.items[0].resource.name" == "hurl-mediaclock-native.png"
+jsonpath "$.items[0].sort_date" == "2017-07-14T02:40:00Z"
+
+
 # ═════════════════════════════════════════════════════════════
 # Teardown
 # ═════════════════════════════════════════════════════════════
+DELETE {{base_url}}/webdav/hurl-mediaclock-native.png
+Authorization: Bearer {{jwt}}
+
+HTTP 204
+
+
 DELETE {{base_url}}/remote.php/dav/files/{{username}}/hurl-mediaclock-renamed.png
 [BasicAuth]
 {{nc_username}}: {{nc_password}}
