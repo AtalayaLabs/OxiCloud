@@ -700,6 +700,49 @@ jsonpath "$.message" contains "sign-in link"
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 11p — A drive shared with the implicit Internal group must NOT
+#           reach an external user: storage.caller_group_ids adds
+#           Internal only for is_external = false. Allowed side:
+#           drive_internal_group.hurl.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/drives
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{
+  "kind": "shared",
+  "name": "internal-only",
+  "owner": { "type": "user", "id": "{{alice_user_id}}" }
+}
+
+HTTP 201
+[Captures]
+internal_only_drive_id: jsonpath "$.id"
+
+POST {{base_url}}/api/drives/{{internal_only_drive_id}}/members
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{
+  "subject": { "type": "group", "id": "00000000-0000-0000-0000-000000000001" },
+  "role": "viewer"
+}
+
+HTTP 201
+
+GET {{base_url}}/api/drives
+Authorization: Bearer {{bob_access_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$[*].id" not contains "{{internal_only_drive_id}}"
+
+# Drop it: an Internal grant is visible to every later test's users.
+DELETE {{base_url}}/api/drives/{{internal_only_drive_id}}
+Authorization: Bearer {{alice_token}}
+
+HTTP 204
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 12 — Cleanup. Alice drops the address book + playlist from
 #           11n, trashes the two test folders, and deletes bob + the
 #           two rate-limit-test externals via the admin API so the
