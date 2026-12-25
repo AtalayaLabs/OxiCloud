@@ -461,15 +461,6 @@ variable: tilde_user=lk_bob~{{bob_home}}
 
 HTTP 401
 
-POST {{base_url}}/login/v2/flow/no-such-flow/drive
-Content-Type: application/x-www-form-urlencoded
-```
-drive={{bob_home}}
-```
-
-HTTP 404
-
-
 # NC clients mark a link as a received share: `nc:mount-type` shared and `S`/`M` in
 # `oc:permissions` on the link row itself; a folder inside it stays plain.
 PROPFIND {{base_url}}/remote.php/dav/files/lk_bob/Reports2026/

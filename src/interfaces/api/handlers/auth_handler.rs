@@ -2590,6 +2590,13 @@ async fn drives_and_home(
         )
         .await;
 
+    // Links replace `user~<drive>` logins, so in auto mode only the home drive is pairable.
+    if !state.nc_drive_markers() {
+        let home: Vec<_> = home_idx.map(|i| drives[i].clone()).into_iter().collect();
+        let home_idx = (!home.is_empty()).then_some(0);
+        return Ok((home, home_idx));
+    }
+
     Ok((drives, home_idx))
 }
 
@@ -2703,7 +2710,25 @@ pub async fn grant_pending_flow(
             let is_home = home_idx
                 .and_then(|i| drives.get(i))
                 .is_some_and(|home| home.id == requested);
-            if is_home { None } else { Some(requested) }
+            if is_home {
+                None
+            } else if !state.nc_drive_markers() {
+                tracing::info!(
+                    target: "audit",
+                    event = "nc_login_flow.grant_rejected",
+                    reason = "drive_marker_with_links",
+                    caller_id = %user.id,
+                    drive_id = %requested,
+                    "👮🏻‍♂️ Pairing grant refused: links replace user~<drive> logins"
+                );
+                return Err(AppError::new(
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "Only your default drive can be connected; shared drives appear in it as links.",
+                    "PendingFlowDriveNotOffered",
+                ));
+            } else {
+                Some(requested)
+            }
         }
         None => None,
     };
