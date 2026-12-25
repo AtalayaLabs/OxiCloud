@@ -246,3 +246,23 @@ it('renders an empty state when there is no recent activity', async () => {
 	render(RecentPage);
 	await waitFor(() => expect(listRecentResources).toHaveBeenCalled());
 });
+
+// #111: page 1 was sorted by date while the toolbar said "Name", so page 2 asked
+// for order_by=name. The server drops a cursor of another axis and answered with
+// page 1 of the name order, which was appended as duplicates.
+it('loads page 2 on the axis page 1 was sorted by', async () => {
+	withOneFile();
+	const first = await listRecentResources({ throwOnError: true });
+	m(listRecentResources).mockClear();
+	m(listRecentResources)
+		.mockResolvedValueOnce({ ...first, next_cursor: 'c1' })
+		.mockResolvedValueOnce({ items: [], next_cursor: null });
+	render(RecentPage);
+	await fireEvent.click(await screen.findByTestId('resource-list-load-more-btn'));
+
+	await waitFor(() => expect(listRecentResources).toHaveBeenCalledTimes(2));
+	const [page1, page2] = m(listRecentResources).mock.calls.map(([o]) => o.query);
+	expect(page1).toMatchObject({ cursor: null, order_by: 'accessed_at' });
+	expect(page2).toMatchObject({ cursor: 'c1', order_by: 'accessed_at' });
+	expect(screen.getByTestId('display-mode-groupby-btn').textContent).toContain('Accessed date');
+});

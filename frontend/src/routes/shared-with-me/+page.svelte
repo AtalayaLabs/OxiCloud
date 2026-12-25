@@ -50,7 +50,8 @@
 	let cursor = $state<string | undefined>(undefined);
 	let loading = $state(false);
 	let error = $state<string | null>(null);
-	let groupBy = $state<string>('');
+	// Must match the axis of the first load: page 2 sorts by this selection (#111).
+	let groupBy = $state<string>('sharedAt');
 	let reversed = $state(false);
 
 	const sharers = useOwnerCache(resolveOwnerName);
@@ -114,7 +115,11 @@
 		return groupBys.find((g) => g.key === groupBy)?.orderBy ?? 'granted_at';
 	}
 
-	async function load(reset = false, orderBy: IncomingGrantOrderBy = 'granted_at', rev = reversed) {
+	async function load(
+		reset = false,
+		orderBy: IncomingGrantOrderBy = orderByForGroup(),
+		rev = reversed
+	) {
 		const ctl = listLoads.next();
 		loading = true;
 		error = null;

@@ -61,7 +61,8 @@
 	let cursor = $state<string | undefined>(undefined);
 	let loading = $state(false);
 	let error = $state<string | null>(null);
-	let groupBy = $state('');
+	// Must match the axis of the first load: page 2 sorts by this selection (#111).
+	let groupBy = $state('accessedAt');
 	let reversed = $state(false);
 	const owners = useOwnerCache(resolveOwnerName);
 
@@ -126,7 +127,7 @@
 	];
 
 	// Recent defaults to most-recently-accessed first (accessed_at DESC).
-	async function load(reset = false, orderBy: RecentOrderBy = 'accessed_at', rev = reversed) {
+	async function load(reset = false, orderBy: RecentOrderBy = orderByForGroup(), rev = reversed) {
 		loading = true;
 		error = null;
 		try {
