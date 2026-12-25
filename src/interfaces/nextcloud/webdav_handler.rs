@@ -960,6 +960,7 @@ async fn handle_put(
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
         if_header.as_deref(),
+        chroot.drive_id,
         &internal_path,
         current_etag,
     ) {
@@ -1181,6 +1182,7 @@ async fn handle_patch(
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
         if_header.as_deref(),
+        chroot.drive_id,
         &internal_path,
         Some(&file.etag),
     ) {
