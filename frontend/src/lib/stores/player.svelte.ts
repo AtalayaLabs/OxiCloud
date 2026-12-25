@@ -1,6 +1,7 @@
 import { base } from '$app/paths';
 import { fileInlineUrl } from '$lib/api/endpoints/files';
 import type { PlaylistItem } from '$lib/api/endpoints/music';
+import { onUserSwitch } from '$lib/utils/userScope';
 
 /**
  * The app's one audio player.
@@ -77,6 +78,8 @@ export class PlayerStore {
 	#pendingSeek: number | null = null;
 	/** Restore runs once per page, however many times `attach` is called. */
 	#restored = false;
+	/** Set by `forget` until the next `restore`: the saved session stays as is. */
+	#forgotten = false;
 	#lastPositionWrite = 0;
 
 	/** Playback queue — independent of any visible track list. */
@@ -289,6 +292,19 @@ export class PlayerStore {
 		this.persist();
 	}
 
+	/**
+	 * Drop the queue on an account switch, leaving the saved session alone:
+	 * the same user signing back in resumes from it, and for anyone else
+	 * `ensureActiveUser` has wiped it before the next `restore`.
+	 */
+	forget(): void {
+		this.#restored = false;
+		this.#forgotten = true;
+		this.clear();
+		this.shuffle = false;
+		this.repeat = 'none';
+	}
+
 	// ── Media element events, forwarded by `AppShell` ─────────────────────────
 
 	onPlay(): void {
@@ -354,6 +370,7 @@ export class PlayerStore {
 	persist(): void {
 		try {
 			if (this.queue.length === 0) {
+				if (this.#forgotten) return;
 				localStorage.removeItem(STATE_KEY);
 				return;
 			}
@@ -387,6 +404,7 @@ export class PlayerStore {
 	restore(): void {
 		if (this.#restored) return;
 		this.#restored = true;
+		this.#forgotten = false;
 		const state = readPersistedState();
 		// A value written by a future (or broken) version is ignored rather
 		// than half-applied: a player that resumes into nonsense is worse than
@@ -503,3 +521,4 @@ function readStoredVolume(): number {
 }
 
 export const player = new PlayerStore();
+onUserSwitch(() => player.forget());

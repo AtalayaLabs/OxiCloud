@@ -7,6 +7,7 @@
  */
 import { apiFetch } from '$lib/api/client';
 import { session } from '$lib/stores/session.svelte';
+import { onUserSwitch, userEpoch } from '$lib/utils/userScope';
 import type { SubjectType } from './grants';
 
 export interface Recipient {
@@ -50,9 +51,19 @@ let contactCacheWithSelf: Contact[] | null = null;
 /** `false` once we confirm the system address book is unavailable. */
 let directoryAvailable: boolean | null = null;
 
+onUserSwitch(() => {
+	contactCache = null;
+	contactCacheWithSelf = null;
+	directoryAvailable = null;
+	groupCache = null;
+});
+
 async function systemContacts(includeSelf = false): Promise<Contact[]> {
 	const cached = includeSelf ? contactCacheWithSelf : contactCache;
 	if (cached) return cached;
+	const epoch = userEpoch();
+	let list: Contact[] = [];
+	let available = false;
 	try {
 		// `?include_self=true` (not `=1`) — Axum's `Query` extractor uses
 		// `serde_urlencoded`, which only deserialises `"true"`/`"false"`
@@ -61,29 +72,18 @@ async function systemContacts(includeSelf = false): Promise<Contact[]> {
 			? '/api/address-books/system/contacts?include_self=true'
 			: '/api/address-books/system/contacts';
 		const res = await apiFetch(url, { credentials: 'same-origin' });
-		if (!res.ok) {
-			directoryAvailable = false;
-			if (includeSelf) {
-				contactCacheWithSelf = [];
-				return contactCacheWithSelf;
-			}
-			contactCache = [];
-			return contactCache;
+		if (res.ok) {
+			list = (await res.json()) as Contact[];
+			available = true;
 		}
-		directoryAvailable = true;
-		const list = (await res.json()) as Contact[];
-		if (includeSelf) contactCacheWithSelf = list;
-		else contactCache = list;
-		return list;
 	} catch {
-		directoryAvailable = false;
-		if (includeSelf) {
-			contactCacheWithSelf = [];
-			return contactCacheWithSelf;
-		}
-		contactCache = [];
-		return contactCache;
+		/* unavailable */
 	}
+	if (epoch !== userEpoch()) return list;
+	directoryAvailable = available;
+	if (includeSelf) contactCacheWithSelf = list;
+	else contactCache = list;
+	return list;
 }
 
 /**
@@ -151,16 +151,18 @@ let groupCache: Map<string, string> | null = null;
 
 async function loadGroups(): Promise<Map<string, string>> {
 	if (groupCache) return groupCache;
-	groupCache = new Map();
+	// Filled through a local, so a late answer cannot reach the next user's map.
+	const groups = new Map<string, string>();
+	groupCache = groups;
 	try {
 		const res = await apiFetch('/api/groups/search?q=&limit=200', { credentials: 'same-origin' });
 		if (res.ok) {
-			for (const g of (await res.json()) as GroupResult[]) groupCache.set(g.id, g.name);
+			for (const g of (await res.json()) as GroupResult[]) groups.set(g.id, g.name);
 		}
 	} catch {
 		/* leave empty */
 	}
-	return groupCache;
+	return groups;
 }
 
 /** Preload the user + group caches so grant rows can show names. */

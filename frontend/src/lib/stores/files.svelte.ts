@@ -7,6 +7,7 @@
 import { SvelteSet } from 'svelte/reactivity';
 import type { FolderItem } from '$lib/api/types';
 import { t } from '$lib/i18n/index.svelte';
+import { onUserSwitch } from '$lib/utils/userScope';
 
 // Re-exported so the files view's grouping-helper barrel stays a single import
 // site; the implementation lives in the shared time util.
@@ -122,3 +123,5 @@ class FilesStore {
 }
 
 export const files = new FilesStore();
+// Scopes the search bar, so a stale one searches the previous user's folder.
+onUserSwitch(() => (files.currentFolder = null));

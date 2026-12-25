@@ -17,10 +17,16 @@
  * Phase 4 once the SDK's `users` operations are wired through.
  */
 import { apiFetch } from '$lib/api/client';
+import { onUserSwitch, userEpoch } from '$lib/utils/userScope';
 
 /** userId → resolved display name (best-effort, cached across the session). */
 const ownerNameCache = new Map<string, string>();
 const ownerInflight = new Map<string, Promise<string>>();
+
+onUserSwitch(() => {
+	ownerNameCache.clear();
+	ownerInflight.clear();
+});
 
 function shortId(id: string): string {
 	return id.length > 8 ? `${id.slice(0, 8)}…` : id;
@@ -38,6 +44,7 @@ export async function resolveOwnerName(ownerId: string): Promise<string> {
 	const pending = ownerInflight.get(ownerId);
 	if (pending) return pending;
 
+	const epoch = userEpoch();
 	const promise = (async () => {
 		let name = shortId(ownerId);
 		try {
@@ -59,7 +66,7 @@ export async function resolveOwnerName(ownerId: string): Promise<string> {
 		} finally {
 			ownerInflight.delete(ownerId);
 		}
-		ownerNameCache.set(ownerId, name);
+		if (epoch === userEpoch()) ownerNameCache.set(ownerId, name);
 		return name;
 	})();
 	ownerInflight.set(ownerId, promise);
