@@ -14,6 +14,7 @@ use crate::application::ports::external_mount_ports::{
 };
 use crate::domain::errors::DomainError;
 use crate::domain::services::path_service::normalize_storage_name;
+use crate::infrastructure::repositories::pg::transaction_utils::retry_on_deadlock;
 
 /// PostgreSQL implementation of [`ExternalMountRepositoryPort`].
 pub struct ExternalMountPgRepository {
@@ -121,16 +122,67 @@ impl ExternalMountRepositoryPort for ExternalMountPgRepository {
         Ok(())
     }
 
-    async fn delete(&self, mount_folder_id: Uuid) -> Result<bool, DomainError> {
-        let res = sqlx::query("DELETE FROM storage.external_mounts WHERE mount_folder_id = $1")
-            .bind(mount_folder_id)
-            .execute(self.pool.as_ref())
-            .await
-            .map_err(|e| {
-                DomainError::database_error(format!("failed to delete external mount: {e}"))
-            })?;
-        Ok(res.rows_affected() > 0)
+    async fn delete(&self, mount_folder_id: Uuid) -> Result<Option<bool>, DomainError> {
+        // The tree-ETag flusher can lock the same folders in another order.
+        retry_on_deadlock("external_mounts.delete", || {
+            delete_mount(&self.pool, mount_folder_id)
+        })
+        .await
+        .map_err(|e| DomainError::database_error(format!("failed to delete external mount: {e}")))
     }
+}
+
+/// See [`ExternalMountRepositoryPort::delete`].
+async fn delete_mount(pool: &PgPool, id: Uuid) -> Result<Option<bool>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    // Waits for uploads still being written below the root, and holds off new
+    // ones until the decision below is committed.
+    sqlx::query("SELECT 1 FROM storage.folders WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let removed = sqlx::query("DELETE FROM storage.external_mounts WHERE mount_folder_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    if removed.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let kept: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM storage.files WHERE folder_id = $1)
+             OR EXISTS (SELECT 1 FROM storage.folders WHERE parent_id = $1)",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let statements: &[&str] = if kept {
+        &[
+            // A public link on the mount would now show the hidden uploads.
+            "DELETE FROM storage.shares WHERE item_type = 'folder' AND item_id = $1::uuid::text",
+            // The content is another one now: sync clients have to list it
+            // again, by ETag or, with the old token expired, by REPORT.
+            "UPDATE storage.folders
+                SET updated_at = now(),
+                    tree_modified_at = GREATEST(now(), tree_modified_at + interval '1 second')
+              WHERE id = $1",
+            "INSERT INTO storage.folder_sync_watermark AS w
+                 (collection_folder_id, low_water_seq, low_water_xid, purged_by_xid)
+             SELECT $1, COALESCE(max(seq), 0), pg_current_xact_id()::text::bigint,
+                    pg_current_xact_id()::text::bigint
+               FROM storage.folder_sync_changes WHERE collection_folder_id = $1
+             ON CONFLICT (collection_folder_id) DO UPDATE
+                 SET low_water_seq = GREATEST(w.low_water_seq, EXCLUDED.low_water_seq),
+                     low_water_xid = EXCLUDED.low_water_xid,
+                     purged_by_xid = EXCLUDED.purged_by_xid",
+        ]
+    } else {
+        &["DELETE FROM storage.folders WHERE id = $1"]
+    };
+    for sql in statements {
+        sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(Some(kept))
 }
 
 // Gated on `test` too: the module uses the `testcontainers` dev-dependency,
@@ -215,9 +267,15 @@ mod integration_tests {
         assert!(mounts[0].read_only);
         assert_eq!(mounts[0].mount_folder_id, p.mount_folder_id);
 
-        assert!(repo.delete(p.mount_folder_id).await.expect("delete"));
+        assert_eq!(
+            repo.delete(p.mount_folder_id).await.expect("delete"),
+            Some(false)
+        );
         assert!(repo.list_all().await.expect("list").is_empty());
         // Deleting a non-existent mount returns false.
-        assert!(!repo.delete(p.mount_folder_id).await.expect("delete again"));
+        assert_eq!(
+            repo.delete(p.mount_folder_id).await.expect("delete again"),
+            None
+        );
     }
 }

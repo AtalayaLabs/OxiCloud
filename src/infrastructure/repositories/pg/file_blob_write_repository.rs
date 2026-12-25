@@ -2072,6 +2072,105 @@ mod content_provenance_tests {
         );
     }
 
+    /// Removing a mount deleted its root folder with every upload stored
+    /// natively below it (#919).
+    #[tokio::test]
+    async fn removing_a_mount_keeps_native_files_below_it() {
+        use crate::application::ports::external_mount_ports::{
+            ExternalMountRepositoryPort as _, NewExternalMount,
+        };
+        use crate::domain::repositories::sync_change_log_repository::SyncChangeLogRepository as _;
+        use crate::infrastructure::repositories::pg::{
+            ExternalMountPgRepository, FolderSyncChangePgRepository,
+        };
+        let (pool, scope) = test_pool("mountkeep").await;
+        let (root, drive) = seeded_root(&pool).await;
+        let alice = user(&pool, &scope, "alice").await;
+        let mounts = ExternalMountPgRepository::new(pool.clone());
+        let mut outcome = Vec::new();
+        for (name, with_file) in [("used", true), ("empty", false)] {
+            let mount: Uuid = sqlx::query_scalar(
+                "INSERT INTO storage.folders (name, parent_id, drive_id, created_by, updated_by)
+                 VALUES ($1, $2, $3, $4, $4) RETURNING id",
+            )
+            .bind(format!("{scope}{name}"))
+            .bind(root)
+            .bind(drive)
+            .bind(alice)
+            .fetch_one(pool.as_ref())
+            .await
+            .expect("seed folder");
+            if with_file {
+                repo(pool.clone())
+                    .save_file_with_blob_on_conflict(
+                        format!("{scope}upload.txt"),
+                        Some(mount.to_string()),
+                        "text/plain".to_string(),
+                        HASH_A,
+                        3,
+                        alice,
+                        None,
+                        ConflictPolicy::Fail,
+                    )
+                    .await
+                    .expect("seed file");
+            }
+            mounts
+                .create(&NewExternalMount {
+                    mount_folder_id: mount,
+                    kind: "local_fs".to_string(),
+                    config: serde_json::json!({}),
+                    name: name.to_string(),
+                    owner_id: alice,
+                    read_only: false,
+                })
+                .await
+                .expect("seed mount");
+            let sync = FolderSyncChangePgRepository::new(pool.clone());
+            let token = sync.current_cursor(mount).await.expect("sync token");
+            let etag = "SELECT tree_modified_at FROM storage.folders WHERE id = $1";
+            let before: DateTime<Utc> = sqlx::query_scalar(etag)
+                .bind(mount)
+                .fetch_one(pool.as_ref())
+                .await
+                .expect("etag clock");
+            let kept = mounts.delete(mount).await.expect("remove");
+            if with_file {
+                let after: DateTime<Utc> = sqlx::query_scalar(etag)
+                    .bind(mount)
+                    .fetch_one(pool.as_ref())
+                    .await
+                    .expect("etag clock");
+                assert!(after > before, "clients that go by ETag see no change");
+                assert!(sync.is_cursor_expired(mount, &token).await.expect("token"));
+            }
+            let again = mounts.delete(mount).await.expect("remove again");
+            let left: (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT count(*) FROM storage.folders WHERE id = $1),
+                        (SELECT count(*) FROM storage.files WHERE folder_id = $1)",
+            )
+            .bind(mount)
+            .fetch_one(pool.as_ref())
+            .await
+            .expect("count");
+            for sql in [
+                "DELETE FROM storage.files WHERE folder_id = $1",
+                "DELETE FROM storage.folders WHERE id = $1",
+            ] {
+                sqlx::query(sql)
+                    .bind(mount)
+                    .execute(pool.as_ref())
+                    .await
+                    .expect("cleanup");
+            }
+            outcome.push((kept, again, left));
+        }
+        assert_eq!(
+            outcome,
+            [(Some(true), None, (1, 1)), (Some(false), None, (0, 0)),]
+        );
+    }
+
     /// A client-asserted mtime dates the CONTENT, never the touch.
     ///
     /// Found on a sandbox, not by this suite: an uploaded photo did not appear

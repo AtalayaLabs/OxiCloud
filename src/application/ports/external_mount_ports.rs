@@ -200,9 +200,12 @@ pub trait ExternalMountRepositoryPort: Send + Sync {
         ))
     }
 
-    /// Delete a mount row by its mount-root folder id. Returns `true` when a
-    /// row was removed. Default errors (see `create`).
-    async fn delete(&self, _mount_folder_id: Uuid) -> Result<bool, DomainError> {
+    /// Delete a mount row by its mount-root folder id, and the folder with it
+    /// unless native files or folders are below: the mount hid them, and
+    /// deleting them would lose data nobody has seen (#919). Returns whether
+    /// the folder stayed, `None` for an unknown mount. Default errors (see
+    /// `create`).
+    async fn delete(&self, _mount_folder_id: Uuid) -> Result<Option<bool>, DomainError> {
         Err(DomainError::operation_not_supported(
             "ExternalMount",
             "delete is not supported by this repository",
