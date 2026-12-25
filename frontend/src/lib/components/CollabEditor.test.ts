@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import * as Y from 'yjs';
 
 const { bus } = vi.hoisted(() => {
@@ -70,5 +70,36 @@ describe('initial content', () => {
 		// Seeding from the CRDT must not double up with the binding's own
 		// delta when the update lands on either side of the bind.
 		expect(document.querySelector('.cm-content')?.textContent?.split(BODY)).toHaveLength(2);
+	});
+});
+
+// #945: a Markdown file can be read rendered, next to its source.
+describe('markdown preview', () => {
+	const preview = () => screen.queryByTestId('markdown-preview');
+
+	it('follows the document and never runs what is in it', async () => {
+		render(CollabEditor, { fileId: FILE_ID, filename: 'README.md' });
+		await waitFor(() => expect(bus.registerBinaryHandler).toHaveBeenCalled());
+		expect(preview()).toBeNull();
+		await fireEvent.click(screen.getByTestId('collab-editor-preview-btn'));
+		await waitFor(() => expect(preview()).not.toBeNull());
+
+		const source = new Y.Doc();
+		source.getText('content').insert(0, '# Hi\n\n<img src=x onerror=alert(1)>');
+		bus.deliver(encodeFrame(KIND_SYNC, FILE_ID, Y.encodeStateAsUpdate(source)));
+
+		await waitFor(() => expect(preview()?.querySelector('h1')?.textContent).toContain('Hi'));
+		expect(preview()?.querySelector('img')).toBeNull();
+		expect(preview()?.textContent).toContain('<img src=x');
+
+		await fireEvent.click(screen.getByTestId('collab-editor-preview-btn'));
+		await waitFor(() => expect(preview()).toBeNull());
+		expect(document.querySelector('.collab-editor__pane')).not.toBeNull();
+	});
+
+	it('is not offered for other text files', async () => {
+		render(CollabEditor, { fileId: FILE_ID, filename: 'main.rs' });
+		await waitFor(() => expect(document.querySelector('.cm-content')).not.toBeNull());
+		expect(screen.queryByTestId('collab-editor-preview-btn')).toBeNull();
 	});
 });

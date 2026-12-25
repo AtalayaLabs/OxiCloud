@@ -99,6 +99,8 @@
 		{ tag: t.standard(t.variableName), color: 'var(--syntax-keyword)' }
 	]);
 	import { onDestroy, untrack } from 'svelte';
+	import type { Text } from 'yjs';
+	import MarkdownPreview from '$lib/components/MarkdownPreview.svelte';
 
 	import { CollabDoc, type SyncState } from '$lib/collab/collabDoc';
 	import { messageBus } from '$lib/message-bus/client.svelte';
@@ -382,6 +384,11 @@
 		return (parts[0] ?? '?').slice(0, 2).toUpperCase();
 	}
 
+	const isMarkdown = $derived(/\.(md|markdown)$/i.test(filename ?? ''));
+	let showPreview = $state(false);
+	/** The live document, for the preview. */
+	let liveText = $state.raw<Text>();
+
 	let syncState = $state<SyncState>('idle');
 	let conflict = $state<ConflictState | null>(null);
 
@@ -577,6 +584,7 @@
 			}
 		});
 		collab.connect();
+		liveText = collab.yText();
 
 		// Publish local user info into the awareness registry so peers
 		// can render this caret with a name + colour. Read the session
@@ -764,6 +772,7 @@
 			peers = [];
 			view?.destroy();
 			view = undefined;
+			liveText = undefined;
 			collab?.destroy();
 			collab = undefined;
 			readOnlyCompartment = undefined;
@@ -807,6 +816,19 @@
 				<div class="collab-editor__tools">{@render toolbar()}</div>
 			{/if}
 			<div class="collab-editor__meta">
+				{#if isMarkdown}
+					<button
+						type="button"
+						class="collab-editor__toggle"
+						aria-pressed={showPreview}
+						title={tr('share.preview', 'Preview')}
+						aria-label={tr('share.preview', 'Preview')}
+						data-testid="collab-editor-preview-btn"
+						onclick={() => (showPreview = !showPreview)}
+					>
+						<Icon name="eye" />
+					</button>
+				{/if}
 				{#if peers.length > 0}
 					<!-- Who else is in this file. Same colour as their caret,
 					     so an avatar and a cursor are recognisably one person. -->
@@ -916,12 +938,17 @@
 				</div>
 			</div>
 		{/if}
-		<div
-			bind:this={container}
-			class="collab-editor__pane"
-			role="textbox"
-			aria-label="Collaborative markdown editor"
-		></div>
+		<div class="collab-editor__panes">
+			<div
+				bind:this={container}
+				class="collab-editor__pane"
+				role="textbox"
+				aria-label="Collaborative markdown editor"
+			></div>
+			{#if isMarkdown && showPreview && liveText}
+				<div class="collab-editor__preview"><MarkdownPreview source={liveText} /></div>
+			{/if}
+		</div>
 	{/if}
 </div>
 
@@ -1062,9 +1089,52 @@
 		color: var(--color-danger);
 	}
 
-	.collab-editor__pane {
+	.collab-editor__toggle {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 2rem;
+		height: 2rem;
+		border: 1px solid var(--border-subtle);
+		border-radius: 0.35rem;
+		background: var(--surface-2);
+		color: var(--color-text);
+		cursor: pointer;
+	}
+
+	.collab-editor__toggle[aria-pressed='true'] {
+		background: var(--surface-3);
+		color: var(--color-accent);
+	}
+
+	.collab-editor__panes {
+		display: flex;
 		flex: 1;
+		flex-direction: column;
+		min-height: 0;
+	}
+
+	.collab-editor__pane,
+	.collab-editor__preview {
+		flex: 1 1 0;
+		min-width: 0;
+		min-height: 0;
 		overflow: auto;
+	}
+
+	.collab-editor__preview {
+		border-top: 1px solid var(--border-subtle);
+	}
+
+	@media (width >= 768px) {
+		.collab-editor__panes {
+			flex-direction: row;
+		}
+
+		.collab-editor__preview {
+			border-top: 0;
+			border-inline-start: 1px solid var(--border-subtle);
+		}
 	}
 
 	/* Theme-aware CodeMirror surface. CodeMirror 6's default styling
