@@ -301,7 +301,8 @@ Content-Type: application/json
 HTTP 200
 
 
-# 2027-01-01 — comfortably inside a 3650-day cap.
+# `link_expiry_mid` is now + 60 days (run.sh): comfortably inside a
+# 3650-day cap, and outside the 1- and 7-day ones asserted below.
 POST {{base_url}}/api/shares
 Authorization: Bearer {{admin_token}}
 Content-Type: application/json
@@ -309,7 +310,7 @@ Content-Type: application/json
   "item_id":    "{{overrider_root}}",
   "item_type":  "folder",
   "item_name":  "dpd_within_cap",
-  "expires_at": 1798761600
+  "expires_at": {{link_expiry_mid}}
 }
 
 HTTP 201
@@ -336,7 +337,7 @@ Content-Type: application/json
   "item_id":    "{{overrider_root}}",
   "item_type":  "folder",
   "item_name":  "dpd_now_over_cap",
-  "expires_at": 1798761600
+  "expires_at": {{link_expiry_mid}}
 }
 
 HTTP 405
@@ -501,7 +502,7 @@ HTTP 200
 jsonpath "$.max_public_link_days" == 3650
 
 
-# 2027-01-01, inside a 3650-day cap → allowed.
+# `link_expiry_mid` (now + 60 days) is inside a 3650-day cap → allowed.
 POST {{base_url}}/api/shares
 Authorization: Bearer {{admin_token}}
 Content-Type: application/json
@@ -509,7 +510,7 @@ Content-Type: application/json
   "item_id":    "{{overrider_root}}",
   "item_type":  "folder",
   "item_name":  "dpd_cap_ok",
-  "expires_at": 1798761600
+  "expires_at": {{link_expiry_mid}}
 }
 
 HTTP 201
@@ -554,7 +555,7 @@ Content-Type: application/json
   "item_id":    "{{overrider_root}}",
   "item_type":  "folder",
   "item_name":  "dpd_cap_exceeded",
-  "expires_at": 1798761600
+  "expires_at": {{link_expiry_mid}}
 }
 
 HTTP 405
@@ -578,7 +579,7 @@ Content-Type: application/json
   "item_id":    "{{overrider_root}}",
   "item_type":  "folder",
   "item_name":  "dpd_cap_cleared",
-  "expires_at": 1798761600
+  "expires_at": {{link_expiry_mid}}
 }
 
 HTTP 201
@@ -808,7 +809,7 @@ Content-Type: application/json
   "item_type":  "folder",
   "item_name":  "dpd_scan_good",
   "password":   "ScanPwd1!",
-  "expires_at": 1798761600
+  "expires_at": {{link_expiry_mid}}
 }
 
 HTTP 201
