@@ -972,7 +972,7 @@ impl FolderUseCase for FolderService {
             .await?;
 
         if let Some(parent_id) = &dto.parent_id {
-            // Cannot move a folder into itself (cycle guard).
+            // Cannot move a folder into itself; descendants are refused in `move_folder` (#910).
             if parent_id == id {
                 return Err(DomainError::new(
                     ErrorKind::InvalidInput,
@@ -988,7 +988,6 @@ impl FolderUseCase for FolderService {
                     parent_resource,
                 )
                 .await?;
-            // TODO: full descendant-cycle check (moving a folder into one of its own descendants)
         }
 
         // D5 `forbid_cross_drive_move` + D6 `resource.moved_between_drives`
@@ -1019,6 +1018,14 @@ impl FolderUseCase for FolderService {
                 DomainError::internal_error("Drive", format!("destination drive lookup: {e:?}"))
             })?;
             if src_drive_id != dst_drive_id {
+                // #910: leaving the drive removes the subtree from it — Delete, not just Update.
+                self.authz
+                    .require(
+                        Subject::User(caller_id),
+                        Permission::Delete,
+                        Resource::Folder(src_folder_uuid),
+                    )
+                    .await?;
                 src_policies.refuse_cross_drive_move(
                     crate::domain::entities::drive::CrossDriveMoveGateContext {
                         caller_id,
@@ -3366,6 +3373,65 @@ mod cascade_hook_integration_tests {
         assert!(
             captured.contains(&nested_file.to_string()),
             "expected on_file_deleted for nested file {nested_file}, got {captured:?}"
+        );
+    }
+
+    /// #910: moving P under its own grandchild returned 200 and orphaned the
+    /// subtree as a cycle. Must be a 409 Conflict with P left in place.
+    #[tokio::test]
+    async fn move_folder_into_own_descendant_refused() {
+        let pool = test_pool().await;
+        let dir = TempDir::new().unwrap();
+        let (user_id, _drive_id, drive_root) = seed_user(&pool).await;
+        let folder_repo = Arc::new(FolderDbRepository::new(pool.clone()));
+        let authz = build_authz(pool.clone(), &dir, folder_repo.clone()).await;
+        let service = FolderService::new(
+            folder_repo.clone(),
+            authz,
+            Arc::new(
+                crate::application::services::file_lifecycle_service::FileLifecycleService::new(),
+            ),
+            Arc::new(MountRouter::new(Arc::new(
+                crate::application::services::mount_registry::MountRegistry::empty(),
+            ))),
+        );
+        let tag = &Uuid::new_v4().to_string()[..8];
+        let p = folder_repo
+            .create_folder(
+                format!("rust-test-cycle-p-{tag}"),
+                Some(drive_root.to_string()),
+                user_id,
+            )
+            .await
+            .expect("create P");
+        let c = folder_repo
+            .create_folder("c".into(), Some(p.id().to_string()), user_id)
+            .await
+            .expect("create C");
+        let g = folder_repo
+            .create_folder("g".into(), Some(c.id().to_string()), user_id)
+            .await
+            .expect("create G");
+
+        let res = service
+            .move_folder_with_perms(
+                p.id(),
+                MoveFolderDto {
+                    parent_id: Some(g.id().to_string()),
+                },
+                user_id,
+            )
+            .await;
+        let still_under_root = folder_repo
+            .get_folder(p.id())
+            .await
+            .map(|f| f.parent_id() == Some(drive_root.to_string().as_str()));
+        folder_repo.delete_folder(p.id()).await.expect("cleanup P");
+
+        assert_eq!(res.err().map(|e| e.kind), Some(ErrorKind::Conflict));
+        assert!(
+            matches!(still_under_root, Ok(true)),
+            "P must stay under the drive root"
         );
     }
 }

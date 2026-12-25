@@ -538,6 +538,9 @@ impl FileManagementUseCase for FileManagementService {
                 DomainError::internal_error("Drive", format!("destination drive lookup: {e:?}"))
             })?;
             if src_drive_id != dst_drive_id {
+                // #910: leaving the drive removes the file from it — Delete, not just Update.
+                self.require_file_perm(file_id, Permission::Delete, caller_id)
+                    .await?;
                 src_policies.refuse_cross_drive_move(
                     crate::domain::entities::drive::CrossDriveMoveGateContext {
                         caller_id,

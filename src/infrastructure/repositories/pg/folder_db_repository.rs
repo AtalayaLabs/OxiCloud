@@ -19,7 +19,7 @@ use super::transaction_utils::retry_on_deadlock;
 use crate::application::dtos::folder_dto::{
     FolderOrderBy, FolderResourceCursor, FolderResourceRow,
 };
-use crate::common::errors::DomainError;
+use crate::common::errors::{DomainError, ErrorKind};
 use crate::domain::entities::folder::Folder;
 use crate::domain::repositories::folder_repository::FolderRepository;
 use crate::domain::services::authorization::ResourceKind;
@@ -1110,11 +1110,15 @@ impl FolderRepository for FolderDbRepository {
         // (`cascade_folder_path`) then propagates the new drive_id to
         // every descendant folder + file in the subtree — see
         // `migrations/20260807000000_cascade_drive_id_on_folder_move.sql`.
+        //
+        // #910: `dest <@ f` refuses a move under the folder itself; FOR SHARE
+        // on dest makes a concurrent reverse move wait (or deadlock → retry).
         let row = retry_on_deadlock("folders.move", || {
             sqlx::query_as::<_, FolderRow>(
                 r#"
                 WITH dest AS (
-                    SELECT drive_id FROM storage.folders WHERE id = $1::uuid
+                    SELECT drive_id, lpath FROM storage.folders WHERE id = $1::uuid
+                       FOR SHARE
                 )
                 UPDATE storage.folders f
                    SET parent_id  = $1::uuid,
@@ -1122,6 +1126,7 @@ impl FolderRepository for FolderDbRepository {
                        updated_at = NOW(),
                        updated_by = $3
                  WHERE f.id = $2::uuid AND NOT f.is_trashed
+                   AND NOT COALESCE((SELECT lpath FROM dest) <@ f.lpath, false)
                 RETURNING f.id, f.name, f.path, f.parent_id, f.drive_id,
                           EXTRACT(EPOCH FROM f.created_at)::bigint,
                           EXTRACT(EPOCH FROM f.content_modified_at)::bigint,
@@ -1156,8 +1161,26 @@ impl FolderRepository for FolderDbRepository {
                 );
             }
             DomainError::internal_error("FolderDb", format!("move: {e}"))
-        })?
-        .ok_or_else(|| DomainError::not_found("Folder", id))?;
+        })?;
+        let Some(row) = row else {
+            // No row: the source is gone/trashed, or the cycle guard refused it (#910).
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM storage.folders WHERE id = $1::uuid AND NOT is_trashed)",
+            )
+            .bind(id)
+            .fetch_one(self.pool())
+            .await
+            .map_err(|e| DomainError::internal_error("FolderDb", format!("move: {e}")))?;
+            return Err(if exists {
+                DomainError::new(
+                    ErrorKind::Conflict,
+                    "Folder",
+                    "Cannot move a folder into one of its own subfolders",
+                )
+            } else {
+                DomainError::not_found("Folder", id)
+            });
+        };
 
         Self::row_to_folder(
             row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
