@@ -2,11 +2,13 @@
   config,
   lib,
   pkgs,
-  oxicloud ? callPackage ./package.nix {},
+  oxicloud ? pkgs.callPackage ./package.nix {},
   ...
 }: let
   cfg = config.services.oxicloud;
 
+  # Everything but the secrets: this file ends up in the world-readable Nix store.
+  # The secrets are appended to the real `.env` by oxicloud-env.service when it starts.
   generatedEnv = pkgs.writeText "oxicloud-generated.env" ''
     OXICLOUD_STORAGE_PATH=${cfg.storagePath}
     OXICLOUD_STATIC_PATH=${cfg.staticPath}
@@ -14,12 +16,10 @@
     OXICLOUD_SERVER_HOST=${cfg.host}
     OXICLOUD_BASE_URL=${cfg.baseUrl}
 
-    OXICLOUD_DB_CONNECTION_STRING=postgres://${cfg.database.user}:${builtins.readFile cfg.database.password.file}@${cfg.database.host}:${builtins.toString cfg.database.port}/${cfg.database.name}
     OXICLOUD_DB_MAX_CONNECTIONS=${builtins.toString cfg.database.maxConnections}
     OXICLOUD_DB_MIN_CONNECTIONS=${builtins.toString cfg.database.minConnections}
 
     OXICLOUD_ENABLE_AUTH=${lib.boolToString cfg.auth.enable}
-    OXICLOUD_JWT_SECRET=${builtins.readFile cfg.auth.jwtSecret.file}
 
     OXICLOUD_ACCESS_TOKEN_EXPIRY_SECS=${builtins.toString cfg.auth.accessTokenExpirySecs}
     OXICLOUD_REFRESH_TOKEN_EXPIRY_SECS=${builtins.toString cfg.auth.refreshTokenExpirySecs}
@@ -32,14 +32,12 @@
     OXICLOUD_OIDC_ENABLED=${lib.boolToString cfg.oauth2.enable}
     OXICLOUD_OIDC_ISSUER_URL=${cfg.oauth2.issuerUrl}
     OXICLOUD_OIDC_CLIENT_ID=${cfg.oauth2.clientId}
-    OXICLOUD_OIDC_CLIENT_SECRET=${builtins.readFile cfg.oauth2.clientSecret.file}
     OXICLOUD_OIDC_REDIRECT_URI=${cfg.oauth2.redirectUri}
     OXICLOUD_OIDC_SCOPES=${cfg.oauth2.scopes}
     OXICLOUD_OIDC_FRONTEND_URL=${cfg.oauth2.frontendUrl}
 
     OXICLOUD_WOPI_ENABLED=${lib.boolToString cfg.wopi.enable}
     OXICLOUD_WOPI_DISCOVERY_URL=${cfg.wopi.discoveryUrl}
-    OXICLOUD_WOPI_SECRET=${builtins.readFile cfg.wopi.secret.file}
   '';
 in {
   options.services.oxicloud = {
@@ -305,9 +303,29 @@ in {
       serviceConfig.Type = "oneshot";
 
       script = ''
+        umask 077
+
         install -d -m 0755 ${cfg.dataDir}
 
-        cp ${generatedEnv} ${cfg.dataDir}/.env
+        install -m 0600 ${generatedEnv} ${cfg.dataDir}/.env
+
+        # The secrets are read here, at run time, so they never reach the Nix store.
+        # Reading them into variables first makes a missing file stop this unit.
+        db_password=$(cat ${lib.escapeShellArg cfg.database.password.file})
+        jwt_secret=$(cat ${lib.escapeShellArg cfg.auth.jwtSecret.file})
+        oidc_client_secret=$(cat ${lib.escapeShellArg cfg.oauth2.clientSecret.file})
+        wopi_secret=$(cat ${lib.escapeShellArg cfg.wopi.secret.file})
+        {
+          printf 'OXICLOUD_DB_CONNECTION_STRING=postgres://%s:%s@%s:%s/%s\n' \
+            ${lib.escapeShellArg cfg.database.user} \
+            "$db_password" \
+            ${lib.escapeShellArg cfg.database.host} \
+            ${lib.escapeShellArg (builtins.toString cfg.database.port)} \
+            ${lib.escapeShellArg cfg.database.name}
+          printf 'OXICLOUD_JWT_SECRET=%s\n' "$jwt_secret"
+          printf 'OXICLOUD_OIDC_CLIENT_SECRET=%s\n' "$oidc_client_secret"
+          printf 'OXICLOUD_WOPI_SECRET=%s\n' "$wopi_secret"
+        } >> ${cfg.dataDir}/.env
 
         if [ -f ${cfg.envFile} ]; then
           # append overrides (last wins in dotenv parsing)
@@ -315,7 +333,7 @@ in {
         fi
 
         chown ${cfg.user}:${cfg.group} ${cfg.dataDir}/.env
-        chmod 640 ${cfg.dataDir}/.env
+        chmod 600 ${cfg.dataDir}/.env
       '';
     };
 
@@ -353,7 +371,6 @@ in {
         Group = cfg.group;
         EnvironmentFile = [
           "-${cfg.dataDir}/.env"
-          "-${generatedEnv}"
           "-${cfg.envFile}"
         ];
         ExecStart = "${cfg.package}/bin/oxicloud";
