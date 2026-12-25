@@ -80,3 +80,74 @@ GET {{base_url}}/api/config
 HTTP 200
 [Asserts]
 jsonpath "$.auth.oidc.enabled" == false
+
+
+# Pin: a cleared field is really cleared. The panel sent null, which means
+# "keep", so an emptied group restriction stayed in force after a 200.
+PUT {{base_url}}/api/admin/settings/oidc
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "enabled": false,
+  "issuer_url": "",
+  "client_id": "",
+  "scopes": "openid groups",
+  "admin_groups": "ops",
+  "groups_claim": "realm_access.roles",
+  "allowed_groups": "staff"
+}
+HTTP 200
+
+
+# null keeps the stored value.
+PUT {{base_url}}/api/admin/settings/oidc
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "enabled": false,
+  "issuer_url": "",
+  "client_id": "",
+  "scopes": null,
+  "admin_groups": null,
+  "groups_claim": null,
+  "allowed_groups": null
+}
+HTTP 200
+
+
+GET {{base_url}}/api/admin/settings/oidc
+Authorization: Bearer {{admin_token}}
+HTTP 200
+[Asserts]
+jsonpath "$.scopes" == "openid groups"
+jsonpath "$.admin_groups" == "ops"
+jsonpath "$.groups_claim" == "realm_access.roles"
+jsonpath "$.allowed_groups" == "staff"
+
+
+# "" clears. The env-locked provider_name is echoed back, as the form does.
+PUT {{base_url}}/api/admin/settings/oidc
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "enabled": false,
+  "issuer_url": "",
+  "client_id": "",
+  "scopes": "",
+  "admin_groups": "",
+  "groups_claim": "",
+  "allowed_groups": "",
+  "provider_name": "EnvSSO"
+}
+HTTP 200
+
+
+# Group lists are empty; scopes and claim path are back to their defaults.
+GET {{base_url}}/api/admin/settings/oidc
+Authorization: Bearer {{admin_token}}
+HTTP 200
+[Asserts]
+jsonpath "$.scopes" == "openid profile email"
+jsonpath "$.admin_groups" == ""
+jsonpath "$.groups_claim" == "groups"
+jsonpath "$.allowed_groups" == ""

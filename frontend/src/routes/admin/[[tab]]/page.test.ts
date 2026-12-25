@@ -462,6 +462,66 @@ it('saves OIDC settings from the OIDC form', async () => {
 	await waitFor(() => expect(admin.saveOidc).toHaveBeenCalled());
 });
 
+// Cleared fields went out as null, which the backend reads as "keep", so an
+// emptied group restriction survived a save the UI reported as done.
+it('sends cleared OIDC fields as empty strings and shows the reloaded values', async () => {
+	const stored = {
+		enabled: true,
+		issuer_url: 'https://idp.example',
+		client_id: 'oxi',
+		scopes: 'openid groups',
+		auto_provision: false,
+		admin_groups: 'ops',
+		groups_claim: 'roles',
+		allowed_groups: 'staff',
+		disable_password_login: false,
+		provider_name: 'Corp',
+		callback_url: 'http://localhost/callback',
+		client_secret_set: true,
+		env_overrides: []
+	};
+	m(admin.getOidcSettings)
+		.mockResolvedValueOnce(stored)
+		.mockResolvedValue({
+			...stored,
+			scopes: 'openid profile email',
+			admin_groups: '',
+			groups_claim: 'groups',
+			allowed_groups: '',
+			provider_name: 'SSO'
+		});
+	m(admin.saveOidc).mockClear().mockResolvedValue(undefined);
+	setTab('oidc');
+	render(AdminPage);
+	for (const field of [
+		'scopes',
+		'admin-groups',
+		'groups-claim',
+		'allowed-groups',
+		'provider-name'
+	]) {
+		await fireEvent.input(await screen.findByTestId(`admin-oidc-${field}-input`), {
+			target: { value: '' }
+		});
+	}
+	await fireEvent.submit(screen.getByTestId('admin-oidc-form'));
+	await waitFor(() => expect(admin.saveOidc).toHaveBeenCalled());
+	expect(m(admin.saveOidc).mock.calls[0][0]).toMatchObject({
+		scopes: '',
+		admin_groups: '',
+		groups_claim: '',
+		allowed_groups: '',
+		provider_name: '',
+		// never returned by the server, so empty must stay "unchanged"
+		client_secret: null
+	});
+	const value = (field: string) =>
+		(screen.getByTestId(`admin-oidc-${field}-input`) as HTMLInputElement).value;
+	await waitFor(() => expect(value('scopes')).toBe('openid profile email'));
+	expect(value('allowed-groups')).toBe('');
+	expect(value('admin-groups')).toBe('');
+});
+
 // #251: the enable toggle stayed editable under OXICLOUD_OIDC_ENABLED, so a
 // save "succeeded" while the env value silently won.
 it('locks OIDC checkboxes pinned by an env var', async () => {
