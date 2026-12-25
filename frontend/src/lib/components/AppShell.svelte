@@ -323,7 +323,7 @@
 			},
 			{
 				href: '/admin/sessions',
-				label: t('admin.sessions', 'Sessions'),
+				label: t('admin.sessions.tab', 'Sessions'),
 				// `desktop`, not `key`. A session is a signed-in BROWSER; a key
 				// is a credential, and `key` is what the app-password surfaces
 				// use. Keeping both meanings on one glyph was survivable while
@@ -351,7 +351,7 @@
 		if (serverConfig.features.external_mounts) {
 			links.push({
 				href: '/admin/mounts',
-				label: t('admin.mounts', 'External Mounts'),
+				label: t('admin.mounts.tab', 'External Mounts'),
 				icon: 'folder',
 				section: 'admin-mounts'
 			});
