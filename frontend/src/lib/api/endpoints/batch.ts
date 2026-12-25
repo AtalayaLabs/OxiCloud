@@ -56,11 +56,6 @@ async function post(url: string, body: unknown): Promise<void> {
 	);
 }
 
-/** Some items of the batch went through, so the listing changed. */
-export function isPartialFailure(err: unknown): boolean {
-	return err instanceof ApiError && err.status === 206;
-}
-
 export function copyFiles(fileIds: string[], targetFolderId: string | null): Promise<void> {
 	if (fileIds.length === 0) return Promise.resolve();
 	return post('/api/batch/files/copy', { file_ids: fileIds, target_folder_id: targetFolderId });
@@ -72,4 +67,27 @@ export function copyFolders(folderIds: string[], targetFolderId: string | null):
 		folder_ids: folderIds,
 		target_folder_id: targetFolderId
 	});
+}
+
+/**
+ * Copy files and folders. Does not reject: `copied` tells whether anything went
+ * through, because repeating the whole set would then copy those twice (#100).
+ */
+export async function copyItems(
+	items: { id: string; kind: 'file' | 'folder' }[],
+	targetFolderId: string | null
+): Promise<{ error: unknown; copied: boolean }> {
+	const ids = (kind: string) => items.filter((it) => it.kind === kind).map((it) => it.id);
+	const calls: Promise<void>[] = [];
+	if (ids('file').length) calls.push(copyFiles(ids('file'), targetFolderId));
+	if (ids('folder').length) calls.push(copyFolders(ids('folder'), targetFolderId));
+	const results = await Promise.allSettled(calls);
+	return {
+		error: results.find((r) => r.status === 'rejected')?.reason ?? null,
+		copied: results.some((r) => r.status === 'fulfilled' || isPartialFailure(r.reason))
+	};
+}
+
+function isPartialFailure(err: unknown): boolean {
+	return err instanceof ApiError && err.status === 206;
 }

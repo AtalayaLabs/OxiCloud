@@ -89,7 +89,7 @@ vi.mock('$lib/api/endpoints/files', () => ({
 	uploadFile: vi.fn(),
 	uploadFileWithProgress: vi.fn()
 }));
-vi.mock('$lib/api/endpoints/batch', () => ({ copyFiles: vi.fn(), copyFolders: vi.fn() }));
+vi.mock('$lib/api/endpoints/batch', () => ({ copyItems: vi.fn() }));
 vi.mock('$lib/api/endpoints/folders', () => ({
 	createFolder: vi.fn(),
 	deleteFolder: vi.fn(),
@@ -117,7 +117,7 @@ import {
 	deleteFolder,
 	uploadPreflight
 } from '$lib/api/endpoints/folders';
-import { copyFiles } from '$lib/api/endpoints/batch';
+import { copyItems } from '$lib/api/endpoints/batch';
 import {
 	deleteFile,
 	moveFile,
@@ -373,15 +373,25 @@ it('batch-favorites the selection via the favorites batch endpoint', async () =>
 	);
 });
 
-// #100: after a partly refused drop the listing kept showing what had moved.
+// #100: after a partly refused drop the list was stale, and the selection still
+// held the finished items, so a second drop copied them twice.
 it.each([
-	{ copy: false, call: moveFile },
-	{ copy: true, call: copyFiles }
-])('reloads after a partly failed drop (copy: $copy)', async ({ copy, call }) => {
+	{ copy: false, done: true },
+	{ copy: false, done: false },
+	{ copy: true, done: true },
+	{ copy: true, done: false }
+])('drop with a refused item (copy: $copy, others done: $done)', async ({ copy, done }) => {
 	withListing();
-	m(call).mockRejectedValueOnce(new Error('denied'));
+	const denied = new Error('denied');
+	m(copyItems).mockResolvedValue({ error: denied, copied: done });
+	m(moveFile).mockImplementation(async (id: string) => {
+		if (!done || id === 'f1') throw denied;
+	});
 	render(FilesPage);
-	const row = await screen.findByText('Sub');
+	const all = () => screen.getByTestId<HTMLInputElement>('resource-list-select-all-checkbox');
+	await waitFor(all);
+	await fireEvent.click(all());
+	expect(all().checked).toBe(true);
 	const loads = m(fetchFolderPage).mock.calls.length;
 	const items = ['f1', 'f2'].map((id) => ({ id, name: id, kind: 'file' }));
 	const drop = new Event('drop', { bubbles: true, cancelable: true });
@@ -389,9 +399,15 @@ it.each([
 		value: { types: ['application/x-oxi-item'], getData: () => JSON.stringify(items) }
 	});
 	Object.defineProperty(drop, 'ctrlKey', { value: copy });
-	row.dispatchEvent(drop);
+	screen.getByText('Sub').dispatchEvent(drop);
 	await waitFor(() => expect(ui.notify).toHaveBeenCalledWith('denied', 'error'));
-	await waitFor(() => expect(m(fetchFolderPage).mock.calls.length).toBeGreaterThan(loads));
+	if (done) {
+		await waitFor(() => expect(all().checked).toBe(false));
+		expect(m(fetchFolderPage).mock.calls.length).toBeGreaterThan(loads);
+	} else {
+		await new Promise((r) => setTimeout(r));
+		expect(all().checked).toBe(true);
+	}
 });
 
 it('auto-skips 100% identical files without opening the conflict modal or uploading bytes', async () => {

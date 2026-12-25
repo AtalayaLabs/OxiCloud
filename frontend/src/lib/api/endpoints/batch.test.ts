@@ -10,7 +10,7 @@ vi.mock('$lib/api/client', async (importOriginal) => ({
 vi.mock('$lib/api/csrf', () => ({ getCsrfHeaders: () => ({}) }));
 
 import { apiFetch } from '$lib/api/client';
-import { copyFiles, copyFolders } from './batch';
+import { copyFiles, copyFolders, copyItems } from './batch';
 
 const fetchMock = apiFetch as unknown as ReturnType<typeof vi.fn>;
 
@@ -89,5 +89,38 @@ describe('batch copy', () => {
 			status: 206,
 			errorType: 'AccessDenied'
 		});
+	});
+});
+
+// #100: a retry after a partial failure must not copy the finished items again.
+describe('copyItems', () => {
+	const items = [
+		{ id: 'f', kind: 'file' as const },
+		{ id: 'd', kind: 'folder' as const }
+	];
+	const answer = (status: number) => ({
+		ok: status < 400,
+		status,
+		statusText: '',
+		json: async () => ({ failed: [{ id: 'x', error: 'denied', error_type: 'AccessDenied' }] })
+	});
+
+	it.each([
+		{ files: 200, folders: 201, failed: false, copied: true },
+		{ files: 403, folders: 201, failed: true, copied: true },
+		{ files: 403, folders: 206, failed: true, copied: true },
+		{ files: 403, folders: 403, failed: true, copied: false }
+	])('files $files, folders $folders', async ({ files, folders, failed, copied }) => {
+		fetchMock.mockImplementation(async (url: string) =>
+			answer(url.includes('/files/') ? files : folders)
+		);
+		const result = await copyItems(items, 't');
+		expect(result.copied).toBe(copied);
+		expect(result.error !== null).toBe(failed);
+	});
+
+	it('does not count the kind that was not asked for', async () => {
+		fetchMock.mockResolvedValue(answer(403));
+		expect((await copyItems([items[0]], 't')).copied).toBe(false);
 	});
 });

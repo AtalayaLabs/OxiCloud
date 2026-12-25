@@ -2,7 +2,7 @@
 	import { errorToast } from '$lib/utils/errors';
 	import { listFolder, moveFolder } from '$lib/api/endpoints/folders';
 	import { moveFile } from '$lib/api/endpoints/files';
-	import { copyFiles, copyFolders, isPartialFailure } from '$lib/api/endpoints/batch';
+	import { copyItems } from '$lib/api/endpoints/batch';
 	import type { Drive, DriveRole, FolderItem } from '$lib/api/types';
 	import Icon from '$lib/icons/Icon.svelte';
 	import Modal from '$lib/components/Modal.svelte';
@@ -141,26 +141,27 @@
 		if (!targets.length || !currentId) return;
 		let partial = false;
 		const ok = await action.run(async () => {
+			let error: unknown = null;
+			let done = false;
 			if (mode === 'copy') {
-				const fileIds = targets.filter((x) => x.kind === 'file').map((x) => x.id);
-				const folderIds = targets.filter((x) => x.kind === 'folder').map((x) => x.id);
-				const calls: Promise<void>[] = [];
-				if (fileIds.length) calls.push(copyFiles(fileIds, currentId!));
-				if (folderIds.length) calls.push(copyFolders(folderIds, currentId!));
-				const results = await Promise.allSettled(calls);
-				const failed = results.find((r) => r.status === 'rejected');
-				if (!failed) return;
-				partial = results.some((r) => r.status === 'fulfilled' || isPartialFailure(r.reason));
-				if (!partial) throw failed.reason;
-				// Close and refresh: a retry would copy the finished items again.
-				errorToast(failed.reason);
+				({ error, copied: done } = await copyItems(targets, currentId));
 			} else {
 				for (const tgt of targets) {
 					if (tgt.id === currentId) continue;
-					if (tgt.kind === 'file') await moveFile(tgt.id, currentId!);
-					else await moveFolder(tgt.id, currentId!);
+					try {
+						if (tgt.kind === 'file') await moveFile(tgt.id, currentId!);
+						else await moveFolder(tgt.id, currentId!);
+						done = true;
+					} catch (err) {
+						error ??= err;
+					}
 				}
 			}
+			if (!error) return;
+			if (!done) throw error;
+			// Some went through: close and refresh, a retry would repeat them (#100).
+			partial = true;
+			errorToast(error);
 		});
 		if (ok) {
 			// Toast kept for success — a user who just saw the dialog
