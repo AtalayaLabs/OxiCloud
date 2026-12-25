@@ -98,3 +98,17 @@ async fn a_missing_executable_does_not_fail_the_document() {
     let out = extract_with(Path::new("no-such-binary"), b"", 1024, MINUTE).await;
     assert!(matches!(out, ExtractedText::Interrupted(_)), "{out:?}");
 }
+
+/// A service stop signals the child too. Taken for an answer, it cost the
+/// document its place in content search.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_service_stop_is_told_apart() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("stopped");
+    std::fs::write(&exe, "#!/bin/sh\nkill -TERM $$\n").unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = extract_with(&exe, b"", 1024, MINUTE).await;
+    assert!(matches!(out, ExtractedText::Stopped), "{out:?}");
+}

@@ -30,6 +30,8 @@ pub enum ExtractedText {
     Failed(String),
     /// The extractor never got to the document; nothing is recorded.
     Interrupted(String),
+    /// A service stop ended the extractor; the document must be tried again.
+    Stopped,
 }
 
 /// The format registry lives in `document_format` — hoisted out of here so

@@ -217,7 +217,7 @@ impl ContentIndexWorker {
 
     /// Drain and process one queue batch. Returns the number of queue rows
     /// consumed (0 = queue empty).
-    async fn drain_once(&self) -> Result<usize, sqlx::Error> {
+    async fn drain_once(&self) -> Result<usize, DrainError> {
         let rows: Vec<(i64, Uuid, String)> = sqlx::query_as(
             "SELECT id, file_id, op FROM storage.search_index_dirty ORDER BY id LIMIT $1",
         )
@@ -357,14 +357,15 @@ impl ContentIndexWorker {
     /// Read the blob (already size-capped), run the extractor on the blocking
     /// pool, and persist the terminal outcome keyed by blob hash. Transient
     /// read failures persist nothing — the next queue event retries. `Err`
-    /// when the attempt could not be recorded: the queue is then kept.
+    /// when the attempt could not be recorded or was cut off by a service
+    /// stop: the queue is then kept.
     async fn extract_and_cache(
         &self,
         blob_hash: &str,
         name: &str,
         mime: &str,
         size: u64,
-    ) -> Result<Option<String>, sqlx::Error> {
+    ) -> Result<Option<String>, DrainError> {
         if size > self.max_extract_file_bytes {
             self.store_extraction(blob_hash, None, "too_large").await;
             return Ok(None);
@@ -392,7 +393,14 @@ impl ContentIndexWorker {
             .await
             .unwrap_or_else(|e| ExtractedText::Failed(format!("join: {e}")))
         };
+        self.record_outcome(blob_hash, outcome).await
+    }
 
+    async fn record_outcome(
+        &self,
+        blob_hash: &str,
+        outcome: ExtractedText,
+    ) -> Result<Option<String>, DrainError> {
         Ok(match outcome {
             ExtractedText::Text(text) => {
                 self.store_extraction(blob_hash, Some(&text), "ok").await;
@@ -415,6 +423,11 @@ impl ContentIndexWorker {
                 warn!("Text extraction of blob {blob_hash} did not run: {reason}");
                 self.forget_extraction(blob_hash).await;
                 None
+            }
+            // Going on would index the file without its text and drop its queue row.
+            ExtractedText::Stopped => {
+                self.forget_extraction(blob_hash).await;
+                return Err(format!("extraction of blob {blob_hash} was stopped").into());
             }
         })
     }
@@ -488,6 +501,8 @@ impl ContentIndexWorker {
     }
 }
 
+type DrainError = Box<dyn std::error::Error + Send + Sync>;
+
 /// What a cached row says about its blob: `None` = extract it (again),
 /// `Some(None)` = there is no text.
 fn cached_outcome(status: &str, text: Option<String>) -> Option<Option<String>> {
@@ -543,6 +558,18 @@ mod integration_tests {
     use super::*;
     use crate::integration_test_support::test_db_url;
 
+    fn worker(pool: Arc<PgPool>, dir: &std::path::Path) -> ContentIndexWorker {
+        let (index, _) = TantivyContentIndex::open_or_rebuild(dir).unwrap();
+        ContentIndexWorker::new(
+            pool.clone(),
+            Arc::new(BlobHandler::new_for_test(pool)),
+            Arc::new(index),
+            1000,
+            1024,
+            1024,
+        )
+    }
+
     async fn status(worker: &ContentIndexWorker, hash: &str) -> Option<String> {
         sqlx::query_scalar("SELECT status FROM storage.blob_extracted_text WHERE blob_hash = $1")
             .bind(hash)
@@ -551,21 +578,29 @@ mod integration_tests {
             .unwrap()
     }
 
+    /// Stopping the service during an extraction indexed the PDF without its
+    /// text and removed it from the queue, so content search never found it.
+    #[tokio::test]
+    async fn a_stopped_extraction_keeps_the_queue() {
+        let pool = Arc::new(PgPool::connect(&test_db_url()).await.unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let worker = worker(pool, dir.path());
+        let hash = format!("{:064x}", Uuid::new_v4().as_u128());
+
+        worker.begin_extraction(&hash).await.unwrap();
+        // `drain_once` passes the error on before it deletes any queue row.
+        let stopped = worker.record_outcome(&hash, ExtractedText::Stopped).await;
+        assert!(stopped.is_err());
+        assert_eq!(status(&worker, &hash).await, None, "must be tried again");
+    }
+
     /// A document that killed the server was drained again after every
     /// restart, forever. The second attempt that never returns is the last.
     #[tokio::test]
     async fn a_document_that_kills_the_process_is_tried_twice() {
         let pool = Arc::new(PgPool::connect(&test_db_url()).await.unwrap());
         let dir = tempfile::tempdir().unwrap();
-        let (index, _) = TantivyContentIndex::open_or_rebuild(dir.path()).unwrap();
-        let worker = ContentIndexWorker::new(
-            pool.clone(),
-            Arc::new(BlobHandler::new_for_test(pool)),
-            Arc::new(index),
-            1000,
-            1024,
-            1024,
-        );
+        let worker = worker(pool, dir.path());
         let hash = format!("{:064x}", Uuid::new_v4().as_u128());
 
         let mut seen = Vec::new();
