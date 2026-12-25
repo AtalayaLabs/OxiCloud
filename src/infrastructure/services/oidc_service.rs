@@ -608,7 +608,7 @@ impl OidcServicePort for OidcService {
 
         let userinfo_url = discovery.userinfo_endpoint.ok_or_else(|| {
             DomainError::new(
-                ErrorKind::InternalError,
+                ErrorKind::UnsupportedOperation,
                 "OIDC",
                 "No userinfo_endpoint in OIDC discovery",
             )
@@ -1159,6 +1159,26 @@ mod tests {
         let second = svc.get_discovery().await.expect("cached discovery");
         assert_eq!(second.issuer, first.issuer);
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // Login keeps an admin role when the UserInfo call failed. An IdP without
+    // that endpoint would then never demote, so the two must stay apart.
+    #[tokio::test]
+    async fn missing_userinfo_endpoint_is_not_a_failed_call() {
+        let body = r#"{"issuer":"https://idp.example","authorization_endpoint":"https://idp.example/auth","token_endpoint":"https://idp.example/token","jwks_uri":"https://idp.example/jwks"}"#;
+        let addr = spawn_http("200 OK", body).await;
+        let missing = OidcService::new(issuer_config(format!("http://{addr}")))
+            .fetch_user_info("token")
+            .await
+            .expect_err("no endpoint");
+        assert_eq!(missing.kind, ErrorKind::UnsupportedOperation);
+
+        let addr = spawn_http("503 Service Unavailable", "").await;
+        let failed = OidcService::new(issuer_config(format!("http://{addr}")))
+            .fetch_user_info("token")
+            .await
+            .expect_err("discovery down");
+        assert_ne!(failed.kind, ErrorKind::UnsupportedOperation);
     }
 
     #[tokio::test]
