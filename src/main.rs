@@ -218,6 +218,9 @@ fn make_socket(addr: &SocketAddr, reuse_port: bool) -> std::io::Result<Socket> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Before anything can build a TLS client, including the subcommands below.
+    common::tls_posture::install_crypto_provider();
+
     // ── Operator subcommand dispatch ─────────────────────────────────
     //
     // If argv[1] matches a known subcommand domain, hand off to the
