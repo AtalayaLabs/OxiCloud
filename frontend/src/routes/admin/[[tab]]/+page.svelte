@@ -278,7 +278,8 @@
 		carddav: 'CardDAV',
 		nextcloud: 'NextCloud compatibility',
 		markdown_collab: 'Markdown collaborative editing',
-		shared_worker_bus: 'Shared-worker message bus'
+		shared_worker_bus: 'Shared-worker message bus',
+		wopi_view_first: 'Office documents open read-only first'
 	};
 	const featureRows = $derived.by<FeatureRow[]>(() => {
 		const raw = serverConfig.features as unknown as Record<string, boolean>;

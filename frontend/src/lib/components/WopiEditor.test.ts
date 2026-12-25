@@ -1,5 +1,5 @@
 import { it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 
 vi.mock('$lib/api/endpoints/wopi', () => ({
 	getEditorUrlWithFallback: vi.fn(),
@@ -116,4 +116,23 @@ it('reports a load failure via errorToast', async () => {
 it('does not load when closed', () => {
 	render(WopiEditor, { props: { open: false, fileId: 'f1', fileName: 'd.docx' } });
 	expect(g).not.toHaveBeenCalled();
+});
+
+it('offers Edit in view mode only when editable, and switches the session to edit', async () => {
+	g.mockResolvedValue({ editor_url: EDITOR_URL, access_token: 't', access_token_ttl: 1 });
+	const ro = render(WopiEditor, {
+		props: { open: true, fileId: 'f1', fileName: 'd.docx', action: 'view' }
+	});
+	await waitFor(() => expect(g).toHaveBeenCalledWith('f1', 'd.docx', 'view'));
+	expect(screen.queryByTestId('wopi-editor-edit-btn')).toBeNull();
+	ro.unmount();
+
+	g.mockClear();
+	render(WopiEditor, {
+		props: { open: true, fileId: 'f1', fileName: 'd.docx', action: 'view', editable: true }
+	});
+	await waitFor(() => expect(g).toHaveBeenCalledWith('f1', 'd.docx', 'view'));
+	await fireEvent.click(screen.getByTestId('wopi-editor-edit-btn'));
+	await waitFor(() => expect(g).toHaveBeenLastCalledWith('f1', 'd.docx', 'edit'));
+	expect(screen.queryByTestId('wopi-editor-edit-btn')).toBeNull();
 });

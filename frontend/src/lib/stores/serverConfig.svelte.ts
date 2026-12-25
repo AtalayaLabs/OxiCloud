@@ -64,7 +64,8 @@ const DEFAULT_FEATURES: ServerFeatures = {
 	// boot snapshot. Note the flag gates the READ surface only — content
 	// touches are recorded whether or not it is on
 	// (`docs/plan/recently-modified.md` §5).
-	recent_changes: true
+	recent_changes: true,
+	wopi_view_first: false
 };
 
 /** Pre-load default for the auth tunables. `8` matches the server's

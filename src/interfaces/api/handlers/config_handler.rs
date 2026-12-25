@@ -338,6 +338,10 @@ pub struct FeaturesDto {
     /// `docs/plan/message-bus-via-shared-worker.md` for the rollout
     /// story and fallback matrix.
     pub shared_worker_bus: bool,
+    /// Office documents open in the editor's read-only view and switch to
+    /// editing on request, rather than straight into an editing session.
+    /// Default `false`. See `WopiConfig::view_first`.
+    pub wopi_view_first: bool,
     /// What the loaded IP→country database calls itself, or absent when no
     /// database is configured.
     ///
@@ -464,6 +468,7 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> Json<ServerConfig
             nextcloud: f.enable_nextcloud,
             markdown_collab: f.enable_markdown_collab,
             shared_worker_bus: f.enable_shared_worker_bus,
+            wopi_view_first: state.core.config.wopi.view_first,
             // Named so the About dialog credits the vendor whose data is
             // ACTUALLY loaded, rather than the one we happen to document.
             geoip_database: state.ip_geolocation.as_ref().map(|g| g.database_type()),

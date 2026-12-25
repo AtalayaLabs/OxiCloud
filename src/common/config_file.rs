@@ -276,6 +276,7 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("integrations", "OXICLOUD_WOPI_PUBLIC_BASE_URL"),
     ("integrations", "OXICLOUD_WOPI_SECRET"),
     ("integrations", "OXICLOUD_WOPI_TOKEN_TTL_SECS"),
+    ("integrations", "OXICLOUD_WOPI_VIEW_FIRST"),
 ];
 
 /// Keys a `[storage.entries.<name>]` table may carry. The entry name is the

@@ -2398,6 +2398,8 @@ pub struct WopiConfig {
     /// URL the browser uses for the host page and `postMessage` origin
     /// (`OXICLOUD_WOPI_PUBLIC_BASE_URL`). `None` = derive at wiring time.
     pub public_base_url: Option<String>,
+    /// Office documents open read-only, editing one click away (`OXICLOUD_WOPI_VIEW_FIRST`).
+    pub view_first: bool,
 }
 
 impl Default for WopiConfig {
@@ -2410,6 +2412,7 @@ impl Default for WopiConfig {
             lock_ttl_secs: 1800,
             base_url: None,
             public_base_url: None,
+            view_first: false,
         }
     }
 }
@@ -5646,6 +5649,9 @@ impl AppConfig {
         }
         config.wopi.base_url = non_empty_url(env::var("OXICLOUD_WOPI_BASE_URL"));
         config.wopi.public_base_url = non_empty_url(env::var("OXICLOUD_WOPI_PUBLIC_BASE_URL"));
+        if let Ok(v) = env::var("OXICLOUD_WOPI_VIEW_FIRST") {
+            config.wopi.view_first = v.parse::<bool>().unwrap_or(false);
+        }
 
         // WOPI secret fallback: use JWT secret if WOPI secret not set
         if config.wopi.enabled && config.wopi.secret.is_empty() {

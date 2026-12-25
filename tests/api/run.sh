@@ -679,6 +679,7 @@ HURL_FILES=( \
   "$API_DIR/gate_matrix.hurl" \
   "$API_DIR/dto_shape_regression_guards.hurl" \
   "$API_DIR/shared_worker_bus_discovery.hurl" \
+  "$API_DIR/wopi_view_first_discovery.hurl" \
   "$API_DIR/auth_config_discovery.hurl" \
   "$API_DIR/device_auth_flow.hurl" \
   "$API_DIR/external_mounts.hurl" \

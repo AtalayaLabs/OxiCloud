@@ -2674,6 +2674,12 @@ export type FeaturesDto = {
      * See `FeaturesConfig::enable_webdav`.
      */
     webdav: boolean;
+    /**
+     * Office documents open in the editor's read-only view and switch to
+     * editing on request, rather than straight into an editing session.
+     * Default `false`. See `WopiConfig::view_first`.
+     */
+    wopi_view_first: boolean;
 };
 
 /**
