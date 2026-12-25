@@ -231,7 +231,11 @@ class SessionStore {
 	 * failures get cached (#969, an empty drive list = "No home folder").
 	 */
 	#adopt(me: SelfUser): void {
-		if (this.#used && me.full.user?.id !== this.me?.full.user?.id) this.#dropUser();
+		const next = me.full.user;
+		const prev = this.me?.full.user;
+		// Upgrading a guest keeps the id but changes what it can reach.
+		const same = next?.id === prev?.id && next?.is_external === prev?.is_external;
+		if (this.#used && !same) this.#dropUser();
 		this.#used = true;
 		this.me = me;
 	}

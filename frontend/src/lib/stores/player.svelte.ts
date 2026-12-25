@@ -78,7 +78,7 @@ export class PlayerStore {
 	#pendingSeek: number | null = null;
 	/** Restore runs once per page, however many times `attach` is called. */
 	#restored = false;
-	/** Set by `forget` until the next `restore`: the saved session stays as is. */
+	/** Set by `forget` until the next `restore` or queue: the saved session stays as is. */
 	#forgotten = false;
 	#lastPositionWrite = 0;
 
@@ -374,6 +374,7 @@ export class PlayerStore {
 				localStorage.removeItem(STATE_KEY);
 				return;
 			}
+			this.#forgotten = false;
 			const state: PersistedState = {
 				v: 1,
 				queue: this.queue.slice(0, MAX_PERSISTED_TRACKS),

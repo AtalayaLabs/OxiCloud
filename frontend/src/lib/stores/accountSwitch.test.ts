@@ -197,6 +197,31 @@ describe('account switch: local state', () => {
 		expect(player.current?.id).toBe('t');
 	});
 
+	// `MusicPlayer` stays mounted when `refresh()` adopts another user, so no
+	// `restore()` runs before the new user plays and clears a queue.
+	it('forgets a queue the next user cleared without a remount', async () => {
+		player.restore();
+		server.user = 'bob';
+		server.me = me('bob');
+		await session.refresh();
+		player.play([{ id: 't', file_id: 't', title: 'Bob song' } as never]);
+		expect(localStorage.getItem('oxi-player-state')).not.toBeNull();
+		player.clear();
+		expect(localStorage.getItem('oxi-player-state')).toBeNull();
+	});
+
+	// Upgrading keeps the id, but the guest's drive list has no home in it.
+	it('finds the home folder after a guest upgrades to internal', async () => {
+		logout();
+		server.user = 'dead'; // stands in for the guest's empty drive list
+		const guest = me('bob');
+		guest.full.user.is_external = true;
+		session.setUser(guest);
+		expect(await drives.load()).toEqual([]);
+		login('bob');
+		expect(await session.loadHomeFolder()).toBe('root-bob');
+	});
+
 	it('does not sign the previous user back in from a late /me', async () => {
 		const held: Array<() => void> = (server.held = []);
 		const late = session.refresh();
