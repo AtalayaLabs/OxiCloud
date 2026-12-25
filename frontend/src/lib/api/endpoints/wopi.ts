@@ -58,17 +58,23 @@ export async function getSupportedExtensions(): Promise<string[]> {
 	try {
 		const res = await apiFetch('/wopi/supported-extensions', { retryUnauthorized: false });
 		if (res.ok) {
-			const exts = (await res.json()) as string[];
+			const body = await res.text();
+			let exts: unknown;
+			try {
+				exts = JSON.parse(body);
+			} catch {
+				// WOPI is off: the route is not mounted and the SPA shell answers (#252).
+				return (cachedExts = []);
+			}
 			if (Array.isArray(exts) && exts.length > 0) {
-				cachedExts = exts;
-				return exts;
+				return (cachedExts = exts as string[]);
 			}
 		}
 	} catch {
 		/* fall through to the hardcoded list */
 	}
-	cachedExts = FALLBACK_EXTS;
-	return cachedExts;
+	// Not cached, so the next probe can replace the guess.
+	return FALLBACK_EXTS;
 }
 
 /**

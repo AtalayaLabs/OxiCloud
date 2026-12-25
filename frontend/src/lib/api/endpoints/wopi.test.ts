@@ -81,3 +81,31 @@ it('does not fall back for non-PDF edit failures', async () => {
 	});
 	expect(af).toHaveBeenCalledTimes(1);
 });
+
+// The extension list is cached per module, so each case loads a fresh one.
+const freshWopi = async () => {
+	vi.resetModules();
+	return import('./wopi');
+};
+
+// #252: with WOPI off the SPA shell answers the probe with 200 HTML, and the
+// fallback list offered "Edit" for a file no editor could open.
+it('offers no editor when the probe is answered with HTML', async () => {
+	const { canEditWithWopi } = await freshWopi();
+	af.mockImplementation(async () => new Response('<!doctype html><html></html>', { status: 200 }));
+	expect(await canEditWithWopi('a.ods')).toBe(false);
+});
+
+// The fallback used to be cached, so one failed probe hid the real list until
+// the next page load.
+it('falls back on a network error, then takes the real list', async () => {
+	const { canEditWithWopi } = await freshWopi();
+	af.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+	expect(await canEditWithWopi('a.ods')).toBe(true);
+
+	af.mockImplementation(async () => Response.json(['ots']));
+	expect(await canEditWithWopi('a.ots')).toBe(true);
+	expect(await canEditWithWopi('a.ods')).toBe(false);
+	// The real list is cached: one failed probe, one successful one.
+	expect(af).toHaveBeenCalledTimes(2);
+});
