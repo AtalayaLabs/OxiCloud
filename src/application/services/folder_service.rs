@@ -71,7 +71,240 @@ pub struct FolderService {
     bus: Option<Arc<dyn crate::application::ports::message_bus_ports::MessageBus>>,
 }
 
+/// A folder tree hidden by [`FolderService::set_aside_with_perms`].
+pub(crate) struct FolderAside {
+    id: String,
+    file_ids: Vec<String>,
+    snapshot: (Uuid, Uuid),
+}
+
 impl FolderService {
+    /// Every refusal a move can hit before the row is touched: authz on both
+    /// ends, drive policy, destination quota. Returns the drive pair when the
+    /// move crosses drives. Also run before an overwritten destination is set
+    /// aside (#1015).
+    pub(crate) async fn check_move(
+        &self,
+        id: &str,
+        parent_id: Option<&str>,
+        caller_id: Uuid,
+    ) -> Result<Option<(Uuid, Uuid)>, DomainError> {
+        // External mount: moves must stay within a single mount. The provider
+        // relocates; cross-backend moves (mount ↔ native, or between mounts) are
+        // forbidden in v1.
+        match self.mount_router.classify(id) {
+            ResolvedId::Regular => {
+                // Native source: forbid moving INTO a mount.
+                if let Some(parent_id) = parent_id
+                    && self.mount_router.is_mount_id(parent_id)
+                {
+                    return Err(cross_boundary_move_err());
+                }
+            }
+            ResolvedId::MountRoot { .. } => {
+                return Err(DomainError::operation_not_supported(
+                    "Folder",
+                    "a mount root cannot be moved",
+                ));
+            }
+            ResolvedId::MountChild { cfg, .. } => {
+                self.mount_dest_node(&cfg, parent_id)?;
+                self.require_mount_perm(&cfg, Permission::Update, caller_id)
+                    .await?;
+                self.require_mount_perm(&cfg, Permission::Create, caller_id)
+                    .await?;
+                return Ok(None);
+            }
+        }
+
+        let source_resource = Self::folder_resource(id)?;
+        self.authz
+            .require(
+                Subject::User(caller_id),
+                Permission::Update,
+                source_resource,
+            )
+            .await?;
+
+        if let Some(parent_id) = parent_id {
+            // Cannot move a folder into itself; descendants are refused in `move_folder` (#910).
+            if parent_id == id {
+                return Err(DomainError::new(
+                    ErrorKind::InvalidInput,
+                    "Folder",
+                    "Cannot move a folder into itself",
+                ));
+            }
+            let parent_resource = Self::folder_resource(parent_id)?;
+            self.authz
+                .require(
+                    Subject::User(caller_id),
+                    Permission::Create,
+                    parent_resource,
+                )
+                .await?;
+        }
+
+        // D5 `forbid_cross_drive_move` + D6 `resource.moved_between_drives`
+        // audit share the same src/dst lookup. Gate before the move,
+        // audit after a successful move when the two drives differ.
+        // Skipped for parent_id=None (root namespace, same-drive
+        // semantics) and when drive_repo isn't wired (stubs/tests) —
+        // same shape as `move_file_with_perms`.
+        let mut cross_drive: Option<(Uuid, Uuid)> = None;
+        if let Some(drive_repo) = &self.drive_repo
+            && let Some(parent_id) = parent_id
+        {
+            let src_folder_uuid =
+                Uuid::parse_str(id).map_err(|_| DomainError::not_found("Folder", id))?;
+            let dst_folder_uuid = Uuid::parse_str(parent_id)
+                .map_err(|_| DomainError::not_found("Folder", parent_id))?;
+            // Independent point reads — overlapped so the pre-move drive
+            // resolution pays one round-trip, not two (ROUND10, same shape
+            // as `move_file_with_perms`).
+            let (src_res, dst_res) = tokio::join!(
+                drive_repo.get_drive_id_and_policies_for_folder(src_folder_uuid),
+                drive_repo.drive_id_for_folder(dst_folder_uuid),
+            );
+            let (src_drive_id, src_policies) = src_res.map_err(|e| {
+                DomainError::internal_error("Drive", format!("source drive lookup: {e:?}"))
+            })?;
+            let dst_drive_id = dst_res.map_err(|e| {
+                DomainError::internal_error("Drive", format!("destination drive lookup: {e:?}"))
+            })?;
+            if src_drive_id != dst_drive_id {
+                // #910: leaving the drive removes the subtree from it — Delete, not just Update.
+                self.authz
+                    .require(
+                        Subject::User(caller_id),
+                        Permission::Delete,
+                        Resource::Folder(src_folder_uuid),
+                    )
+                    .await?;
+                src_policies.refuse_cross_drive_move(
+                    crate::domain::entities::drive::CrossDriveMoveGateContext {
+                        caller_id,
+                        resource_type: "folder",
+                        resource_id: src_folder_uuid,
+                        src_drive_id,
+                        dst_drive_id,
+                    },
+                )?;
+                // Destination drive quota: sum the moved subtree's
+                // non-trashed files and refuse if the destination
+                // couldn't hold them. Same 507 shape as the file
+                // path + upload path — DomainError::QuotaExceeded
+                // maps at the AppError boundary.
+                if let Some(storage_usage) = &self.storage_usage {
+                    let subtree_bytes = storage_usage.folder_subtree_bytes(src_folder_uuid).await?;
+                    if let Ok(subtree_u64) = u64::try_from(subtree_bytes) {
+                        storage_usage
+                            .check_drive_quota(dst_drive_id, subtree_u64)
+                            .await?;
+                    }
+                }
+                cross_drive = Some((src_drive_id, dst_drive_id));
+            }
+        }
+        Ok(cross_drive)
+    }
+
+    /// Hide a folder tree that a MOVE/COPY is about to replace, freeing its
+    /// name without losing it: undo with [`Self::restore_aside`], finish with
+    /// [`Self::discard_aside`] (#1015).
+    pub(crate) async fn set_aside_with_perms(
+        &self,
+        id: &str,
+        caller_id: Uuid,
+    ) -> Result<FolderAside, DomainError> {
+        if !matches!(self.mount_router.classify(id), ResolvedId::Regular) {
+            return Err(DomainError::operation_not_supported(
+                "Folder",
+                "a mount root cannot be overwritten",
+            ));
+        }
+        self.authz
+            .require(
+                Subject::User(caller_id),
+                Permission::Delete,
+                Self::folder_resource(id)?,
+            )
+            .await?;
+        let folder = self.folder_storage.get_folder(id).await?;
+        let Some(parent_uuid) = folder.parent_id().and_then(|p| Uuid::parse_str(p).ok()) else {
+            return Err(DomainError::operation_not_supported(
+                "Folder",
+                "a drive root cannot be overwritten",
+            ));
+        };
+        let folder_uuid = Uuid::parse_str(id).map_err(|_| DomainError::not_found("Folder", id))?;
+        let file_ids = self.folder_storage.list_file_ids_in_subtree(id).await?;
+        self.folder_storage.move_to_trash(id, caller_id).await?;
+        Ok(FolderAside {
+            id: id.to_owned(),
+            file_ids,
+            snapshot: (folder_uuid, parent_uuid),
+        })
+    }
+
+    pub(crate) async fn restore_aside(
+        &self,
+        aside: &FolderAside,
+        caller_id: Uuid,
+    ) -> Result<(), DomainError> {
+        self.folder_storage
+            .restore_from_trash(&aside.id, "", caller_id)
+            .await
+    }
+
+    /// The replacement succeeded: delete the hidden tree for good.
+    pub(crate) async fn discard_aside(
+        &self,
+        aside: FolderAside,
+        caller_id: Uuid,
+    ) -> Result<(), DomainError> {
+        self.reap_folder(&aside.id, &aside.file_ids, Some(aside.snapshot), caller_id)
+            .await
+    }
+
+    /// Delete the folder rows, then fire the per-file hooks and the bus event.
+    async fn reap_folder(
+        &self,
+        id: &str,
+        cascaded_file_ids: &[String],
+        publish_snapshot: Option<(Uuid, Uuid)>,
+        caller_id: Uuid,
+    ) -> Result<(), DomainError> {
+        self.folder_storage.delete_folder(id).await.map_err(|e| {
+            DomainError::internal_error(
+                "FolderStorage",
+                format!("Failed to delete folder with ID: {}: {}", id, e),
+            )
+        })?;
+
+        for file_id in cascaded_file_ids {
+            self.file_lifecycle.on_file_deleted(file_id);
+        }
+
+        // Bus publish AFTER the DELETE commits. Root folders
+        // (no parent) can't be deleted through this endpoint per the
+        // mount / drive-root guards above, so `publish_snapshot` is
+        // effectively always Some for regular deletes.
+        if let (Some(bus), Some((folder_uuid, parent_uuid))) = (&self.bus, publish_snapshot) {
+            use crate::application::ports::message_bus_ports::{MessageBusEvent, Topic};
+            bus.publish(
+                &Topic::Folder(parent_uuid),
+                MessageBusEvent::FolderDeleted {
+                    folder_id: folder_uuid,
+                    parent_id: parent_uuid,
+                    actor: caller_id,
+                },
+            );
+        }
+
+        Ok(())
+    }
+
     /// Creates a new folder service
     pub fn new(
         folder_storage: Arc<FolderDbRepository>,
@@ -931,118 +1164,15 @@ impl FolderUseCase for FolderService {
         dto: MoveFolderDto,
         caller_id: Uuid,
     ) -> Result<FolderDto, DomainError> {
-        // External mount: moves must stay within a single mount. The provider
-        // relocates; cross-backend moves (mount ↔ native, or between mounts) are
-        // forbidden in v1.
-        match self.mount_router.classify(id) {
-            ResolvedId::Regular => {
-                // Native source: forbid moving INTO a mount.
-                if let Some(parent_id) = &dto.parent_id
-                    && self.mount_router.is_mount_id(parent_id)
-                {
-                    return Err(cross_boundary_move_err());
-                }
-            }
-            ResolvedId::MountRoot { .. } => {
-                return Err(DomainError::operation_not_supported(
-                    "Folder",
-                    "a mount root cannot be moved",
-                ));
-            }
-            ResolvedId::MountChild { cfg, node_id } => {
-                let dest = self.mount_dest_node(&cfg, dto.parent_id.as_deref())?;
-                self.require_mount_perm(&cfg, Permission::Update, caller_id)
-                    .await?;
-                self.require_mount_perm(&cfg, Permission::Create, caller_id)
-                    .await?;
-                let stat = cfg.provider.move_within(&node_id, &dest).await?;
-                audit_mount_write("move", &cfg, caller_id, stat.node_id.as_str());
-                let parent = mount_parent_id(&cfg, stat.node_id.as_str());
-                return Ok(mount_folder_dto(&cfg, &parent, &stat));
-            }
-        }
-
-        let source_resource = Self::folder_resource(id)?;
-        self.authz
-            .require(
-                Subject::User(caller_id),
-                Permission::Update,
-                source_resource,
-            )
+        let cross_drive = self
+            .check_move(id, dto.parent_id.as_deref(), caller_id)
             .await?;
-
-        if let Some(parent_id) = &dto.parent_id {
-            // Cannot move a folder into itself (cycle guard).
-            if parent_id == id {
-                return Err(DomainError::new(
-                    ErrorKind::InvalidInput,
-                    "Folder",
-                    "Cannot move a folder into itself",
-                ));
-            }
-            let parent_resource = Self::folder_resource(parent_id)?;
-            self.authz
-                .require(
-                    Subject::User(caller_id),
-                    Permission::Create,
-                    parent_resource,
-                )
-                .await?;
-            // TODO: full descendant-cycle check (moving a folder into one of its own descendants)
-        }
-
-        // D5 `forbid_cross_drive_move` + D6 `resource.moved_between_drives`
-        // audit share the same src/dst lookup. Gate before the move,
-        // audit after a successful move when the two drives differ.
-        // Skipped for parent_id=None (root namespace, same-drive
-        // semantics) and when drive_repo isn't wired (stubs/tests) —
-        // same shape as `move_file_with_perms`.
-        let mut cross_drive: Option<(Uuid, Uuid)> = None;
-        if let Some(drive_repo) = &self.drive_repo
-            && let Some(parent_id) = &dto.parent_id
-        {
-            let src_folder_uuid =
-                Uuid::parse_str(id).map_err(|_| DomainError::not_found("Folder", id))?;
-            let dst_folder_uuid = Uuid::parse_str(parent_id)
-                .map_err(|_| DomainError::not_found("Folder", parent_id.as_str()))?;
-            // Independent point reads — overlapped so the pre-move drive
-            // resolution pays one round-trip, not two (ROUND10, same shape
-            // as `move_file_with_perms`).
-            let (src_res, dst_res) = tokio::join!(
-                drive_repo.get_drive_id_and_policies_for_folder(src_folder_uuid),
-                drive_repo.drive_id_for_folder(dst_folder_uuid),
-            );
-            let (src_drive_id, src_policies) = src_res.map_err(|e| {
-                DomainError::internal_error("Drive", format!("source drive lookup: {e:?}"))
-            })?;
-            let dst_drive_id = dst_res.map_err(|e| {
-                DomainError::internal_error("Drive", format!("destination drive lookup: {e:?}"))
-            })?;
-            if src_drive_id != dst_drive_id {
-                src_policies.refuse_cross_drive_move(
-                    crate::domain::entities::drive::CrossDriveMoveGateContext {
-                        caller_id,
-                        resource_type: "folder",
-                        resource_id: src_folder_uuid,
-                        src_drive_id,
-                        dst_drive_id,
-                    },
-                )?;
-                // Destination drive quota: sum the moved subtree's
-                // non-trashed files and refuse if the destination
-                // couldn't hold them. Same 507 shape as the file
-                // path + upload path — DomainError::QuotaExceeded
-                // maps at the AppError boundary.
-                if let Some(storage_usage) = &self.storage_usage {
-                    let subtree_bytes = storage_usage.folder_subtree_bytes(src_folder_uuid).await?;
-                    if let Ok(subtree_u64) = u64::try_from(subtree_bytes) {
-                        storage_usage
-                            .check_drive_quota(dst_drive_id, subtree_u64)
-                            .await?;
-                    }
-                }
-                cross_drive = Some((src_drive_id, dst_drive_id));
-            }
+        if let ResolvedId::MountChild { cfg, node_id } = self.mount_router.classify(id) {
+            let dest = self.mount_dest_node(&cfg, dto.parent_id.as_deref())?;
+            let stat = cfg.provider.move_within(&node_id, &dest).await?;
+            audit_mount_write("move", &cfg, caller_id, stat.node_id.as_str());
+            let parent = mount_parent_id(&cfg, stat.node_id.as_str());
+            return Ok(mount_folder_dto(&cfg, &parent, &stat));
         }
 
         // Snapshot source parent BEFORE the move — the post-move
@@ -1186,34 +1316,8 @@ impl FolderUseCase for FolderService {
                 Some((folder_uuid, parent_uuid))
             });
 
-        self.folder_storage.delete_folder(id).await.map_err(|e| {
-            DomainError::internal_error(
-                "FolderStorage",
-                format!("Failed to delete folder with ID: {}: {}", id, e),
-            )
-        })?;
-
-        for file_id in &cascaded_file_ids {
-            self.file_lifecycle.on_file_deleted(file_id);
-        }
-
-        // Bus publish AFTER the DELETE commits. Root folders
-        // (no parent) can't be deleted through this endpoint per the
-        // mount / drive-root guards above, so `publish_snapshot` is
-        // effectively always Some for regular deletes.
-        if let (Some(bus), Some((folder_uuid, parent_uuid))) = (&self.bus, publish_snapshot) {
-            use crate::application::ports::message_bus_ports::{MessageBusEvent, Topic};
-            bus.publish(
-                &Topic::Folder(parent_uuid),
-                MessageBusEvent::FolderDeleted {
-                    folder_id: folder_uuid,
-                    parent_id: parent_uuid,
-                    actor: caller_id,
-                },
-            );
-        }
-
-        Ok(())
+        self.reap_folder(id, &cascaded_file_ids, publish_snapshot, caller_id)
+            .await
     }
 }
 
@@ -3366,6 +3470,65 @@ mod cascade_hook_integration_tests {
         assert!(
             captured.contains(&nested_file.to_string()),
             "expected on_file_deleted for nested file {nested_file}, got {captured:?}"
+        );
+    }
+
+    /// #910: moving P under its own grandchild returned 200 and orphaned the
+    /// subtree as a cycle. Must be a 409 Conflict with P left in place.
+    #[tokio::test]
+    async fn move_folder_into_own_descendant_refused() {
+        let pool = test_pool().await;
+        let dir = TempDir::new().unwrap();
+        let (user_id, _drive_id, drive_root) = seed_user(&pool).await;
+        let folder_repo = Arc::new(FolderDbRepository::new(pool.clone()));
+        let authz = build_authz(pool.clone(), &dir, folder_repo.clone()).await;
+        let service = FolderService::new(
+            folder_repo.clone(),
+            authz,
+            Arc::new(
+                crate::application::services::file_lifecycle_service::FileLifecycleService::new(),
+            ),
+            Arc::new(MountRouter::new(Arc::new(
+                crate::application::services::mount_registry::MountRegistry::empty(),
+            ))),
+        );
+        let tag = &Uuid::new_v4().to_string()[..8];
+        let p = folder_repo
+            .create_folder(
+                format!("rust-test-cycle-p-{tag}"),
+                Some(drive_root.to_string()),
+                user_id,
+            )
+            .await
+            .expect("create P");
+        let c = folder_repo
+            .create_folder("c".into(), Some(p.id().to_string()), user_id)
+            .await
+            .expect("create C");
+        let g = folder_repo
+            .create_folder("g".into(), Some(c.id().to_string()), user_id)
+            .await
+            .expect("create G");
+
+        let res = service
+            .move_folder_with_perms(
+                p.id(),
+                MoveFolderDto {
+                    parent_id: Some(g.id().to_string()),
+                },
+                user_id,
+            )
+            .await;
+        let still_under_root = folder_repo
+            .get_folder(p.id())
+            .await
+            .map(|f| f.parent_id() == Some(drive_root.to_string().as_str()));
+        folder_repo.delete_folder(p.id()).await.expect("cleanup P");
+
+        assert_eq!(res.err().map(|e| e.kind), Some(ErrorKind::Conflict));
+        assert!(
+            matches!(still_under_root, Ok(true)),
+            "P must stay under the drive root"
         );
     }
 }

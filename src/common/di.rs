@@ -917,6 +917,13 @@ impl AppServiceFactory {
             svc
         });
 
+        let overwrite_service = Arc::new(
+            crate::application::services::overwrite_service::OverwriteService::new(
+                file_management_service.clone(),
+                folder_service.clone(),
+            ),
+        );
+
         // Streams uploads to external mount providers (bypasses the CAS).
         let external_upload_service = Arc::new(
             crate::application::services::external_upload_service::ExternalUploadService::new(
@@ -990,6 +997,7 @@ impl AppServiceFactory {
             delta_upload_service,
             file_retrieval_service,
             file_management_service,
+            overwrite_service,
             external_upload_service,
             file_use_case_factory,
             i18n_service,
@@ -4383,6 +4391,8 @@ pub struct ApplicationServices {
         Arc<crate::application::services::delta_upload_service::DeltaUploadService>,
     pub file_retrieval_service: Arc<FileRetrievalService>,
     pub file_management_service: Arc<FileManagementService>,
+    /// WebDAV MOVE/COPY, including `Overwrite: T` (#1015).
+    pub overwrite_service: Arc<crate::application::services::overwrite_service::OverwriteService>,
     /// Streams uploads straight to an external mount provider (bypasses the CAS).
     pub external_upload_service:
         Arc<crate::application::services::external_upload_service::ExternalUploadService>,

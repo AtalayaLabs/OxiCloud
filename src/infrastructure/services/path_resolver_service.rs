@@ -13,6 +13,7 @@ use crate::application::dtos::display_helpers::{ResourceCategory, category_for, 
 use crate::application::dtos::file_dto::FileDto;
 use crate::application::dtos::folder_dto::FolderDto;
 use crate::application::dtos::timestamp_helpers::epoch_to_datetime;
+use crate::application::services::overwrite_service::Node;
 use crate::common::errors::DomainError;
 use crate::domain::entities::file::File;
 use crate::domain::entities::folder::Folder;
@@ -22,6 +23,15 @@ use crate::domain::entities::folder::Folder;
 pub enum ResolvedResource {
     Folder(FolderDto),
     File(FileDto),
+}
+
+impl From<ResolvedResource> for Node {
+    fn from(resource: ResolvedResource) -> Self {
+        match resource {
+            ResolvedResource::Folder(folder) => Node::Folder(folder.id.to_string()),
+            ResolvedResource::File(file) => Node::File(file.id.to_string()),
+        }
+    }
 }
 
 /// Resolves a WebDAV path to a folder or file in a single SQL round-trip.

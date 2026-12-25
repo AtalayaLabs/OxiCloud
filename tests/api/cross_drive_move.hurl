@@ -316,6 +316,134 @@ jsonpath "$.items[?(@.resource.id=='{{nested_file_id}}')].resource_type" == "fil
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 7b — #910: a folder moved into its own subfolder returned
+#           200 and left an orphaned cycle. Must be 409 Conflict,
+#           with the folder still listed under the shared root.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/folders
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{ "name": "dm-cycle-child", "parent_id": "{{subtree_id}}" }
+
+HTTP 201
+[Captures]
+cycle_child_id: jsonpath "$.id"
+
+PUT {{base_url}}/api/folders/{{subtree_id}}/move
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "parent_id": "{{cycle_child_id}}"
+}
+
+HTTP 409
+[Asserts]
+jsonpath "$.error_type" == "Conflict"
+
+GET {{base_url}}/api/folders/{{shared_root_id}}/resources?limit=50
+Authorization: Bearer {{owner_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.items[?(@.resource.id=='{{subtree_id}}')].resource_type" == "folder"
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 7c — #910: a drive editor (no Delete) moved files out of
+#           the drive into their Personal drive — a delete by
+#           another name. Cross-drive move now needs Delete on the
+#           source: 403 (editor can Read), item stays put. Same-drive
+#           moves keep Update + Create, so the editor's in-drive
+#           move must still be 200. Owner cross-drive 200: Steps 6/7.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/admin/users
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "username": "dm_editor",
+  "password": "DmEditorPwd1!",
+  "email":    "dm_editor@example.com",
+  "role":     "user"
+}
+
+HTTP 201
+[Captures]
+editor_user_id: jsonpath "$.user.id"
+
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "dm_editor", "password": "DmEditorPwd1!" }
+
+HTTP 200
+[Captures]
+editor_token: jsonpath "$.access_token"
+
+GET {{base_url}}/api/folders
+Authorization: Bearer {{editor_token}}
+
+HTTP 200
+[Captures]
+editor_root_id: jsonpath "$[0].id"
+
+POST {{base_url}}/api/drives/{{shared_drive_id}}/members
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject": { "type": "user", "id": "{{editor_user_id}}" },
+  "role": "editor"
+}
+
+HTTP 201
+
+PUT {{base_url}}/api/files/{{nested_file_id}}/move
+Authorization: Bearer {{editor_token}}
+Content-Type: application/json
+{
+  "folder_id": "{{editor_root_id}}"
+}
+
+HTTP 403
+[Asserts]
+jsonpath "$.error_type" == "AccessDenied"
+
+PUT {{base_url}}/api/folders/{{subtree_id}}/move
+Authorization: Bearer {{editor_token}}
+Content-Type: application/json
+{
+  "parent_id": "{{editor_root_id}}"
+}
+
+HTTP 403
+[Asserts]
+jsonpath "$.error_type" == "AccessDenied"
+
+GET {{base_url}}/api/folders/{{subtree_id}}/resources?limit=50
+Authorization: Bearer {{owner_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.items[?(@.resource.id=='{{nested_file_id}}')].resource_type" == "file"
+
+GET {{base_url}}/api/folders/{{shared_root_id}}/resources?limit=50
+Authorization: Bearer {{owner_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.items[?(@.resource.id=='{{subtree_id}}')].resource_type" == "folder"
+
+PUT {{base_url}}/api/files/{{nested_file_id}}/move
+Authorization: Bearer {{editor_token}}
+Content-Type: application/json
+{
+  "folder_id": "{{shared_root_id}}"
+}
+
+HTTP 200
+[Asserts]
+jsonpath "$.folder_id" == "{{shared_root_id}}"
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 8 — Cleanup. Move both files back to the personal drive's
 #          root + delete the subtree folder + delete the shared
 #          drive (must be empty), then the test user.
@@ -340,6 +468,11 @@ Authorization: Bearer {{owner_token}}
 HTTP 204
 
 DELETE {{base_url}}/api/admin/users/{{owner_user_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+
+DELETE {{base_url}}/api/admin/users/{{editor_user_id}}
 Authorization: Bearer {{admin_token}}
 
 HTTP 200
