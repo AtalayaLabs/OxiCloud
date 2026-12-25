@@ -34,14 +34,22 @@ const { ui, drives, driveIcon } = vi.hoisted(() => {
 });
 vi.mock('$lib/stores/drives.svelte', () => ({ drives, driveIcon }));
 vi.mock('$lib/stores/ui.svelte', () => ({ ui }));
-vi.mock('$lib/utils/errors', () => ({ errorToast: vi.fn() }));
+vi.mock('$lib/utils/errors', () => ({
+	errorToast: vi.fn(),
+	errorMessage: (e: Error) => e.message
+}));
 vi.mock('$lib/api/endpoints/folders', () => ({ listFolder: vi.fn(), moveFolder: vi.fn() }));
 vi.mock('$lib/api/endpoints/files', () => ({ moveFile: vi.fn() }));
-vi.mock('$lib/api/endpoints/batch', () => ({ copyFiles: vi.fn(), copyFolders: vi.fn() }));
+vi.mock('$lib/api/endpoints/batch', () => ({
+	copyFiles: vi.fn(),
+	copyFolders: vi.fn(),
+	isPartialFailure: (e: { status?: number }) => e?.status === 206
+}));
 
 import { listFolder, moveFolder } from '$lib/api/endpoints/folders';
 import { moveFile } from '$lib/api/endpoints/files';
-import { copyFiles } from '$lib/api/endpoints/batch';
+import { copyFiles, copyFolders } from '$lib/api/endpoints/batch';
+import { errorToast } from '$lib/utils/errors';
 import MoveDialog from './MoveDialog.svelte';
 
 const m = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
@@ -102,4 +110,34 @@ it('copies the item in copy mode', async () => {
 	await screen.findByTestId('move-dialog-confirm-btn');
 	await fireEvent.click(screen.getByTestId('move-dialog-confirm-btn'));
 	await waitFor(() => expect(copyFiles).toHaveBeenCalledWith(['f1'], 'home'));
+});
+
+// #100: a refused file must not skip the selected folders, nor read as success.
+// Something was copied, so the dialog closes: a retry would copy it twice.
+it('closes, refreshes and reports the error after a partial copy', async () => {
+	m(copyFiles).mockRejectedValue(new Error('denied'));
+	m(copyFolders).mockResolvedValue(undefined);
+	const items = [item, { id: 'd1', name: 'Dir', kind: 'folder' as const }];
+	const onmoved = vi.fn();
+	render(MoveDialog, { props: { open: true, item: null, items, mode: 'copy', onmoved } });
+	await fireEvent.click(await screen.findByTestId('move-dialog-confirm-btn'));
+	await waitFor(() => expect(onmoved).toHaveBeenCalled());
+	expect(copyFolders).toHaveBeenCalledWith(['d1'], 'home');
+	expect(errorToast).toHaveBeenCalledWith(expect.objectContaining({ message: 'denied' }));
+	expect(ui.notify).not.toHaveBeenCalled();
+});
+
+it('treats a 206 as partial, and stays open when nothing was copied', async () => {
+	const onmoved = vi.fn();
+	render(MoveDialog, { props: { open: true, item, mode: 'copy', onmoved } });
+	const confirm = await screen.findByTestId('move-dialog-confirm-btn');
+
+	m(copyFiles).mockRejectedValueOnce(new Error('denied'));
+	await fireEvent.click(confirm);
+	await screen.findByText('denied');
+	expect(onmoved).not.toHaveBeenCalled();
+
+	m(copyFiles).mockRejectedValueOnce(Object.assign(new Error('one refused'), { status: 206 }));
+	await fireEvent.click(confirm);
+	await waitFor(() => expect(onmoved).toHaveBeenCalled());
 });

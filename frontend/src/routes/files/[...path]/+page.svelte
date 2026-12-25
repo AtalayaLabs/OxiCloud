@@ -1825,7 +1825,9 @@
 		).filter((err) => err !== null);
 		if (failures.length > 0) {
 			errorToast(failures[0]);
-			return;
+			// Nothing moved: keep the selection for a retry. Otherwise the
+			// rows that did move must leave the listing (#100).
+			if (failures.length === items.length) return;
 		}
 		clearSelection();
 		await reload();
@@ -1842,18 +1844,16 @@
 		if (items.length === 0) return;
 		const fileIds = items.filter((it) => it.kind === 'file').map((it) => it.id);
 		const folderIds = items.filter((it) => it.kind === 'folder').map((it) => it.id);
-		try {
-			// Two batch calls in parallel — the endpoints are independent
-			// and the aggregate error surface is a single toast anyway.
-			await Promise.all([
-				copyFiles(fileIds, targetFolderId),
-				copyFolders(folderIds, targetFolderId)
-			]);
-		} catch (err) {
-			errorToast(err);
-			return;
-		}
-		clearSelection();
+		// Two batch calls in parallel — the endpoints are independent
+		// and the aggregate error surface is a single toast anyway.
+		const results = await Promise.allSettled([
+			copyFiles(fileIds, targetFolderId),
+			copyFolders(folderIds, targetFolderId)
+		]);
+		const failed = results.find((r) => r.status === 'rejected');
+		// Reload even then: part of the batch may have been copied (#100).
+		if (failed) errorToast(failed.reason);
+		else clearSelection();
 		await reloadAndTrackNew();
 	}
 

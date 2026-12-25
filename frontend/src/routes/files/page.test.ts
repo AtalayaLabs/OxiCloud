@@ -32,7 +32,11 @@ vi.mock('$app/state', () => ({ page: pageState }));
 vi.mock('$lib/stores/session.svelte', () => ({ session }));
 vi.mock('$lib/stores/ui.svelte', () => ({ ui }));
 vi.mock('$lib/stores/dialogs.svelte', () => ({ confirmDialog, promptDialog }));
-vi.mock('$lib/api/client', () => ({ apiFetch: vi.fn(), withBase: (p: string) => p }));
+vi.mock('$lib/api/client', () => ({
+	ApiError: class extends Error {},
+	apiFetch: vi.fn(),
+	withBase: (p: string) => p
+}));
 
 // The page subscribes to its folder's topic on mount. Left real, that starts
 // the message bus in a component test: the ticket exchange goes through
@@ -85,6 +89,7 @@ vi.mock('$lib/api/endpoints/files', () => ({
 	uploadFile: vi.fn(),
 	uploadFileWithProgress: vi.fn()
 }));
+vi.mock('$lib/api/endpoints/batch', () => ({ copyFiles: vi.fn(), copyFolders: vi.fn() }));
 vi.mock('$lib/api/endpoints/folders', () => ({
 	createFolder: vi.fn(),
 	deleteFolder: vi.fn(),
@@ -112,8 +117,10 @@ import {
 	deleteFolder,
 	uploadPreflight
 } from '$lib/api/endpoints/folders';
+import { copyFiles } from '$lib/api/endpoints/batch';
 import {
 	deleteFile,
+	moveFile,
 	replaceFileContentWithProgress,
 	uploadFileWithProgress
 } from '$lib/api/endpoints/files';
@@ -364,6 +371,27 @@ it('batch-favorites the selection via the favorites batch endpoint', async () =>
 			expect.objectContaining({ method: 'POST' })
 		)
 	);
+});
+
+// #100: after a partly refused drop the listing kept showing what had moved.
+it.each([
+	{ copy: false, call: moveFile },
+	{ copy: true, call: copyFiles }
+])('reloads after a partly failed drop (copy: $copy)', async ({ copy, call }) => {
+	withListing();
+	m(call).mockRejectedValueOnce(new Error('denied'));
+	render(FilesPage);
+	const row = await screen.findByText('Sub');
+	const loads = m(fetchFolderPage).mock.calls.length;
+	const items = ['f1', 'f2'].map((id) => ({ id, name: id, kind: 'file' }));
+	const drop = new Event('drop', { bubbles: true, cancelable: true });
+	Object.defineProperty(drop, 'dataTransfer', {
+		value: { types: ['application/x-oxi-item'], getData: () => JSON.stringify(items) }
+	});
+	Object.defineProperty(drop, 'ctrlKey', { value: copy });
+	row.dispatchEvent(drop);
+	await waitFor(() => expect(ui.notify).toHaveBeenCalledWith('denied', 'error'));
+	await waitFor(() => expect(m(fetchFolderPage).mock.calls.length).toBeGreaterThan(loads));
 });
 
 it('auto-skips 100% identical files without opening the conflict modal or uploading bytes', async () => {

@@ -71,4 +71,23 @@ describe('batch copy', () => {
 			errorType: 'QuotaExceeded'
 		});
 	});
+
+	// #100: a partial failure answers 206, which `res.ok` accepts, so copying
+	// five items with one refused was reported as "Copied".
+	it('rejects a partially failed batch (206)', async () => {
+		fetchMock.mockResolvedValue({
+			ok: true,
+			status: 206,
+			statusText: 'Partial Content',
+			json: async () => ({
+				successful: [{ id: 'a' }],
+				stats: { total: 2, successful: 1, failed: 1 },
+				failed: [{ id: 'b', error: 'denied', error_type: 'AccessDenied' }]
+			})
+		});
+		await expect(copyFiles(['a', 'b'], 't')).rejects.toMatchObject({
+			status: 206,
+			errorType: 'AccessDenied'
+		});
+	});
 });

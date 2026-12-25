@@ -33,7 +33,8 @@ async function post(url: string, body: unknown): Promise<void> {
 		headers: { ...JSON_HEADERS, ...getCsrfHeaders() },
 		body: JSON.stringify(body)
 	});
-	if (res.ok) return;
+	// 206 = some items failed; it is `ok`, but it is not a success (#100).
+	if (res.ok && res.status !== 206) return;
 
 	const payload = (await res.json().catch(() => null)) as {
 		error?: string;
@@ -53,6 +54,11 @@ async function post(url: string, body: unknown): Promise<void> {
 		first?.error_type,
 		first?.error ?? payload?.error ?? payload?.message
 	);
+}
+
+/** Some items of the batch went through, so the listing changed. */
+export function isPartialFailure(err: unknown): boolean {
+	return err instanceof ApiError && err.status === 206;
 }
 
 export function copyFiles(fileIds: string[], targetFolderId: string | null): Promise<void> {

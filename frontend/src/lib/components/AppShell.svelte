@@ -651,6 +651,7 @@
 		// Copy-vs-move read off the drop event, same rule as the folder-row
 		// and breadcrumb drops on /files — see `$lib/utils/dragModifiers`.
 		const copy = isCopyDrop(e);
+		let done = moving.length;
 		try {
 			if (copy) {
 				// Batch endpoints: one call per kind, both independent.
@@ -671,7 +672,7 @@
 				// refuses, or the destination drive's quota check returns
 				// 507), so each is attempted and `fanout` toasts failures
 				// individually rather than abandoning the rest.
-				await fanout(moving, 6, async (it) => {
+				done = await fanout(moving, 6, async (it) => {
 					if (it.kind === 'file') await moveFile(it.id, target);
 					else await moveFolder(it.id, target);
 				});
@@ -680,6 +681,7 @@
 			errorToast(err);
 			return;
 		}
+		if (done === 0) return;
 		ui.notify(
 			copy
 				? t(
@@ -687,11 +689,7 @@
 						{ n: moving.length, drive: d.name },
 						'Copied {{n}} item(s) to {{drive}}'
 					)
-				: t(
-						'drive.moved_n',
-						{ n: moving.length, drive: d.name },
-						'Moved {{n}} item(s) to {{drive}}'
-					),
+				: t('drive.moved_n', { n: done, drive: d.name }, 'Moved {{n}} item(s) to {{drive}}'),
 			'success'
 		);
 		// No refresh event dispatched, matching the trash drop above: the
@@ -729,19 +727,23 @@
 	// inlined so AppShell doesn't grow a shared-util dependency for two
 	// call sites. A drop is usually small (single row or a page of
 	// selection), so 6 concurrent requests is plenty.
+	// Failures are toasted here; returns how many items succeeded.
 	async function fanout<T>(items: T[], limit: number, fn: (item: T) => Promise<void>) {
 		let next = 0;
+		let done = 0;
 		const worker = async () => {
 			while (next < items.length) {
 				const i = next++;
 				try {
 					await fn(items[i]);
+					done++;
 				} catch (e) {
 					errorToast(e);
 				}
 			}
 		};
 		await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+		return done;
 	}
 
 	async function sidebarOnDrop(e: DragEvent, href: string) {
@@ -756,7 +758,7 @@
 		if (items.length === 0) return;
 
 		if (href === '/favorites') {
-			await fanout(items, 6, async (it) => {
+			const added = await fanout(items, 6, async (it) => {
 				await addFavorite(it.kind, it.id);
 				// Broadcast so a mounted resource-list source page (e.g. /files,
 				// /recent, /shared-with-me) can flip the row's `is_favorite` in
@@ -766,8 +768,9 @@
 				// that one cannot drift on the event name or its payload.
 				emitRowFlags({ id: it.id, is_favorite: true });
 			});
+			if (added === 0) return;
 			ui.notify(
-				t('favorites.added_n', { n: items.length }, 'Added {{n}} item(s) to favorites'),
+				t('favorites.added_n', { n: added }, 'Added {{n}} item(s) to favorites'),
 				'success'
 			);
 			return;
