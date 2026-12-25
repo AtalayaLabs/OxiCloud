@@ -18,7 +18,8 @@ pub trait TrashUseCase: Send + Sync {
     async fn delete_permanently(&self, trash_id: &str, user_id: Uuid) -> Result<()>;
 
     /// Empty the trash for a specific user
-    async fn empty_trash(&self, user_id: Uuid) -> Result<()>;
+    /// Returns how many drives were left alone because they are read-only.
+    async fn empty_trash(&self, user_id: Uuid) -> Result<usize>;
 
     /// Empty the trash within a single drive the caller can Delete in.
     ///

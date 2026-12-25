@@ -179,8 +179,8 @@
 	async function purgeAll() {
 		try {
 			await emptyTrash();
-			raw = [];
-			cursor = undefined;
+			// Read-only drives keep their trash.
+			await reloadFromTop();
 		} catch (e) {
 			errorToast(e);
 		}

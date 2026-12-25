@@ -827,7 +827,7 @@ impl TrashUseCase for TrashService {
     }
 
     #[instrument(skip(self))]
-    async fn empty_trash(&self, user_id: Uuid) -> Result<()> {
+    async fn empty_trash(&self, user_id: Uuid) -> Result<usize> {
         info!("Emptying trash for user {}", user_id);
 
         // D2b stage 3: resolve the set of drives the caller can permanently
@@ -837,12 +837,26 @@ impl TrashUseCase for TrashService {
         // the drives where the caller is effectively Owner (direct or via a
         // group). Single-drive users: this resolves to just their personal
         // drive, identical to the legacy `WHERE user_id = $1` scope.
-        let drive_ids = self.drives_with_delete_for(user_id).await?;
-        if drive_ids.is_empty() {
-            info!("empty_trash: caller has Delete on no drive — nothing to do");
-            return Ok(());
+        let candidates = self.drives_with_delete_for(user_id).await?;
+        // The role alone does not say it: a frozen drive refuses every deletion.
+        let mut drive_ids = Vec::with_capacity(candidates.len());
+        for &id in &candidates {
+            let subject = Subject::User(user_id);
+            if self
+                .authz
+                .check(subject, Permission::Delete, Resource::Drive(id))
+                .await?
+            {
+                drive_ids.push(id);
+            }
         }
-        self.clear_trash_in(&drive_ids, user_id).await
+        let skipped = candidates.len() - drive_ids.len();
+        if drive_ids.is_empty() {
+            info!("empty_trash: no drive to empty, {skipped} skipped as read-only");
+            return Ok(skipped);
+        }
+        self.clear_trash_in(&drive_ids, user_id).await?;
+        Ok(skipped)
     }
 
     #[instrument(skip(self))]

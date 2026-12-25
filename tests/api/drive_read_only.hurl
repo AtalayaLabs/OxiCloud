@@ -277,6 +277,58 @@ HTTP 403
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 12b — Emptying the trash looked at the caller's role only
+#            and purged a frozen drive. The all-drives form skips
+#            it, the per-drive form refuses.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/drives
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "kind": "shared", "name": "ro-writable", "owner": { "type": "user", "id": "{{owner_user_id}}" } }
+
+HTTP 201
+[Captures]
+writable_root_id: jsonpath "$.root_folder_id"
+
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{owner_token}}
+[MultipartFormData]
+folder_id: {{writable_root_id}}
+file: file,fixtures/hello.txt; text/plain
+
+HTTP 201
+[Captures]
+writable_file_id: jsonpath "$.id"
+
+DELETE {{base_url}}/api/trash/files/{{writable_file_id}}
+Authorization: Bearer {{owner_token}}
+
+HTTP 200
+
+DELETE {{base_url}}/api/trash/empty
+Authorization: Bearer {{owner_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.skipped_drives" == 1
+
+
+DELETE {{base_url}}/api/trash/drive/{{personal_drive_id}}
+Authorization: Bearer {{owner_token}}
+
+HTTP 403
+
+
+GET {{base_url}}/api/trash/resources
+Authorization: Bearer {{owner_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.items" count == 1
+jsonpath "$.items[0].resource.id" == {{file_b_id}}
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 13 — Share creation → 403 (Share). Goes through
 #           `share_service::create_shared_link` which calls
 #           `authz.require(Share, Resource::File)` → engine gate.
