@@ -19,6 +19,7 @@ use crate::common::di::AppState;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 // One definition of the thumbnail cache policy, shared with the REST
 // endpoint: both are Permission::Read gated, so both must stay `private`.
+use crate::infrastructure::services::thumbnail_service::ThumbnailService;
 use crate::interfaces::api::handlers::file_handler::FileHandler;
 use crate::interfaces::middleware::auth::AuthUser;
 use uuid::Uuid;
@@ -173,19 +174,20 @@ pub async fn handle_preview(
     // Same tier-precedence resolution as the REST endpoint: an uploaded
     // preview's own hash, else a derived thumbnail's own hash, else the
     // source-keyed form. NC pins JPEG, so that is the format asked for.
+    let attached = ThumbnailService::find_attached_preview(
+        &state.core.blob_handler,
+        &object_id,
+        thumb_size.into(),
+    )
+    .await;
     let etag = format!(
         "\"{}\"",
-        state
-            .core
-            .thumbnail_service
-            .thumbnail_content_id(
-                &object_id,
-                &blob_hash,
-                thumb_size.into(),
-                ThumbnailFormat::Jpeg,
-                Some(&state.core.blob_handler),
-            )
-            .await
+        ThumbnailService::thumbnail_content_id(
+            &blob_hash,
+            thumb_size.into(),
+            ThumbnailFormat::Jpeg,
+            attached.as_ref(),
+        )
     );
     if let Some(inm) = req.headers().get(header::IF_NONE_MATCH)
         && let Ok(client_etag) = inm.to_str()
@@ -223,6 +225,7 @@ pub async fn handle_preview(
             thumb_size.into(),
             ThumbnailFormat::Jpeg,
             Some(&state.core.blob_handler),
+            attached.as_ref(),
         )
         .await
     {
