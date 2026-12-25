@@ -91,7 +91,7 @@ pub async fn extract_with(
     // A service stop signals the whole process group; not the document's fault.
     #[cfg(unix)]
     if let Some(2 | 15) = std::os::unix::process::ExitStatusExt::signal(&status) {
-        return ExtractedText::Interrupted("pdf: extractor was stopped".to_owned());
+        return ExtractedText::Stopped;
     }
 
     let out = String::from_utf8_lossy(&out).into_owned();
