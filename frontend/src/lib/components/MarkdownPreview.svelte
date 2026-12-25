@@ -6,10 +6,13 @@
 	/** Live preview of a collaborative Markdown document (#945). */
 	let { source }: { source: Text } = $props();
 
-	/** Typing pause before the whole document is rendered again. */
-	const RENDER_DELAY_MS = 150;
+	/** The whole document is rendered again at most this often. */
+	const RENDER_INTERVAL_MS = 300;
+	/** Beyond this, rendering blocks the tab for too long. */
+	const MAX_LENGTH = 200_000;
 
 	let host: HTMLDivElement | undefined = $state();
+	let failed = $state(false);
 
 	$effect(() => {
 		const target = host;
@@ -21,11 +24,21 @@
 
 		void import('@codemirror/lang-markdown').then(({ markdownLanguage }) => {
 			if (stopped) return;
-			const draw = () =>
-				target.replaceChildren(renderMarkdown(text.toString(), markdownLanguage.parser));
+			const draw = () => {
+				timer = undefined;
+				failed = text.length > MAX_LENGTH;
+				try {
+					target.replaceChildren(
+						...(failed ? [] : [renderMarkdown(text.toString(), markdownLanguage.parser)])
+					);
+				} catch {
+					// Hostile text can exhaust the parser's stack.
+					failed = true;
+					target.replaceChildren();
+				}
+			};
 			schedule = () => {
-				clearTimeout(timer);
-				timer = setTimeout(draw, RENDER_DELAY_MS);
+				timer ??= setTimeout(draw, RENDER_INTERVAL_MS);
 			};
 			text.observe(schedule);
 			draw();
@@ -39,6 +52,11 @@
 	});
 </script>
 
+{#if failed}
+	<p class="markdown-preview__failed" role="status">
+		{t('files.preview_failed', 'Could not load preview.')}
+	</p>
+{/if}
 <div
 	bind:this={host}
 	class="markdown-preview"
@@ -58,11 +76,25 @@
 		overflow-wrap: anywhere;
 	}
 
+	.markdown-preview__failed {
+		padding: 1rem 1.25rem;
+		color: var(--color-text-muted);
+	}
+
+	/* The reset removes every margin. */
+	.markdown-preview > :global(* + *) {
+		margin-block-start: 0.9rem;
+	}
+
+	.markdown-preview > :global(:is(h1, h2, h3, h4, h5, h6):not(:first-child)) {
+		margin-block-start: 1.5rem;
+	}
+
 	.markdown-preview :global(pre),
 	.markdown-preview :global(code) {
 		font-family: var(--font-mono);
 		font-size: 0.9em;
-		background: var(--surface-3);
+		background: var(--color-bg-muted);
 		border-radius: 0.25rem;
 	}
 
@@ -80,19 +112,14 @@
 	}
 
 	.markdown-preview :global(blockquote) {
-		margin-inline: 0;
 		padding-inline-start: 1rem;
-		border-inline-start: 3px solid var(--border-subtle);
+		border-inline-start: 3px solid var(--color-border);
 		color: var(--color-text-muted);
 	}
 
 	.markdown-preview :global(ul),
 	.markdown-preview :global(ol) {
 		padding-inline-start: 1.5rem;
-	}
-
-	.markdown-preview :global(li > p) {
-		margin: 0;
 	}
 
 	.markdown-preview :global(table) {
@@ -102,7 +129,7 @@
 	.markdown-preview :global(th),
 	.markdown-preview :global(td) {
 		padding: 0.3rem 0.6rem;
-		border: 1px solid var(--border-subtle);
+		border: 1px solid var(--color-border);
 	}
 
 	.markdown-preview :global(a) {

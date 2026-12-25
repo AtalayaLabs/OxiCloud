@@ -95,6 +95,7 @@ Paths are relative to `frontend/src/lib/`. Components with inline
 | `components/FileViewer.svelte` | Inline preview for a file by type. |
 | `components/PdfPreview.svelte` | PDF.js canvas fallback used by `FileViewer` when native PDF viewing is unavailable. Owns cancellation and cleanup of its loading task, page renders and worker. |
 | `components/CollabEditor.svelte` | CodeMirror 6 + Yjs collaborative markdown editing. |
+| `components/MarkdownPreview.svelte` | Rendered view of a Markdown document in `CollabEditor`. The text is untrusted: `utils/markdownPreview.ts` builds DOM nodes and never parses it as HTML. |
 | `components/WopiEditor.svelte` | The WOPI iframe host for Office documents. |
 
 ## Notifications

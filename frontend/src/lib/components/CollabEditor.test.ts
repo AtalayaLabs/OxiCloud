@@ -97,6 +97,17 @@ describe('markdown preview', () => {
 		expect(document.querySelector('.collab-editor__pane')).not.toBeNull();
 	});
 
+	it('says so when the document is too long to render', async () => {
+		render(CollabEditor, { fileId: FILE_ID, filename: 'README.md' });
+		await waitFor(() => expect(bus.registerBinaryHandler).toHaveBeenCalled());
+		const source = new Y.Doc();
+		source.getText('content').insert(0, 'word '.repeat(50_000));
+		bus.deliver(encodeFrame(KIND_SYNC, FILE_ID, Y.encodeStateAsUpdate(source)));
+		await fireEvent.click(screen.getByTestId('collab-editor-preview-btn'));
+		await screen.findByText('Could not load preview.');
+		expect(preview()?.textContent).toBe('');
+	});
+
 	it('is not offered for other text files', async () => {
 		render(CollabEditor, { fileId: FILE_ID, filename: 'main.rs' });
 		await waitFor(() => expect(document.querySelector('.cm-content')).not.toBeNull());

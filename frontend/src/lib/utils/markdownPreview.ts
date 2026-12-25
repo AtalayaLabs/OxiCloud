@@ -9,6 +9,8 @@
 import type { markdownLanguage } from '@codemirror/lang-markdown';
 
 type Parser = typeof markdownLanguage.parser;
+/** It is a `MarkdownParser`; the editor package types it as the base class. */
+type Configurable = Parser & { configure(config: { remove: string[] }): Parser };
 type SyntaxNode = ReturnType<Parser['parse']>['topNode'];
 
 const LINK_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
@@ -34,23 +36,27 @@ const TAGS: Record<string, keyof HTMLElementTagNameMap> = {
 /** Syntax that is not content. */
 const HIDDEN = new Set(['LinkReference', 'LinkLabel', 'LinkTitle', 'Comment', 'CommentBlock']);
 
-const ENTITIES: Record<string, string> = {
-	amp: '&',
-	lt: '<',
-	gt: '>',
-	quot: '"',
-	apos: "'",
-	nbsp: '\u00a0',
-	copy: '©',
-	reg: '®',
-	mdash: '—',
-	ndash: '–',
-	hellip: '…'
-};
+/** The common ones; any other name stays as it was written. */
+const ENTITIES = new Map([
+	['amp', '&'],
+	['lt', '<'],
+	['gt', '>'],
+	['quot', '"'],
+	['apos', "'"],
+	['nbsp', '\u00a0'],
+	['copy', '©'],
+	['reg', '®'],
+	['mdash', '—'],
+	['ndash', '–'],
+	['hellip', '…']
+]);
+
+/** A longer address is no link. Each use of a reference would check it again. */
+const MAX_ADDRESS = 2000;
 
 function decodeEntity(entity: string): string {
 	const body = entity.slice(1, -1);
-	if (body[0] !== '#') return ENTITIES[body] ?? entity;
+	if (body[0] !== '#') return ENTITIES.get(body) ?? entity;
 	const code = /^#x/i.test(body) ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
 	return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
 }
@@ -58,6 +64,7 @@ function decodeEntity(entity: string): string {
 /** The address if it may become a link. Decoded first, so the check sees what
  *  the browser will. Relative targets have no meaning in here. */
 function safeHref(raw: string): string | null {
+	if (raw.length > MAX_ADDRESS) return null;
 	const address = raw
 		.replace(/^<|>$/g, '')
 		.replace(/\\([!-/:-@[-`{-~])/g, '$1')
@@ -70,15 +77,14 @@ function safeHref(raw: string): string | null {
 	}
 }
 
-/** GFM links bare `www.…` and mail addresses too. */
-function autolinkHref(text: string): string | null {
-	if (/^www\./i.test(text)) return safeHref(`https://${text}`);
-	return safeHref(text) ?? (/^[^\s:/]+@[^\s:/]+$/.test(text) ? safeHref(`mailto:${text}`) : null);
-}
-
 const labelKey = (label: string) => label.slice(1, -1).trim().replace(/\s+/g, ' ').toLowerCase();
 
-export function renderMarkdown(source: string, parser: Parser): DocumentFragment {
+export function renderMarkdown(markdown: string, language: Parser): DocumentFragment {
+	// The parser knows only `\n`: tables and hard breaks got lost in CRLF files.
+	const source = markdown.replace(/\r\n?/g, '\n');
+	// Bare addresses stay text: looking for them takes quadratic time, so 100 KB
+	// of `(` froze the tab. `<https://…>` still works.
+	const parser = (language as Configurable).configure({ remove: ['Autolink'] });
 	const text = (n: { from: number; to: number }) => source.slice(n.from, n.to);
 	const references = new Map<string, string>();
 	const top = parser.parse(source).topNode;
@@ -91,6 +97,8 @@ export function renderMarkdown(source: string, parser: Parser): DocumentFragment
 			references.set(labelKey(text(label)), text(url));
 		}
 	});
+
+	const inLink = (parent: Node) => parent instanceof Element && parent.closest('a') !== null;
 
 	function link(parent: Node, href: string): HTMLAnchorElement {
 		const a = document.createElement('a');
@@ -122,8 +130,10 @@ export function renderMarkdown(source: string, parser: Parser): DocumentFragment
 			parent.appendChild(document.createTextNode(text(node)));
 			return;
 		}
-		const url = node.getChild('URL');
-		const label = node.getChild('LinkLabel');
+		// The label can hold an address of its own, so look behind it.
+		const behind = (name: string) => node.getChildren(name).find((n) => n.from >= close.to);
+		const url = behind('URL');
+		const label = behind('LinkLabel');
 		const reference =
 			label && text(label) !== '[]' ? text(label) : `[${source.slice(open.to, close.from)}]`;
 		const target = url ? text(url) : references.get(labelKey(reference));
@@ -134,8 +144,11 @@ export function renderMarkdown(source: string, parser: Parser): DocumentFragment
 			parent.appendChild(document.createTextNode(source.slice(close.from, node.to)));
 			return;
 		}
-		const href = safeHref(target);
-		content(node, href ? link(parent, href) : parent, depth, open.to, close.from);
+		const href = inLink(parent) ? null : safeHref(target);
+		const el = href ? link(parent, href) : parent;
+		if (node.name === 'Image' && close.from === open.to) {
+			el.appendChild(document.createTextNode(target)); // no alt text
+		} else content(node, el, depth, open.to, close.from);
 	}
 
 	function table(node: SyntaxNode, parent: Node, depth: number) {
@@ -202,7 +215,9 @@ export function renderMarkdown(source: string, parser: Parser): DocumentFragment
 			case 'Autolink':
 			case 'URL': {
 				const address = text(node).replace(/^<|>$/g, '');
-				const href = autolinkHref(address);
+				const href = inLink(parent)
+					? null
+					: (safeHref(address) ?? (address.includes('@') ? safeHref(`mailto:${address}`) : null));
 				(href ? link(parent, href) : parent).appendChild(document.createTextNode(address));
 				return;
 			}

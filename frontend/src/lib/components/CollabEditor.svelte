@@ -1095,15 +1095,15 @@
 		justify-content: center;
 		width: 2rem;
 		height: 2rem;
-		border: 1px solid var(--border-subtle);
+		border: 1px solid var(--color-border);
 		border-radius: 0.35rem;
-		background: var(--surface-2);
+		background: var(--color-bg-surface);
 		color: var(--color-text);
 		cursor: pointer;
 	}
 
 	.collab-editor__toggle[aria-pressed='true'] {
-		background: var(--surface-3);
+		background: var(--color-bg-hover);
 		color: var(--color-accent);
 	}
 
@@ -1123,7 +1123,7 @@
 	}
 
 	.collab-editor__preview {
-		border-top: 1px solid var(--border-subtle);
+		border-top: 1px solid var(--color-border);
 	}
 
 	@media (width >= 768px) {
@@ -1133,7 +1133,7 @@
 
 		.collab-editor__preview {
 			border-top: 0;
-			border-inline-start: 1px solid var(--border-subtle);
+			border-inline-start: 1px solid var(--color-border);
 		}
 	}
 

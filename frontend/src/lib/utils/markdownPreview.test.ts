@@ -52,8 +52,16 @@ describe('renderMarkdown', () => {
 		['[a][ref]\n\n[ref]: https://e.org/', 'a', 'https://e.org/'],
 		['[Ref][]\n\n[ref]: https://e.org/', 'Ref', 'https://e.org/'],
 		['<https://e.org/>', 'https://e.org/', 'https://e.org/'],
-		['see https://e.org/ now', 'https://e.org/', 'https://e.org/'],
-		['see www.e.org now', 'www.e.org', 'https://www.e.org/'],
+		// The label must never decide where a link goes.
+		['[https://bank.example](https://e.org/)', 'https://bank.example', 'https://e.org/'],
+		[
+			'[<https://bank.example>][r]\n\n[r]: https://e.org/',
+			'https://bank.example',
+			'https://e.org/'
+		],
+		// A badge: the link wins over the picture in it.
+		['[![CI](https://e.org/b.svg)](https://e.org/ci)', 'CI', 'https://e.org/ci'],
+		['![](https://e.org/a.png)', 'https://e.org/a.png', 'https://e.org/a.png'],
 		['<me@e.org>', 'me@e.org', 'mailto:me@e.org'],
 		['![alt](https://e.org/a.png)', 'alt', 'https://e.org/a.png']
 	])('links %j', (source, label, href) => {
@@ -62,7 +70,8 @@ describe('renderMarkdown', () => {
 		expect(a).toHaveLength(1);
 		expect(a[0].textContent).toBe(label);
 		expect(a[0].href).toBe(href);
-		expect(a[0].rel).toContain('noopener');
+		expect(a[0].rel).toBe('noopener noreferrer nofollow');
+		expect(a[0].target).toBe('_blank');
 		expect(el.querySelector('img')).toBeNull();
 	});
 
@@ -84,6 +93,9 @@ describe('renderMarkdown', () => {
 		'[a](<\tjavascript:alert(1)>)',
 		'[a](data:text/html,<script>alert(1)</script>)',
 		'[a](vbscript:x)',
+		'[a](file:///etc/passwd)',
+		'[a](blob:https://e.org/x)',
+		`[a](https://e.org/${'c'.repeat(3000)})`,
 		'[a](//evil.example/x)',
 		'[a](/api/auth/logout)',
 		'[a][r]\n\n[r]: javascript:alert(1)',
@@ -99,6 +111,27 @@ describe('renderMarkdown', () => {
 			expect(node.tagName).toMatch(allowed);
 			expect(node.attributes).toHaveLength(0);
 		}
+	});
+
+	it('reads CRLF files like any other', () => {
+		const table = '| a |\n|---|\n| b  |\n\nx  \ny';
+		expect(render(table.replaceAll('\n', '\r\n')).innerHTML).toBe(render(table).innerHTML);
+		expect(render(table).querySelector('td')).not.toBeNull();
+	});
+
+	it('leaves unknown and impossible entities as they are', () => {
+		const text = '&constructor; &__proto__; &#x110000; &#0;';
+		expect(render(text).textContent).toBe(text);
+	});
+
+	// The first two took 9 seconds and more at this size; the test timeout is 5.
+	it.each([
+		['parentheses', `http://a.b/${'('.repeat(33_000)}${')'.repeat(66_000)}`],
+		['entities', `http://a.b/${'&a;'.repeat(60_000)}`],
+		['addresses', 'www.a.b '.repeat(20_000)],
+		['a long reference', `[a]: http://a.b/${'c'.repeat(100_000)}\n\n${'[a] '.repeat(20_000)}`]
+	])('renders %s in reasonable time', (_name, source) => {
+		expect(render(source).textContent).not.toBe('');
 	});
 
 	it('survives extreme nesting', () => {
