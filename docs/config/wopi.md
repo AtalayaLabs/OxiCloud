@@ -22,13 +22,13 @@ OxiCloud acts as the **WOPI host** and Collabora or OnlyOffice acts as the **WOP
 
 ```bash
 OXICLOUD_WOPI_ENABLED=true
-OXICLOUD_WOPI_DISCOVERY_URL="http://collabora:9980/hosting/discovery"
+OXICLOUD_WOPI_DISCOVERY_URL="https://office.example.com/hosting/discovery"
 ```
 
 | Variable | Default | Description |
 |---|---|---|
 | `OXICLOUD_WOPI_ENABLED` | `false` | Enable WOPI integration |
-| `OXICLOUD_WOPI_DISCOVERY_URL` | — | Editor's WOPI discovery URL |
+| `OXICLOUD_WOPI_DISCOVERY_URL` | — | Editor's WOPI discovery URL, on the address the browser uses for the editor (see [Editor address](#editor-address)) |
 | `OXICLOUD_WOPI_BASE_URL` | `OXICLOUD_BASE_URL` | URL the editor uses to call OxiCloud's `/wopi/*` endpoints |
 | `OXICLOUD_WOPI_PUBLIC_BASE_URL` | `OXICLOUD_WOPI_BASE_URL` | URL the browser uses to open the host page and the `postMessage` origin |
 | `OXICLOUD_WOPI_SECRET` | (JWT secret) | Token signing key |
@@ -41,7 +41,21 @@ If Collabora or OnlyOffice runs on a separate hostname, `OXICLOUD_WOPI_PUBLIC_BA
 When only `OXICLOUD_WOPI_BASE_URL` is set, `OXICLOUD_WOPI_PUBLIC_BASE_URL` falls back to it — the browser then opens the host page on the callback URL. That is fine for the legacy single-public-URL pattern, but if the callback address is internal (Docker service name, loopback), you **must** also set `OXICLOUD_WOPI_PUBLIC_BASE_URL`, or the editor page will point the browser at an unreachable address. OxiCloud logs the resolved pair at startup and warns about this combination.
 :::
 
+## Editor address
+
+The browser loads the editor from the `urlsrc` addresses in the discovery document, and OxiCloud uses them as they are. Both editors build these addresses from the request they receive, so discovery through an internal name such as `http://onlyoffice/hosting/discovery` normally sends the browser to `http://onlyoffice/...`, which it cannot reach.
+
+- **Use the editor's public URL for `OXICLOUD_WOPI_DISCOVERY_URL`.** The OxiCloud server must be able to reach it too.
+- **If OxiCloud is served over HTTPS, the `urlsrc` addresses must be HTTPS as well.** Browsers block an HTTP editor inside an HTTPS page.
+  - OnlyOffice: its reverse proxy must send `X-Forwarded-Proto` and `X-Forwarded-Host` (or keep the original `Host`).
+  - Collabora: the scheme comes from its own SSL settings. Behind a proxy that terminates TLS, set `ssl.termination=true`, and keep the original `Host` or set `server_name`.
+- **Never route `/wopi/` on OxiCloud's hostname to the editor.** That path is OxiCloud's own: the browser opens `/wopi/edit/{id}` there, and the editor calls `/wopi/files/{id}`. Give the editor its own hostname, or route only the editor's own paths to it.
+
+To check the result, open the discovery URL in a browser and look at the `urlsrc` values: they must start with the public address of the editor.
+
 ## Docker Compose with Collabora
+
+`office.example.com` is the public hostname of the editor, on a reverse proxy that terminates TLS and forwards to port 9980.
 
 ```yaml
 services:
@@ -49,7 +63,7 @@ services:
     image: collabora/code:latest
     environment:
       - domain=oxicloud\\.example\\.com
-      - extra_params=--o:ssl.enable=false
+      - extra_params=--o:ssl.enable=false --o:ssl.termination=true
     ports:
       - "9980:9980"
     cap_add:
@@ -58,16 +72,19 @@ services:
   oxicloud:
     environment:
       OXICLOUD_WOPI_ENABLED: "true"
-      OXICLOUD_WOPI_DISCOVERY_URL: "http://collabora:9980/hosting/discovery"
+      OXICLOUD_WOPI_DISCOVERY_URL: "https://office.example.com/hosting/discovery"
 ```
 
 ## Docker Compose with OnlyOffice
+
+`office.example.com` is again the public hostname of the editor, on a reverse proxy that sends the headers described above.
 
 ```yaml
 services:
   onlyoffice:
     image: onlyoffice/documentserver:latest
     environment:
+      - WOPI_ENABLED=true
       - JWT_ENABLED=false
     ports:
       - "8443:443"
@@ -75,7 +92,7 @@ services:
   oxicloud:
     environment:
       OXICLOUD_WOPI_ENABLED: "true"
-      OXICLOUD_WOPI_DISCOVERY_URL: "http://onlyoffice/hosting/discovery"
+      OXICLOUD_WOPI_DISCOVERY_URL: "https://office.example.com/hosting/discovery"
       OXICLOUD_WOPI_PUBLIC_BASE_URL: "https://cloud.example.com"
       # Optional when OnlyOffice reaches OxiCloud through a different internal URL.
       # Otherwise OxiCloud falls back to OXICLOUD_WOPI_PUBLIC_BASE_URL / OXICLOUD_BASE_URL.
