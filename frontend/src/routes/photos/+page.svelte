@@ -587,6 +587,12 @@
 			});
 		void loadMore();
 		peopleAvailable = peopleEnabled();
+	});
+
+	$effect(() => {
+		// Re-observe on every page: the observer only fires on an edge, so a page
+		// of only hidden dotfiles would leave the timeline blank (#529).
+		void items;
 		if (!sentinel) return;
 		const obs = new IntersectionObserver(
 			(entries) => {
