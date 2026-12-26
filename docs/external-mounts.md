@@ -13,6 +13,9 @@ membership and roles:
 - mutations additionally require the corresponding drive permission and are
   always rejected when the mount is configured as read-only.
 
+WebDAV `sync-collection` is not supported inside a mount: the server answers `403`
+with `DAV:supported-report`. Clients have to list the folders with `PROPFIND`.
+
 Removing a mount deletes only its OxiCloud mount-root and configuration. It does
 not delete the provider's root directory. Deleting files or folders *inside* a
 writable mount is permanent because external mounts do not use OxiCloud trash.

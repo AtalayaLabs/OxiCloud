@@ -9,9 +9,14 @@
 //! depth header, therefore we send both"), and sabre/dav (Nextcloud) and
 //! Radicale ignore the header too. `<D:sync-level>` decides what is listed.
 
+use std::sync::Arc;
+
 use uuid::Uuid;
 
+use crate::application::ports::authorization_ports::AuthorizationEngine;
+use crate::common::di::AppState;
 use crate::domain::entities::sync_token::{SyncToken, SyncTokenError};
+use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::interfaces::errors::AppError;
 
 /// Checks a sync-collection REPORT's `<D:sync-level>` (RFC 6578 §3.3).
@@ -61,6 +66,36 @@ pub(crate) fn parse_sync_token(
         );
         AppError::invalid_sync_token()
     })
+}
+
+/// Refuses a sync-collection REPORT on an external mount or a folder below it.
+/// The change log only knows database rows: the mount looked like an empty
+/// collection, and a client would believe that. Not `valid-sync-token`, clients
+/// answer that with the same report again.
+pub(crate) async fn refuse_on_mount(
+    state: &Arc<AppState>,
+    drive_id: Uuid,
+    path: &str,
+    caller_id: Uuid,
+) -> Result<(), AppError> {
+    let Some((cfg, relpath)) = state.mount_router.find_path(drive_id, path) else {
+        return Ok(());
+    };
+    state
+        .authorization
+        .require(
+            Subject::User(caller_id),
+            Permission::Read,
+            Resource::Folder(cfg.mount_id),
+        )
+        .await?;
+    let node = cfg.provider.resolve_path(&relpath);
+    if !cfg.provider.stat(&node).await?.is_dir {
+        return Err(AppError::conflict(
+            "sync-collection REPORT target must be a collection",
+        ));
+    }
+    Err(AppError::unsupported_report())
 }
 
 #[cfg(test)]

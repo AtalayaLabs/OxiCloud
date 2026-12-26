@@ -908,6 +908,8 @@ async fn handle_report(
     let drive_id = scope.drive_id;
     let path = scope.db_path;
 
+    sync_collection::refuse_on_mount(&state, drive_id, &path, user.id).await?;
+
     // Resolve the target — must be a collection (folder), drive root
     // included. No authz here: the service checks Read on the folder.
     let folder_id: Option<String> = if path.is_empty() {
