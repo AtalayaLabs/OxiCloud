@@ -2721,7 +2721,7 @@ impl AppServiceFactory {
                 .chunk_dir
                 .clone()
                 .unwrap_or_else(|| self.storage_path.join(".uploads"));
-            let chunk_base = chunk_root.join("nextcloud");
+            let chunk_base = chunk_root.join(NextcloudChunkedUploadService::SUBDIR);
             let chunked_uploads = Arc::new(NextcloudChunkedUploadService::new(chunk_base));
 
             let file_id_repo = Arc::new(

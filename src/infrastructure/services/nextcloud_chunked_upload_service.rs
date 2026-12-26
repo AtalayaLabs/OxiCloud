@@ -1,8 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::fs;
 
 use crate::common::errors::{DomainError, Result};
+use crate::infrastructure::services::chunked_upload_service::SESSION_EXPIRATION;
 
 /// In-RAM running byte counter per upload session (`user/upload_id` →
 /// bytes accepted so far). The per-chunk quota gate used to recompute
@@ -29,6 +30,9 @@ pub struct NextcloudChunkedUploadService {
 }
 
 impl NextcloudChunkedUploadService {
+    /// Where the sessions live below the shared chunk root.
+    pub const SUBDIR: &'static str = "nextcloud";
+
     pub fn new(base_dir: PathBuf) -> Self {
         Self {
             base_dir,
@@ -219,6 +223,55 @@ impl NextcloudChunkedUploadService {
         Ok(())
     }
 
+    /// Remove sessions under `base_dir` with no activity for
+    /// [`SESSION_EXPIRATION`]; returns `(removed, failures)`.
+    ///
+    /// Activity is the newest mtime of the directory and its chunks, so a
+    /// long upload or a client that resumes within the window is kept.
+    /// Anything that cannot be read is kept and counted as a failure.
+    pub async fn sweep_abandoned(base_dir: &Path) -> (u64, u64) {
+        let (mut removed, mut failures) = (0, 0);
+        let users = match subdirs(base_dir).await {
+            Ok(users) => users,
+            // No NextCloud client ever uploaded in chunks.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, 0),
+            Err(e) => {
+                sweep_failed(base_dir, &e);
+                return (0, 1);
+            }
+        };
+        for user_dir in users {
+            let sessions = match subdirs(&user_dir).await {
+                Ok(sessions) => sessions,
+                Err(e) => {
+                    sweep_failed(&user_dir, &e);
+                    failures += 1;
+                    continue;
+                }
+            };
+            for session in sessions {
+                let result = match is_abandoned(&session).await {
+                    Ok(false) => continue,
+                    Ok(true) => fs::remove_dir_all(&session).await,
+                    Err(e) => Err(e),
+                };
+                match result {
+                    Ok(()) => {
+                        removed += 1;
+                        tracing::info!("🧹 Removed abandoned NC upload: {}", session.display());
+                    }
+                    // Completed or aborted by its client in the meantime.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        sweep_failed(&session, &e);
+                        failures += 1;
+                    }
+                }
+            }
+        }
+        (removed, failures)
+    }
+
     /// Check if a session directory exists.
     pub async fn session_exists(&self, user: &str, upload_id: &str) -> bool {
         self.safe_session_dir(user, upload_id)
@@ -295,6 +348,41 @@ impl NextcloudChunkedUploadService {
             chunks,
         }))
     }
+}
+
+/// Real subdirectories only: `file_type` does not follow symlinks.
+async fn subdirs(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let mut entries = fs::read_dir(dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if entry.file_type().await?.is_dir() {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
+}
+
+async fn is_abandoned(session: &Path) -> std::io::Result<bool> {
+    let mut last_activity = fs::metadata(session).await?.modified()?;
+    let mut entries = fs::read_dir(session).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        last_activity = last_activity.max(entry.metadata().await?.modified()?);
+    }
+    // An mtime in the future is not old.
+    Ok(last_activity
+        .elapsed()
+        .is_ok_and(|idle| idle > SESSION_EXPIRATION))
+}
+
+fn sweep_failed(path: &Path, error: &std::io::Error) {
+    tracing::warn!(
+        target: "audit",
+        event = "uploads_cleanup.unlink_failed",
+        reason = "nc_session_sweep_failed",
+        path = %path.display(),
+        error = %error,
+        "👮🏻‍♂️ could not sweep an abandoned NextCloud upload; the next pass retries it",
+    );
 }
 
 /// One chunk file inside an upload session.

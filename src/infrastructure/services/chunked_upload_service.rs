@@ -43,7 +43,7 @@ pub const DEFAULT_CHUNK_SIZE: usize = 5 * 1024 * 1024;
 pub const MAX_PARALLEL_CHUNKS: usize = 6;
 
 /// Upload session expiration time (24 h)
-const SESSION_EXPIRATION: Duration = Duration::from_secs(24 * 60 * 60);
+pub const SESSION_EXPIRATION: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Prefix every session directory name with this string so the cleanup
 /// loop can be safely co-located with unrelated writers (PUT spool
