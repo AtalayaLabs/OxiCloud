@@ -1,8 +1,12 @@
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
-use tokio::fs;
 
-use crate::common::errors::{DomainError, Result};
+use dashmap::{DashMap, Entry};
+use tokio::fs;
+use uuid::Uuid;
+
+use crate::common::errors::{DomainError, ErrorKind, Result};
 use crate::infrastructure::services::chunked_upload_service::SESSION_EXPIRATION;
 
 /// In-RAM running byte counter per upload session (`user/upload_id` →
@@ -103,15 +107,31 @@ impl NextcloudChunkedUploadService {
     fn safe_session_dir(&self, user: &str, upload_id: &str) -> Result<PathBuf> {
         Self::validate_path_component(user, "username")?;
         Self::validate_path_component(upload_id, "upload_id")?;
+        if upload_id.starts_with('.') {
+            return Err(DomainError::validation_error(
+                "ChunkedUpload: upload_id must not start with a dot",
+            ));
+        }
         Ok(self.base_dir.join(user).join(upload_id))
     }
 
     /// Create a new upload session directory.
     pub async fn create_session(&self, user: &str, upload_id: &str) -> Result<()> {
         let session_dir = self.safe_session_dir(user, upload_id)?;
-        fs::create_dir_all(&session_dir)
+        let _claim = SessionClaim::new(&session_dir).ok_or_else(|| busy(upload_id))?;
+        fs::create_dir_all(self.base_dir.join(user))
             .await
-            .map_err(|e| DomainError::internal_error("ChunkedUpload", e.to_string()))?;
+            .map_err(io_error)?;
+        // Not over an existing one: its chunks would end up in the new file.
+        fs::create_dir(&session_dir)
+            .await
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => DomainError::operation_not_supported(
+                    "ChunkedUpload",
+                    "This upload session already exists",
+                ),
+                _ => io_error(e),
+            })?;
         self.set_session_bytes(user, upload_id, 0);
         Ok(())
     }
@@ -175,52 +195,67 @@ impl NextcloudChunkedUploadService {
         Ok(())
     }
 
-    /// List the session's chunk files in assembly (numeric) order.
+    /// Keep every other request away from the session, to assemble or delete it.
+    /// An assembly that ran into a deletion stored what was left of the chunks.
     ///
-    /// The caller streams these directly into the CDC chunk store
-    /// (`interfaces::upload_ingest::stream_from_files`) — chunking, BLAKE3
-    /// hashing and dedup checks happen in that single read pass, so no
-    /// assembled temp file is ever written. The chunk parts stay on disk
-    /// until [`cleanup`](Self::cleanup), keeping completion retryable.
-    pub async fn ordered_chunk_paths(&self, user: &str, upload_id: &str) -> Result<Vec<PathBuf>> {
-        let session_dir = self.safe_session_dir(user, upload_id)?;
-        let mut entries: Vec<String> = Vec::new();
-
-        let mut dir = fs::read_dir(&session_dir)
-            .await
-            .map_err(|e| DomainError::internal_error("ChunkedUpload", e.to_string()))?;
-
-        while let Some(entry) = dir
-            .next_entry()
-            .await
-            .map_err(|e| DomainError::internal_error("ChunkedUpload", e.to_string()))?
-        {
-            let name = entry.file_name().to_string_lossy().to_string();
-            // `.file` is the NC-protocol assembly marker; `.assembled` is
-            // the staging file older releases wrote — sessions in flight
-            // across an upgrade may still contain one.
-            if is_internal_name(&name) {
-                continue;
-            }
-            entries.push(name);
-        }
-
-        // Sort chunks by assembly position (see `compare_chunk_names`).
-        entries.sort_by(|a, b| compare_chunk_names(a, b));
-
-        Ok(entries.iter().map(|n| session_dir.join(n)).collect())
-    }
-
-    /// Delete the upload session directory.
-    pub async fn cleanup(&self, user: &str, upload_id: &str) -> Result<()> {
-        let session_dir = self.safe_session_dir(user, upload_id)?;
-        if session_dir.exists() {
-            fs::remove_dir_all(&session_dir)
-                .await
-                .map_err(|e| DomainError::internal_error("ChunkedUpload", e.to_string()))?;
+    /// `NotFound` = no such session, `AlreadyExists` = another request has it.
+    pub async fn claim_session(&self, user: &str, upload_id: &str) -> Result<SessionClaim> {
+        let dir = self.safe_session_dir(user, upload_id)?;
+        let claim = SessionClaim::new(&dir).ok_or_else(|| busy(upload_id))?;
+        if !fs::try_exists(&dir).await.map_err(io_error)? {
+            return Err(DomainError::not_found("Upload session", upload_id));
         }
         self.forget_session_bytes(user, upload_id);
+        Ok(claim)
+    }
+
+    /// Put a received chunk in its place. Refused while the session is claimed:
+    /// the assembly has listed its chunks and would leave this one out.
+    pub fn place_chunk(
+        &self,
+        user: &str,
+        upload_id: &str,
+        chunk_name: &str,
+        part: tempfile::TempPath,
+    ) -> Result<()> {
+        let chunk = self.safe_chunk_path(user, upload_id, chunk_name)?;
+        self.unless_claimed(user, upload_id, || {
+            part.persist(&chunk).map_err(|e| e.error)
+        })
+    }
+
+    /// Delete one chunk of a session.
+    pub fn delete_chunk(&self, user: &str, upload_id: &str, chunk_name: &str) -> Result<()> {
+        let chunk = self.safe_chunk_path(user, upload_id, chunk_name)?;
+        self.unless_claimed(user, upload_id, || std::fs::remove_file(&chunk))?;
+        self.forget_session_bytes(user, upload_id);
         Ok(())
+    }
+
+    /// Run one quick file operation; nobody can claim the session meanwhile.
+    fn unless_claimed(
+        &self,
+        user: &str,
+        upload_id: &str,
+        operation: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<()> {
+        match CLAIMED.entry(self.safe_session_dir(user, upload_id)?) {
+            Entry::Occupied(_) => Err(busy(upload_id)),
+            // Holds the lock of the entry until it is dropped.
+            Entry::Vacant(_free) => operation().map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => DomainError::not_found("Upload", upload_id),
+                _ => io_error(e),
+            }),
+        }
+    }
+
+    /// Delete the upload session. One that does not exist is no error.
+    pub async fn cleanup(&self, user: &str, upload_id: &str) -> Result<()> {
+        match self.claim_session(user, upload_id).await {
+            Ok(claim) => claim.remove().await.map_err(io_error),
+            Err(e) if e.kind == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Remove sessions under `base_dir` with no activity for
@@ -250,9 +285,9 @@ impl NextcloudChunkedUploadService {
                 }
             };
             for session in sessions {
-                let result = match is_abandoned(&session).await {
+                let result = match remove_if_abandoned(&session).await {
                     Ok(false) => continue,
-                    Ok(true) => fs::remove_dir_all(&session).await,
+                    Ok(true) => Ok(()),
                     Err(e) => Err(e),
                 };
                 match result {
@@ -306,48 +341,120 @@ impl NextcloudChunkedUploadService {
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        let mut chunks: Vec<ChunkInfo> = Vec::new();
-        let mut dir = fs::read_dir(&session_dir)
-            .await
-            .map_err(|e| DomainError::internal_error("ChunkedUpload", e.to_string()))?;
-        while let Some(entry) = dir
-            .next_entry()
-            .await
-            .map_err(|e| DomainError::internal_error("ChunkedUpload", e.to_string()))?
-        {
-            let name = entry.file_name().to_string_lossy().to_string();
-            // Filter internal markers — `.file` is the NC-protocol
-            // assembly trigger target (it never reaches the disk
-            // because MOVE redirects it), `.assembled` is the staging
-            // file pre-streaming releases wrote (kept for sessions in
-            // flight across an upgrade). Surfacing either to the
-            // client would confuse its chunk-count check.
-            if is_internal_name(&name) {
-                continue;
-            }
-            let meta = entry
-                .metadata()
-                .await
-                .map_err(|e| DomainError::internal_error("ChunkedUpload", e.to_string()))?;
-            let size = meta.len();
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            chunks.push(ChunkInfo { name, size, mtime });
-        }
-        // Sort by chunk name so PROPFIND output is deterministic
-        // (clients don't strictly require this, but reproducible
-        // listings make debugging from logs much easier).
-        chunks.sort_by(|a, b| compare_chunk_names(&a.name, &b.name));
+        let chunks = chunks_in(&session_dir).await?;
 
         Ok(Some(SessionListing {
             session_mtime,
             chunks,
         }))
     }
+}
+
+/// Sessions that one request has for itself, by directory. In memory only:
+/// after a crash nothing is claimed and the client can complete its upload.
+static CLAIMED: LazyLock<DashMap<PathBuf, ()>> = LazyLock::new(DashMap::new);
+
+/// Prefix of a session directory that is being deleted. A client cannot reach
+/// it, no upload_id starts with a dot.
+const REMOVED_PREFIX: &str = ".removed-";
+
+fn busy(upload_id: &str) -> DomainError {
+    DomainError::already_exists("Completion or removal of upload", upload_id)
+}
+
+fn io_error(e: std::io::Error) -> DomainError {
+    DomainError::internal_error("ChunkedUpload", e.to_string())
+}
+
+/// The exclusive right to a session, given back on drop.
+#[derive(Debug)]
+pub struct SessionClaim {
+    dir: PathBuf,
+}
+
+impl SessionClaim {
+    fn new(dir: &Path) -> Option<Self> {
+        match CLAIMED.entry(dir.to_path_buf()) {
+            Entry::Occupied(_) => None,
+            Entry::Vacant(free) => {
+                free.insert(());
+                Some(Self {
+                    dir: dir.to_path_buf(),
+                })
+            }
+        }
+    }
+
+    /// The chunk files in assembly order, and their total size.
+    pub async fn chunks(&self) -> Result<(Vec<PathBuf>, u64)> {
+        let chunks = chunks_in(&self.dir).await?;
+        // The claim holds in this process only. Whoever deletes a session
+        // renames it first: still here means the list is complete.
+        if !fs::try_exists(&self.dir).await.map_err(io_error)? {
+            let id = self.dir.file_name().unwrap_or_default().to_string_lossy();
+            return Err(DomainError::not_found("Upload session", id));
+        }
+        let total = chunks.iter().map(|c| c.size).sum();
+        let paths = chunks.iter().map(|c| self.dir.join(&c.name)).collect();
+        Ok((paths, total))
+    }
+
+    /// Delete the session. Renamed first, so a deletion that stops half way
+    /// never leaves a session with holes. After an error the sweep tries again.
+    pub async fn remove(self) -> std::io::Result<()> {
+        let removed = self
+            .dir
+            .with_file_name(format!("{REMOVED_PREFIX}{}", Uuid::new_v4()));
+        std::fs::rename(&self.dir, &removed)?;
+        fs::remove_dir_all(&removed).await
+    }
+}
+
+impl Drop for SessionClaim {
+    fn drop(&mut self) {
+        CLAIMED.remove(&self.dir);
+    }
+}
+
+/// Every chunk in a session directory, in assembly order.
+async fn chunks_in(dir: &Path) -> Result<Vec<ChunkInfo>> {
+    let mut chunks: Vec<ChunkInfo> = Vec::new();
+    let mut entries = fs::read_dir(dir)
+        .await
+        .map_err(|e| DomainError::internal_error("ChunkedUpload", e.to_string()))?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|e| DomainError::internal_error("ChunkedUpload", e.to_string()))?
+    {
+        let name = entry.file_name().to_string_lossy().to_string();
+        // Filter internal markers — `.file` is the NC-protocol
+        // assembly trigger target (it never reaches the disk
+        // because MOVE redirects it), `.assembled` is the staging
+        // file pre-streaming releases wrote (kept for sessions in
+        // flight across an upgrade). Surfacing either to the
+        // client would confuse its chunk-count check.
+        if is_internal_name(&name) {
+            continue;
+        }
+        let meta = entry
+            .metadata()
+            .await
+            .map_err(|e| DomainError::internal_error("ChunkedUpload", e.to_string()))?;
+        let size = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        chunks.push(ChunkInfo { name, size, mtime });
+    }
+    // Sort by chunk name so PROPFIND output is deterministic
+    // (clients don't strictly require this, but reproducible
+    // listings make debugging from logs much easier).
+    chunks.sort_by(|a, b| compare_chunk_names(&a.name, &b.name));
+    Ok(chunks)
 }
 
 /// Real subdirectories only: `file_type` does not follow symlinks.
@@ -360,6 +467,22 @@ async fn subdirs(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         }
     }
     Ok(found)
+}
+
+/// `false` = in use. Looks before it claims, a claim refuses the requests of a
+/// running upload, and once more after it.
+async fn remove_if_abandoned(session: &Path) -> std::io::Result<bool> {
+    if !is_abandoned(session).await? {
+        return Ok(false);
+    }
+    let Some(claim) = SessionClaim::new(session) else {
+        return Ok(false);
+    };
+    if !is_abandoned(session).await? {
+        return Ok(false);
+    }
+    claim.remove().await?;
+    Ok(true)
 }
 
 async fn is_abandoned(session: &Path) -> std::io::Result<bool> {
@@ -452,7 +575,8 @@ mod tests {
     /// what `upload_ingest::stream_from_files` feeds the CDC store.
     async fn concat_chunks(svc: &NextcloudChunkedUploadService, user: &str, id: &str) -> Vec<u8> {
         let mut out = Vec::new();
-        for path in svc.ordered_chunk_paths(user, id).await.unwrap() {
+        let claim = svc.claim_session(user, id).await.unwrap();
+        for path in claim.chunks().await.unwrap().0 {
             out.extend_from_slice(&fs::read(&path).await.unwrap());
         }
         out
@@ -549,14 +673,49 @@ mod tests {
             .await
             .unwrap();
 
-        let paths = svc
-            .ordered_chunk_paths("alice", "upload-005")
-            .await
-            .unwrap();
+        let claim = svc.claim_session("alice", "upload-005").await.unwrap();
+        let (paths, total) = claim.chunks().await.unwrap();
+        assert_eq!(total, 4);
         assert_eq!(paths.len(), 1, "markers must be filtered out");
         assert!(paths[0].ends_with("00001"));
         let listed = svc.list_chunks("alice", "upload-005").await.unwrap();
         assert_eq!(listed.unwrap().chunks.len(), 1);
+    }
+
+    /// A MOVE sent twice, or a DELETE during the MOVE: the second request read a
+    /// directory the first one was deleting and stored a shorter file.
+    #[tokio::test]
+    async fn only_one_request_gets_a_session() {
+        let (svc, dir) = test_service();
+        let part = || {
+            let path = dir.path().join("alice/up/.part-1");
+            std::fs::write(&path, b"more").unwrap();
+            tempfile::TempPath::try_from_path(path).unwrap()
+        };
+        let busy = |r: Result<()>| assert_eq!(r.unwrap_err().kind, ErrorKind::AlreadyExists);
+        svc.create_session("alice", "up").await.unwrap();
+        svc.place_chunk("alice", "up", "00001", part()).unwrap();
+
+        let claim = svc.claim_session("alice", "up").await.unwrap();
+        busy(svc.claim_session("alice", "up").await.map(|_| ()));
+        busy(svc.cleanup("alice", "up").await);
+        busy(svc.create_session("alice", "up").await);
+        busy(svc.place_chunk("alice", "up", "00002", part()));
+        busy(svc.delete_chunk("alice", "up", "00001"));
+        assert_eq!(claim.chunks().await.unwrap().1, 4);
+
+        // Not completed: everything is still there for the next attempt.
+        drop(claim);
+        let again = svc.create_session("alice", "up").await;
+        assert_eq!(again.unwrap_err().kind, ErrorKind::UnsupportedOperation);
+        let claim = svc.claim_session("alice", "up").await.unwrap();
+        assert_eq!(claim.chunks().await.unwrap().1, 4);
+        claim.remove().await.unwrap();
+        let gone = svc.claim_session("alice", "up").await;
+        assert_eq!(gone.unwrap_err().kind, ErrorKind::NotFound);
+        let user_dir = dir.path().join("alice");
+        assert_eq!(std::fs::read_dir(user_dir).unwrap().count(), 0);
+        assert!(svc.create_session("alice", ".removed-1").await.is_err());
     }
 
     #[tokio::test]

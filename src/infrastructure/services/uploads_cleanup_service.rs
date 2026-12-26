@@ -178,6 +178,30 @@ mod tests {
         assert_eq!(extra["failures"], 0);
     }
 
+    /// A client may complete an upload after a day; the sweep must not delete
+    /// the chunks while they are read.
+    #[tokio::test]
+    async fn a_session_being_completed_is_not_swept() {
+        let base = tempfile::tempdir().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(25 * 3600);
+        let root = base.path().join(NextcloudChunkedUploadService::SUBDIR);
+        let svc = NextcloudChunkedUploadService::new(root.clone());
+        svc.create_session("alice", "late").await.unwrap();
+        let session = root.join("alice").join("late");
+        std::fs::write(session.join("00001"), b"data").unwrap();
+        set_mtime(&session.join("00001"), old);
+        set_mtime(&session, old);
+
+        let claim = svc.claim_session("alice", "late").await.unwrap();
+        let job = UploadsCleanup::new(Arc::new(DashMap::new()), base.path().to_path_buf());
+        job.run(&JobRunArgs::default()).await;
+        assert_eq!(claim.chunks().await.unwrap().1, 4);
+
+        drop(claim);
+        job.run(&JobRunArgs::default()).await;
+        assert!(!session.exists());
+    }
+
     #[tokio::test]
     async fn a_missing_nextcloud_tree_is_not_a_failure() {
         let base = tempfile::tempdir().unwrap();

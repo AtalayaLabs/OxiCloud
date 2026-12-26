@@ -270,12 +270,73 @@ PUT {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/00002
 HTTP 201
 
 
+# The chunks do not add up to the announced size: refused, and still there.
 MOVE {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/.file
 Destination: {{base_url}}/remote.php/dav/files/{{nc_username}}/nc-quota-4.txt
+OC-Total-Length: 120
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 400
+
+
+MOVE {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/.file
+Destination: {{base_url}}/remote.php/dav/files/{{nc_username}}/nc-quota-4.txt
+OC-Total-Length: ninety
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 400
+
+
+# A session that exists is not created again, it would keep its chunks.
+MKCOL {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 405
+
+
+# Deleting one chunk deleted the whole session.
+PUT {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/00003
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+`x`
+
+HTTP 201
+
+
+DELETE {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/00003
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 204
+
+
+DELETE {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/00003
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 404
+
+
+MOVE {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/.file
+Destination: {{base_url}}/remote.php/dav/files/{{nc_username}}/nc-quota-4.txt
+OC-Total-Length: 90
 [BasicAuth]
 {{nc_username}}: {{nc_password}}
 
 HTTP 201
+
+
+# Finished, so there is nothing to finish again.
+MOVE {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/.file
+Destination: {{base_url}}/remote.php/dav/files/{{nc_username}}/nc-quota-4.txt
+OC-Total-Length: 90
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 404
 
 
 GET {{base_url}}/remote.php/dav/files/{{nc_username}}/nc-quota-4.txt

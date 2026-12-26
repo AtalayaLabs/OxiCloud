@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::application::ports::file_ports::FileUploadUseCase;
 use crate::common::di::AppState;
+use crate::common::errors::{DomainError, ErrorKind};
 use crate::common::mime_detect::filename_from_path;
 // Keeps the PROPFIND response well-formed if a chunk name or username
 // ever contains a markup character. Was a private copy here; it and
@@ -90,7 +91,7 @@ async fn session_bytes_so_far(
         .chunked_uploads
         .list_chunks(username, upload_id)
         .await
-        .map_err(|e| AppError::internal_error(format!("Failed to list chunks: {}", e)))?;
+        .map_err(session_error)?;
     let Some(listing) = listing else {
         // Missing session — handler maps this elsewhere; treat as zero
         // here so the gate doesn't fire spuriously on the very first
@@ -120,6 +121,7 @@ fn refuse_if_session_too_large(session_bytes: u64, max_upload: usize) -> Result<
 ///   PUT      /remote.php/dav/uploads/{user}/{upload_id}/{chunk}     → store chunk
 ///   MOVE     /remote.php/dav/uploads/{user}/{upload_id}/.file       → assemble
 ///   DELETE   /remote.php/dav/uploads/{user}/{upload_id}             → abort
+///   DELETE   /remote.php/dav/uploads/{user}/{upload_id}/{chunk}     → delete one chunk
 ///   PROPFIND /remote.php/dav/uploads/{user}/{upload_id}             → list chunks (for resume)
 pub async fn handle_nc_uploads(
     state: Arc<AppState>,
@@ -133,7 +135,7 @@ pub async fn handle_nc_uploads(
         "MKCOL" => handle_mkcol(state, &session, &upload_id).await,
         "PUT" => handle_put_chunk(state, req, &session, &upload_id, &rest).await,
         "MOVE" => handle_assemble(state, req, &session, &upload_id).await,
-        "DELETE" => handle_abort(state, &session, &upload_id).await,
+        "DELETE" => handle_abort(state, &session, &upload_id, &rest).await,
         "PROPFIND" => handle_propfind_session(state, &session, &upload_id).await,
         _ => Ok(Response::builder()
             .status(StatusCode::METHOD_NOT_ALLOWED)
@@ -172,7 +174,7 @@ async fn handle_propfind_session(
         .chunked_uploads
         .list_chunks(&user.username, upload_id)
         .await
-        .map_err(|e| AppError::internal_error(format!("Failed to list chunks: {}", e)))?
+        .map_err(session_error)?
         .ok_or_else(|| AppError::not_found("Upload session not found"))?;
 
     // Href MUST use `session.raw_username` (composite `admin~<uuid>` on
@@ -290,7 +292,7 @@ async fn handle_mkcol(
     nc.chunked_uploads
         .create_session(&user.username, upload_id)
         .await
-        .map_err(|e| AppError::internal_error(format!("Failed to create session: {}", e)))?;
+        .map_err(session_error)?;
 
     Ok(Response::builder()
         .status(StatusCode::CREATED)
@@ -383,8 +385,9 @@ async fn handle_put_chunk(
             .saturating_add(written);
         refuse_if_over_quota(&state, user.id, chroot.drive_id, projected).await?;
     }
-    part.persist(&chunk_path)
-        .map_err(|e| AppError::internal_error(format!("Failed to store chunk: {e}")))?;
+    nc.chunked_uploads
+        .place_chunk(&user.username, upload_id, chunk_name, part)
+        .map_err(session_error)?;
 
     if replaced.is_some() {
         nc.chunked_uploads
@@ -446,24 +449,33 @@ async fn handle_assemble(
     let dest_subpath = extract_files_subpath(&destination, &session.raw_username)
         .ok_or_else(|| AppError::bad_request("Invalid Destination URL"))?;
 
+    let announced = total_length_from(&req)?;
+
+    // Until the end of this request nobody else completes, deletes or changes
+    // the session. When it fails, the client can try again.
+    let claim = nc
+        .chunked_uploads
+        .claim_session(&user.username, upload_id)
+        .await
+        .map_err(session_error)?;
+
     // Counted on disk, not from the in-memory counter, before any ingest.
     let max_upload = state.core.config.storage.max_upload_size;
-    nc.chunked_uploads
-        .forget_session_bytes(&user.username, upload_id);
-    let total = session_bytes_so_far(nc, &user.username, upload_id).await?;
+    let (chunk_paths, total) = claim.chunks().await?;
     refuse_if_session_too_large(total, max_upload)?;
+    if let Some(announced) = announced
+        && announced != total
+    {
+        return Err(AppError::bad_request(format!(
+            "The chunks add up to {total} bytes, not to the announced {announced}"
+        )));
+    }
 
-    // Stream the chunk parts, in order, straight into the CDC chunk store —
-    // no assembled temp file is ever written. Chunking (FastCDC), BLAKE3
-    // hashing, dedup checks and MIME sniffing (magic bytes off the first
-    // part) all happen in that single read pass. The parts stay on disk
-    // until the session cleanup below, so a failed completion is retryable.
-    let chunk_paths = nc
-        .chunked_uploads
-        .ordered_chunk_paths(&user.username, upload_id)
-        .await
-        .map_err(|e| AppError::internal_error(format!("Failed to list chunks: {}", e)))?;
-
+    // The chunk parts are streamed, in order, straight into the CDC chunk
+    // store — no assembled temp file is ever written. Chunking (FastCDC),
+    // BLAKE3 hashing, dedup checks and MIME sniffing (magic bytes off the
+    // first part) all happen in that single read pass. The parts stay on disk
+    // until the session is removed below, so a failed completion is retryable.
     let upload_service = &state.applications.file_upload_service;
 
     // Path-based lookups below scope by `drive_id`. The NC session's
@@ -528,8 +540,9 @@ async fn handle_assemble(
         )
         .await
         .map_err(AppError::from)?;
-    // Cleanup session.
-    let _ = nc.chunked_uploads.cleanup(&user.username, upload_id).await;
+    if let Err(e) = claim.remove().await {
+        tracing::warn!("could not remove finished upload {upload_id}: {e}");
+    }
 
     Ok(with_nc_write_headers(
         Response::builder().status(StatusCode::CREATED),
@@ -542,11 +555,12 @@ async fn handle_assemble(
     .unwrap())
 }
 
-/// DELETE — abort an upload session.
+/// DELETE — abort an upload session, or delete one of its chunks.
 async fn handle_abort(
     state: Arc<AppState>,
     session: &crate::interfaces::nextcloud::session::NcSession,
     upload_id: &str,
+    chunk_name: &str,
 ) -> Result<Response<Body>, AppError> {
     let user = &session.user;
     let nc = state
@@ -554,10 +568,18 @@ async fn handle_abort(
         .as_ref()
         .ok_or_else(|| AppError::internal_error("Nextcloud services unavailable"))?;
 
-    nc.chunked_uploads
-        .cleanup(&user.username, upload_id)
-        .await
-        .map_err(|e| AppError::internal_error(format!("Failed to abort upload: {}", e)))?;
+    // A client that resumes deletes a chunk it wants to send again. That used
+    // to delete the whole session.
+    match chunk_name.trim_matches('/') {
+        "" => nc.chunked_uploads.cleanup(&user.username, upload_id).await,
+        name if is_internal_name(name) => {
+            return Err(AppError::bad_request("Reserved chunk name"));
+        }
+        name => nc
+            .chunked_uploads
+            .delete_chunk(&user.username, upload_id, name),
+    }
+    .map_err(session_error)?;
 
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
@@ -574,6 +596,27 @@ async fn stored_chunk_size(path: &std::path::Path) -> Result<Option<u64>, AppErr
             "Failed to look up chunk: {e}"
         ))),
     }
+}
+
+/// 423 while another request completes or deletes the session.
+fn session_error(e: DomainError) -> AppError {
+    match e.kind {
+        ErrorKind::AlreadyExists => AppError::locked(e.message),
+        _ => AppError::from(e),
+    }
+}
+
+/// `OC-Total-Length`: the size of the whole file, if the client says it.
+fn total_length_from(req: &Request<Body>) -> Result<Option<u64>, AppError> {
+    let Some(value) = req.headers().get("oc-total-length") else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .map(Some)
+        .ok_or_else(|| AppError::bad_request("Invalid OC-Total-Length"))
 }
 
 /// Read `Content-Length` off a request as a `u64`. Returns `None` if
