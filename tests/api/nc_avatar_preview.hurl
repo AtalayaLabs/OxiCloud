@@ -83,6 +83,177 @@ header "Content-Type" startsWith "image/"
 
 
 # ─────────────────────────────────────────────────────────────
+# L4 — A stored picture follows the visibility rules of /api/users.
+#      It was served for any username, which also told that the
+#      account exists. An external user is not visible to bob.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/admin/users
+Authorization: Bearer {{jwt}}
+Content-Type: application/json
+{ "username": "av_guest", "password": "AvatarPass123!", "email": "av_guest@example.com", "role": "user", "is_external": true }
+
+HTTP 201
+[Captures]
+av_guest_id: jsonpath "$.user.id"
+
+
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "av_guest", "password": "AvatarPass123!" }
+
+HTTP 200
+[Captures]
+av_guest_jwt: jsonpath "$.access_token"
+
+
+PUT {{base_url}}/api/auth/me/image
+Authorization: Bearer {{av_guest_jwt}}
+Content-Type: application/json
+{ "image": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=" }
+
+HTTP 200
+
+
+POST {{base_url}}/api/admin/users
+Authorization: Bearer {{jwt}}
+Content-Type: application/json
+{ "username": "av_bob", "password": "AvatarPass123!", "email": "av_bob@example.com", "role": "user" }
+
+HTTP 201
+[Captures]
+av_bob_id: jsonpath "$.user.id"
+
+
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "av_bob", "password": "AvatarPass123!" }
+
+HTTP 200
+[Captures]
+av_bob_jwt: jsonpath "$.access_token"
+
+
+PUT {{base_url}}/api/auth/me/image
+Authorization: Bearer {{av_bob_jwt}}
+Content-Type: application/json
+{ "image": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=" }
+
+HTTP 200
+
+
+POST {{base_url}}/api/auth/app-passwords
+Authorization: Bearer {{av_bob_jwt}}
+Content-Type: application/json
+{ "label": "nc_avatar_preview bob" }
+
+HTTP 200
+[Captures]
+bob_nc_user: jsonpath "$.username"
+bob_nc_password: jsonpath "$.password"
+
+
+# Not visible: the same answer as for an unknown name.
+GET {{base_url}}/index.php/avatar/av_guest/64
+[BasicAuth]
+{{bob_nc_user}}: {{bob_nc_password}}
+
+HTTP 200
+[Asserts]
+header "Content-Type" == "image/svg+xml"
+header "ETag" not exists
+
+
+GET {{base_url}}/remote.php/dav/avatars/av_guest/64.png
+[BasicAuth]
+{{bob_nc_user}}: {{bob_nc_password}}
+
+HTTP 200
+[Asserts]
+header "Content-Type" == "image/svg+xml"
+header "ETag" not exists
+
+
+# His own, a visible one, and with administrator rights.
+GET {{base_url}}/index.php/avatar/av_bob/64
+[BasicAuth]
+{{bob_nc_user}}: {{bob_nc_password}}
+
+HTTP 200
+[Asserts]
+header "Content-Type" == "image/png"
+header "Cache-Control" startsWith "private"
+
+
+GET {{base_url}}/remote.php/dav/avatars/av_bob/64.png
+[BasicAuth]
+{{bob_nc_user}}: {{bob_nc_password}}
+
+HTTP 200
+[Asserts]
+header "Content-Type" == "image/png"
+header "Cache-Control" startsWith "private"
+
+
+GET {{base_url}}/index.php/avatar/av_guest/64
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 200
+[Asserts]
+header "Content-Type" == "image/png"
+header "Cache-Control" startsWith "private"
+
+
+GET {{base_url}}/index.php/avatar/av_bob/64
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 200
+[Asserts]
+header "Content-Type" == "image/png"
+header "Cache-Control" startsWith "private"
+
+
+# A grant between them makes the guest visible.
+GET {{base_url}}/api/folders
+Authorization: Bearer {{av_bob_jwt}}
+
+HTTP 200
+[Captures]
+bob_root: jsonpath "$[0].id"
+
+
+POST {{base_url}}/api/grants
+Authorization: Bearer {{av_bob_jwt}}
+Content-Type: application/json
+{ "subject": { "type": "user", "id": "{{av_guest_id}}" }, "resource": { "type": "folder", "id": "{{bob_root}}" }, "role": "viewer" }
+
+HTTP 201
+
+
+GET {{base_url}}/index.php/avatar/av_guest/64
+[BasicAuth]
+{{bob_nc_user}}: {{bob_nc_password}}
+
+HTTP 200
+[Asserts]
+header "Content-Type" == "image/png"
+header "Cache-Control" startsWith "private"
+
+
+DELETE {{base_url}}/api/admin/users/{{av_guest_id}}
+Authorization: Bearer {{jwt}}
+
+HTTP 200
+
+
+DELETE {{base_url}}/api/admin/users/{{av_bob_id}}
+Authorization: Bearer {{jwt}}
+
+HTTP 200
+
+
+# ─────────────────────────────────────────────────────────────
 # L2 — Preview of a non-existent file id → 404
 #
 # fileId=99999999 is well below any real NC id we'd ever

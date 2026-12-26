@@ -8,6 +8,7 @@ use bytes::Bytes;
 use std::sync::Arc;
 
 use crate::common::di::AppState;
+use crate::interfaces::middleware::auth::AuthUser;
 // Escapes XML special characters so an initial can't break out of the
 // generated SVG. Was a private `xml_escape` here and another in
 // `uploads_handler`; the two had drifted on the apostrophe, so both now
@@ -111,21 +112,24 @@ fn parse_data_uri(uri: &str) -> Option<(String, Vec<u8>)> {
 /// the DAV route (some older clients omit the extension).
 pub async fn handle_dav_avatar(
     state: State<Arc<AppState>>,
+    user: AuthUser,
     Path((username, size_with_ext)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
     let size_str = size_with_ext.strip_suffix(".png").unwrap_or(&size_with_ext);
     let size: u32 = size_str.parse().unwrap_or(64);
-    handle_avatar(state, Path((username, size)), headers).await
+    handle_avatar(state, user, Path((username, size)), headers).await
 }
 
 /// GET /index.php/avatar/{user}/{size}
 ///
 /// Resolution order:
-///   1. Look up the user; if `auth.users.image` holds a `data:…;base64,…`
+///   1. Look up the user, with the visibility rules of `/api/users/{id}`; if
+///      `auth.users.image` holds a `data:…;base64,…`
 ///      URI, decode and serve the original bytes verbatim. This is the
 ///      profile-picture path used by NC desktop / mobile.
-///   2. Otherwise (no row, no image, or unparseable value), generate an
+///   2. Otherwise (no row, not visible, no image, or unparseable value), all
+///      with the same answer, generate an
 ///      SVG tile with the username's initials on a deterministic color.
 ///
 /// Auth lookup failures fall through to the SVG so a transient DB
@@ -133,6 +137,7 @@ pub async fn handle_dav_avatar(
 /// client — the avatar is decorative, not security-critical.
 pub async fn handle_avatar(
     State(state): State<Arc<AppState>>,
+    caller: AuthUser,
     Path((username, size)): Path<(String, u32)>,
     headers: HeaderMap,
 ) -> Response {
@@ -145,9 +150,15 @@ pub async fn handle_avatar(
 
     // ── Stored profile image — preferred when present ───────────
     if let Some(auth_svc) = state.auth_service.as_ref()
+        && let Some(pool) = state.db_pool.as_ref()
         && let Ok(user) = auth_svc
             .auth_application_service
-            .get_user_by_username(&username)
+            .get_user_profile_by_username_with_perms(
+                caller.id,
+                &username,
+                state.core.config.features.expose_system_users,
+                pool,
+            )
             .await
         && let Some(image_uri) = user.image.as_deref()
     {
@@ -167,7 +178,7 @@ pub async fn handle_avatar(
         {
             return Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
-                .header(header::CACHE_CONTROL, "public, max-age=3600")
+                .header(header::CACHE_CONTROL, "private, max-age=3600")
                 .header(header::ETAG, etag)
                 .body(axum::body::Body::empty())
                 .unwrap();
@@ -205,7 +216,7 @@ pub async fn handle_avatar(
                 // Shorter cache than the SVG fallback because users can
                 // re-upload their picture at any time — the URL is the
                 // same so a long immutable cache would pin the old one.
-                .header(header::CACHE_CONTROL, "public, max-age=3600")
+                .header(header::CACHE_CONTROL, "private, max-age=3600")
                 .header(header::ETAG, etag)
                 .body(axum::body::Body::from(final_bytes))
                 .unwrap();
