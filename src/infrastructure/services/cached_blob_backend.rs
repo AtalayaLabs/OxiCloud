@@ -293,6 +293,22 @@ impl BlobStorageBackend for CachedBlobBackend {
     // pays the remote exists-probe per chunk. The local write-through cache
     // population is kept identical — post-upload readers (thumbnail/EXIF/
     // face hooks) hit the cache instead of re-fetching from the remote.
+    fn put_blob_from_bytes_replace(
+        &self,
+        hash: &str,
+        data: Bytes,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<u64, DomainError>> + Send + '_>> {
+        let hash = hash.to_string();
+        Box::pin(async move {
+            let size = self
+                .inner
+                .put_blob_from_bytes_replace(&hash, data.clone())
+                .await?;
+            self.cache_bytes_write_through(hash, &data).await;
+            Ok(size)
+        })
+    }
+
     fn put_blob_from_bytes_unsynced(
         &self,
         hash: &str,
@@ -742,6 +758,42 @@ mod tests {
         assert_eq!(read_range(&cached, &hash, 1, Some(3)).await, b"bc");
         assert!(read_range(&cached, &hash, 3, Some(3)).await.is_empty());
         assert_eq!(read_range(&cached, &hash, 2, None).await, b"cdef");
+    }
+
+    /// The trait default of `replace` keeps an existing object. Each wrapper has
+    /// to pass the call on, or a wrong object stays (Enoiko #193).
+    #[tokio::test]
+    async fn replace_overwrites_through_every_wrapper() {
+        use crate::infrastructure::services::retry_blob_backend::{RetryBlobBackend, RetryPolicy};
+        use crate::infrastructure::services::swappable_blob_backend::SwappableBlobBackend;
+        type Stack = Arc<dyn BlobStorageBackend>;
+        let wrap: [fn(Stack, &Path) -> Stack; 3] = [
+            |inner, _| Arc::new(RetryBlobBackend::new(inner, RetryPolicy::default())),
+            |inner, _| Arc::new(SwappableBlobBackend::new(inner)),
+            |inner, dir| {
+                Arc::new(CachedBlobBackend::new(
+                    inner,
+                    &BlobCacheConfig {
+                        cache_dir: dir.join("cache"),
+                        max_cache_bytes: 1024 * 1024,
+                    },
+                ))
+            },
+        ];
+        for (i, wrap) in wrap.into_iter().enumerate() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let local = Arc::new(LocalBlobBackend::new(dir.path()));
+            let backend = wrap(local.clone(), dir.path());
+            backend.initialize().await.expect("initialize");
+            let hash = blake3::hash(b"right").to_hex().to_string();
+            let wrong = Bytes::from_static(b"wrong");
+            local.put_blob_from_bytes(&hash, wrong).await.expect("seed");
+            backend
+                .put_blob_from_bytes_replace(&hash, Bytes::from_static(b"right"))
+                .await
+                .expect("replace");
+            assert_eq!(read_range(&*local, &hash, 0, None).await, b"right", "{i}");
+        }
     }
 
     /// Delegates everything to an inner backend except `delete_blob`, which

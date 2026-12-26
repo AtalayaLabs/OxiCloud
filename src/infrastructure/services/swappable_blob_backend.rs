@@ -132,6 +132,17 @@ impl BlobStorageBackend for SwappableBlobBackend {
         Box::pin(async move { inner.put_blob_from_bytes(&hash, data).await })
     }
 
+    // Without this the trait default would write only when the object is absent.
+    fn put_blob_from_bytes_replace(
+        &self,
+        hash: &str,
+        data: Bytes,
+    ) -> BoxFut<'_, Result<u64, DomainError>> {
+        let inner = self.current();
+        let hash = hash.to_owned();
+        Box::pin(async move { inner.put_blob_from_bytes_replace(&hash, data).await })
+    }
+
     fn put_blob_from_bytes_unsynced(
         &self,
         hash: &str,
