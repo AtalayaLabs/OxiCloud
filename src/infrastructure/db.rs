@@ -42,6 +42,10 @@ fn redact_db_url(raw: &str) -> String {
                 // authority.
                 let _ = parsed.set_password(Some("redacted"));
             }
+            // `?password=` is accepted as well.
+            if parsed.query_pairs().any(|(key, _)| key == "password") {
+                parsed.set_query(Some("redacted"));
+            }
             parsed.to_string()
         }
         Err(_) => "[unparseable database URL]".to_string(),
@@ -311,6 +315,19 @@ mod redact_tests {
             redact_db_url("postgres://127.0.0.1:5435/oxicloud"),
             "postgres://127.0.0.1:5435/oxicloud"
         );
+    }
+
+    /// The query was logged as it is.
+    #[test]
+    fn redacts_a_password_in_the_query() {
+        for key in ["password", "pass%77ord"] {
+            assert_eq!(
+                redact_db_url(&format!(
+                    "postgres://me@host/db?sslmode=require&{key}=s3cr3t"
+                )),
+                "postgres://me@host/db?redacted"
+            );
+        }
     }
 
     #[test]

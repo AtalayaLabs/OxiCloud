@@ -38,7 +38,7 @@ DUMP="${1:?usage: $0 <dump-file>}"
 # drop `oxicloud` itself (can't drop the DB you're connected to). Both
 # connection strings share credentials from the sandbox setup.
 # In the environment: the arguments of a process are visible to every user.
-export PGPASSWORD="${PGPASSWORD:-postgres}"
+export PGPASSWORD=postgres
 ADMIN="postgres://postgres@localhost:5432/postgres"
 TARGET="postgres://postgres@localhost:5432/oxicloud"
 
