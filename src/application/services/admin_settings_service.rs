@@ -270,6 +270,15 @@ impl AdminSettingsService {
                 ),
             ));
         }
+        // Without both nothing is reloaded: the old provider and its group rules
+        // stayed in force after a 200.
+        if dto.enabled && (dto.issuer_url.trim().is_empty() || dto.client_id.trim().is_empty()) {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "OidcSettings",
+                "OIDC needs an issuer URL and a client ID to be enabled",
+            ));
+        }
         // #1001: refuse a bad path here, not at the next login. Blank = default.
         if let Some(ref v) = dto.groups_claim
             && !v.trim().is_empty()

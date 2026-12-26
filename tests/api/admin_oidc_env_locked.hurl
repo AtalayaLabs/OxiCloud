@@ -64,6 +64,42 @@ HTTP 200
 jsonpath "$.auth.oidc.enabled" == true
 
 
+# Pin: enabled without an issuer or client ID answered 200, saved the rest and
+# kept the old provider running, so a new allowed group was not enforced.
+PUT {{base_url}}/api/admin/settings/oidc
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "enabled": true,
+  "issuer_url": " ",
+  "client_id": "oxicloud-251",
+  "allowed_groups": "staff"
+}
+HTTP 400
+
+
+PUT {{base_url}}/api/admin/settings/oidc
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "enabled": true,
+  "issuer_url": "http://127.0.0.1:9101",
+  "client_id": "",
+  "allowed_groups": "staff"
+}
+HTTP 400
+
+
+# Nothing of a refused save is stored.
+GET {{base_url}}/api/admin/settings/oidc
+Authorization: Bearer {{admin_token}}
+HTTP 200
+[Asserts]
+jsonpath "$.issuer_url" == "http://127.0.0.1:9101"
+jsonpath "$.client_id" == "oxicloud-251"
+jsonpath "$.allowed_groups" == ""
+
+
 # Teardown (and allowed pin): switching it off again goes through.
 PUT {{base_url}}/api/admin/settings/oidc
 Authorization: Bearer {{admin_token}}
