@@ -37,6 +37,22 @@ fn is_valid_blob_hash(hash: &str) -> bool {
     hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// Stored bytes with their stored type. The disposition is what makes the
+/// security-header middleware treat the body as user content.
+fn blob_response(hash: &str, content_type: &str, size: u64, body: Body) -> Response<Body> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, size)
+        .header(
+            header::CONTENT_DISPOSITION,
+            super::file_handler::build_content_disposition(hash, content_type, false),
+        )
+        .header("X-Dedup-Hash", hash)
+        .body(body)
+        .unwrap()
+}
+
 /// Response for the user-facing `GET /api/dedup/check/{hash}`.
 ///
 /// 404 — not just a 200 with `exists: false` — is the signal that the
@@ -520,14 +536,7 @@ impl DedupHandler {
         };
 
         match dedup.read_blob_stream(&hash).await {
-            Ok(stream) => Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, content_type)
-                .header(header::CONTENT_LENGTH, size.to_string())
-                .header("X-Dedup-Hash", &hash)
-                .body(Body::from_stream(stream))
-                .unwrap()
-                .into_response(),
+            Ok(stream) => blob_response(&hash, &content_type, size, Body::from_stream(stream)),
             Err(_) => Response::builder()
                 .status(StatusCode::NOT_FOUND)
                 .header(header::CONTENT_TYPE, "application/json")
@@ -910,6 +919,23 @@ mod tests {
         assert!(!is_valid_blob_hash(&"a".repeat(65))); // too long
         assert!(!is_valid_blob_hash(&"g".repeat(64))); // non-hex
         assert!(!is_valid_blob_hash("")); // empty
+    }
+
+    /// Without a disposition the middleware took an uploaded .html fetched by
+    /// hash for the SPA shell and sent it with no CSP at all.
+    #[test]
+    fn blob_response_marks_the_body_as_user_content() {
+        let hash = "a".repeat(64);
+        let disposition = |mime: &str| {
+            let res = blob_response(&hash, mime, 1, Body::from("x"));
+            res.headers()[header::CONTENT_DISPOSITION]
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert!(disposition("text/html").starts_with("attachment"));
+        assert!(disposition("image/svg+xml").starts_with("attachment"));
+        assert!(disposition("image/png").starts_with("inline"));
     }
 
     #[test]

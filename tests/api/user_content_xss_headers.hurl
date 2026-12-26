@@ -95,6 +95,7 @@ file: file,fixtures/xss-payload.html; text/html
 HTTP 201
 [Captures]
 html_id: jsonpath "$.id"
+html_hash: jsonpath "$.content_hash"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -203,6 +204,7 @@ file: file,fixtures/blue-image.png; image/png
 HTTP 201
 [Captures]
 png_id: jsonpath "$.id"
+png_hash: jsonpath "$.content_hash"
 
 GET {{base_url}}/api/files/{{png_id}}?inline=true
 Authorization: Bearer {{token}}
@@ -295,6 +297,30 @@ DELETE {{base_url}}/webdav/hurl-xss-probe.png
 Authorization: Bearer {{token}}
 
 HTTP *
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 8c — Same bytes by content hash. This route sent the stored
+# type with no disposition, so HTML got the SPA shell's "no CSP".
+# The PNG is the allowed case.
+# ─────────────────────────────────────────────────────────────
+GET {{base_url}}/api/dedup/blob/{{html_hash}}
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Asserts]
+header "Content-Disposition" startsWith "attachment"
+header "Content-Security-Policy" contains "sandbox"
+header "Content-Security-Policy" not contains "allow-scripts"
+header "X-Content-Type-Options" == "nosniff"
+
+GET {{base_url}}/api/dedup/blob/{{png_hash}}
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Asserts]
+header "Content-Disposition" startsWith "inline"
+header "Content-Security-Policy" not contains "sandbox"
 
 
 # ─────────────────────────────────────────────────────────────

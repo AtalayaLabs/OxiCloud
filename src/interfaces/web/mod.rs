@@ -242,6 +242,11 @@ pub fn create_web_routes(
             app_state,
             service_worker_allowed_header,
         ))
+        .layer(axum::middleware::map_response(
+            |response: axum::response::Response| async {
+                crate::interfaces::middleware::security_headers::mark_app_html(response)
+            },
+        ))
 }
 
 /// Canonical-URL redirect map. Each entry is a GET-only path-exact

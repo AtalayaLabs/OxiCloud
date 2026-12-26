@@ -579,7 +579,7 @@ fn render<T: Template>(status: StatusCode, template: T) -> Response {
                 CONTENT_TYPE,
                 HeaderValue::from_static("text/html; charset=utf-8"),
             );
-            response
+            crate::interfaces::middleware::security_headers::mark_app_html(response)
         }
         Err(e) => {
             tracing::error!(
