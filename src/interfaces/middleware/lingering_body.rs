@@ -159,24 +159,31 @@ impl Drop for LingeringBody {
 
 /// Read and discard until the end of `body`, an error or the budget. Returns the bytes read.
 ///
-/// Reads under `undecided` until `verdict` names a budget. At the byte limit of `undecided` it
-/// waits for the verdict rather than stop, as the verdict may allow more. A verdict that never
-/// comes, because the response was abandoned, leaves `undecided` in force.
+/// Reads under `undecided` until `verdict` names a budget. At a limit of `undecided`, the byte
+/// limit or the idle one, it waits for the verdict rather than stop, as the verdict may allow
+/// more. The idle time is counted from the last frame against the budget in force, so a verdict
+/// that arrives while the client pauses applies to that pause too. A verdict that never comes,
+/// because the response was abandoned, leaves `undecided` in force.
 async fn drain(
     mut body: Body,
     mut verdict: watch::Receiver<Option<Budget>>,
     undecided: Budget,
 ) -> u64 {
     let started = Instant::now();
+    let mut last_frame = started;
     let mut read = 0u64;
+    // false once the sender is gone: no verdict can come any more
+    let mut open = true;
     loop {
         let decided = *verdict.borrow_and_update();
+        let pending = decided.is_none() && open;
         let budget = decided.unwrap_or(undecided);
         let Some(left) = budget.total.checked_sub(started.elapsed()) else {
             break;
         };
-        if read >= budget.bytes {
-            if decided.is_some() {
+        let idle_left = budget.idle.saturating_sub(last_frame.elapsed());
+        if read >= budget.bytes || idle_left.is_zero() {
+            if !pending {
                 break;
             }
             match timeout(left, verdict.changed()).await {
@@ -185,12 +192,23 @@ async fn drain(
                 _ => break,
             }
         }
-        match timeout(budget.idle.min(left), body.frame()).await {
-            Ok(Some(Ok(frame))) => {
-                read += frame.data_ref().map_or(0, |d| d.len() as u64);
+        tokio::select! {
+            biased;
+            changed = verdict.changed(), if pending => {
+                if changed.is_err() {
+                    open = false;
+                }
             }
-            // end, error, or the client went quiet
-            _ => break,
+            frame = timeout(idle_left.min(left), body.frame()) => match frame {
+                Ok(Some(Ok(frame))) => {
+                    read += frame.data_ref().map_or(0, |d| d.len() as u64);
+                    last_frame = Instant::now();
+                }
+                // end or error
+                Ok(_) => break,
+                // the client went quiet, or the time is up: the next round decides
+                Err(_) => {}
+            },
         }
     }
     read
@@ -354,6 +372,43 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         tx.send(Some(budget(8 * KIB, 5_000, 1_000))).unwrap();
         assert_eq!(draining.await.unwrap(), 8 * KIB);
+    }
+
+    /// `chunk` bytes, a pause of `pause_ms`, `chunk` bytes again, and the end.
+    fn paused(chunk: u64, pause_ms: u64) -> Body {
+        let part = move || Ok::<_, Infallible>(Bytes::from(vec![0u8; chunk as usize]));
+        let rest = stream::once(async move {
+            tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+            part()
+        });
+        Body::from_stream(stream::once(async move { part() }).chain(rest))
+    }
+
+    // Regression (review of #983): the idle wait of the small budget did not listen for the
+    // verdict, so a client pausing longer than 1 s lost its 409 although the verdict gives it
+    // 5 s. Covers a verdict arriving during the pause and one arriving after the small idle
+    // limit has passed; the old drain stopped at the first chunk in both.
+    #[tokio::test]
+    async fn a_verdict_given_while_the_client_pauses_applies_to_the_pause() {
+        for verdict_after_ms in [50, 200] {
+            let (tx, rx) = watch::channel(None);
+            let draining = tokio::spawn(drain(paused(KIB, 400), rx, budget(u64::MAX, 5_000, 100)));
+            tokio::time::sleep(Duration::from_millis(verdict_after_ms)).await;
+            tx.send(Some(budget(u64::MAX, 5_000, 2_000))).unwrap();
+            assert_eq!(
+                draining.await.unwrap(),
+                2 * KIB,
+                "verdict after {verdict_after_ms} ms"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_verdict_a_pause_ends_the_small_budget() {
+        let (tx, rx) = watch::channel(None);
+        drop(tx);
+        let read = drain(paused(KIB, 400), rx, budget(u64::MAX, 5_000, 100)).await;
+        assert_eq!(read, KIB);
     }
 
     #[tokio::test]
