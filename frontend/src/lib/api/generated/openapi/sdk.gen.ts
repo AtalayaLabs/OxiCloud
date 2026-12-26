@@ -1490,8 +1490,8 @@ export const logout = <ThrowOnError extends boolean = false>(options: Options<Lo
  * Both caps return the uniform 200 (never 429 to anonymous callers,
  * otherwise the status itself becomes an enumeration oracle); the
  * real reason is recorded in the audit channel.
- * Authenticated callers (Authorization header or access cookie
- * present) bypass both limits.
+ * Authenticated callers (a valid token of a live user account) bypass
+ * both limits.
  *
  * Reachable with NO credential at all.
  */

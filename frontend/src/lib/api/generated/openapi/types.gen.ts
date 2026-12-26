@@ -11112,9 +11112,13 @@ export type RefreshTokenData = {
 
 export type RefreshTokenErrors = {
     /**
-     * Refresh token missing, expired, or revoked
+     * Refresh token missing, expired, or revoked, or its key-bound session presented no valid DPoP proof
      */
     401: ApiErrorBody;
+    /**
+     * Request body too large
+     */
+    413: ApiErrorBody;
 };
 
 export type RefreshTokenError = RefreshTokenErrors[keyof RefreshTokenErrors];
