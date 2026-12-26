@@ -124,6 +124,51 @@ jsonpath "$.items[*].resource.id" contains {{test1_id}}
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 7b – "My shares" stars each row on its own (#921: the flags
+# of the whole page come from one lookup)
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/shares
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "item_id": "{{test1_id}}", "item_type": "folder" }
+
+HTTP 201
+[Captures]
+share1_id: jsonpath "$.id"
+
+
+POST {{base_url}}/api/shares
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "item_id": "{{test2_id}}", "item_type": "folder" }
+
+HTTP 201
+[Captures]
+share2_id: jsonpath "$.id"
+
+
+GET {{base_url}}/api/grants/outgoing/resources
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.items[?(@.resource.id == '{{test1_id}}')].resource.is_favorite" == true
+jsonpath "$.items[?(@.resource.id == '{{test2_id}}')].resource.is_favorite" == false
+
+
+DELETE {{base_url}}/api/shares/{{share1_id}}
+Authorization: Bearer {{token}}
+
+HTTP 204
+
+
+DELETE {{base_url}}/api/shares/{{share2_id}}
+Authorization: Bearer {{token}}
+
+HTTP 204
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 8 – Remove hello-renamed.txt from favorites
 # ─────────────────────────────────────────────────────────────
 DELETE {{base_url}}/api/favorites/file/{{file_id}}

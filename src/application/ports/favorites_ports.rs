@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
@@ -91,12 +91,12 @@ pub trait FavoritesRepositoryPort: Send + Sync + 'static {
         reverse: bool,
     ) -> Result<Vec<FavoriteResourceRow>>;
 
-    /// Caller-scoped inline state flags for a single resource — the
-    /// shared enrichment helper called by every single-item handler
+    /// Caller-scoped inline state flags — the shared enrichment helper
+    /// called by every handler
     /// that emits `FileDto` / `FolderDto` to the SPA (get / rename /
     /// move / upload / delta upload / photos / bulk get by ids).
     ///
-    /// Runs one SQL round trip with two `EXISTS` in the SELECT:
+    /// One SQL round trip however many ids (#921), with two `EXISTS` per id:
     ///   * `is_favorite` — `EXISTS on auth.user_favorites` for the
     ///     `(caller_id, resource_id, resource_type)` triple.
     ///   * `is_shared`   — `EXISTS on storage.role_grants` for the
@@ -105,11 +105,11 @@ pub trait FavoritesRepositoryPort: Send + Sync + 'static {
     ///     as `subject_type = 'token'` under the unified model, so
     ///     one EXISTS covers link shares + user grants + group grants.
     ///
-    /// `resource_type` MUST be `"file"` or `"folder"`.
+    /// `resource_type` MUST be `"file"` or `"folder"`. Every id gets an entry.
     async fn caller_flags(
         &self,
         caller_id: Uuid,
         resource_type: &str,
-        resource_id: Uuid,
-    ) -> Result<(bool, bool)>;
+        resource_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, (bool, bool)>>;
 }

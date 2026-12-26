@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tracing::info;
@@ -67,8 +67,7 @@ impl FavoritesService {
     }
 
     /// Shared enrichment helper — computes `is_favorite` + `is_shared`
-    /// for a single resource so single-item handlers (get / rename /
-    /// move / upload / delta upload / photos / bulk get by ids) can
+    /// per resource so handlers can
     /// populate the two wire-contract flags on FileDto / FolderDto
     /// before Json emission. Delegates straight to the repository
     /// port; kept on `FavoritesService` because the port already
@@ -79,10 +78,10 @@ impl FavoritesService {
         &self,
         caller_id: Uuid,
         resource_type: &str,
-        resource_id: Uuid,
-    ) -> Result<(bool, bool)> {
+        resource_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, (bool, bool)>> {
         self.repo
-            .caller_flags(caller_id, resource_type, resource_id)
+            .caller_flags(caller_id, resource_type, resource_ids)
             .await
     }
 }
