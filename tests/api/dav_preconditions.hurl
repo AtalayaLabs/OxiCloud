@@ -9,8 +9,8 @@
 #
 # Post-fix:
 #   * If-Match with the current ETag → write proceeds.
-#   * If-Match with a stale ETag, or on a missing object → 412,
-#     nothing written / deleted.
+#   * If-Match with a stale ETag → 412, nothing written / deleted.
+#   * If-Match on a missing object → 412 for PUT, 404 for DELETE.
 #   * If-None-Match: * on an existing object → 412.
 #   * No conditional header → unchanged behaviour.
 # =============================================================
@@ -239,11 +239,13 @@ If-Match: {{etag_v3}}
 
 HTTP 204
 
+# Was 412: the answer without the header is 404, so the header does not count
+# (RFC 7232 §5).
 DELETE {{base_url}}/caldav/{{pre_cal_id}}/pre-task-1.ics
 Authorization: Bearer {{admin_token}}
 If-Match: {{etag_v3}}
 
-HTTP 412
+HTTP 404
 
 
 # ─────────────────────────────────────────────────────────────
@@ -404,9 +406,196 @@ If-Match: {{card_etag_v2}}
 
 HTTP 204
 
+DELETE {{base_url}}/carddav/{{pre_book_id}}/pre-card-1.vcf
+Authorization: Bearer {{admin_token}}
+If-Match: {{card_etag_v2}}
+
+HTTP 404
+
 
 # ─────────────────────────────────────────────────────────────
-# Step 16 — Cleanup.
+# Step 16 — The headers give no access and tell nothing: a stranger gets
+# 404 with the right ETag, too, a viewer 403.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/admin/users
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "username": "pre_bob", "password": "AccessBob1!", "email": "pre_bob@example.com", "role": "user" }
+
+HTTP 201
+[Captures]
+pre_bob_id: jsonpath "$.user.id"
+
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "pre_bob", "password": "AccessBob1!" }
+
+HTTP 200
+[Captures]
+pre_bob_token: jsonpath "$.access_token"
+
+PUT {{base_url}}/caldav/{{pre_cal_id}}/pre-access.ics
+Authorization: Bearer {{admin_token}}
+Content-Type: text/calendar
+```
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//OxiCloud Tests//EN
+BEGIN:VEVENT
+UID:pre-access
+DTSTAMP:20260601T080000Z
+DTSTART:20260601T100000Z
+DTEND:20260601T110000Z
+SUMMARY:Access
+END:VEVENT
+END:VCALENDAR
+```
+
+HTTP 201
+[Captures]
+calendar_etag: header "ETag"
+
+PUT {{base_url}}/caldav/{{pre_cal_id}}/pre-access.ics
+Authorization: Bearer {{pre_bob_token}}
+If-Match: {{calendar_etag}}
+Content-Type: text/calendar
+```
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//OxiCloud Tests//EN
+BEGIN:VEVENT
+UID:pre-access
+DTSTAMP:20260601T080000Z
+DTSTART:20260601T100000Z
+DTEND:20260601T110000Z
+SUMMARY:Access
+END:VEVENT
+END:VCALENDAR
+```
+
+HTTP 404
+
+DELETE {{base_url}}/caldav/{{pre_cal_id}}/pre-access.ics
+Authorization: Bearer {{pre_bob_token}}
+If-Match: {{calendar_etag}}
+
+HTTP 404
+
+POST {{base_url}}/api/grants
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "subject": { "type": "user", "id": "{{pre_bob_id}}" }, "resource": { "type": "calendar", "id": "{{pre_cal_id}}" }, "role": "viewer" }
+
+HTTP 201
+
+PUT {{base_url}}/caldav/{{pre_cal_id}}/pre-access.ics
+Authorization: Bearer {{pre_bob_token}}
+If-Match: {{calendar_etag}}
+Content-Type: text/calendar
+```
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//OxiCloud Tests//EN
+BEGIN:VEVENT
+UID:pre-access
+DTSTAMP:20260601T080000Z
+DTSTART:20260601T100000Z
+DTEND:20260601T110000Z
+SUMMARY:Access
+END:VEVENT
+END:VCALENDAR
+```
+
+HTTP 403
+
+DELETE {{base_url}}/caldav/{{pre_cal_id}}/pre-access.ics
+Authorization: Bearer {{pre_bob_token}}
+If-Match: {{calendar_etag}}
+
+HTTP 403
+
+GET {{base_url}}/caldav/{{pre_cal_id}}/pre-access.ics
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+header "ETag" == "{{calendar_etag}}"
+
+PUT {{base_url}}/carddav/{{pre_book_id}}/pre-access.vcf
+Authorization: Bearer {{admin_token}}
+Content-Type: text/vcard
+```
+BEGIN:VCARD
+VERSION:3.0
+UID:pre-access
+FN:Access
+N:;Access;;;
+END:VCARD
+```
+
+HTTP 201
+[Captures]
+address_book_etag: header "ETag"
+
+PUT {{base_url}}/carddav/{{pre_book_id}}/pre-access.vcf
+Authorization: Bearer {{pre_bob_token}}
+If-Match: {{address_book_etag}}
+Content-Type: text/vcard
+```
+BEGIN:VCARD
+VERSION:3.0
+UID:pre-access
+FN:Access
+N:;Access;;;
+END:VCARD
+```
+
+HTTP 404
+
+DELETE {{base_url}}/carddav/{{pre_book_id}}/pre-access.vcf
+Authorization: Bearer {{pre_bob_token}}
+If-Match: {{address_book_etag}}
+
+HTTP 404
+
+POST {{base_url}}/api/grants
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "subject": { "type": "user", "id": "{{pre_bob_id}}" }, "resource": { "type": "address_book", "id": "{{pre_book_id}}" }, "role": "viewer" }
+
+HTTP 201
+
+PUT {{base_url}}/carddav/{{pre_book_id}}/pre-access.vcf
+Authorization: Bearer {{pre_bob_token}}
+If-Match: {{address_book_etag}}
+Content-Type: text/vcard
+```
+BEGIN:VCARD
+VERSION:3.0
+UID:pre-access
+FN:Access
+N:;Access;;;
+END:VCARD
+```
+
+HTTP 403
+
+DELETE {{base_url}}/carddav/{{pre_book_id}}/pre-access.vcf
+Authorization: Bearer {{pre_bob_token}}
+If-Match: {{address_book_etag}}
+
+HTTP 403
+
+GET {{base_url}}/carddav/{{pre_book_id}}/pre-access.vcf
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+header "ETag" == "{{address_book_etag}}"
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 17 — Cleanup.
 # ─────────────────────────────────────────────────────────────
 DELETE {{base_url}}/caldav/{{pre_cal_id}}/
 Authorization: Bearer {{admin_token}}

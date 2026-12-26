@@ -973,15 +973,11 @@ async fn handle_delete(
             .await
             .map_err(AppError::from)?;
 
-        // RFC 7232 on DELETE: the target is the contact addressed by the
-        // path (`<UID>.vcf`). A missing contact with If-Match is 412 rather
-        // than 404, as the precondition is evaluated first.
-        if !preconditions.is_empty() {
-            preconditions.check(contact.as_ref().map(|c| c.etag.as_str()))?;
-        }
-
+        // A missing contact is 404, with If-Match, too: preconditions only
+        // count if the request would succeed (RFC 7232 §5).
         let contact = contact
             .ok_or_else(|| AppError::not_found(format!("Contact not found: {}", contact_uid)))?;
+        preconditions.check(Some(&contact.etag))?;
 
         contact_svc
             .delete_contact(&contact.id, user.id)

@@ -1446,12 +1446,14 @@ async fn handle_delete(
         let ical_uid = event_file.trim_end_matches(".ics");
 
         // RFC 7232 on DELETE: the target is the object addressed by the
-        // path (`<UID>.ics`). A missing object with If-Match is 412 rather
-        // than the 404 below, as the precondition is evaluated first.
+        // path (`<UID>.ics`). A missing object is 404 below, with If-Match,
+        // too: preconditions only count if the request would succeed (§5).
         if !preconditions.is_empty() {
             let current =
                 current_object_etag(calendar_service, calendar_id, ical_uid, user.id).await?;
-            preconditions.check(current.as_deref())?;
+            if current.is_some() {
+                preconditions.check(current.as_deref())?;
+            }
         }
 
         // Indexed lookup by iCalendar UID instead of listing the calendar.
