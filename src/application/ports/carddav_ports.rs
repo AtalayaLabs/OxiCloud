@@ -7,6 +7,7 @@ use crate::application::dtos::contact_dto::{
 };
 use crate::common::errors::DomainError;
 use crate::domain::entities::contact::{AddressBook, Contact, ContactGroup};
+use crate::domain::services::authorization::ResourceAccess;
 use uuid::Uuid;
 
 pub type CardDavRepositoryError = DomainError;
@@ -118,6 +119,14 @@ pub trait ContactStoragePort: Send + Sync + 'static {
     ) -> Result<Vec<ContactGroup>, DomainError>;
 }
 
+/// An address book together with what the caller may do with it, for
+/// `current-user-privilege-set` (#897).
+#[derive(Debug, Clone)]
+pub struct AccessibleAddressBook {
+    pub book: AddressBookDto,
+    pub access: ResourceAccess,
+}
+
 pub trait AddressBookUseCase: Send + Sync + 'static {
     // Address Book operations
     async fn create_address_book(
@@ -138,11 +147,11 @@ pub trait AddressBookUseCase: Send + Sync + 'static {
         &self,
         address_book_id: &str,
         user_id: Uuid,
-    ) -> Result<AddressBookDto, DomainError>;
+    ) -> Result<AccessibleAddressBook, DomainError>;
     async fn list_user_address_books(
         &self,
         user_id: Uuid,
-    ) -> Result<Vec<AddressBookDto>, DomainError>;
+    ) -> Result<Vec<AccessibleAddressBook>, DomainError>;
 }
 
 pub trait ContactUseCase: Send + Sync + 'static {
@@ -156,6 +165,14 @@ pub trait ContactUseCase: Send + Sync + 'static {
         &self,
         contact_id: &str,
         update: UpdateContactDto,
+    ) -> Result<ContactDto, DomainError>;
+    /// Replace a contact's content with `vcard`, keeping its id and with it
+    /// its group memberships.
+    async fn update_contact_from_vcard(
+        &self,
+        contact_id: &str,
+        vcard: &str,
+        user_id: Uuid,
     ) -> Result<ContactDto, DomainError>;
     async fn delete_contact(&self, contact_id: &str, user_id: Uuid) -> Result<(), DomainError>;
     async fn get_contact(&self, contact_id: &str, user_id: Uuid)

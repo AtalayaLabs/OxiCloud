@@ -405,6 +405,9 @@ impl Contact {
     pub fn set_anniversary(&mut self, v: Option<NaiveDate>) {
         self.anniversary = v;
     }
+    pub fn set_id(&mut self, id: Uuid) {
+        self.id = id;
+    }
     pub fn set_vcard(&mut self, vcard: String) {
         self.vcard = vcard;
     }

@@ -14,7 +14,8 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::application::adapters::webdav_adapter::{
-    PropFindRequest, PropPatchOp, QualifiedName, WebDavAdapter, is_protected_property,
+    PropFindRequest, PropPatchOp, QualifiedName, WebDavAdapter, dav_privileges,
+    is_protected_property, write_privilege_set,
 };
 use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::application::ports::favorites_ports::FavoritesUseCase;
@@ -24,9 +25,10 @@ use crate::application::ports::file_ports::{
 use crate::application::ports::folder_ports::FolderUseCase;
 use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::application::ports::trash_ports::TrashUseCase;
+use crate::application::services::listing_access::ListingAccess;
 use crate::common::di::AppState;
 use crate::common::mime_detect::filename_from_path;
-use crate::domain::services::authorization::{Permission, Resource, Subject};
+use crate::domain::services::authorization::{Permission, Resource, ResourceAccess, Subject};
 use crate::domain::services::path_service::normalize_storage_name;
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
 use crate::infrastructure::services::webdav_dead_property_store::ResourceRef;
@@ -396,6 +398,13 @@ async fn handle_propfind(
             } else {
                 None
             };
+            let access = ListingAccess::of_collection(
+                &state.authorization,
+                &state.mount_router,
+                user.id,
+                &folder,
+            )
+            .await?;
             Ok(build_nc_streaming_propfind(
                 state.clone(),
                 folder,
@@ -404,6 +413,8 @@ async fn handle_propfind(
                 url_user.to_string(),
                 subpath.to_string(),
                 quota,
+                access,
+                propfind.wants_privileges(),
             ))
         }
         ResolvedResource::File(file) => {
@@ -415,6 +426,9 @@ async fn handle_propfind(
                 .authorization
                 .require(Subject::User(user.id), Permission::Read, resource)
                 .await?;
+            let access =
+                ListingAccess::of_file(&state.authorization, &state.mount_router, user.id, &file)
+                    .await?;
 
             // Batch-check favorites for this single file.
             let favorite_ids = if let Some(fav_svc) = state.favorites_service.as_ref() {
@@ -454,6 +468,7 @@ async fn handle_propfind(
                 subpath,
                 file_id_svc,
                 (&favorite_ids, &dead_props, creation_time),
+                (access, propfind.wants_privileges()),
             )
             .await
             .map_err(|e| AppError::internal_error(format!("XML generation failed: {}", e)))?;
@@ -1819,6 +1834,69 @@ type NcFileExtras<'a> = (
     Option<i64>,
 );
 
+/// The caller's access to a row, and whether the client asked for it as
+/// `d:current-user-privilege-set` too. That one is not in the full property
+/// set every NC row carries: RFC 3744 §5 wants it sent only by name.
+pub type NcRowAccess = (ResourceAccess, bool);
+
+/// `oc:permissions`: S shared, R reshare, M mounted, G read, D delete,
+/// N rename, V move, W write (files), CK create files / folders (folders).
+/// Letters as in Nextcloud's `DavUtil::getDavPermissions`.
+///
+/// A client reads an absent letter as "refused" but an absent *property* as
+/// "everything allowed"; G is always there, so the value is never empty. S and
+/// M are not emitted: `M` makes the desktop client ask before it syncs a
+/// folder, which is a separate decision.
+fn nc_permissions(access: ResourceAccess, is_folder: bool) -> String {
+    let mut letters = String::with_capacity(8);
+    if access.share {
+        letters.push('R');
+    }
+    letters.push('G');
+    if access.delete && !access.pinned {
+        letters.push('D');
+    }
+    if access.update && !access.pinned {
+        letters.push_str("NV");
+    }
+    if is_folder && access.create {
+        letters.push_str("CK");
+    }
+    if !is_folder && access.update {
+        letters.push('W');
+    }
+    letters
+}
+
+/// `ocs:share-permissions`: read 1, update 2, create 4 (folders), delete 8,
+/// share 16. What a share of this resource may grant, so `pinned` does not
+/// apply: a sharee gets rights on the content.
+fn nc_share_permissions(access: ResourceAccess, is_folder: bool) -> u8 {
+    1 | (u8::from(access.update) << 1)
+        | (u8::from(is_folder && access.create) << 2)
+        | (u8::from(access.delete) << 3)
+        | (u8::from(access.share) << 4)
+}
+
+fn write_nc_access<W: std::io::Write>(
+    xml: &mut Writer<W>,
+    (access, privileges): NcRowAccess,
+    is_folder: bool,
+) -> Result<(), String> {
+    write_text_element(xml, "oc:permissions", &nc_permissions(access, is_folder))?;
+    let mut buf = [0u8; 20];
+    write_text_element(
+        xml,
+        "ocs:share-permissions",
+        crate::common::fmt::u64_str(&mut buf, nc_share_permissions(access, is_folder).into()),
+    )?;
+    if privileges {
+        write_privilege_set(xml, "d:", &dav_privileges(access, is_folder)).xml_err()?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn write_nc_file_multistatus<W: std::io::Write>(
     writer: W,
     file: &FileDto,
@@ -1827,6 +1905,7 @@ async fn write_nc_file_multistatus<W: std::io::Write>(
     subpath: &str,
     file_id_svc: Option<&Arc<NextcloudFileIdService>>,
     extras: NcFileExtras<'_>,
+    access: NcRowAccess,
 ) -> Result<(), String> {
     let (favorite_ids, dead_props, creation_time) = extras;
     let (file_id_map, _) = batch_resolve_ids(file_id_svc, &[file.id.as_str()], &[]).await;
@@ -1851,6 +1930,7 @@ async fn write_nc_file_multistatus<W: std::io::Write>(
         favorite_ids,
         dead_props,
         creation_time,
+        access,
     )?;
 
     xml.write_event(Event::End(BytesEnd::new("d:multistatus")))
@@ -1867,6 +1947,7 @@ async fn write_nc_file_multistatus<W: std::io::Write>(
 /// XML is yielded chunk by chunk — memory stays O(batch) and the response
 /// starts flowing immediately, instead of materializing the full listing
 /// plus its entire multistatus (~2 KB/entry) in RAM before the first byte.
+#[allow(clippy::too_many_arguments)]
 fn build_nc_streaming_propfind(
     state: Arc<AppState>,
     folder: FolderDto,
@@ -1875,6 +1956,8 @@ fn build_nc_streaming_propfind(
     username: String,
     subpath: String,
     quota: Option<(i64, Option<i64>)>,
+    access: ListingAccess,
+    privileges: bool,
 ) -> Response<Body> {
     let stream = async_stream::try_stream! {
         let file_id_svc = state.nextcloud.as_ref().map(|n| &n.file_ids);
@@ -1911,7 +1994,7 @@ fn build_nc_streaming_propfind(
             let href = nc_collection_href(&username, &subpath);
             let fid = nc_id_of(&folder_id_map, &folder.id);
             let oc_id = fid.map(|id| format_oc_id(id, file_id_svc));
-            write_folder_response(&mut xml, &folder, &href, (fid, oc_id.as_deref()), &username, &folder_favs, quota, &folder_dead)
+            write_folder_response(&mut xml, &folder, &href, (fid, oc_id.as_deref()), &username, &folder_favs, quota, &folder_dead, (access.own(), privileges))
                 .map_err(std::io::Error::other)?;
         }
         yield Bytes::from(buf);
@@ -1965,7 +2048,7 @@ fn build_nc_streaming_propfind(
                 let fav_items: Vec<(&str, &str)> =
                     batch.iter().map(|f| (f.id.as_str(), "file")).collect();
                 let file_uuids: Vec<&str> = batch.iter().map(|f| f.id.as_str()).collect();
-                let (favs, (file_id_map, _), file_deads, file_meta) = tokio::join!(
+                let (favs, (file_id_map, _), file_deads, file_meta, row_access) = tokio::join!(
                     async {
                         if let Some(fav) = fav_svc {
                             fav.batch_check_favorites(user_id, &fav_items)
@@ -1981,7 +2064,9 @@ fn build_nc_streaming_propfind(
                         &state.repositories.file_metadata_repository,
                         &file_uuids,
                     ),
+                    access.files(&batch),
                 );
+                let row_access = row_access.map_err(|e| std::io::Error::other(e.to_string()))?;
 
                 let mut chunk = Vec::with_capacity(batch_len * 1024);
                 {
@@ -1991,7 +2076,7 @@ fn build_nc_streaming_propfind(
                     // one oc:id buffer (benches/ROUND27.md §H1).
                     let mut href = String::new();
                     let mut oc_buf = String::new();
-                    for file in batch.iter() {
+                    for (file, row_access) in batch.iter().zip(row_access) {
                         let dead = dead_props_for(&file.id, &file_deads);
                         // Only the name varies per row — the encoded
                         // username + parent prefix is computed once
@@ -2017,6 +2102,7 @@ fn build_nc_streaming_propfind(
                             &favs,
                             dead,
                             super::nc_creation_time(&file_meta, &file.id),
+                            (row_access, privileges),
                         )
                         .map_err(std::io::Error::other)?;
                     }
@@ -2052,7 +2138,7 @@ fn build_nc_streaming_propfind(
                 let fav_items: Vec<(&str, &str)> =
                     batch.iter().map(|sf| (sf.id.as_str(), "folder")).collect();
                 let folder_uuids: Vec<&str> = batch.iter().map(|sf| sf.id.as_str()).collect();
-                let (favs, (_, sub_id_map), sub_deads) = tokio::join!(
+                let (favs, (_, sub_id_map), sub_deads, row_access) = tokio::join!(
                     async {
                         if let Some(fav) = fav_svc {
                             fav.batch_check_favorites(user_id, &fav_items)
@@ -2064,7 +2150,9 @@ fn build_nc_streaming_propfind(
                     },
                     batch_resolve_ids(file_id_svc, &[], &folder_uuids),
                     folders_dead_props_map(&state.webdav_dead_props, &batch),
+                    access.folders(&batch),
                 );
+                let row_access = row_access.map_err(|e| std::io::Error::other(e.to_string()))?;
 
                 let mut chunk = Vec::with_capacity(batch.len() * 1024);
                 {
@@ -2073,7 +2161,7 @@ fn build_nc_streaming_propfind(
                     // §M6); likewise one oc:id buffer (benches/ROUND27.md §H1).
                     let mut href = String::new();
                     let mut oc_buf = String::new();
-                    for sf in batch.iter() {
+                    for (sf, row_access) in batch.iter().zip(row_access) {
                         let dead = dead_props_for(&sf.id, &sub_deads);
                         // Collections carry the trailing slash; prefix
                         // precomputed once like the file loop above.
@@ -2089,7 +2177,7 @@ fn build_nc_streaming_propfind(
                             }
                             None => None,
                         };
-                        write_folder_response(&mut xml, sf, &href, (fid, oc_id), &username, &favs, quota, dead)
+                        write_folder_response(&mut xml, sf, &href, (fid, oc_id), &username, &favs, quota, dead, (row_access, privileges))
                             .map_err(std::io::Error::other)?;
                     }
                 }
@@ -2138,6 +2226,7 @@ pub fn write_folder_response<W: std::io::Write>(
     favorite_ids: &HashSet<String>,
     quota: Option<(i64, Option<i64>)>,
     dead_props: &[(QualifiedName, Option<String>)],
+    access: NcRowAccess,
 ) -> Result<(), String> {
     let (file_id, oc_id) = oc_ids;
     xml.write_event(Event::Start(BytesStart::new("d:response")))
@@ -2187,9 +2276,7 @@ pub fn write_folder_response<W: std::io::Write>(
     if let Some(oid) = oc_id {
         write_text_element(xml, "oc:id", oid)?;
     }
-    write_text_element(xml, "oc:permissions", "RGDNVCK")?;
-    // Numeric share-permissions bitmask: Read=1 + Update=2 + Create=4 + Delete=8 + Share=16 = 31
-    write_text_element(xml, "ocs:share-permissions", "31")?;
+    write_nc_access(xml, access, true)?;
     write_text_element(xml, "oc:size", "0")?;
     // RFC 4331 — same account/drive-wide value regardless of which
     // folder entry is being described, mirroring the native WebDAV
@@ -2266,6 +2353,7 @@ pub fn write_file_response<W: std::io::Write>(
     favorite_ids: &HashSet<String>,
     dead_props: &[(QualifiedName, Option<String>)],
     creation_time: Option<i64>,
+    access: NcRowAccess,
 ) -> Result<(), String> {
     let (file_id, oc_id) = oc_ids;
     xml.write_event(Event::Start(BytesStart::new("d:response")))
@@ -2305,9 +2393,7 @@ pub fn write_file_response<W: std::io::Write>(
     if let Some(oid) = oc_id {
         write_text_element(xml, "oc:id", oid)?;
     }
-    write_text_element(xml, "oc:permissions", "RGDNVW")?;
-    // Numeric share-permissions bitmask: Read=1 + Update=2 + Delete=8 + Share=16 = 27
-    write_text_element(xml, "ocs:share-permissions", "27")?;
+    write_nc_access(xml, access, false)?;
     {
         let mut buf = [0u8; 20];
         write_text_element(
@@ -2903,6 +2989,7 @@ mod wire_shape_tests {
             &HashSet::new(),
             &[],
             creation_time,
+            (ResourceAccess::default(), false),
         )
         .expect("write_file_response");
         String::from_utf8(buf.into_inner()).expect("utf-8")
@@ -2920,6 +3007,85 @@ mod wire_shape_tests {
         dto.content_hash = "abcdef0123456789".to_string();
         dto.etag = "abcdef0123456789-1700086400".to_string();
         dto
+    }
+
+    /// #897: both properties were constants, so a Viewer's sync client kept
+    /// pushing edits into a 403. Letters as in Nextcloud's `DavUtil`.
+    #[test]
+    fn nc_permissions_follow_access() {
+        use crate::domain::services::authorization::Role;
+        // (role, folder letters, folder mask, file letters, file mask)
+        for (role, folder, folder_mask, file, file_mask) in [
+            (Role::Viewer, "G", 1, "G", 1),
+            (Role::Contributor, "GCK", 5, "G", 1),
+            (Role::Editor, "GNVCK", 7, "GNVW", 3),
+            (Role::Owner, "RGDNVCK", 31, "RGDNVW", 27),
+        ] {
+            let access = ResourceAccess::from_role(role);
+            assert_eq!(nc_permissions(access, true), folder, "{role:?}");
+            assert_eq!(nc_share_permissions(access, true), folder_mask, "{role:?}");
+            assert_eq!(nc_permissions(access, false), file, "{role:?}");
+            assert_eq!(nc_share_permissions(access, false), file_mask, "{role:?}");
+        }
+        // A drive or mount root: content is writable, the root itself is not
+        // renamed or deleted, and a share of it may still grant everything.
+        let root = ResourceAccess {
+            pinned: true,
+            ..ResourceAccess::from_role(Role::Owner)
+        };
+        assert_eq!(nc_permissions(root, true), "RGCK");
+        assert_eq!(nc_share_permissions(root, true), 31);
+    }
+
+    /// The writers must use the row's access, not a constant (#897).
+    #[test]
+    fn nc_rows_carry_the_callers_access() {
+        use crate::domain::services::authorization::Role;
+        let render = |role, privileges| {
+            let mut buf = Vec::new();
+            let mut xml = Writer::new(&mut buf);
+            let access = (ResourceAccess::from_role(role), privileges);
+            let none = HashSet::new();
+            write_file_response(
+                &mut xml,
+                &fixture_file(),
+                "/f",
+                (None, None),
+                "alice",
+                &none,
+                &[],
+                None,
+                access,
+            )
+            .unwrap();
+            let folder = FolderDto::empty();
+            write_folder_response(
+                &mut xml,
+                &folder,
+                "/d/",
+                (None, None),
+                "alice",
+                &none,
+                None,
+                &[],
+                access,
+            )
+            .unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+        let viewer = render(Role::Viewer, true);
+        assert_eq!(viewer.matches("<oc:permissions>G<").count(), 2, "{viewer}");
+        assert_eq!(viewer.matches("<ocs:share-permissions>1<").count(), 2);
+        assert_eq!(
+            viewer
+                .matches("<d:privilege><d:read/></d:privilege></d:current-user-privilege-set>")
+                .count(),
+            2
+        );
+        let owner = render(Role::Owner, false);
+        assert!(owner.contains("<oc:permissions>RGDNVW<"), "{owner}");
+        assert!(owner.contains("<oc:permissions>RGDNVCK<"), "{owner}");
+        assert!(!owner.contains("privilege-set"));
     }
 
     #[test]

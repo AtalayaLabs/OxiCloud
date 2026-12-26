@@ -253,6 +253,88 @@ HTTP 404
 
 
 # ─────────────────────────────────────────────────────────────
+# #897 — a read-only mount is advertised as such, although the
+# caller owns the drive it sits in. Same host directory, so both
+# mounts list the same entries.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/admin/external-mounts
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "hurl-dav-mount-ro", "host_path": "{{mount_webdav_root}}", "read_only": true, "drive_id": "{{drive_id}}" }
+
+HTTP 201
+[Captures]
+ro_mount_id: jsonpath "$.mount_folder_id"
+
+
+PROPFIND {{base_url}}/webdav/hurl-dav-mount-ro/
+Depth: 1
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop><D:displayname/><D:current-user-privilege-set/></D:prop>
+</D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='hurl-dav-sub']//*[local-name()='privilege']/*[local-name()='read'])" == 1.0
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='hello.txt']//*[local-name()='privilege']/*[local-name()='read'])" == 1.0
+xpath "count(//*[local-name()='privilege']/*[local-name()!='read'])" == 0.0
+
+
+# Control: the writable mount.
+PROPFIND {{base_url}}/webdav/hurl-dav-mount/
+Depth: 1
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop><D:displayname/><D:current-user-privilege-set/></D:prop>
+</D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='hurl-dav-sub']//*[local-name()='privilege']/*[local-name()='all'])" == 1.0
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='hello.txt']//*[local-name()='privilege']/*[local-name()='all'])" == 1.0
+
+
+# Seen from the drive that contains both. A mount root is never
+# renamed or deleted from inside, so it has no D, N or V.
+PROPFIND {{base_url}}/remote.php/dav/files/{{username}}/
+Depth: 1
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 207
+[Asserts]
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='hurl-dav-mount-ro']//*[local-name()='permissions'])" == "G"
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='hurl-dav-mount-ro']//*[local-name()='share-permissions'])" == "1"
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='hurl-dav-mount']//*[local-name()='permissions'])" == "RGCK"
+
+
+PROPFIND {{base_url}}/remote.php/dav/files/{{username}}/hurl-dav-mount-ro/
+Depth: 1
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 207
+[Asserts]
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='hello.txt']//*[local-name()='permissions'])" == "G"
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='hurl-dav-sub']//*[local-name()='permissions'])" == "G"
+
+
+DELETE {{base_url}}/api/admin/external-mounts/{{ro_mount_id}}
+Authorization: Bearer {{token}}
+
+HTTP 204
+
+
+# ─────────────────────────────────────────────────────────────
 # Cleanup — mount content first, through native WebDAV DELETE
 # (`resolve_or_legacy` + `delete_*_with_perms`, mount-aware; mounts
 # have no trash, so this is permanent), then the mount and the app

@@ -15,9 +15,12 @@ use crate::application::adapters::param_encoding::render_param_value;
 use crate::application::adapters::sync_collection_xml;
 use crate::application::adapters::webdav_adapter::{
     PropFindRequest, PropFindType, QualifiedName, Result, WebDavAdapter, WebDavError,
+    dav_privileges, write_privilege_set,
 };
 use crate::application::dtos::address_book_dto::AddressBookDto;
 use crate::application::dtos::contact_dto::ContactDto;
+use crate::application::ports::carddav_ports::AccessibleAddressBook;
+use crate::domain::services::authorization::ResourceAccess;
 
 /// Emit a WebDAV `getetag` value as `"…"` with the surrounding quotes written
 /// as borrowed pre-escaped `&quot;` text events around the escaped etag body.
@@ -185,7 +188,7 @@ impl CardDavAdapter {
     /// Generate a PROPFIND response listing address books
     pub fn generate_addressbooks_propfind_response<W: Write>(
         writer: W,
-        address_books: &[AddressBookDto],
+        address_books: &[AccessibleAddressBook],
         request: &PropFindRequest,
         base_href: &str,
     ) -> Result<()> {
@@ -204,7 +207,7 @@ impl CardDavAdapter {
                 &mut xml_writer,
                 book,
                 request,
-                &format!("{}{}/", base_href, book.id),
+                &format!("{}{}/", base_href, book.book.id),
             )?;
         }
 
@@ -221,7 +224,7 @@ impl CardDavAdapter {
     /// properties clients never find the address books at all.
     pub fn generate_root_propfind_response<W: Write>(
         writer: W,
-        address_books: &[AddressBookDto],
+        address_books: &[AccessibleAddressBook],
         request: &PropFindRequest,
         base_href: &str,
         username: &str,
@@ -243,7 +246,7 @@ impl CardDavAdapter {
                 &mut xml_writer,
                 book,
                 request,
-                &format!("{}{}/", base_href, book.id),
+                &format!("{}{}/", base_href, book.book.id),
             )?;
         }
 
@@ -309,7 +312,7 @@ impl CardDavAdapter {
     /// Generate PROPFIND for a single address book collection + contacts
     pub fn generate_addressbook_collection_propfind<W: Write>(
         writer: W,
-        address_book: &AddressBookDto,
+        address_book: &AccessibleAddressBook,
         contacts: &[ContactDto],
         request: &PropFindRequest,
         base_href: &str,
@@ -334,7 +337,7 @@ impl CardDavAdapter {
     /// [`Self::write_carddav_multistatus_end`].
     pub fn write_collection_head<W: Write>(
         xml_writer: &mut Writer<W>,
-        address_book: &AddressBookDto,
+        address_book: &AccessibleAddressBook,
         request: &PropFindRequest,
         base_href: &str,
     ) -> Result<()> {
@@ -370,7 +373,7 @@ impl CardDavAdapter {
     /// Write address book properties
     fn write_addressbook_response<W: Write>(
         xml_writer: &mut Writer<W>,
-        book: &AddressBookDto,
+        AccessibleAddressBook { book, access }: &AccessibleAddressBook,
         request: &PropFindRequest,
         href: &str,
     ) -> Result<()> {
@@ -384,10 +387,10 @@ impl CardDavAdapter {
         xml_writer.write_event(Event::Start(BytesStart::new("D:prop")))?;
 
         match &request.prop_find_type {
-            PropFindType::AllProp => Self::write_addressbook_all_props(xml_writer, book)?,
+            PropFindType::AllProp => Self::write_addressbook_all_props(xml_writer, book, *access)?,
             PropFindType::PropName => Self::write_addressbook_prop_names(xml_writer)?,
             PropFindType::Prop(props) => {
-                Self::write_addressbook_requested_props(xml_writer, book, props)?
+                Self::write_addressbook_requested_props(xml_writer, book, *access, props)?
             }
         }
 
@@ -406,6 +409,7 @@ impl CardDavAdapter {
     fn write_addressbook_all_props<W: Write>(
         xml_writer: &mut Writer<W>,
         book: &AddressBookDto,
+        access: ResourceAccess,
     ) -> Result<()> {
         // resourcetype: collection + addressbook
         xml_writer.write_event(Event::Start(BytesStart::new("D:resourcetype")))?;
@@ -452,17 +456,7 @@ impl CardDavAdapter {
             xml_writer.write_event(Event::End(BytesEnd::new("CR:addressbook-description")))?;
         }
 
-        // current-user-privilege-set
-        xml_writer.write_event(Event::Start(BytesStart::new(
-            "D:current-user-privilege-set",
-        )))?;
-        xml_writer.write_event(Event::Start(BytesStart::new("D:privilege")))?;
-        xml_writer.write_event(Event::Empty(BytesStart::new("D:read")))?;
-        xml_writer.write_event(Event::End(BytesEnd::new("D:privilege")))?;
-        xml_writer.write_event(Event::Start(BytesStart::new("D:privilege")))?;
-        xml_writer.write_event(Event::Empty(BytesStart::new("D:write")))?;
-        xml_writer.write_event(Event::End(BytesEnd::new("D:privilege")))?;
-        xml_writer.write_event(Event::End(BytesEnd::new("D:current-user-privilege-set")))?;
+        write_privilege_set(xml_writer, "D:", &dav_privileges(access, true))?;
 
         Ok(())
     }
@@ -484,6 +478,7 @@ impl CardDavAdapter {
     fn write_addressbook_requested_props<W: Write>(
         xml_writer: &mut Writer<W>,
         book: &AddressBookDto,
+        access: ResourceAccess,
         props: &[QualifiedName],
     ) -> Result<()> {
         for prop in props {
@@ -540,17 +535,7 @@ impl CardDavAdapter {
                         .write_event(Event::End(BytesEnd::new("CR:supported-address-data")))?;
                 }
                 ("DAV:", "current-user-privilege-set") => {
-                    xml_writer.write_event(Event::Start(BytesStart::new(
-                        "D:current-user-privilege-set",
-                    )))?;
-                    xml_writer.write_event(Event::Start(BytesStart::new("D:privilege")))?;
-                    xml_writer.write_event(Event::Empty(BytesStart::new("D:read")))?;
-                    xml_writer.write_event(Event::End(BytesEnd::new("D:privilege")))?;
-                    xml_writer.write_event(Event::Start(BytesStart::new("D:privilege")))?;
-                    xml_writer.write_event(Event::Empty(BytesStart::new("D:write")))?;
-                    xml_writer.write_event(Event::End(BytesEnd::new("D:privilege")))?;
-                    xml_writer
-                        .write_event(Event::End(BytesEnd::new("D:current-user-privilege-set")))?;
+                    write_privilege_set(xml_writer, "D:", &dav_privileges(access, true))?;
                 }
                 _ => {
                     xml_writer

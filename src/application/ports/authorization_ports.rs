@@ -14,7 +14,7 @@ use crate::common::errors::DomainError;
 use crate::domain::entities::user::UserRole;
 use crate::domain::services::authorization::{
     Grant, GrantCursor, IncomingGrantSummary, OutgoingResourceSummary, Permission, Resource,
-    ResourceKind, Role, Subject,
+    ResourceAccess, ResourceKind, Role, Subject,
 };
 
 /// Discriminates the two denial shapes surfaced by
@@ -153,6 +153,47 @@ pub trait AuthorizationEngine: Send + Sync + 'static {
         permission: Permission,
         resource: Resource,
     ) -> Result<bool, DomainError>;
+
+    /// Whether the drive's `read_only` policy refuses every mutation on
+    /// `resource` whatever the caller's role. Must stay silent: it is asked in
+    /// order to advertise access, and a listing is not a denial.
+    async fn mutations_frozen(&self, _resource: Resource) -> Result<bool, DomainError> {
+        Ok(false)
+    }
+
+    /// [`Self::check`] without the temporary storage-migration freeze. Sync
+    /// clients answer a withdrawn privilege by discarding local changes, so
+    /// the freeze must not be advertised; the write itself is still refused.
+    async fn check_ignoring_migration(
+        &self,
+        subject: Subject,
+        permission: Permission,
+        resource: Resource,
+    ) -> Result<bool, DomainError> {
+        self.check(subject, permission, resource).await
+    }
+
+    /// What `subject` may do with `resource`, for advertising it to a client
+    /// (#897). The caller has already been `require`d `Read`. Emits no
+    /// `authz.denied` line.
+    async fn effective_access(
+        &self,
+        subject: Subject,
+        resource: Resource,
+    ) -> Result<ResourceAccess, DomainError> {
+        // `check` audits every freeze refusal, so ask about the freeze first.
+        if self.mutations_frozen(resource).await? {
+            return Ok(ResourceAccess::default());
+        }
+        let may = |permission| self.check_ignoring_migration(subject, permission, resource);
+        Ok(ResourceAccess {
+            create: may(Permission::Create).await?,
+            update: may(Permission::Update).await?,
+            delete: may(Permission::Delete).await?,
+            share: may(Permission::Share).await?,
+            pinned: false,
+        })
+    }
 
     /// Batched `check(subject, Read, File(id))` over a result page: returns
     /// the subset of `file_ids` the subject may read. Semantically identical
@@ -504,6 +545,7 @@ pub(crate) mod test_support {
     /// `check` was called in, so short-circuiting is observable.
     pub(crate) struct FakeEngine {
         allowed: Vec<Subject>,
+        frozen: bool,
         seen: Mutex<Vec<Subject>>,
     }
 
@@ -511,7 +553,14 @@ pub(crate) mod test_support {
         pub(crate) fn granting(allowed: Vec<Subject>) -> Self {
             Self {
                 allowed,
+                frozen: false,
                 seen: Mutex::new(Vec::new()),
+            }
+        }
+        pub(crate) fn frozen(allowed: Vec<Subject>) -> Self {
+            Self {
+                frozen: true,
+                ..Self::granting(allowed)
             }
         }
         pub(crate) fn checked(&self) -> Vec<Subject> {
@@ -520,6 +569,9 @@ pub(crate) mod test_support {
     }
 
     impl AuthorizationEngine for FakeEngine {
+        async fn mutations_frozen(&self, _: Resource) -> Result<bool, DomainError> {
+            Ok(self.frozen)
+        }
         async fn check(
             &self,
             subject: Subject,
@@ -699,5 +751,28 @@ mod system_admin_tests {
             system_admin_denial_reason(Subject::Token(id), UserRole::Admin, false, true),
             Some("unsupported_subject")
         );
+    }
+}
+
+#[cfg(test)]
+mod effective_access_tests {
+    use super::test_support::FakeEngine;
+    use super::*;
+
+    /// #897: `check` audits each freeze refusal, so advertising access to a
+    /// frozen drive must not reach it — a sync client polls every few seconds.
+    #[tokio::test]
+    async fn a_freeze_is_advertised_without_asking_check() {
+        let caller = Subject::User(Uuid::new_v4());
+        let folder = Resource::Folder(Uuid::new_v4());
+
+        let frozen = FakeEngine::frozen(vec![caller]);
+        let access = frozen.effective_access(caller, folder).await.unwrap();
+        assert_eq!(access, ResourceAccess::default());
+        assert!(frozen.checked().is_empty());
+
+        let normal = FakeEngine::granting(vec![caller]);
+        let access = normal.effective_access(caller, folder).await.unwrap();
+        assert!(access.is_full());
     }
 }

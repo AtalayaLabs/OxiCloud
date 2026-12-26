@@ -1,6 +1,7 @@
 use crate::application::adapters::sync_collection_xml;
 use crate::application::dtos::file_dto::FileDto;
 use crate::application::dtos::folder_dto::FolderDto;
+use crate::domain::services::authorization::ResourceAccess;
 use chrono::Utc;
 use quick_xml::{
     Reader, Writer,
@@ -152,6 +153,17 @@ impl PropFindRequest {
             }),
         }
     }
+
+    /// Whether the client asked for `current-user-privilege-set`. Only by
+    /// name: RFC 3744 §5 keeps the ACL properties out of `allprop`.
+    pub fn wants_privileges(&self) -> bool {
+        match &self.prop_find_type {
+            PropFindType::AllProp | PropFindType::PropName => false,
+            PropFindType::Prop(props) => props
+                .iter()
+                .any(|p| p.namespace == "DAV:" && p.name == "current-user-privilege-set"),
+        }
+    }
 }
 
 /// Parsed RFC 6578 `<D:sync-collection>` REPORT request.
@@ -206,60 +218,48 @@ pub enum LockType {
     Write,
 }
 
-/// Extra property context for Nextcloud/ownCloud WebDAV extensions.
-#[derive(Debug, Clone)]
-pub struct NextcloudPropContext {
-    pub file_id: Option<i64>,
-    pub oc_id: Option<String>,
-    pub owner_id: Option<String>,
-    pub owner_display_name: Option<String>,
-    pub permissions: String,
-    pub size: u64,
-    pub has_preview: bool,
-    pub is_encrypted: bool,
-    pub mount_type: String,
-    pub contained_file_count: u64,
-    pub contained_folder_count: u64,
+/// RFC 3744 privileges a caller with `access` holds on a file or folder
+/// (#897). Clients such as DAVx5 treat a missing set as "everything allowed",
+/// so a read-only caller has to be told.
+///
+/// `bind` and `unbind` are about a collection's *members* (RFC 3744 §3.9,
+/// §3.10), and DAVx5 reads them that way: whether a file may be deleted comes
+/// from its parent. So `pinned` has no bearing here and a file gets neither.
+pub(crate) fn dav_privileges(access: ResourceAccess, is_collection: bool) -> Vec<&'static str> {
+    if access.is_full() {
+        return vec!["all"];
+    }
+    let mut privileges = vec!["read"];
+    if access.create && is_collection {
+        privileges.push("bind");
+    }
+    if access.update {
+        privileges.extend(["write-content", "write-properties"]);
+    }
+    if access.delete && is_collection {
+        privileges.push("unbind");
+    }
+    privileges
 }
 
-impl NextcloudPropContext {
-    pub fn for_folder(
-        file_id: Option<i64>,
-        oc_id: Option<String>,
-        owner: &str,
-        contained_files: u64,
-        contained_folders: u64,
-    ) -> Self {
-        Self {
-            file_id,
-            oc_id,
-            owner_id: Some(owner.to_string()),
-            owner_display_name: Some(owner.to_string()),
-            permissions: "RGDNVCK".to_string(),
-            size: 0,
-            has_preview: false,
-            is_encrypted: false,
-            mount_type: "dir".to_string(),
-            contained_file_count: contained_files,
-            contained_folder_count: contained_folders,
-        }
+/// Write `current-user-privilege-set`. `prefix` is the document's prefix for
+/// `DAV:`, colon included.
+pub(crate) fn write_privilege_set<W: Write>(
+    xml_writer: &mut Writer<W>,
+    prefix: &str,
+    privileges: &[&str],
+) -> std::io::Result<()> {
+    let set = format!("{prefix}current-user-privilege-set");
+    let item = format!("{prefix}privilege");
+    xml_writer.write_event(Event::Start(BytesStart::new(set.as_str())))?;
+    for privilege in privileges {
+        xml_writer.write_event(Event::Start(BytesStart::new(item.as_str())))?;
+        xml_writer.write_event(Event::Empty(BytesStart::new(format!(
+            "{prefix}{privilege}"
+        ))))?;
+        xml_writer.write_event(Event::End(BytesEnd::new(item.as_str())))?;
     }
-
-    pub fn for_file(file_id: Option<i64>, oc_id: Option<String>, owner: &str, size: u64) -> Self {
-        Self {
-            file_id,
-            oc_id,
-            owner_id: Some(owner.to_string()),
-            owner_display_name: Some(owner.to_string()),
-            permissions: "RGDNVW".to_string(),
-            size,
-            has_preview: false,
-            is_encrypted: false,
-            mount_type: "file".to_string(),
-            contained_file_count: 0,
-            contained_folder_count: 0,
-        }
-    }
+    xml_writer.write_event(Event::End(BytesEnd::new(set.as_str())))
 }
 
 /// Defense-in-depth cap on attributes per XML element in WebDAV request
@@ -479,13 +479,19 @@ impl WebDavAdapter {
     /// other property this server doesn't support. Unlimited accounts have
     /// `quota-used-bytes` known but `quota-available-bytes` unknown (see
     /// `resolve_quota` in `webdav_handler.rs`).
-    fn folder_prop_is_known(prop: &QualifiedName, quota: Option<(i64, Option<i64>)>) -> bool {
+    /// `access` follows the same rule: known only when the caller resolved it.
+    fn folder_prop_is_known(
+        prop: &QualifiedName,
+        quota: Option<(i64, Option<i64>)>,
+        access: Option<ResourceAccess>,
+    ) -> bool {
         if prop.namespace != "DAV:" {
             return false;
         }
         match prop.name.as_str() {
             "resourcetype" | "displayname" | "creationdate" | "getlastmodified" | "getetag"
             | "getcontentlength" | "getcontenttype" => true,
+            "current-user-privilege-set" => access.is_some(),
             "quota-used-bytes" => quota.is_some(),
             "quota-available-bytes" => quota.is_some_and(|(_, available)| available.is_some()),
             _ => false,
@@ -605,18 +611,14 @@ impl WebDavAdapter {
         })
     }
 
-    fn file_prop_is_known(prop: &QualifiedName) -> bool {
+    fn file_prop_is_known(prop: &QualifiedName, access: Option<ResourceAccess>) -> bool {
         prop.namespace == "DAV:"
-            && matches!(
-                prop.name.as_str(),
-                "resourcetype"
-                    | "displayname"
-                    | "getcontenttype"
-                    | "getcontentlength"
-                    | "creationdate"
-                    | "getlastmodified"
-                    | "getetag"
-            )
+            && match prop.name.as_str() {
+                "resourcetype" | "displayname" | "getcontenttype" | "getcontentlength"
+                | "creationdate" | "getlastmodified" | "getetag" => true,
+                "current-user-privilege-set" => access.is_some(),
+                _ => false,
+            }
     }
 
     /// Write a single qualified name as an empty XML element with proper namespace declaration.
@@ -711,9 +713,17 @@ impl WebDavAdapter {
         folder: &FolderDto,
         request: &PropFindRequest,
         href: &str,
-        quota: Option<(i64, Option<i64>)>,
+        access: Option<ResourceAccess>,
     ) -> Result<()> {
-        Self::write_folder_response_with_dead_props(xml_writer, folder, request, href, &[], quota)
+        Self::write_folder_response_with_dead_props(
+            xml_writer,
+            folder,
+            request,
+            href,
+            &[],
+            None,
+            access,
+        )
     }
 
     /// `quota` is `Some((used_bytes, available_bytes))` for the caller's
@@ -730,6 +740,7 @@ impl WebDavAdapter {
         href: &str,
         dead_props: &[(QualifiedName, Option<String>)],
         quota: Option<(i64, Option<i64>)>,
+        access: Option<ResourceAccess>,
     ) -> Result<()> {
         xml_writer.write_event(Event::Start(BytesStart::new("D:response")))?;
 
@@ -762,12 +773,14 @@ impl WebDavAdapter {
                 // `partition` built two throwaway Vecs per row.
                 let truly_unknown: Vec<_> = props
                     .iter()
-                    .filter(|p| !Self::folder_prop_is_known(p, quota) && !dead_name_set.contains(p))
+                    .filter(|p| {
+                        !Self::folder_prop_is_known(p, quota, access) && !dead_name_set.contains(p)
+                    })
                     .collect();
 
                 xml_writer.write_event(Event::Start(BytesStart::new("D:propstat")))?;
                 xml_writer.write_event(Event::Start(BytesStart::new("D:prop")))?;
-                Self::write_folder_requested_props(xml_writer, folder, props, quota)?;
+                Self::write_folder_requested_props(xml_writer, folder, props, quota, access)?;
                 xml_writer.write_event(Event::End(BytesEnd::new("D:prop")))?;
                 xml_writer.write_event(Event::Start(BytesStart::new("D:status")))?;
                 xml_writer.write_event(Event::Text(BytesText::new("HTTP/1.1 200 OK")))?;
@@ -809,8 +822,9 @@ impl WebDavAdapter {
         file: &FileDto,
         request: &PropFindRequest,
         href: &str,
+        access: Option<ResourceAccess>,
     ) -> Result<()> {
-        Self::write_file_response_with_dead_props(xml_writer, file, request, href, &[])
+        Self::write_file_response_with_dead_props(xml_writer, file, request, href, &[], access)
     }
 
     fn write_file_response_with_dead_props<W: Write>(
@@ -819,6 +833,7 @@ impl WebDavAdapter {
         request: &PropFindRequest,
         href: &str,
         dead_props: &[(QualifiedName, Option<String>)],
+        access: Option<ResourceAccess>,
     ) -> Result<()> {
         xml_writer.write_event(Event::Start(BytesStart::new("D:response")))?;
 
@@ -851,12 +866,12 @@ impl WebDavAdapter {
                 // Vecs per row.
                 let truly_unknown: Vec<_> = props
                     .iter()
-                    .filter(|p| !Self::file_prop_is_known(p) && !dead_name_set.contains(p))
+                    .filter(|p| !Self::file_prop_is_known(p, access) && !dead_name_set.contains(p))
                     .collect();
 
                 xml_writer.write_event(Event::Start(BytesStart::new("D:propstat")))?;
                 xml_writer.write_event(Event::Start(BytesStart::new("D:prop")))?;
-                Self::write_file_requested_props(xml_writer, file, props)?;
+                Self::write_file_requested_props(xml_writer, file, props, access)?;
                 xml_writer.write_event(Event::End(BytesEnd::new("D:prop")))?;
                 xml_writer.write_event(Event::Start(BytesStart::new("D:status")))?;
                 xml_writer.write_event(Event::Text(BytesText::new("HTTP/1.1 200 OK")))?;
@@ -1120,6 +1135,7 @@ impl WebDavAdapter {
         folder: &FolderDto,
         props: &[QualifiedName],
         quota: Option<(i64, Option<i64>)>,
+        access: Option<ResourceAccess>,
     ) -> Result<()> {
         for prop in props {
             if prop.namespace == "DAV:" {
@@ -1160,6 +1176,11 @@ impl WebDavAdapter {
                         xml_writer
                             .write_event(Event::Text(BytesText::new("httpd/unix-directory")))?;
                         xml_writer.write_event(Event::End(BytesEnd::new("D:getcontenttype")))?;
+                    }
+                    "current-user-privilege-set" => {
+                        if let Some(access) = access {
+                            write_privilege_set(xml_writer, "D:", &dav_privileges(access, true))?;
+                        }
                     }
                     "quota-used-bytes" => {
                         if let Some((used, _)) = quota {
@@ -1203,6 +1224,7 @@ impl WebDavAdapter {
         xml_writer: &mut Writer<W>,
         file: &FileDto,
         props: &[QualifiedName],
+        access: Option<ResourceAccess>,
     ) -> Result<()> {
         for prop in props {
             if prop.namespace == "DAV:" {
@@ -1232,6 +1254,11 @@ impl WebDavAdapter {
                     }
                     "getetag" => {
                         Self::write_etag_quoted(xml_writer, &file.etag)?;
+                    }
+                    "current-user-privilege-set" => {
+                        if let Some(access) = access {
+                            write_privilege_set(xml_writer, "D:", &dav_privileges(access, false))?;
+                        }
                     }
                     _ => {
                         // Unknown prop — skipped here; caller writes 404 propstat.
@@ -1686,8 +1713,9 @@ impl WebDavAdapter {
         folder: &FolderDto,
         request: &PropFindRequest,
         href: &str,
+        access: Option<ResourceAccess>,
     ) -> Result<()> {
-        Self::write_folder_response(writer, folder, request, href, None)
+        Self::write_folder_response(writer, folder, request, href, access)
     }
 
     /// Writes a single `<D:response>` element for a file, including dead properties.
@@ -1696,8 +1724,9 @@ impl WebDavAdapter {
         file: &FileDto,
         request: &PropFindRequest,
         href: &str,
+        access: Option<ResourceAccess>,
     ) -> Result<()> {
-        Self::write_file_response(writer, file, request, href)
+        Self::write_file_response(writer, file, request, href, access)
     }
 
     /// Writes a folder entry including dead (custom) properties.
@@ -1708,9 +1737,10 @@ impl WebDavAdapter {
         href: &str,
         dead_props: &[(QualifiedName, Option<String>)],
         quota: Option<(i64, Option<i64>)>,
+        access: Option<ResourceAccess>,
     ) -> Result<()> {
         Self::write_folder_response_with_dead_props(
-            writer, folder, request, href, dead_props, quota,
+            writer, folder, request, href, dead_props, quota, access,
         )
     }
 
@@ -1721,8 +1751,9 @@ impl WebDavAdapter {
         request: &PropFindRequest,
         href: &str,
         dead_props: &[(QualifiedName, Option<String>)],
+        access: Option<ResourceAccess>,
     ) -> Result<()> {
-        Self::write_file_response_with_dead_props(writer, file, request, href, dead_props)
+        Self::write_file_response_with_dead_props(writer, file, request, href, dead_props, access)
     }
 
     /// Generate the RFC 6578 §3.7 sync-collection response for the
@@ -1738,11 +1769,12 @@ impl WebDavAdapter {
     /// `subfolders`/`files`/`deleted` all take already-encoded hrefs —
     /// encoding is the handler's job (`PATH_SEGMENT_ENCODE_SET` in
     /// `webdav_handler.rs`), matching how every other `write_*_entry*`
-    /// caller in this module is fed pre-built hrefs.
+    /// caller in this module is fed pre-built hrefs. The access beside each
+    /// href is `None` unless the client asked for its privileges.
     pub fn generate_sync_collection_response<W: Write>(
         writer: W,
-        subfolders: &[(FolderDto, String)],
-        files: &[(FileDto, String)],
+        subfolders: &[(FolderDto, String, Option<ResourceAccess>)],
+        files: &[(FileDto, String, Option<ResourceAccess>)],
         deleted: &[String],
         request: &PropFindRequest,
         sync_token: &str,
@@ -1753,11 +1785,11 @@ impl WebDavAdapter {
             BytesStart::new("D:multistatus").with_attributes([("xmlns:D", "DAV:")]),
         ))?;
 
-        for (subfolder, href) in subfolders {
-            Self::write_folder_entry(&mut xml_writer, subfolder, request, href)?;
+        for (subfolder, href, access) in subfolders {
+            Self::write_folder_entry(&mut xml_writer, subfolder, request, href, *access)?;
         }
-        for (file, href) in files {
-            Self::write_file_entry(&mut xml_writer, file, request, href)?;
+        for (file, href, access) in files {
+            Self::write_file_entry(&mut xml_writer, file, request, href, *access)?;
         }
         for href in deleted {
             sync_collection_xml::write_deleted_response(&mut xml_writer, "D:", href)?;
@@ -1841,7 +1873,7 @@ pub mod bench {
         dead_props: &[(QualifiedName, Option<String>)],
     ) -> Result<()> {
         WebDavAdapter::write_file_response_with_dead_props(
-            xml_writer, file, request, href, dead_props,
+            xml_writer, file, request, href, dead_props, None,
         )
     }
 
@@ -1854,7 +1886,7 @@ pub mod bench {
         quota: Option<(i64, Option<i64>)>,
     ) -> Result<()> {
         WebDavAdapter::write_folder_response_with_dead_props(
-            xml_writer, folder, request, href, dead_props, quota,
+            xml_writer, folder, request, href, dead_props, quota, None,
         )
     }
 }
@@ -1894,7 +1926,7 @@ mod wire_shape_tests {
         let request = PropFindRequest {
             prop_find_type: PropFindType::AllProp,
         };
-        WebDavAdapter::write_file_entry(&mut writer, &file, &request, "/webdav/x.txt")
+        WebDavAdapter::write_file_entry(&mut writer, &file, &request, "/webdav/x.txt", None)
             .expect("write_file_entry");
         String::from_utf8(buf.into_inner()).expect("utf-8")
     }
@@ -1905,9 +1937,95 @@ mod wire_shape_tests {
         let request = PropFindRequest {
             prop_find_type: PropFindType::AllProp,
         };
-        WebDavAdapter::write_folder_entry(&mut writer, &folder, &request, "/webdav/dir/")
+        WebDavAdapter::write_folder_entry(&mut writer, &folder, &request, "/webdav/dir/", None)
             .expect("write_folder_entry");
         String::from_utf8(buf.into_inner()).expect("utf-8")
+    }
+
+    fn render_privileges(access: Option<ResourceAccess>, folder: bool) -> String {
+        let mut buf = Vec::new();
+        let mut writer = Writer::new(&mut buf);
+        let request = PropFindRequest {
+            prop_find_type: PropFindType::Prop(vec![QualifiedName::new(
+                "DAV:",
+                "current-user-privilege-set",
+            )]),
+        };
+        if folder {
+            WebDavAdapter::write_folder_entry(
+                &mut writer,
+                &fixture_folder(),
+                &request,
+                "/webdav/dir/",
+                access,
+            )
+        } else {
+            WebDavAdapter::write_file_entry(
+                &mut writer,
+                &fixture_file(),
+                &request,
+                "/webdav/x.txt",
+                access,
+            )
+        }
+        .expect("write entry");
+        String::from_utf8(buf).expect("utf-8")
+    }
+
+    /// #897: `/webdav/` answered 404 for the privilege set, which DAVx5 reads
+    /// as "everything allowed", so a Viewer was offered every edit.
+    #[test]
+    fn privilege_set_follows_access() {
+        use crate::domain::services::authorization::Role;
+        let all = [
+            "read",
+            "bind",
+            "unbind",
+            "write-content",
+            "write-properties",
+            "write",
+            "all",
+        ];
+        let cases: [(Role, &[&str], &[&str]); 4] = [
+            (Role::Viewer, &["read"], &["read"]),
+            (Role::Contributor, &["read", "bind"], &["read"]),
+            (
+                Role::Editor,
+                &["read", "bind", "write-content", "write-properties"],
+                &["read", "write-content", "write-properties"],
+            ),
+            (Role::Owner, &["all"], &["all"]),
+        ];
+        for (role, on_folder, on_file) in cases {
+            for (is_folder, expected) in [(true, on_folder), (false, on_file)] {
+                let xml = render_privileges(Some(ResourceAccess::from_role(role)), is_folder);
+                assert!(xml.contains("<D:current-user-privilege-set>"), "{xml}");
+                assert!(!xml.contains("404"), "{xml}");
+                for privilege in all {
+                    assert_eq!(
+                        xml.contains(&format!("<D:privilege><D:{privilege}/></D:privilege>")),
+                        expected.contains(&privilege),
+                        "{role:?} folder={is_folder}: {privilege} in {xml}"
+                    );
+                }
+            }
+        }
+        // Not resolved: an honest 404, never an empty or invented set.
+        assert!(render_privileges(None, true).contains("404"));
+    }
+
+    #[test]
+    fn privileges_are_wanted_only_by_name() {
+        let by = |prop_find_type| PropFindRequest { prop_find_type }.wants_privileges();
+        assert!(!by(PropFindType::AllProp));
+        assert!(!by(PropFindType::PropName));
+        assert!(!by(PropFindType::Prop(vec![QualifiedName::new(
+            "DAV:", "getetag"
+        )])));
+        assert!(by(PropFindType::Prop(vec![QualifiedName::new(
+            "DAV:",
+            "current-user-privilege-set"
+        )])));
     }
 
     fn fixture_file() -> FileDto {

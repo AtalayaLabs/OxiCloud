@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::application::adapters::sync_collection_xml;
 use crate::application::adapters::webdav_adapter::{
     PropFindRequest, PropFindType, QualifiedName, Result, WebDavAdapter, WebDavError,
+    write_privilege_set,
 };
 use crate::application::dtos::calendar_dto::{CalendarDto, CalendarEventDto, CalendarTodoDto};
 use crate::application::ports::calendar_ports::{AccessibleCalendar, CalendarAccess};
@@ -356,10 +357,10 @@ pub(crate) fn bundle_to_calendar_body<T: CalendarObjectRow>(bundle: &[&T]) -> St
 /// that `CalendarService::update_calendar` would refuse.
 fn dav_privileges(access: CalendarAccess) -> &'static [&'static str] {
     match access {
-        CalendarAccess::Read => &["D:read"],
-        CalendarAccess::Contribute => &["D:read", "D:bind"],
-        CalendarAccess::Edit => &["D:read", "D:write-content", "D:bind", "D:unbind"],
-        CalendarAccess::Own => &["D:all"],
+        CalendarAccess::Read => &["read"],
+        CalendarAccess::Contribute => &["read", "bind"],
+        CalendarAccess::Edit => &["read", "write-content", "bind", "unbind"],
+        CalendarAccess::Own => &["all"],
     }
 }
 
@@ -368,16 +369,11 @@ fn write_current_user_privilege_set<W: Write>(
     xml_writer: &mut Writer<W>,
     access: CalendarAccess,
 ) -> Result<()> {
-    xml_writer.write_event(Event::Start(BytesStart::new(
-        "D:current-user-privilege-set",
-    )))?;
-    for privilege in dav_privileges(access) {
-        xml_writer.write_event(Event::Start(BytesStart::new("D:privilege")))?;
-        xml_writer.write_event(Event::Empty(BytesStart::new(*privilege)))?;
-        xml_writer.write_event(Event::End(BytesEnd::new("D:privilege")))?;
-    }
-    xml_writer.write_event(Event::End(BytesEnd::new("D:current-user-privilege-set")))?;
-    Ok(())
+    Ok(write_privilege_set(
+        xml_writer,
+        "D:",
+        dav_privileges(access),
+    )?)
 }
 
 /// CalDAV report type

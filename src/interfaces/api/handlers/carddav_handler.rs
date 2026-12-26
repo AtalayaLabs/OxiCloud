@@ -35,7 +35,9 @@ use crate::application::adapters::uid_from_multiget_href;
 use crate::application::adapters::webdav_adapter::{PropFindRequest, PropFindType};
 use crate::application::dtos::address_book_dto::{CreateAddressBookDto, UpdateAddressBookDto};
 use crate::application::dtos::contact_dto::{ContactDto, CreateContactVCardDto};
-use crate::application::ports::carddav_ports::{AddressBookUseCase, ContactUseCase};
+use crate::application::ports::carddav_ports::{
+    AccessibleAddressBook, AddressBookUseCase, ContactUseCase,
+};
 use crate::application::services::carddav_sync_collection_service::CarddavSyncCollectionService;
 use crate::application::services::contact_service::ContactService;
 use crate::common::di::AppState;
@@ -289,7 +291,7 @@ fn build_streaming_contacts_report(
 /// book's own response), one chunk per cursor page, footer.
 fn build_streaming_book_propfind(
     contact_svc: Arc<ContactService>,
-    address_book: crate::application::dtos::address_book_dto::AddressBookDto,
+    address_book: AccessibleAddressBook,
     propfind_request: PropFindRequest,
     address_book_id: String,
     base_href: String,
@@ -816,25 +818,12 @@ async fn handle_put(
     };
 
     if let Some(existing_contact) = existing {
-        // Update: delete + recreate from vCard. `AppError::from` maps
-        // the domain-error ErrorKind onto the right status code:
-        // NotFound → 404 (contact/address-book gone), AccessDenied →
-        // 403, InvalidInput → 400 (malformed vCard PUT from the
-        // client). Naive `internal_error(...)` wrapping used to hide
-        // all client-input bugs as 500 — same class of bug as the
-        // CalDAV `create_event_from_ical` path (see #545).
-        contact_svc
-            .delete_contact(&existing_contact.id, user.id)
-            .await
-            .map_err(AppError::from)?;
-
-        let create_dto = CreateContactVCardDto {
-            address_book_id: address_book_id.to_string(),
-            vcard: vcard_data,
-            user_id: user.id.to_string(),
-        };
+        // In place (#897): delete + recreate needed `Delete`, dropped the
+        // contact's groups, and lost it when the recreate failed.
+        // `AppError::from` keeps client errors (bad vCard, no access) out of
+        // the 500s, see #545.
         let contact = contact_svc
-            .create_contact_from_vcard(create_dto)
+            .update_contact_from_vcard(&existing_contact.id, &vcard_data, user.id)
             .await
             .map_err(AppError::from)?;
 

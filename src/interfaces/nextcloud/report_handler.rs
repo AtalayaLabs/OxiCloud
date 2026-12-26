@@ -21,6 +21,7 @@ use crate::application::dtos::search_dto::SearchCriteriaDto;
 use crate::application::ports::favorites_ports::FavoritesUseCase;
 use crate::application::ports::folder_ports::FolderUseCase;
 use crate::application::ports::inbound::SearchUseCase;
+use crate::application::services::listing_access::ListingAccess;
 use crate::common::di::AppState;
 use crate::domain::entities::file::File;
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
@@ -167,6 +168,12 @@ async fn handle_filter_files(
     let (file_id_map, folder_id_map) =
         batch_resolve_ids(file_id_svc, &file_uuids, &folder_uuids).await;
 
+    let access =
+        ListingAccess::of_collection(&state.authorization, &state.mount_router, user.id, chroot)
+            .await?;
+    let file_access = access.files_any_drive(&files).await?;
+    let folder_access = access.folders(&folders).await?;
+
     // Pass 3: write the multistatus XML (pure synchronous map lookups).
     let mut buf = Vec::new();
     {
@@ -200,7 +207,7 @@ async fn handle_filter_files(
         // (benches/ROUND29.md §A).
         let encoded_user = urlencoding::encode(url_user);
         let mut href_buf = String::new();
-        for file in &files {
+        for (file, access) in files.iter().zip(file_access) {
             // Skip favorites that live outside the caller's chroot
             // (other-drive favorites); reachable via REST if needed.
             let Some(subpath) = strip_home_prefix(chroot, &file.path, home_prefix) else {
@@ -231,11 +238,12 @@ async fn handle_filter_files(
                 &favorite_ids,
                 dead,
                 super::nc_creation_time(&file_meta, &file.id),
+                (access, false),
             )
             .map_err(|e| AppError::internal_error(format!("XML write error: {}", e)))?;
         }
 
-        for folder in &folders {
+        for (folder, access) in folders.iter().zip(folder_access) {
             let Some(subpath) = strip_home_prefix(chroot, &folder.path, home_prefix) else {
                 tracing::debug!(
                     target: "oxicloud::nc",
@@ -267,6 +275,7 @@ async fn handle_filter_files(
                 // meaningful here (see `AppState::resolve_webdav_quota`).
                 None,
                 dead,
+                (access, false),
             )
             .map_err(|e| AppError::internal_error(format!("XML write error: {}", e)))?;
         }
@@ -343,6 +352,11 @@ async fn handle_search(
     let folder_uuids: Vec<&str> = folders.iter().map(|f| f.id.as_str()).collect();
     let (file_id_map, folder_id_map) =
         batch_resolve_ids(file_id_svc, &file_uuids, &folder_uuids).await;
+    let access =
+        ListingAccess::of_collection(&state.authorization, &state.mount_router, user.id, chroot)
+            .await?;
+    let file_access = access.files_any_drive(&files).await?;
+    let folder_access = access.folders(&folders).await?;
 
     let mut buf = Vec::new();
     {
@@ -373,7 +387,7 @@ async fn handle_search(
         // (benches/ROUND29.md §A).
         let encoded_user = urlencoding::encode(url_user);
         let mut href_buf = String::new();
-        for file in &files {
+        for (file, access) in files.iter().zip(file_access) {
             let Some(subpath) = strip_home_prefix(chroot, &file.path, home_prefix) else {
                 tracing::debug!(
                     target: "oxicloud::nc",
@@ -402,12 +416,13 @@ async fn handle_search(
                 &favorite_ids,
                 dead,
                 super::nc_creation_time(&file_meta, &file.id),
+                (access, false),
             )
             .map_err(|e| AppError::internal_error(format!("XML write error: {}", e)))?;
         }
 
         // Folders.
-        for folder in &folders {
+        for (folder, access) in folders.iter().zip(folder_access) {
             let Some(subpath) = strip_home_prefix(chroot, &folder.path, home_prefix) else {
                 tracing::debug!(
                     target: "oxicloud::nc",
@@ -439,6 +454,7 @@ async fn handle_search(
                 // meaningful here (see `AppState::resolve_webdav_quota`).
                 None,
                 dead,
+                (access, false),
             )
             .map_err(|e| AppError::internal_error(format!("XML write error: {}", e)))?;
         }
@@ -525,6 +541,12 @@ async fn handle_sync_collection(
         .collect();
     let sync_token = view.token.to_string();
     let (subfolders, files) = (view.subfolders, view.files);
+    let access =
+        ListingAccess::of_collection(&state.authorization, &state.mount_router, user.id, &folder)
+            .await?;
+    let file_access = access.files(&files).await?;
+    let folder_access = access.folders(&subfolders).await?;
+    let privileges = sync_req.request.wants_privileges();
 
     let favorite_ids = if let Some(fav) = fav_svc {
         let mut items: Vec<(&str, &str)> = subfolders
@@ -561,7 +583,7 @@ async fn handle_sync_collection(
         let mut xml = Writer::new(&mut buf);
         write_multistatus_start(&mut xml)?;
 
-        for file in &files {
+        for (file, access) in files.iter().zip(file_access) {
             let href = nc_href(url_user, &nc_child_subpath(subpath, &file.name));
             let fid = nc_id_of(&file_id_map, &file.id);
             let oc_id = fid.map(|id| format_oc_id(id, file_id_svc));
@@ -575,11 +597,12 @@ async fn handle_sync_collection(
                 &favorite_ids,
                 dead,
                 super::nc_creation_time(&file_meta, &file.id),
+                (access, privileges),
             )
             .map_err(|e| AppError::internal_error(format!("XML write error: {}", e)))?;
         }
 
-        for sf in &subfolders {
+        for (sf, access) in subfolders.iter().zip(folder_access) {
             let href = format!(
                 "{}/",
                 nc_href(url_user, &nc_child_subpath(subpath, &sf.name))
@@ -599,6 +622,7 @@ async fn handle_sync_collection(
                 // favorites/search REPORT handlers above).
                 None,
                 dead,
+                (access, privileges),
             )
             .map_err(|e| AppError::internal_error(format!("XML write error: {}", e)))?;
         }
@@ -730,6 +754,7 @@ fn write_multistatus_start<W: std::io::Write>(xml: &mut Writer<W>) -> Result<(),
     ms.push_attribute(("xmlns:d", "DAV:"));
     ms.push_attribute(("xmlns:oc", "http://owncloud.org/ns"));
     ms.push_attribute(("xmlns:nc", "http://nextcloud.org/ns"));
+    ms.push_attribute(("xmlns:ocs", "http://open-collaboration-services.org/ns"));
     xml.write_event(Event::Start(ms))
         .map_err(|e| AppError::internal_error(format!("XML write error: {}", e)))?;
     Ok(())

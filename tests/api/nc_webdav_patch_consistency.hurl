@@ -315,6 +315,153 @@ status >= 400
 status < 500
 
 
+# ─────────────────────────────────────────────────────────────
+# Step A9 — PROPFIND and REPORT tell each member what they may do.
+#          Regression pin for #897: `oc:permissions` was the
+#          constant RGDNVW / RGDNVCK, so a Viewer's sync client kept
+#          pushing local edits into a 403.
+#          The drive root has no N / V: it is not renamed from inside.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{admin_jwt}}
+[MultipartFormData]
+folder_id: {{shared_root_id}}
+file: file,fixtures/hello.txt; text/plain
+
+HTTP 201
+[Captures]
+perm_file_id: jsonpath "$.id"
+
+
+POST {{base_url}}/api/folders
+Authorization: Bearer {{admin_jwt}}
+Content-Type: application/json
+{ "name": "perm-sub", "parent_id": "{{shared_root_id}}" }
+
+HTTP 201
+
+
+PROPFIND {{base_url}}/remote.php/dav/files/{{nc_basic_viewer}}/
+Depth: 1
+[BasicAuth]
+{{nc_basic_viewer}}: {{viewer_nc_password}}
+
+HTTP 207
+[Asserts]
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='ncpatch-shared']//*[local-name()='permissions'])" == "G"
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='hello.txt']//*[local-name()='permissions'])" == "G"
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='hello.txt']//*[local-name()='share-permissions'])" == "1"
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='perm-sub']//*[local-name()='permissions'])" == "G"
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='perm-sub']//*[local-name()='share-permissions'])" == "1"
+
+
+PROPFIND {{base_url}}/remote.php/dav/files/{{nc_basic_editor}}/
+Depth: 1
+[BasicAuth]
+{{nc_basic_editor}}: {{editor_nc_password}}
+
+HTTP 207
+[Asserts]
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='ncpatch-shared']//*[local-name()='permissions'])" == "GCK"
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='hello.txt']//*[local-name()='permissions'])" == "GNVW"
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='hello.txt']//*[local-name()='share-permissions'])" == "3"
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='perm-sub']//*[local-name()='permissions'])" == "GNVCK"
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='perm-sub']//*[local-name()='share-permissions'])" == "7"
+
+
+# Same through sync-collection, with the DAV: property on request.
+REPORT {{base_url}}/remote.php/dav/files/{{nc_basic_viewer}}/
+Depth: 0
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{nc_basic_viewer}}: {{viewer_nc_password}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<d:sync-collection xmlns:d="DAV:">
+  <d:sync-token/><d:sync-level>1</d:sync-level>
+  <d:prop><d:current-user-privilege-set/></d:prop>
+</d:sync-collection>
+```
+
+HTTP 207
+[Asserts]
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='hello.txt']//*[local-name()='permissions'])" == "G"
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='perm-sub']//*[local-name()='permissions'])" == "G"
+xpath "count(//*[local-name()='privilege']/*[local-name()='read'])" >= 2.0
+xpath "count(//*[local-name()='privilege']/*[local-name()!='read'])" == 0.0
+
+
+# And through the favorites filter.
+POST {{base_url}}/api/favorites/file/{{perm_file_id}}
+Authorization: Bearer {{viewer_jwt}}
+
+HTTP 201
+
+
+REPORT {{base_url}}/remote.php/dav/files/{{nc_basic_viewer}}/
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{nc_basic_viewer}}: {{viewer_nc_password}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<oc:filter-files xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+  <oc:filter-rules><oc:favorite>1</oc:favorite></oc:filter-rules>
+</oc:filter-files>
+```
+
+HTTP 207
+[Asserts]
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='hello.txt']//*[local-name()='permissions'])" == "G"
+
+
+# Control: the owner, on a drive that is not theirs alone.
+GET {{base_url}}/ready
+[Options]
+variable: nc_basic_admin={{username}}~{{shared_root_id}}
+
+HTTP 200
+
+
+POST {{base_url}}/api/auth/app-passwords
+Authorization: Bearer {{admin_jwt}}
+Content-Type: application/json
+{ "label": "nc_webdav_patch_consistency (owner)" }
+
+HTTP 200
+[Captures]
+admin_nc_password: jsonpath "$.password"
+admin_ap_id:       jsonpath "$.id"
+
+
+PROPFIND {{base_url}}/remote.php/dav/files/{{nc_basic_admin}}/
+Depth: 1
+[BasicAuth]
+{{nc_basic_admin}}: {{admin_nc_password}}
+
+HTTP 207
+[Asserts]
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='ncpatch-shared']//*[local-name()='permissions'])" == "RGCK"
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='hello.txt']//*[local-name()='permissions'])" == "RGDNVW"
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='hello.txt']//*[local-name()='share-permissions'])" == "27"
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='perm-sub']//*[local-name()='permissions'])" == "RGDNVCK"
+xpath "string(//*[local-name()='response'][.//*[local-name()='displayname']='perm-sub']//*[local-name()='share-permissions'])" == "31"
+
+
+DELETE {{base_url}}/api/auth/app-passwords/{{admin_ap_id}}
+Authorization: Bearer {{admin_jwt}}
+HTTP 200
+
+DELETE {{base_url}}/webdav/@drive/{{shared_drive_id}}/hello.txt
+Authorization: Bearer {{admin_jwt}}
+
+HTTP 204
+
+DELETE {{base_url}}/webdav/@drive/{{shared_drive_id}}/perm-sub
+Authorization: Bearer {{admin_jwt}}
+
+HTTP 204
+
+
 # Cleanup Part A.
 DELETE {{base_url}}/webdav/@drive/{{shared_drive_id}}/ncpatch-file.txt
 Authorization: Bearer {{admin_jwt}}

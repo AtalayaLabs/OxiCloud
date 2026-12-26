@@ -29,7 +29,7 @@
 //!   DB transaction with the resource table need an explicit signal to
 //!   delete their tuples.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
@@ -47,7 +47,7 @@ use crate::domain::entities::subject_group::INTERNAL_GROUP_ID;
 use crate::domain::repositories::subject_group_repository::SubjectGroupRepository;
 use crate::domain::services::authorization::{
     Grant, GrantCursor, IncomingGrantSummary, OutgoingGrantEntry, OutgoingResourceSummary,
-    Permission, Resource, ResourceKind, Role, Subject, roles_implying,
+    Permission, Resource, ResourceAccess, ResourceKind, Role, Subject, roles_implying,
 };
 use crate::infrastructure::repositories::pg::SubjectGroupPgRepository;
 use crate::infrastructure::repositories::pg::file_blob_read_repository::FileBlobReadRepository;
@@ -385,6 +385,85 @@ impl PgAclEngine {
         .await
         .map_err(|e| DomainError::internal_error("PgAcl", format!("shared_resource_ids: {e}")))?;
         Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    /// Access each of `ids` gets from a live grant on that very resource,
+    /// ignoring anything inherited. One query per listing page; ids without a
+    /// grant are absent.
+    pub async fn direct_grant_access(
+        &self,
+        subject: Subject,
+        kind: ResourceKind,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, ResourceAccess>, DomainError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (subject_types, subject_ids) = self.expand_subject_for_listing(subject).await?;
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            r#"
+            SELECT resource_id, role::text
+              FROM storage.role_grants
+             WHERE subject_type  = ANY($1)
+               AND subject_id    = ANY($2)
+               AND resource_type = $3
+               AND resource_id   = ANY($4)
+               AND (expires_at IS NULL OR expires_at > NOW())
+            "#,
+        )
+        .bind(&subject_types)
+        .bind(&subject_ids)
+        .bind(kind.as_str())
+        .bind(ids)
+        .fetch_all(self.pool.as_ref())
+        .await
+        .map_err(|e| DomainError::internal_error("PgAcl", format!("direct grant access: {e}")))?;
+
+        let mut access: HashMap<Uuid, ResourceAccess> = HashMap::new();
+        for (id, role) in rows {
+            if let Some(role) = Role::parse(&role) {
+                let entry = access.entry(id).or_default();
+                *entry = entry.union(ResourceAccess::from_role(role));
+            }
+        }
+        Ok(access)
+    }
+
+    /// `file id → drive id` in one query, for listings that mix drives.
+    pub async fn file_drives(&self, ids: &[Uuid]) -> Result<HashMap<Uuid, Uuid>, DomainError> {
+        Ok(self
+            .file_repo
+            .get_file_drive_ids(ids)
+            .await?
+            .into_iter()
+            .collect())
+    }
+
+    /// Have the ancestors' etags bumped after a grant on a file or folder
+    /// changed: sync clients re-read `oc:permissions` only below a changed
+    /// etag (#897). The grant itself is already committed, so a failure here
+    /// is logged, not returned.
+    async fn queue_etag_bump(&self, resource: Resource) {
+        let sql = match resource {
+            Resource::Folder(_) => {
+                "INSERT INTO storage.tree_etag_dirty (lpath, folder_id, drive_id)
+                 SELECT lpath, id, drive_id FROM storage.folders WHERE id = $1"
+            }
+            Resource::File(_) => {
+                "INSERT INTO storage.tree_etag_dirty (lpath, folder_id, drive_id)
+                 SELECT fo.lpath, fo.id, fo.drive_id
+                   FROM storage.files fi JOIN storage.folders fo ON fo.id = fi.folder_id
+                  WHERE fi.id = $1"
+            }
+            _ => return,
+        };
+        if let Err(e) = sqlx::query(sql)
+            .bind(resource.id())
+            .execute(self.pool.as_ref())
+            .await
+        {
+            tracing::warn!(resource = %resource, "etag bump after a grant change failed: {e}");
+        }
     }
 
     /// Creates a stub instance for tests that need to construct services
@@ -1534,7 +1613,18 @@ impl PgAclEngine {
             );
             return Ok(false);
         }
+        self.check_role(subject, permission, resource, counters)
+            .await
+    }
 
+    /// [`Self::check_inner`] below the migration freeze.
+    async fn check_role(
+        &self,
+        subject: Subject,
+        permission: Permission,
+        resource: Resource,
+        counters: &QueryCounters,
+    ) -> Result<bool, DomainError> {
         // Drive-membership precheck for File/Folder. A role on the resource's
         // drive is the baseline floor (`drive.md §5`): the caller passes any
         // permission check the role bundle covers. Replaces the legacy
@@ -1696,6 +1786,33 @@ impl AuthorizationEngine for PgAclEngine {
         );
 
         result
+    }
+
+    async fn check_ignoring_migration(
+        &self,
+        subject: Subject,
+        permission: Permission,
+        resource: Resource,
+    ) -> Result<bool, DomainError> {
+        self.check_role(subject, permission, resource, &QueryCounters::default())
+            .await
+    }
+
+    async fn mutations_frozen(&self, resource: Resource) -> Result<bool, DomainError> {
+        let counters = QueryCounters::default();
+        let drive_id = match resource {
+            Resource::Folder(_) | Resource::File(_) => {
+                self.drive_of_cached(resource, &counters).await?
+            }
+            Resource::Drive(id) => id,
+            Resource::Calendar(_) | Resource::AddressBook(_) | Resource::Playlist(_) => {
+                return Ok(false);
+            }
+        };
+        Ok(self
+            .drive_policies_cached(drive_id, &counters)
+            .await?
+            .read_only)
     }
 
     /// Batched Read check over a page of file ids (see the trait docs).
@@ -3016,6 +3133,7 @@ impl AuthorizationEngine for PgAclEngine {
         // thumbnail/read check sees it immediately.
         if matches!(resource, Resource::File(_) | Resource::Folder(_)) {
             self.invalidate_cascade_grant_cache_all().await;
+            self.queue_etag_bump(resource).await;
         }
         // Same immediacy contract for the memoised top-level decisions.
         if matches!(
@@ -3052,6 +3170,7 @@ impl AuthorizationEngine for PgAclEngine {
         // now, not in ≤30 s — flush the cascade cache (see `set_role`).
         if matches!(resource, Resource::File(_) | Resource::Folder(_)) {
             self.invalidate_cascade_grant_cache_all().await;
+            self.queue_etag_bump(resource).await;
         }
         // A revoked calendar/address-book/playlist grant must fail the next
         // check now, not in ≤30 s (see `set_role`).
@@ -3175,5 +3294,42 @@ impl CollabAuthzGate for PgAclEngine {
             Resource::File(file_id),
         )
         .await
+    }
+}
+
+#[cfg(all(test, feature = "integration_tests"))]
+#[allow(dead_code)]
+mod migration_freeze_integration_tests {
+    use super::*;
+    use crate::integration_test_support::test_db_url;
+
+    /// #897: a storage migration was advertised as lost rights, and DAVx5
+    /// throws local changes away in a book it is told it cannot edit.
+    #[tokio::test]
+    async fn a_migration_refuses_writes_without_withdrawing_privileges() {
+        let pool = Arc::new(PgPool::connect(&test_db_url()).await.expect("test DB"));
+        let engine = PgAclEngine::new(
+            pool.clone(),
+            Arc::new(FolderDbRepository::new(pool.clone())),
+            Arc::new(FileBlobReadRepository::new_stub()),
+            Arc::new(SubjectGroupPgRepository::new(pool.clone())),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        let caller = Subject::User(Uuid::new_v4());
+        let book = Resource::AddressBook(Uuid::new_v4());
+        engine
+            .set_role(Uuid::new_v4(), caller, Role::Editor, book, None)
+            .await
+            .unwrap();
+
+        let writable = engine
+            .check(caller, Permission::Update, book)
+            .await
+            .unwrap();
+        let advertised = engine.effective_access(caller, book).await.unwrap();
+        engine.clear_role(caller, book).await.unwrap();
+
+        assert!(!writable);
+        assert_eq!(advertised, ResourceAccess::from_role(Role::Editor));
     }
 }
