@@ -10,7 +10,7 @@
 //! never affected. Output is whitespace-normalized and hard-capped at the
 //! caller-provided byte budget.
 
-use std::io::{BufReader, Cursor};
+use std::io::{BufReader, Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use quick_xml::events::Event;
@@ -28,6 +28,10 @@ pub enum ExtractedText {
     /// Extractor failed or panicked — terminal for this blob (recorded so it
     /// is never retried until the extractor version bumps).
     Failed(String),
+    /// The extractor never got to the document; nothing is recorded.
+    Interrupted(String),
+    /// A service stop ended the extractor; the document must be tried again.
+    Stopped,
 }
 
 /// The format registry lives in `document_format` — hoisted out of here so
@@ -45,6 +49,8 @@ pub fn supports(name: &str, mime: &str) -> bool {
 }
 
 /// Extract plain text from `bytes`, capped at `max_text_bytes` of UTF-8.
+///
+/// A PDF can kill the calling process; the server goes through `pdf_child`.
 pub fn extract(name: &str, mime: &str, bytes: &[u8], max_text_bytes: usize) -> ExtractedText {
     let Some(kind) = document_format::classify(name, mime) else {
         return ExtractedText::Unsupported;
@@ -76,7 +82,9 @@ pub fn extract(name: &str, mime: &str, bytes: &[u8], max_text_bytes: usize) -> E
 /// Normalization keeps the index lean and makes stored previews readable.
 fn normalize_and_cap(text: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(text.len().min(max_bytes));
-    for word in text.split_whitespace() {
+    // PostgreSQL refuses NUL in TEXT, so the text could never be stored.
+    let words = text.split(|c: char| c.is_whitespace() || c == '\0');
+    for word in words.filter(|w| !w.is_empty()) {
         if out.len() + word.len() + 1 > max_bytes {
             break;
         }
@@ -113,6 +121,10 @@ fn extract_pdf(bytes: &[u8], max_text_bytes: usize) -> Result<String, String> {
     }
 }
 
+/// Most a document may decompress to, over all its entries. Enforced on what is
+/// read, because the declared entry size is the uploader's claim.
+const MAX_UNZIPPED_BYTES: u64 = 64 * 1024 * 1024;
+
 enum ZipSource {
     /// One well-known entry (docx body, xlsx shared strings, ODF content).
     Fixed(&'static str),
@@ -128,17 +140,15 @@ enum ZipSource {
 /// (`zip` for the container, the XML reader for each entry). A broken `.xlsx`
 /// or `.docx` must mark itself failed, not take the index worker down with it.
 ///
-/// Unbounded *memory* is already handled separately: `max_text_bytes` caps the
-/// output and `collect_xml_text` stops reading once that cap is reached, so a
-/// zip bomb costs bounded work rather than the whole expansion. This guard is
-/// specifically about panics.
+/// Memory is bounded by [`MAX_UNZIPPED_BYTES`], not by `max_text_bytes`: the
+/// XML reader buffers one whole text node or tag before the text cap is seen.
 fn extract_zipped_xml(
     bytes: &[u8],
     source: ZipSource,
     max_text_bytes: usize,
 ) -> Result<String, String> {
     match catch_unwind(AssertUnwindSafe(|| {
-        extract_zipped_xml_inner(bytes, source, max_text_bytes)
+        extract_zipped_xml_inner(bytes, source, max_text_bytes, MAX_UNZIPPED_BYTES)
     })) {
         Ok(result) => result,
         Err(_) => Err("zip: extractor panicked".to_owned()),
@@ -149,6 +159,7 @@ fn extract_zipped_xml_inner(
     bytes: &[u8],
     source: ZipSource,
     max_text_bytes: usize,
+    mut unzip_budget: u64,
 ) -> Result<String, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("zip: {e}"))?;
 
@@ -177,8 +188,18 @@ fn extract_zipped_xml_inner(
             // Tolerated: e.g. an xlsx with no shared strings table.
             continue;
         };
-        collect_xml_text(BufReader::new(file), &mut text, max_text_bytes)
-            .map_err(|e| format!("{entry}: {e}"))?;
+        let mut limited = file.take(unzip_budget);
+        let read = collect_xml_text(BufReader::new(&mut limited), &mut text, max_text_bytes);
+        unzip_budget = limited.limit();
+        if unzip_budget == 0 {
+            // The cut can fall inside a tag, so `read` says nothing here.
+            // Text found before it is still worth indexing.
+            if text.trim().is_empty() {
+                return Err("zip: document expands past the size limit".to_owned());
+            }
+            break;
+        }
+        read.map_err(|e| format!("{entry}: {e}"))?;
         if text.len() >= max_text_bytes {
             break;
         }
@@ -275,6 +296,15 @@ mod tests {
         }
     }
 
+    /// PostgreSQL refused the text, and the third event took the row the failed
+    /// attempts left for "no text": the document was gone from content search.
+    #[test]
+    fn a_nul_behind_the_binary_check_is_left_out() {
+        let body = format!("{}one\0two \0", "x ".repeat(5000));
+        let text = text_of(extract("a.txt", "text/plain", body.as_bytes(), 64 * 1024));
+        assert!(text.ends_with("x one two"), "{text:?}");
+    }
+
     #[test]
     fn plain_text_is_normalized_and_capped() {
         let out = extract(
@@ -369,6 +399,41 @@ mod tests {
             4096,
         ));
         assert_eq!(out, "tortilla de patatas");
+    }
+
+    /// A small .docx whose body is one huge node was inflated into RAM whole:
+    /// the text cap is only looked at between nodes. The text after the bomb
+    /// proves whether the reader went through it.
+    #[test]
+    fn a_zip_bomb_document_fails_terminally_without_being_inflated() {
+        let padding = "a".repeat(MAX_UNZIPPED_BYTES as usize);
+        let body = format!("<d><!--{padding}--><p>late</p></d>");
+        for (name, entry) in [
+            ("bomb.docx", "word/document.xml"),
+            ("bomb.xlsx", "xl/sharedStrings.xml"),
+            ("bomb.pptx", "ppt/slides/slide1.xml"),
+            ("bomb.odt", "content.xml"),
+        ] {
+            let bytes = build_zip(&[(entry, &body)]);
+            assert!(bytes.len() < 1024 * 1024, "not a bomb: {}", bytes.len());
+            let out = extract(name, "application/octet-stream", &bytes, 1024 * 1024);
+            assert!(matches!(out, ExtractedText::Failed(_)), "{name}: {out:?}");
+        }
+    }
+
+    /// The limit is a total: many slides that each stay under it must not add
+    /// up, and what was read before it ran out is still indexed.
+    #[test]
+    fn the_unzip_limit_counts_all_entries_and_keeps_earlier_text() {
+        let slide = |word: &str| format!("<s><p>{word}</p><!--{}--></s>", "a".repeat(400));
+        let bytes = build_zip(&[
+            ("ppt/slides/slide1.xml", &slide("one")),
+            ("ppt/slides/slide2.xml", &slide("two")),
+            ("ppt/slides/slide3.xml", &slide("three")),
+        ]);
+        let within = |limit| extract_zipped_xml_inner(&bytes, ZipSource::Slides, 1024, limit);
+        assert_eq!(within(10_000).unwrap(), "one two three");
+        assert_eq!(within(600).unwrap(), "one two");
     }
 
     #[test]
