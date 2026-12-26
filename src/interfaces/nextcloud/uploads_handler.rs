@@ -441,7 +441,7 @@ async fn handle_assemble(
     // External mount: the parts go to the provider, never into the blob store.
     if let Some(target) = mount_put_target(&state, &internal_path, drive_id, user.id).await? {
         let parts = stream_from_files(chunk_paths);
-        let dto = write_mount_file(&state, target, parts, usize::MAX, user.id).await?;
+        let dto = write_mount_file(&state, target, parts, usize::MAX, None, user.id).await?;
         let _ = nc.chunked_uploads.cleanup(&user.username, upload_id).await;
         return Ok(with_nc_write_headers(
             Response::builder().status(StatusCode::CREATED),

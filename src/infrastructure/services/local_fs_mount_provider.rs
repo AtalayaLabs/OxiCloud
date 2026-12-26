@@ -20,11 +20,12 @@ use tokio_util::io::ReaderStream;
 
 use crate::application::ports::blob_storage_ports::BlobStream;
 use crate::application::ports::external_mount_ports::{
-    ExternalMountProvider, MountByteStream, MountCaps, MountEntry, MountStat,
+    ExternalMountProvider, MountByteStream, MountCaps, MountEntry, MountStat, MountWrite,
 };
 use crate::domain::errors::DomainError;
 use crate::domain::services::external_mount_id::NodeId;
 use crate::domain::services::path_service::validate_storage_name;
+use crate::infrastructure::services::local_blob_backend::fsync_parent_dir;
 
 /// Read buffer size for streamed file reads (mirrors the blob backend).
 const STREAM_CHUNK_SIZE: usize = 256 * 1024;
@@ -206,6 +207,11 @@ impl LocalFsMountProvider {
 /// not-found and a stable shape for the rest.
 fn map_io_err(e: std::io::Error, relpath: &str) -> DomainError {
     use std::io::ErrorKind as Io;
+    if e.get_ref()
+        .is_some_and(|inner| inner.is::<VersionChanged>())
+    {
+        return DomainError::precondition_failed("ExternalMount", format!("{relpath}: {e}"));
+    }
     match e.kind() {
         Io::NotFound => DomainError::not_found("ExternalMount", relpath),
         Io::PermissionDenied => {
@@ -363,13 +369,13 @@ impl ExternalMountProvider for LocalFsMountProvider {
         parent: &NodeId,
         name: &str,
         mut body: MountByteStream<'_>,
-        overwrite: bool,
+        mode: MountWrite,
     ) -> Result<MountStat, DomainError> {
         self.ensure_writable()?;
         validate_name(name)?;
         let parent_path = self.resolve_parent(parent).await?;
         let mut target = parent_path.join(name);
-        if overwrite {
+        if mode != MountWrite::Create {
             target = self.resolve_write_target(target, name).await?;
         }
 
@@ -378,7 +384,7 @@ impl ExternalMountProvider for LocalFsMountProvider {
         // whole future.
         let created = blocking(name, {
             let target = target.clone();
-            move || create_temp(&target, overwrite)
+            move || create_temp(&target, mode)
         })
         .await;
         if created.is_err() {
@@ -386,7 +392,7 @@ impl ExternalMountProvider for LocalFsMountProvider {
             // answer comes before it has sent the whole body.
             while let Some(Ok(_)) = body.next().await {}
         }
-        let (file, temp) = created?;
+        let (file, temp, replaces) = created?;
         let mut file = tokio::fs::File::from_std(file);
         while let Some(chunk) = body.next().await {
             let bytes: Bytes = chunk.map_err(|e| {
@@ -400,7 +406,12 @@ impl ExternalMountProvider for LocalFsMountProvider {
         // Without this a power loss after the rename can leave an empty file.
         file.sync_all().await.map_err(|e| map_io_err(e, name))?;
         drop(file.into_std().await);
-        blocking(name, move || commit_temp(temp, &target, overwrite)).await?;
+        blocking(name, {
+            let target = target.clone();
+            move || commit_temp(temp, &target, mode, replaces)
+        })
+        .await?;
+        fsync_parent_dir(&target).await;
 
         let node_id = Self::child_node_id(parent.as_str(), name);
         self.stat(&node_id).await
@@ -471,6 +482,22 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| map_io_err(e, name))
 }
 
+/// [`MountWrite::ReplaceVersion`] found another version.
+#[derive(Debug)]
+struct VersionChanged;
+
+impl std::fmt::Display for VersionChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the file has changed in the meantime")
+    }
+}
+
+impl std::error::Error for VersionChanged {}
+
+fn version_changed() -> io::Error {
+    io::Error::other(VersionChanged)
+}
+
 /// `symlink_metadata`, with "does not exist" as `None`. Any other error stays
 /// an error: a failed lookup is not proof that nothing is there.
 fn lookup(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
@@ -491,11 +518,22 @@ fn names_lock() -> std::sync::MutexGuard<'static, ()> {
 
 /// Open the temp file for an upload to `target`, in the same directory so the
 /// final rename is atomic.
-fn create_temp(target: &Path, overwrite: bool) -> io::Result<(std::fs::File, TempPath)> {
+/// Also returns the only version that [`commit_temp`] may replace.
+fn create_temp(
+    target: &Path,
+    mode: MountWrite,
+) -> io::Result<(std::fs::File, TempPath, Option<std::fs::Metadata>)> {
     // Fails before the body is transferred; `commit_temp` is what decides.
     let existing = lookup(target)?;
+    if let MountWrite::ReplaceVersion { size, modified_at } = mode
+        && !existing.as_ref().is_some_and(|meta| {
+            meta.len() == size && system_time_secs(meta.modified().ok()) == modified_at
+        })
+    {
+        return Err(version_changed());
+    }
     if let Some(meta) = &existing {
-        if !overwrite || !meta.is_file() {
+        if mode == MountWrite::Create || !meta.is_file() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         // Replacing needs only directory rights; keep honouring a write-protected file.
@@ -507,24 +545,45 @@ fn create_temp(target: &Path, overwrite: bool) -> io::Result<(std::fs::File, Tem
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Like `File::create` (umask applies), not tempfile's private 0600.
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
+        // Like `File::create` (umask applies); private until the mode of an
+        // existing file is set below.
+        let mode = if existing.is_some() { 0o600 } else { 0o666 };
+        builder.permissions(std::fs::Permissions::from_mode(mode));
     }
     let (file, temp) = builder.tempfile_in(dir)?.into_parts();
     #[cfg(unix)]
-    if let Some(meta) = existing {
-        use std::os::unix::fs::MetadataExt;
-        // Only root may give a file away; then the new file stays ours.
-        let _ = std::os::unix::fs::fchown(&file, Some(meta.uid()), Some(meta.gid()));
-        file.set_permissions(meta.permissions())?;
+    if let Some(meta) = &existing {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+        // Only root may give a file away; one of our own groups can be kept.
+        if fchown(&file, Some(meta.uid()), Some(meta.gid())).is_err() {
+            let _ = fchown(&file, None, Some(meta.gid()));
+        }
+        // Without setuid and setgid: the content is new.
+        file.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777))?;
     }
-    Ok((file, temp))
+    let replaces = existing.filter(|_| matches!(mode, MountWrite::ReplaceVersion { .. }));
+    Ok((file, temp, replaces))
+}
+
+/// Size and full mtime, finer than the seconds in the ETag.
+fn is_same_version(path: &Path, seen: &std::fs::Metadata) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|now| {
+        now.is_file() && now.len() == seen.len() && now.modified().ok() == seen.modified().ok()
+    })
 }
 
 /// Give a finished upload its name.
-fn commit_temp(temp: TempPath, target: &Path, overwrite: bool) -> io::Result<()> {
+fn commit_temp(
+    temp: TempPath,
+    target: &Path,
+    mode: MountWrite,
+    replaces: Option<std::fs::Metadata>,
+) -> io::Result<()> {
     let _guard = names_lock();
-    if overwrite {
+    if replaces.is_some_and(|seen| !is_same_version(target, &seen)) {
+        return Err(version_changed());
+    }
+    if mode != MountWrite::Create {
         return Ok(temp.persist(target)?);
     }
     if cfg!(windows) {
@@ -733,7 +792,7 @@ mod tests {
         let body: MountByteStream<'static> =
             Box::pin(stream::once(async { Ok(Bytes::from_static(b"data")) }));
         let f = p
-            .write_stream(&NodeId("folder".into()), "x.txt", body, false)
+            .write_stream(&NodeId("folder".into()), "x.txt", body, MountWrite::Create)
             .await
             .unwrap();
         assert_eq!(f.size, 4);
@@ -942,7 +1001,7 @@ mod tests {
         let body: MountByteStream<'static> =
             Box::pin(stream::once(async { Ok(Bytes::from_static(b"new")) }));
         let s = p
-            .write_stream(&NodeId("".into()), "f.txt", body, true)
+            .write_stream(&NodeId("".into()), "f.txt", body, MountWrite::Replace)
             .await
             .unwrap();
         assert_eq!(s.size, 3);
@@ -963,7 +1022,7 @@ mod tests {
             Ok(Bytes::from_static(b"baz")),
         ]));
         let s = p
-            .write_stream(&NodeId("".into()), "m.txt", body, false)
+            .write_stream(&NodeId("".into()), "m.txt", body, MountWrite::Create)
             .await
             .unwrap();
         assert_eq!(s.size, 9);
@@ -983,7 +1042,7 @@ mod tests {
             Err(std::io::Error::other("boom")),
         ]));
         let err = p
-            .write_stream(&NodeId("".into()), "broken.txt", body, false)
+            .write_stream(&NodeId("".into()), "broken.txt", body, MountWrite::Create)
             .await
             .unwrap_err();
         assert_eq!(err.kind, crate::domain::errors::ErrorKind::InternalError);
@@ -1018,7 +1077,7 @@ mod tests {
         let p = provider(dir.path());
         let body = chunks(vec![Ok(b"partial"), Err(io::Error::other("boom"))]);
         assert!(
-            p.write_stream(&NodeId("".into()), "e.txt", body, true)
+            p.write_stream(&NodeId("".into()), "e.txt", body, MountWrite::Replace)
                 .await
                 .is_err()
         );
@@ -1044,7 +1103,7 @@ mod tests {
             }),
         ));
         let root = NodeId("".into());
-        let mut upload = p.write_stream(&root, "e.txt", body, true);
+        let mut upload = p.write_stream(&root, "e.txt", body, MountWrite::Replace);
         tokio::select! {
             _ = &mut upload => panic!("never ends"),
             _ = waiting.recv() => {}
@@ -1071,7 +1130,12 @@ mod tests {
         std::fs::write(dir.path().join("e.txt"), b"ORIGINAL").unwrap();
         let p = provider(dir.path());
         let err = p
-            .write_stream(&NodeId("".into()), "e.txt", chunks(vec![Ok(b"new")]), false)
+            .write_stream(
+                &NodeId("".into()),
+                "e.txt",
+                chunks(vec![Ok(b"new")]),
+                MountWrite::Create,
+            )
             .await
             .unwrap_err();
         assert_eq!(err.kind, crate::domain::errors::ErrorKind::AlreadyExists);
@@ -1093,7 +1157,7 @@ mod tests {
             Ok(Bytes::from_static(b"new"))
         }));
         let refused = provider(dir.path())
-            .write_stream(&NodeId("".into()), "a.txt", body, false)
+            .write_stream(&NodeId("".into()), "a.txt", body, MountWrite::Create)
             .await;
         assert!(refused.is_err());
         assert_eq!(read.into_inner(), 3);
@@ -1111,7 +1175,7 @@ mod tests {
             Ok(Bytes::from_static(b"mine"))
         }));
         let err = p
-            .write_stream(&NodeId("".into()), "e.txt", body, false)
+            .write_stream(&NodeId("".into()), "e.txt", body, MountWrite::Create)
             .await
             .unwrap_err();
         assert_eq!(err.kind, crate::domain::errors::ErrorKind::AlreadyExists);
@@ -1122,7 +1186,7 @@ mod tests {
     /// A failed upload deleted its target by name, whatever was there by then.
     #[tokio::test]
     async fn a_failed_upload_leaves_a_file_that_appeared_meanwhile() {
-        for overwrite in [false, true] {
+        for mode in [MountWrite::Create, MountWrite::Replace] {
             let dir = tempdir().unwrap();
             let target = dir.path().join("a.txt");
             let late = target.clone();
@@ -1133,7 +1197,7 @@ mod tests {
                 }),
             ));
             let failed = provider(dir.path())
-                .write_stream(&NodeId("".into()), "a.txt", body, overwrite)
+                .write_stream(&NodeId("".into()), "a.txt", body, mode)
                 .await;
             assert!(failed.is_err());
             assert_eq!(names(dir.path()), ["a.txt"]);
@@ -1276,6 +1340,62 @@ mod tests {
     }
 
     /// The replacement is a new inode, which must not turn private to us.
+    /// #919: two clients with the same `If-Match`; the slow one passed the check
+    /// before its body arrived and replaced what the fast one had written.
+    #[tokio::test]
+    async fn a_version_that_changed_during_the_upload_is_kept() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("e.txt");
+        std::fs::write(&target, b"old").unwrap();
+        let p = provider(dir.path());
+        let root = NodeId("".into());
+        let seen = p.stat(&NodeId("e.txt".into())).await.unwrap();
+        let mode = MountWrite::ReplaceVersion {
+            size: seen.size,
+            modified_at: seen.modified_at,
+        };
+        // Same size, so only the time tells.
+        let other = target.clone();
+        let slow: MountByteStream<'_> = Box::pin(chunks(vec![Ok(b"slow")]).chain(
+            futures::stream::once(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                std::fs::write(&other, b"new").unwrap();
+                Ok(Bytes::from_static(b"!"))
+            }),
+        ));
+        let err = p.write_stream(&root, "e.txt", slow, mode).await;
+        assert_eq!(
+            err.unwrap_err().kind,
+            crate::domain::errors::ErrorKind::PreconditionFailed
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(names(dir.path()), ["e.txt"]);
+
+        // Changed or gone before the body, and unchanged.
+        let stale = MountWrite::ReplaceVersion {
+            size: 99,
+            modified_at: seen.modified_at,
+        };
+        for (name, mode) in [("e.txt", stale), ("gone.txt", mode)] {
+            let err = p
+                .write_stream(&root, name, chunks(vec![Ok(b"x")]), mode)
+                .await;
+            assert_eq!(
+                err.unwrap_err().kind,
+                crate::domain::errors::ErrorKind::PreconditionFailed
+            );
+        }
+        let now = p.stat(&NodeId("e.txt".into())).await.unwrap();
+        let mode = MountWrite::ReplaceVersion {
+            size: now.size,
+            modified_at: now.modified_at,
+        };
+        p.write_stream(&root, "e.txt", chunks(vec![Ok(b"mine")]), mode)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"mine");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn overwrite_keeps_the_mode_and_honours_write_protection() {
@@ -1283,14 +1403,19 @@ mod tests {
         let dir = tempdir().unwrap();
         let target = dir.path().join("e.txt");
         std::fs::write(&target, b"old").unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o4640)).unwrap();
         let p = provider(dir.path());
         let root = NodeId("".into());
-        p.write_stream(&root, "e.txt", chunks(vec![Ok(b"new")]), true)
-            .await
-            .unwrap();
+        p.write_stream(
+            &root,
+            "e.txt",
+            chunks(vec![Ok(b"new")]),
+            MountWrite::Replace,
+        )
+        .await
+        .unwrap();
         let mode = std::fs::metadata(&target).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o640);
+        assert_eq!(mode & 0o7777, 0o640, "setuid must not survive");
 
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o440)).unwrap();
         if std::fs::OpenOptions::new()
@@ -1301,7 +1426,7 @@ mod tests {
             return; // root ignores the mode
         }
         let err = p
-            .write_stream(&root, "e.txt", chunks(vec![Ok(b"no")]), true)
+            .write_stream(&root, "e.txt", chunks(vec![Ok(b"no")]), MountWrite::Replace)
             .await
             .unwrap_err();
         assert_eq!(err.kind, crate::domain::errors::ErrorKind::AccessDenied);
@@ -1352,7 +1477,7 @@ mod tests {
         let (root, b) = (NodeId("".into()), NodeId("b.txt".into()));
         for name in ["a.txt:x", "a.txt::$DATA"] {
             for refused in [
-                p.write_stream(&root, name, chunks(vec![Ok(b"new")]), true)
+                p.write_stream(&root, name, chunks(vec![Ok(b"new")]), MountWrite::Replace)
                     .await,
                 p.create_dir(&root, name).await,
                 p.rename(&b, name).await,
@@ -1484,7 +1609,7 @@ mod tests {
         let p = provider(dir.path());
         let body: MountByteStream<'static> = Box::pin(stream::empty());
         let s = p
-            .write_stream(&NodeId("".into()), "empty.txt", body, false)
+            .write_stream(&NodeId("".into()), "empty.txt", body, MountWrite::Create)
             .await
             .unwrap();
         assert_eq!(s.size, 0);
@@ -1552,7 +1677,7 @@ mod tests {
         let body: MountByteStream<'static> =
             Box::pin(stream::once(async { Ok(Bytes::from_static(b"x")) }));
         assert!(
-            p.write_stream(&NodeId("".into()), "n.txt", body, false)
+            p.write_stream(&NodeId("".into()), "n.txt", body, MountWrite::Create)
                 .await
                 .is_err()
         );

@@ -33,7 +33,7 @@ use crate::domain::errors::{DomainError, ErrorKind};
 /// is durable on its own. Worst case post-crash recovery: a rename
 /// "reverts" to the un-renamed name (or stays renamed); the dedup-GC
 /// cleanup pass handles either side.
-async fn fsync_parent_dir(child_path: &Path) {
+pub(super) async fn fsync_parent_dir(child_path: &Path) {
     let Some(parent) = child_path.parent() else {
         return;
     };

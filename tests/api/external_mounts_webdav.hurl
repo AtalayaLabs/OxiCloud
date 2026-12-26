@@ -577,6 +577,164 @@ DELETE {{base_url}}/webdav/hurl-dav-mount/put.txt
 HTTP 204
 
 
+# Clients that lock before they write (Windows, macOS, Office): a new name
+# is reserved, an existing file is locked. Below a mount both used to be a 500.
+LOCK {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/locked.txt
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+  <D:owner>hurl-919</D:owner>
+</D:lockinfo>
+```
+
+HTTP 200
+[Captures]
+lock_token: header "Lock-Token"
+
+
+PUT {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/locked.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+no token
+```
+
+HTTP 423
+
+
+PUT {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/locked.txt
+If: ({{lock_token}})
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+with token
+```
+
+HTTP 201
+[Captures]
+locked_etag: header "ETag"
+
+
+UNLOCK {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/locked.txt
+Lock-Token: {{lock_token}}
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 204
+
+
+LOCK {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/locked.txt
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+  <D:owner>hurl-919</D:owner>
+</D:lockinfo>
+```
+
+HTTP 200
+[Captures]
+lock_token: header "Lock-Token"
+
+
+UNLOCK {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/locked.txt
+Lock-Token: {{lock_token}}
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 204
+
+
+# An outdated `If-Match` changes nothing, the current one replaces the file.
+PUT {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/locked.txt
+If-Match: "outdated"
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+stale
+```
+
+HTTP 412
+
+
+PUT {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/locked.txt
+If-Match: {{locked_etag}}
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+matching
+```
+
+HTTP 204
+
+
+GET {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/locked.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body contains "matching"
+
+
+DELETE {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/locked.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 204
+
+
+LOCK {{base_url}}/webdav/hurl-dav-mount/locked-root.txt
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+  <D:owner>hurl-919</D:owner>
+</D:lockinfo>
+```
+
+HTTP 200
+[Captures]
+lock_token: header "Lock-Token"
+
+
+UNLOCK {{base_url}}/webdav/hurl-dav-mount/locked-root.txt
+Lock-Token: {{lock_token}}
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 204
+
+
+LOCK {{base_url}}/webdav/hurl-dav-mount/no-such-dir/locked.txt
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+  <D:owner>hurl-919</D:owner>
+</D:lockinfo>
+```
+
+HTTP 409
+
+
 # A path that does not exist below the mount is still a clean 404.
 PROPFIND {{base_url}}/webdav/hurl-dav-mount/does-not-exist/
 Depth: 0

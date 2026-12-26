@@ -25,8 +25,9 @@ use crate::application::adapters::webdav_adapter::{
 use crate::application::dtos::display_helpers::ResourceCategory;
 use crate::application::dtos::file_dto::FileDto;
 use crate::application::dtos::folder_dto::FolderDto;
+use crate::application::dtos::timestamp_helpers::datetime_to_etag_seconds;
 use crate::application::ports::authorization_ports::AuthorizationEngine;
-use crate::application::ports::external_mount_ports::MountStat;
+use crate::application::ports::external_mount_ports::{MountStat, MountWrite};
 use crate::application::ports::file_ports::FileRetrievalUseCase;
 use crate::application::ports::file_ports::{FileManagementUseCase, FileUploadUseCase};
 use crate::application::ports::folder_ports::FolderUseCase;
@@ -1514,18 +1515,27 @@ async fn mount_destination(
 
 /// Write a PUT body to the mount provider. The caller evaluated its
 /// preconditions against `target.existing`, so a file that appeared since is
-/// a 409, not an overwrite.
+/// a 409, not an overwrite, and with a specific `if_match` one that changed a 412.
 pub(crate) async fn write_mount_file<S, E>(
     state: &Arc<AppState>,
     target: MountTarget,
     source: S,
     max_bytes: usize,
+    if_match: Option<&str>,
     caller_id: Uuid,
 ) -> Result<FileDto, AppError>
 where
     S: Stream<Item = Result<Bytes, E>> + Send,
     E: std::fmt::Display,
 {
+    let mode = match &target.existing {
+        None => MountWrite::Create,
+        Some(file) if if_match.is_some_and(|value| value != "*") => MountWrite::ReplaceVersion {
+            size: file.size,
+            modified_at: datetime_to_etag_seconds(file.modified_at),
+        },
+        Some(_) => MountWrite::Replace,
+    };
     let too_large = AtomicBool::new(false);
     let mut total = 0usize;
     let body = source.map(|chunk| {
@@ -1545,7 +1555,7 @@ where
             &target.parent,
             &target.name,
             Box::pin(body),
-            target.existing.is_some(),
+            mode,
             caller_id,
         )
         .await;
@@ -2264,7 +2274,15 @@ async fn handle_put(
     // External mount: the bytes go to the provider, never into the blob store.
     if let Some(target) = mount_target {
         let body = req.into_body().into_data_stream();
-        let file = write_mount_file(&state, target, body, max_upload, user.id).await?;
+        let file = write_mount_file(
+            &state,
+            target,
+            body,
+            max_upload,
+            if_match.as_deref(),
+            user.id,
+        )
+        .await?;
         let status = if file_existed {
             StatusCode::NO_CONTENT
         } else {
@@ -3745,6 +3763,24 @@ async fn handle_lock(
     // rest of the WebDAV surface.
     let (is_collection, lockable_resource) = if path.is_empty() {
         (true, None)
+    } else if let Some((cfg, relpath)) = state.mount_router.find_below(drive_id, &path) {
+        // Its entries have no id to parse, and the mount root's grant counts.
+        mount_destination(&state, &cfg, &relpath, user.id).await?;
+        let node = cfg.provider.resolve_path(&relpath);
+        let (permission, is_collection) = match cfg.provider.stat(&node).await {
+            Ok(stat) => (Permission::Update, stat.is_dir),
+            Err(e) if e.kind == ErrorKind::NotFound => (Permission::Create, false),
+            Err(e) => return Err(e.into()),
+        };
+        state
+            .authorization
+            .require(
+                Subject::User(user.id),
+                permission,
+                Resource::Folder(cfg.mount_id),
+            )
+            .await?;
+        (is_collection, None)
     } else if let Ok(folder) = state
         .applications
         .folder_service

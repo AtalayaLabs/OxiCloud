@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::application::dtos::file_dto::FileDto;
 use crate::application::ports::authorization_ports::AuthorizationEngine;
-use crate::application::ports::external_mount_ports::{MountByteStream, MountStat};
+use crate::application::ports::external_mount_ports::{MountByteStream, MountStat, MountWrite};
 use crate::application::services::mount_dto::{audit_mount_write, mount_file_dto, mount_parent_id};
 use crate::application::services::mount_registry::MountConfig;
 use crate::common::errors::{DomainError, ErrorKind};
@@ -29,28 +29,27 @@ impl ExternalUploadService {
         Self { authz }
     }
 
-    /// Authorize (on the mount root: `Create`, or `Update` to `overwrite`) then
+    /// Authorize (on the mount root: `Create`, or `Update` to replace) then
     /// stream `body` to the provider as `name` under `parent_node`. Returns the
-    /// synthesized `FileDto`. Without `overwrite` a taken name is `AlreadyExists`.
+    /// synthesized `FileDto`.
     pub async fn write_file(
         &self,
         cfg: &MountConfig,
         parent_node: &NodeId,
         name: &str,
         body: MountByteStream<'_>,
-        overwrite: bool,
+        mode: MountWrite,
         caller_id: Uuid,
     ) -> Result<FileDto, DomainError> {
-        let permission = if overwrite {
-            Permission::Update
-        } else {
-            Permission::Create
+        let permission = match mode {
+            MountWrite::Create => Permission::Create,
+            MountWrite::Replace | MountWrite::ReplaceVersion { .. } => Permission::Update,
         };
         self.require(cfg, permission, caller_id).await?;
 
         let stat = cfg
             .provider
-            .write_stream(parent_node, name, body, overwrite)
+            .write_stream(parent_node, name, body, mode)
             .await?;
         audit_mount_write("upload", cfg, caller_id, stat.node_id.as_str());
         let parent = mount_parent_id(cfg, stat.node_id.as_str());

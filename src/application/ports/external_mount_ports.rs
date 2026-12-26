@@ -82,6 +82,20 @@ pub struct MountCaps {
     pub stable_ids: bool,
 }
 
+/// What an upload may do with a file that already has the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountWrite {
+    /// A taken name is `AlreadyExists`.
+    Create,
+    Replace,
+    /// Replace only this version (`MountStat` values), also if it changes while
+    /// the body arrives; otherwise `PreconditionFailed`.
+    ReplaceVersion {
+        size: u64,
+        modified_at: u64,
+    },
+}
+
 /// Pluggable I/O surface for one mount's backend, bound to its root location.
 ///
 /// Implementations: `LocalFsMountProvider` (v1). All node ids are
@@ -124,7 +138,7 @@ pub trait ExternalMountProvider: Send + Sync + 'static {
 
     /// Stream-write a child file `name` under `parent`. Returns the new file's stat.
     ///
-    /// An existing `name` is `AlreadyExists` unless `overwrite`. The file only
+    /// An existing `name` is `AlreadyExists` unless `mode` allows replacing. The file only
     /// appears (or is replaced) once the whole body arrived; on any error the
     /// previous content stays.
     async fn write_stream(
@@ -132,7 +146,7 @@ pub trait ExternalMountProvider: Send + Sync + 'static {
         parent: &NodeId,
         name: &str,
         body: MountByteStream<'_>,
-        overwrite: bool,
+        mode: MountWrite,
     ) -> Result<MountStat, DomainError>;
 
     /// Rename an entry in place (same parent). Returns the renamed entry's

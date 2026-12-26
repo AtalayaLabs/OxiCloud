@@ -2670,7 +2670,14 @@ mod mount_authz_integration {
         let body: MountByteStream<'static> =
             Box::pin(stream::once(async { Ok(Bytes::from_static(b"uploaded")) }));
         let dto = upload
-            .write_file(&cfg, &NodeId::default(), "new.txt", body, false, p.owner_id)
+            .write_file(
+                &cfg,
+                &NodeId::default(),
+                "new.txt",
+                body,
+                crate::application::ports::external_mount_ports::MountWrite::Create,
+                p.owner_id,
+            )
             .await
             .expect("owner may upload");
         assert_eq!(dto.size, 8);
@@ -2684,7 +2691,14 @@ mod mount_authz_integration {
             Box::pin(stream::once(async { Ok(Bytes::from_static(b"x")) }));
         assert!(
             upload
-                .write_file(&cfg, &NodeId::default(), "evil.txt", body2, false, stranger)
+                .write_file(
+                    &cfg,
+                    &NodeId::default(),
+                    "evil.txt",
+                    body2,
+                    crate::application::ports::external_mount_ports::MountWrite::Create,
+                    stranger
+                )
                 .await
                 .is_err()
         );

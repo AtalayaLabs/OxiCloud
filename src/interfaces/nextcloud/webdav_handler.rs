@@ -897,10 +897,12 @@ async fn handle_put(
     {
         return Ok(precondition_failed_response());
     }
-    if let Some(value) = req
+    let if_match = req
         .headers()
         .get(header::IF_MATCH)
         .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    if let Some(value) = &if_match
         && if_match_precondition_fails(value, current_etag)
     {
         return Ok(precondition_failed_response());
@@ -973,7 +975,15 @@ async fn handle_put(
             StatusCode::CREATED
         };
         let body = req.into_body().into_data_stream();
-        let stored = write_mount_file(&state, target, body, max_upload, session.user.id).await?;
+        let stored = write_mount_file(
+            &state,
+            target,
+            body,
+            max_upload,
+            if_match.as_deref(),
+            session.user.id,
+        )
+        .await?;
         return Ok(with_nc_write_headers(
             Response::builder().status(status),
             &stored,
