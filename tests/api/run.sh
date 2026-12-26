@@ -815,10 +815,26 @@ fi
 # own login, which looks like a broken check rather than a missing precondition.
 seed_mount_fixtures
 
+# Public-link expiry, computed at RUN time rather than hardcoded in the .hurl.
+#
+# `drive_policy_defaults.hurl` asserts both directions of `max_public_link_days`
+# with one timestamp: refused against a 7-day cap, allowed against a 3650-day
+# one. It used the literal 1798761600 (2027-01-01), which was 8 days out when
+# written — so on 2026-12-25 it became exactly 7 days out, `7 > 7` turned false,
+# and the "refused" assertion got a 201. Worse, hurl stops a file at its first
+# failed assertion, so the restore steps never ran and the next scenario
+# (`drive_policy_repair.hurl`) was refused by the residue — a second failure
+# with no apparent connection to the first.
+#
+# 60 days satisfies every site: outside the 1- and 7-day caps, inside the
+# 3650-day one. Relative, so no date can make it straddle a boundary again.
+LINK_EXPIRY_MID=$(( $(date -u +%s) + 60 * 86400 ))
+
 hurl --variables-file "$API_DIR/test.env" --file-root "$REPO_ROOT/tests" --test --jobs 1 \
   --variable "mount_rest_root=$MOUNT_FIXTURE_ROOT/rest" \
   --variable "mount_webdav_root=$MOUNT_FIXTURE_ROOT/webdav" \
   --variable "mount_mtime_file=$MOUNT_FIXTURE_MTIME_FILE" \
+  --variable "link_expiry_mid=$LINK_EXPIRY_MID" \
   "${SELECTED_HURL[@]}"
 
 #bash "$API_DIR/dedup_bulk_upload.sh"

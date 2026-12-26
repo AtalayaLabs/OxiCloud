@@ -204,10 +204,10 @@ impl std::fmt::Display for ShareItemType {
     }
 }
 
-impl TryFrom<&str> for ShareItemType {
-    type Error = ShareError;
+impl std::str::FromStr for ShareItemType {
+    type Err = ShareError;
 
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         // ASCII case-insensitive compare against the two literals instead of a
         // throwaway Unicode `to_lowercase()` String — byte-identical acceptance
         // for the ASCII targets "file"/"folder" (1 → 0 allocs/call).
@@ -221,6 +221,18 @@ impl TryFrom<&str> for ShareItemType {
                 s
             )))
         }
+    }
+}
+
+/// Kept alongside [`FromStr`] rather than replaced by it: four modules call
+/// `ShareItemType::try_from(..)`, and `clippy::try_from_instead_of_from_str`
+/// (new in Rust 1.101) is satisfied by `FromStr` EXISTING — it does not require
+/// dropping this one. Removing it would be a breaking change for no gain.
+impl TryFrom<&str> for ShareItemType {
+    type Error = ShareError;
+
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        s.parse()
     }
 }
 
