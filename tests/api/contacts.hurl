@@ -864,6 +864,161 @@ HTTP 207
 body contains "{{carddav_book_id}}"
 
 
+# Step 29b — Regression pin for #897: the privilege set was the
+# constant `read` + `write` for everyone. A Viewer gets `read` only,
+# in the listing and on the book itself; the owner keeps `all`.
+PROPFIND {{base_url}}/carddav/
+Authorization: Bearer {{bob_token}}
+Depth: 1
+Content-Type: application/xml
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop><D:displayname/><D:current-user-privilege-set/></D:prop>
+</D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='response'][contains(*[local-name()='href'],'{{carddav_book_id}}')]//*[local-name()='privilege']/*[local-name()='read'])" == 1.0
+xpath "count(//*[local-name()='response'][contains(*[local-name()='href'],'{{carddav_book_id}}')]//*[local-name()='privilege']/*[local-name()='write'])" == 0.0
+xpath "count(//*[local-name()='response'][contains(*[local-name()='href'],'{{carddav_book_id}}')]//*[local-name()='privilege']/*[local-name()='bind'])" == 0.0
+xpath "count(//*[local-name()='response'][contains(*[local-name()='href'],'{{carddav_book_id}}')]//*[local-name()='privilege']/*[local-name()='all'])" == 0.0
+
+
+PROPFIND {{base_url}}/carddav/{{carddav_book_id}}/
+Authorization: Bearer {{bob_token}}
+Depth: 0
+Content-Type: application/xml
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop><D:displayname/><D:current-user-privilege-set/></D:prop>
+</D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='response'][contains(*[local-name()='href'],'{{carddav_book_id}}')]//*[local-name()='privilege']/*[local-name()='read'])" == 1.0
+xpath "count(//*[local-name()='response'][contains(*[local-name()='href'],'{{carddav_book_id}}')]//*[local-name()='privilege']/*[local-name()='write'])" == 0.0
+xpath "count(//*[local-name()='response'][contains(*[local-name()='href'],'{{carddav_book_id}}')]//*[local-name()='privilege']/*[local-name()='bind'])" == 0.0
+xpath "count(//*[local-name()='response'][contains(*[local-name()='href'],'{{carddav_book_id}}')]//*[local-name()='privilege']/*[local-name()='all'])" == 0.0
+
+
+PROPFIND {{base_url}}/carddav/{{carddav_book_id}}/
+Authorization: Bearer {{token}}
+Depth: 0
+Content-Type: application/xml
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop><D:displayname/><D:current-user-privilege-set/></D:prop>
+</D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='response'][contains(*[local-name()='href'],'{{carddav_book_id}}')]//*[local-name()='privilege']/*[local-name()='all'])" == 1.0
+
+
+PUT {{base_url}}/carddav/{{carddav_book_id}}/shared-897.vcf
+Authorization: Bearer {{token}}
+Content-Type: text/vcard
+```
+BEGIN:VCARD
+VERSION:3.0
+UID:shared-897
+FN:Shared Before
+END:VCARD
+```
+
+HTTP 201
+
+
+GET {{base_url}}/api/address-books/{{carddav_book_id}}/contacts
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Captures]
+# The default book also holds contacts of the test files that ran before.
+shared_contact_id: jsonpath "$[?(@.uid=='shared-897')].id"
+
+
+# As a Viewer Bob cannot overwrite it.
+PUT {{base_url}}/carddav/{{carddav_book_id}}/shared-897.vcf
+Authorization: Bearer {{bob_token}}
+Content-Type: text/vcard
+```
+BEGIN:VCARD
+VERSION:3.0
+UID:shared-897
+FN:Viewer Was Here
+END:VCARD
+```
+
+HTTP 403
+
+
+# Step 29c — As an Editor Bob may add and change contacts and rename the
+# book, but not delete.
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user",         "id": "{{bob_user_id}}" },
+  "resource": { "type": "address_book", "id": "{{carddav_book_id}}" },
+  "role":     "editor"
+}
+
+HTTP 200
+
+
+PROPFIND {{base_url}}/carddav/{{carddav_book_id}}/
+Authorization: Bearer {{bob_token}}
+Depth: 0
+Content-Type: application/xml
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop><D:displayname/><D:current-user-privilege-set/></D:prop>
+</D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='response'][contains(*[local-name()='href'],'{{carddav_book_id}}')]//*[local-name()='privilege']/*[local-name()='read'])" == 1.0
+xpath "count(//*[local-name()='response'][contains(*[local-name()='href'],'{{carddav_book_id}}')]//*[local-name()='privilege']/*[local-name()='bind'])" == 1.0
+xpath "count(//*[local-name()='response'][contains(*[local-name()='href'],'{{carddav_book_id}}')]//*[local-name()='privilege']/*[local-name()='write-properties'])" == 1.0
+xpath "count(//*[local-name()='response'][contains(*[local-name()='href'],'{{carddav_book_id}}')]//*[local-name()='privilege']/*[local-name()='write-content'])" == 1.0
+xpath "count(//*[local-name()='response'][contains(*[local-name()='href'],'{{carddav_book_id}}')]//*[local-name()='privilege']/*[local-name()='unbind'])" == 0.0
+xpath "count(//*[local-name()='response'][contains(*[local-name()='href'],'{{carddav_book_id}}')]//*[local-name()='privilege']/*[local-name()='all'])" == 0.0
+
+
+# PUT over an existing contact was delete + recreate: refused for an
+# Editor, and it dropped the contact's id and groups (#897).
+PUT {{base_url}}/carddav/{{carddav_book_id}}/shared-897.vcf
+Authorization: Bearer {{bob_token}}
+Content-Type: text/vcard
+```
+BEGIN:VCARD
+VERSION:3.0
+UID:shared-897
+FN:Shared After
+END:VCARD
+```
+
+HTTP 204
+
+
+GET {{base_url}}/api/address-books/{{carddav_book_id}}/contacts
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$[?(@.uid=='shared-897')].id" == "{{shared_contact_id}}"
+jsonpath "$[?(@.uid=='shared-897')].full_name" == "Shared After"
+
+
 # Step 30 — Alice revokes the grant.
 DELETE {{base_url}}/api/grants/{{carddav_grant_id}}
 Authorization: Bearer {{token}}

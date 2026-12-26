@@ -407,6 +407,49 @@ pub fn roles_implying(permission: Permission) -> &'static [Role] {
     }
 }
 
+/// What a caller may do with one resource, for *advertising* it to a client
+/// (#897). Never an enforcement point: every write is still gated by
+/// `authz.require`. `Default` is read-only.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ResourceAccess {
+    pub create: bool,
+    pub update: bool,
+    pub delete: bool,
+    pub share: bool,
+    /// Root of a drive or an external mount: cannot be renamed, moved or
+    /// deleted from inside, whatever the caller's role.
+    pub pinned: bool,
+}
+
+impl ResourceAccess {
+    pub fn from_role(role: Role) -> Self {
+        let has = |p| role.expand().contains(&p);
+        Self {
+            create: has(Permission::Create),
+            update: has(Permission::Update),
+            delete: has(Permission::Delete),
+            share: has(Permission::Share),
+            pinned: false,
+        }
+    }
+
+    /// Grants are additive, so two sources of access combine by OR.
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            create: self.create || other.create,
+            update: self.update || other.update,
+            delete: self.delete || other.delete,
+            share: self.share || other.share,
+            pinned: self.pinned || other.pinned,
+        }
+    }
+
+    /// Every mutation is allowed, on the content at least (see `pinned`).
+    pub fn is_full(self) -> bool {
+        self.create && self.update && self.delete && self.share
+    }
+}
+
 impl Grant {
     pub fn is_expired(&self) -> bool {
         self.expires_at.is_some_and(|exp| exp < chrono::Utc::now())
@@ -595,5 +638,25 @@ mod tests {
             assert_eq!(Permission::parse(p.as_str()), Some(p));
         }
         assert!(Permission::parse("administrate").is_none());
+    }
+
+    #[test]
+    fn resource_access_follows_the_role_bundle() {
+        let read_only = ResourceAccess::default();
+        assert_eq!(ResourceAccess::from_role(Role::Viewer), read_only);
+        assert_eq!(ResourceAccess::from_role(Role::Commenter), read_only);
+        let contributor = ResourceAccess {
+            create: true,
+            ..read_only
+        };
+        assert_eq!(ResourceAccess::from_role(Role::Contributor), contributor);
+        let editor = ResourceAccess {
+            update: true,
+            ..contributor
+        };
+        assert_eq!(ResourceAccess::from_role(Role::Editor), editor);
+        assert!(!editor.is_full());
+        assert!(ResourceAccess::from_role(Role::Owner).is_full());
+        assert_eq!(read_only.union(editor), editor);
     }
 }

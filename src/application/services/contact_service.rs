@@ -12,12 +12,12 @@ use crate::application::dtos::contact_dto::{
 };
 use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::application::ports::carddav_ports::{
-    AddressBookUseCase, ContactStoragePort, ContactUseCase,
+    AccessibleAddressBook, AddressBookUseCase, ContactStoragePort, ContactUseCase,
 };
 use crate::common::errors::DomainError;
 use crate::common::text::ascii_ci_contains;
 use crate::domain::entities::contact::{Address, AddressBook, Contact, ContactGroup, Email, Phone};
-use crate::domain::services::authorization::{Permission, Resource, Role, Subject};
+use crate::domain::services::authorization::{Permission, Resource, ResourceAccess, Role, Subject};
 use crate::infrastructure::adapters::contact_storage_adapter::ContactStorageAdapter;
 use crate::infrastructure::services::pg_acl_engine::PgAclEngine;
 
@@ -478,18 +478,25 @@ impl AddressBookUseCase for ContactService {
         &self,
         address_book_id: &str,
         user_id: Uuid,
-    ) -> Result<AddressBookDto, DomainError> {
+    ) -> Result<AccessibleAddressBook, DomainError> {
         let id = Uuid::parse_str(address_book_id)
             .map_err(|_| DomainError::validation_error("Invalid address book ID format"))?;
 
         let address_book = self.require_address_book_read(&id, &user_id).await?;
-        Ok(AddressBookDto::from(address_book))
+        let access = self
+            .authz
+            .effective_access(Subject::User(user_id), Resource::AddressBook(id))
+            .await?;
+        Ok(AccessibleAddressBook {
+            book: AddressBookDto::from(address_book),
+            access,
+        })
     }
 
     async fn list_user_address_books(
         &self,
         user_id: Uuid,
-    ) -> Result<Vec<AddressBookDto>, DomainError> {
+    ) -> Result<Vec<AccessibleAddressBook>, DomainError> {
         // Post-Round-3: every address book the caller has any grant on
         // (owned + shared) comes from a single role_grants lookup.
         // Public address books stay a separate query — they don't
@@ -503,29 +510,36 @@ impl AddressBookUseCase for ContactService {
             .authz
             .list_incoming_grants(Subject::User(user_id))
             .await?;
-        let book_ids: std::collections::HashSet<Uuid> = grants
-            .into_iter()
-            .filter_map(|g| match g.resource {
-                Resource::AddressBook(id) => Some(id),
-                _ => None,
-            })
-            .collect();
-
-        let mut address_book_map = std::collections::HashMap::new();
+        // The access comes from the grants already in hand (direct and group
+        // grants combine), not from one engine check per book: this runs on
+        // every CardDAV discovery poll.
+        let mut access_by_id: std::collections::HashMap<Uuid, ResourceAccess> =
+            std::collections::HashMap::new();
+        for grant in grants {
+            if grant.is_expired() {
+                continue;
+            }
+            if let Resource::AddressBook(id) = grant.resource {
+                let entry = access_by_id.entry(id).or_default();
+                *entry = entry.union(ResourceAccess::from_role(grant.role));
+            }
+        }
 
         // Hydrate in ONE `= ANY` round-trip (was one point SELECT per
         // accessible book — K serial round-trips on every CardDAV
         // discovery poll). Missing rows (deleted / trashed race) drop
         // out of the result set — matches the calendar-listing
         // carve-out.
-        let ids: Vec<Uuid> = book_ids.into_iter().collect();
-        for book in self.contact_storage.get_address_books_by_ids(&ids).await? {
-            address_book_map.insert(*book.id(), book);
-        }
-
-        Ok(address_book_map
-            .into_values()
-            .map(AddressBookDto::from)
+        let ids: Vec<Uuid> = access_by_id.keys().copied().collect();
+        Ok(self
+            .contact_storage
+            .get_address_books_by_ids(&ids)
+            .await?
+            .into_iter()
+            .map(|book| AccessibleAddressBook {
+                access: access_by_id.get(book.id()).copied().unwrap_or_default(),
+                book: AddressBookDto::from(book),
+            })
             .collect())
     }
 }
@@ -643,6 +657,29 @@ impl ContactUseCase for ContactService {
         // Create the contact
         let created_contact = self.contact_storage.create_contact(contact).await?;
         Ok(ContactDto::from(created_contact))
+    }
+
+    async fn update_contact_from_vcard(
+        &self,
+        contact_id: &str,
+        vcard: &str,
+        user_id: Uuid,
+    ) -> Result<ContactDto, DomainError> {
+        let id = Uuid::parse_str(contact_id)
+            .map_err(|_| DomainError::validation_error("Invalid contact ID format"))?;
+        let existing = self
+            .contact_storage
+            .get_contact_by_id(&id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("Contact", "not found"))?;
+        self.require_address_book_perm(existing.address_book_id(), &user_id, Permission::Update)
+            .await?;
+
+        let mut contact = Self::parse_vcard(vcard)?;
+        contact.set_id(id);
+        contact.set_address_book_id(*existing.address_book_id());
+        let updated = self.contact_storage.update_contact(contact).await?;
+        Ok(ContactDto::from(updated))
     }
 
     async fn update_contact(

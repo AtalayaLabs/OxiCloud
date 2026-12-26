@@ -269,6 +269,7 @@ pub async fn list_address_books(
             let user_id_str = auth_user.id.to_string();
             let mut response: Vec<AddressBookResponse> = books
                 .into_iter()
+                .map(|b| b.book)
                 .map(|b| {
                     let is_readonly = b.owner_id != user_id_str;
                     AddressBookResponse {

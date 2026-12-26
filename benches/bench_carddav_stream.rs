@@ -31,7 +31,9 @@ use oxicloud::application::adapters::webdav_adapter::{
 };
 use oxicloud::application::dtos::address_book_dto::AddressBookDto;
 use oxicloud::application::dtos::contact_dto::ContactDto;
+use oxicloud::application::ports::carddav_ports::AccessibleAddressBook;
 use oxicloud::domain::repositories::contact_repository::ContactRepository;
+use oxicloud::domain::services::authorization::{ResourceAccess, Role};
 use oxicloud::infrastructure::repositories::pg::ContactPgRepository;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -266,12 +268,16 @@ fn peak_mib() -> f64 {
     PEAK.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0)
 }
 
-fn book_dto(seeded: &Seeded) -> AddressBookDto {
-    AddressBookDto {
+fn book_dto(seeded: &Seeded) -> AccessibleAddressBook {
+    let book = AddressBookDto {
         id: seeded.book_id.to_string(),
         name: "Libreta grande".to_string(),
         owner_id: seeded.owner_id.to_string(),
         ..AddressBookDto::default()
+    };
+    AccessibleAddressBook {
+        book,
+        access: ResourceAccess::from_role(Role::Owner),
     }
 }
 

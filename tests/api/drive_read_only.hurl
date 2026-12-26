@@ -227,6 +227,28 @@ HTTP 403
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 8b — PROPFIND says so too (#897): the owner of a frozen
+#           drive may read it and nothing else.
+# ─────────────────────────────────────────────────────────────
+PROPFIND {{base_url}}/webdav/
+Authorization: Bearer {{owner_token}}
+Depth: 1
+Content-Type: application/xml
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop><D:displayname/><D:current-user-privilege-set/></D:prop>
+</D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='response'])" >= 2.0
+xpath "count(//*[local-name()='privilege']/*[local-name()='read'])" >= 2.0
+xpath "count(//*[local-name()='privilege']/*[local-name()!='read'])" == 0.0
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 9 — Rename file A → 403 (Update). Endpoint is
 #          `PUT /api/files/{id}/rename` (not PATCH — the file
 #          service exposes rename as a distinct verb, mirroring
@@ -368,6 +390,25 @@ Content-Type: application/json
 HTTP 200
 [Asserts]
 jsonpath "$.read_only" == false
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 17b — Control for 8b: unfrozen, the owner gets `all` back.
+# ─────────────────────────────────────────────────────────────
+PROPFIND {{base_url}}/webdav/
+Authorization: Bearer {{owner_token}}
+Depth: 1
+Content-Type: application/xml
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop><D:displayname/><D:current-user-privilege-set/></D:prop>
+</D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='privilege']/*[local-name()='all'])" >= 2.0
 
 
 # ─────────────────────────────────────────────────────────────

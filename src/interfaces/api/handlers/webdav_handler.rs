@@ -33,6 +33,7 @@ use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::application::services::file_retrieval_service::FileRetrievalService;
 use crate::application::services::file_upload_service::FileUploadService;
 use crate::application::services::folder_service::FolderService;
+use crate::application::services::listing_access::ListingAccess;
 use crate::common::di::AppState;
 use crate::domain::repositories::drive_repository::DriveRepository;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
@@ -595,6 +596,11 @@ async fn handle_propfind(
             } else {
                 None
             };
+            let access = if propfind_request.wants_privileges() {
+                Some(drive_list_access(&state, user.id).await?)
+            } else {
+                None
+            };
             return build_streaming_propfind_response(
                 root_folder,
                 None, // folder_id = None → root children (drive-root folders)
@@ -606,6 +612,7 @@ async fn handle_propfind(
                 user.id,
                 state.webdav_dead_props.clone(),
                 quota,
+                access,
             )
             .await;
         }
@@ -643,6 +650,19 @@ async fn handle_propfind(
             } else {
                 None
             };
+            let access = if propfind_request.wants_privileges() {
+                Some(
+                    ListingAccess::of_collection(
+                        &state.authorization,
+                        &state.mount_router,
+                        user.id,
+                        &folder,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
             build_streaming_propfind_response(
                 folder,
                 Some(folder_id),
@@ -654,6 +674,7 @@ async fn handle_propfind(
                 user.id,
                 state.webdav_dead_props.clone(),
                 quota,
+                access,
             )
             .await
         }
@@ -666,6 +687,19 @@ async fn handle_propfind(
                 .authorization
                 .require(Subject::User(user.id), Permission::Read, resource)
                 .await?;
+            let access = if propfind_request.wants_privileges() {
+                Some(
+                    ListingAccess::of_file(
+                        &state.authorization,
+                        &state.mount_router,
+                        user.id,
+                        &file,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
             let dead_props = file_dead_props(&state, &file).await;
             let file_href = webdav_href(&client_path);
             let mut buf = Vec::with_capacity(1024);
@@ -679,6 +713,7 @@ async fn handle_propfind(
                     &propfind_request,
                     &file_href,
                     &dead_props,
+                    access,
                 )
                 .map_err(|e| AppError::internal_error(format!("XML write error: {}", e)))?;
                 WebDavAdapter::write_multistatus_end(&mut xml_writer)
@@ -691,6 +726,22 @@ async fn handle_propfind(
                 .unwrap())
         }
     }
+}
+
+/// Advertised access for the synthetic collection that lists the caller's
+/// drives (one cached query, whatever the number of drives).
+async fn drive_list_access(state: &AppState, caller_id: Uuid) -> Result<ListingAccess, AppError> {
+    let drives = state
+        .drive_repo
+        .list_readable_by(caller_id)
+        .await
+        .map_err(|e| AppError::internal_error(format!("Failed to list drives: {:?}", e)))?;
+    Ok(ListingAccess::of_drive_list(
+        &state.authorization,
+        &state.mount_router,
+        caller_id,
+        &drives,
+    ))
 }
 
 /// Builds a streaming 207 Multi-Status PROPFIND response.
@@ -711,6 +762,7 @@ async fn build_streaming_propfind_response(
     user_id: Uuid,
     dead_props_store: Arc<DeadPropertyStore>,
     quota: Option<(i64, Option<i64>)>,
+    access: Option<ListingAccess>,
 ) -> Result<Response<Body>, AppError> {
     let depth = depth.to_string();
     let base_href = base_href.to_string();
@@ -731,7 +783,7 @@ async fn build_streaming_propfind_response(
             let mut w = Writer::new(&mut buf);
             WebDavAdapter::write_multistatus_start(&mut w)
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
-            WebDavAdapter::write_folder_entry_with_dead_props(&mut w, &folder, &propfind_request, &base_href, &folder_dead, quota)
+            WebDavAdapter::write_folder_entry_with_dead_props(&mut w, &folder, &propfind_request, &base_href, &folder_dead, quota, access.as_ref().map(ListingAccess::own))
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
         }
         yield Bytes::from(buf);
@@ -766,6 +818,14 @@ async fn build_streaming_propfind_response(
                 // (measured in benches/DEAD-PROPS.md).
                 let subfolder_deads =
                     folders_dead_props_map(&dead_props_store, &batch).await;
+                let row_access = match &access {
+                    Some(a) => Some(
+                        a.folders(&batch)
+                            .await
+                            .map_err(|e| std::io::Error::other(e.to_string()))?,
+                    ),
+                    None => None,
+                };
 
                 let mut chunk = Vec::with_capacity(batch.len() * 800);
                 {
@@ -773,13 +833,13 @@ async fn build_streaming_propfind_response(
                     // One href buffer reused across the page instead of a fresh
                     // `format!` String per child (benches/ROUND19.md §M6).
                     let mut href = String::new();
-                    for subfolder in batch.iter() {
+                    for (i, subfolder) in batch.iter().enumerate() {
                         let child_dead = dead_props_for(&subfolder.id, &subfolder_deads);
                         href.clear();
                         href.push_str(&base_href);
                         href.extend(utf8_percent_encode(&subfolder.name, PATH_SEGMENT_ENCODE_SET));
                         href.push('/');
-                        WebDavAdapter::write_folder_entry_with_dead_props(&mut w, subfolder, &propfind_request, &href, child_dead, quota)
+                        WebDavAdapter::write_folder_entry_with_dead_props(&mut w, subfolder, &propfind_request, &href, child_dead, quota, row_access.as_ref().map(|a| a[i]))
                             .map_err(|e| std::io::Error::other(e.to_string()))?;
                     }
                 }
@@ -813,18 +873,26 @@ async fn build_streaming_propfind_response(
                 let batch_len = batch.len();
                 // Batched: one = ANY($1) query per 500-file page.
                 let file_deads = files_dead_props_map(&dead_props_store, &batch).await;
+                let row_access = match &access {
+                    Some(a) => Some(
+                        a.files(&batch)
+                            .await
+                            .map_err(|e| std::io::Error::other(e.to_string()))?,
+                    ),
+                    None => None,
+                };
 
                 let mut chunk = Vec::with_capacity(batch_len * 800);
                 {
                     let mut w = Writer::new(&mut chunk);
                     // One href buffer reused across the page (benches/ROUND19.md §M6).
                     let mut href = String::new();
-                    for file in batch.iter() {
+                    for (i, file) in batch.iter().enumerate() {
                         let child_dead = dead_props_for(&file.id, &file_deads);
                         href.clear();
                         href.push_str(&base_href);
                         href.extend(utf8_percent_encode(&file.name, PATH_SEGMENT_ENCODE_SET));
-                        WebDavAdapter::write_file_entry_with_dead_props(&mut w, file, &propfind_request, &href, child_dead)
+                        WebDavAdapter::write_file_entry_with_dead_props(&mut w, file, &propfind_request, &href, child_dead, row_access.as_ref().map(|a| a[i]))
                             .map_err(|e| std::io::Error::other(e.to_string()))?;
                     }
                 }
@@ -910,11 +978,11 @@ async fn handle_report(
 
     // Resolve the target — must be a collection (folder), drive root
     // included. No authz here: the service checks Read on the folder.
-    let folder_id: Option<String> = if path.is_empty() {
+    let target: Option<FolderDto> = if path.is_empty() {
         None
     } else if let Some(resolver) = &state.path_resolver {
         match resolver.resolve_path_in_drive(&path, drive_id).await {
-            Ok(ResolvedResource::Folder(f)) => Some(f.id),
+            Ok(ResolvedResource::Folder(f)) => Some(f),
             Ok(ResolvedResource::File(_)) => {
                 return Err(AppError::conflict(
                     "sync-collection REPORT target must be a collection",
@@ -931,12 +999,12 @@ async fn handle_report(
             .get_folder_by_path(&path, drive_id)
             .await
             .map_err(|_| AppError::not_found(format!("Resource not found: {}", path)))?;
-        Some(f.id)
+        Some(f)
     };
 
-    let (subfolders, files, deleted, sync_token) = match folder_id {
-        Some(folder_id) => {
-            let folder_uuid = Uuid::parse_str(&folder_id)
+    let (subfolders, files, deleted, sync_token) = match &target {
+        Some(folder) => {
+            let folder_uuid = Uuid::parse_str(&folder.id)
                 .map_err(|_| AppError::not_found(format!("Resource not found: {}", path)))?;
             let since = sync_req
                 .sync_token
@@ -958,18 +1026,41 @@ async fn handle_report(
         None => synthetic_root_sync(&state, user.id).await?,
     };
 
-    let subfolders: Vec<(FolderDto, String)> = subfolders
+    let (folder_access, file_access) = if sync_req.request.wants_privileges() {
+        let access = match &target {
+            Some(folder) => {
+                ListingAccess::of_collection(
+                    &state.authorization,
+                    &state.mount_router,
+                    user.id,
+                    folder,
+                )
+                .await?
+            }
+            None => drive_list_access(&state, user.id).await?,
+        };
+        (
+            Some(access.folders(&subfolders).await?),
+            Some(access.files(&files).await?),
+        )
+    } else {
+        (None, None)
+    };
+
+    let subfolders: Vec<_> = subfolders
         .into_iter()
-        .map(|f| {
+        .enumerate()
+        .map(|(i, f)| {
             let href = member_href(&base_href, &f.name, true);
-            (f, href)
+            (f, href, folder_access.as_ref().map(|a| a[i]))
         })
         .collect();
-    let files: Vec<(FileDto, String)> = files
+    let files: Vec<_> = files
         .into_iter()
-        .map(|f| {
+        .enumerate()
+        .map(|(i, f)| {
             let href = member_href(&base_href, &f.name, false);
-            (f, href)
+            (f, href, file_access.as_ref().map(|a| a[i]))
         })
         .collect();
 

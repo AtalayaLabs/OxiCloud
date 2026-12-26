@@ -8,11 +8,13 @@ mod tests {
     };
     use crate::application::dtos::address_book_dto::AddressBookDto;
     use crate::application::dtos::contact_dto::{AddressDto, ContactDto, EmailDto, PhoneDto};
+    use crate::application::ports::carddav_ports::AccessibleAddressBook;
+    use crate::domain::services::authorization::{ResourceAccess, Role};
     use chrono::{NaiveDate, TimeZone, Utc};
     use std::io::Cursor;
 
-    fn sample_address_book() -> AddressBookDto {
-        AddressBookDto {
+    fn sample_address_book() -> AccessibleAddressBook {
+        let book = AddressBookDto {
             id: "ab-001".to_string(),
             name: "My Contacts".to_string(),
             owner_id: "user-001".to_string(),
@@ -20,6 +22,63 @@ mod tests {
             color: Some("#00FF00".to_string()),
             created_at: Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap(),
             updated_at: Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap(),
+        };
+        AccessibleAddressBook {
+            book,
+            access: ResourceAccess::from_role(Role::Owner),
+        }
+    }
+
+    /// #897: the set was the constant `read` + `write`, so a Viewer of a
+    /// shared book was told it could edit. DAVx5 treats a book without
+    /// `write-content` as read-only and drops local changes.
+    #[test]
+    fn privilege_set_follows_access() {
+        let all = [
+            "read",
+            "bind",
+            "unbind",
+            "write-content",
+            "write-properties",
+            "write",
+            "all",
+        ];
+        let cases: [(Role, &[&str]); 4] = [
+            (Role::Viewer, &["read"]),
+            (Role::Contributor, &["read", "bind"]),
+            (
+                Role::Editor,
+                &["read", "bind", "write-content", "write-properties"],
+            ),
+            (Role::Owner, &["all"]),
+        ];
+        for (role, expected) in cases {
+            let book = AccessibleAddressBook {
+                access: ResourceAccess::from_role(role),
+                ..sample_address_book()
+            };
+            let by_name = PropFindType::Prop(vec![QualifiedName::new(
+                "DAV:",
+                "current-user-privilege-set",
+            )]);
+            for prop_find_type in [PropFindType::AllProp, by_name] {
+                let mut out = Vec::new();
+                CardDavAdapter::generate_addressbooks_propfind_response(
+                    &mut out,
+                    std::slice::from_ref(&book),
+                    &PropFindRequest { prop_find_type },
+                    "/carddav/",
+                )
+                .unwrap();
+                let xml = String::from_utf8(out).unwrap();
+                for privilege in all {
+                    assert_eq!(
+                        xml.contains(&format!("<D:privilege><D:{privilege}/></D:privilege>")),
+                        expected.contains(&privilege),
+                        "{role:?}: {privilege} in {xml}"
+                    );
+                }
+            }
         }
     }
 
@@ -551,8 +610,8 @@ mod tests {
     #[test]
     fn test_generate_multiple_addressbooks() {
         let mut ab2 = sample_address_book();
-        ab2.id = "ab-002".to_string();
-        ab2.name = "Work Contacts".to_string();
+        ab2.book.id = "ab-002".to_string();
+        ab2.book.name = "Work Contacts".to_string();
 
         let addressbooks = vec![sample_address_book(), ab2];
         let request = PropFindRequest {

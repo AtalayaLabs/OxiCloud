@@ -162,6 +162,161 @@ HTTP 201
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 8b — PROPFIND tells Bob (VIEWER) that he may only read.
+#           Regression pin for #897: the property was unknown on
+#           `/webdav/` (404 propstat), which DAVx5 reads as
+#           "everything allowed", so it offered edits that all
+#           failed with the 403s pinned around this step.
+# ─────────────────────────────────────────────────────────────
+PROPFIND {{base_url}}/webdav/@drive/{{shared_drive_id}}/
+Authorization: Bearer {{bob_token}}
+Depth: 1
+Content-Type: application/xml
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop><D:displayname/><D:current-user-privilege-set/></D:prop>
+</D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='webdav-perm-shared']//*[local-name()='privilege']/*[local-name()='read'])" == 1.0
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='probe-folder']//*[local-name()='privilege']/*[local-name()='read'])" == 1.0
+xpath "count(//*[local-name()='privilege'])" == 2.0
+
+
+# The drive list mixes drives: read-only there, full in his own.
+PROPFIND {{base_url}}/webdav/@drive/
+Authorization: Bearer {{bob_token}}
+Depth: 1
+Content-Type: application/xml
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop><D:displayname/><D:current-user-privilege-set/></D:prop>
+</D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='webdav-perm-shared']//*[local-name()='privilege']/*[local-name()='read'])" == 1.0
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='webdav-perm-shared']//*[local-name()='privilege']/*[local-name()='bind'])" == 0.0
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='webdav-perm-shared']//*[local-name()='privilege']/*[local-name()='all'])" == 0.0
+xpath "count(//*[local-name()='privilege']/*[local-name()='all'])" == 1.0
+
+
+# Control: the owner still gets everything.
+PROPFIND {{base_url}}/webdav/@drive/{{shared_drive_id}}/
+Authorization: Bearer {{admin_token}}
+Depth: 1
+Content-Type: application/xml
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop><D:displayname/><D:current-user-privilege-set/></D:prop>
+</D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='webdav-perm-shared']//*[local-name()='privilege']/*[local-name()='all'])" == 1.0
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='probe-folder']//*[local-name()='privilege']/*[local-name()='all'])" == 1.0
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 8c — A grant on one child shows on that child only. Bob is
+#           a VIEWER of the drive and an EDITOR of `probe-direct`.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/folders
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "name": "probe-direct", "parent_id": "{{shared_root_id}}" }
+
+HTTP 201
+[Captures]
+probe_direct_id: jsonpath "$.id"
+
+
+# Let the new folder's own etag bump settle first.
+GET {{base_url}}/api/drives
+Authorization: Bearer {{bob_token}}
+[Options]
+delay: 1500
+
+HTTP 200
+
+
+PROPFIND {{base_url}}/webdav/@drive/{{shared_drive_id}}/
+Authorization: Bearer {{bob_token}}
+Depth: 0
+Content-Type: application/xml
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop><D:getetag/></D:prop>
+</D:propfind>
+```
+
+HTTP 207
+[Captures]
+etag_before_grant: xpath "string(//*[local-name()='getetag'])"
+
+
+POST {{base_url}}/api/grants
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user",   "id": "{{bob_user_id}}" },
+  "resource": { "type": "folder", "id": "{{probe_direct_id}}" },
+  "role": "editor"
+}
+
+HTTP 201
+
+
+# Sync clients re-read permissions only below a changed etag, so the
+# grant has to change the parent's (#897).
+PROPFIND {{base_url}}/webdav/@drive/{{shared_drive_id}}/
+Authorization: Bearer {{bob_token}}
+Depth: 0
+Content-Type: application/xml
+[Options]
+retry: 20
+retry-interval: 250
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop><D:getetag/></D:prop>
+</D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "string(//*[local-name()='getetag'])" != "{{etag_before_grant}}"
+
+
+PROPFIND {{base_url}}/webdav/@drive/{{shared_drive_id}}/
+Authorization: Bearer {{bob_token}}
+Depth: 1
+Content-Type: application/xml
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop><D:displayname/><D:current-user-privilege-set/></D:prop>
+</D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='probe-direct']//*[local-name()='privilege']/*[local-name()='bind'])" == 1.0
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='probe-direct']//*[local-name()='privilege']/*[local-name()='write-content'])" == 1.0
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='probe-direct']//*[local-name()='privilege']/*[local-name()='unbind'])" == 0.0
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='probe-folder']//*[local-name()='privilege']/*[local-name()='bind'])" == 0.0
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='webdav-perm-shared']//*[local-name()='privilege']/*[local-name()='bind'])" == 0.0
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 9 — Bob (VIEWER) CANNOT MOVE (rename) the probe folder.
 #          MOVE requires Update on the source, which Viewer
 #          doesn't have. Bob can Read the folder (viewer) → 403.
@@ -218,6 +373,30 @@ Content-Type: application/json
 { "role": "editor" }
 
 HTTP 200
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 10b — The advertised set follows the new role at once: an
+#            Editor may add and change, but not delete.
+# ─────────────────────────────────────────────────────────────
+PROPFIND {{base_url}}/webdav/@drive/{{shared_drive_id}}/
+Authorization: Bearer {{bob_token}}
+Depth: 1
+Content-Type: application/xml
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop><D:displayname/><D:current-user-privilege-set/></D:prop>
+</D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='probe-folder']//*[local-name()='privilege']/*[local-name()='read'])" == 1.0
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='probe-folder']//*[local-name()='privilege']/*[local-name()='bind'])" == 1.0
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='probe-folder']//*[local-name()='privilege']/*[local-name()='write-content'])" == 1.0
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='probe-folder']//*[local-name()='privilege']/*[local-name()='unbind'])" == 0.0
+xpath "count(//*[local-name()='response'][.//*[local-name()='displayname']='probe-folder']//*[local-name()='privilege']/*[local-name()='all'])" == 0.0
 
 
 # ─────────────────────────────────────────────────────────────
