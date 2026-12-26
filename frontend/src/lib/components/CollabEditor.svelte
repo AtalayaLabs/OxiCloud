@@ -103,6 +103,8 @@
 	import { CollabDoc, type SyncState } from '$lib/collab/collabDoc';
 	import { messageBus } from '$lib/message-bus/client.svelte';
 	import { session } from '$lib/stores/session.svelte';
+	import log from 'loglevel';
+	import { confirmUnsavedText, getUnsavedText } from '$lib/api/endpoints/collab';
 	import { deleteFile, getFile, uploadFile } from '$lib/api/endpoints/files';
 	import type { FileItem } from '$lib/api/types';
 	// Aliased: this module already binds `t` to CodeMirror's highlight
@@ -135,17 +137,22 @@
 		/** Flipped once the user deletes the copy, so the banner stops
 		 *  offering a file that is gone. */
 		deleted: boolean;
+		/** The text itself, to copy by hand when storing it failed. */
+		text: string;
+		/** Waits on the server, not in this editor: the file is usable. */
+		offered: boolean;
 	}
 
 	/**
-	 * `notes.md` → `notes.conflict-2026-09-23T14-05-33.md`.
+	 * `notes.md` → `notes.conflict-2026-09-23T14-05-33-123.md`. Milliseconds,
+	 * because one conflict can leave two copies.
 	 *
 	 * Extension preserved so the copy opens in the same editor and
 	 * keeps its syntax highlighting; the marker goes before it, where
 	 * it cannot change how the file is handled.
 	 */
 	function conflictCopyName(original: string, now: Date): string {
-		const stamp = now.toISOString().slice(0, 19).replace(/:/g, '-');
+		const stamp = now.toISOString().slice(0, 23).replace(/[:.]/g, '-');
 		const dot = original.lastIndexOf('.');
 		// `dot <= 0` covers "no extension" and dotfiles like `.env`,
 		// where the leading dot is part of the name, not a suffix.
@@ -394,7 +401,12 @@
 	 * audit and the lifecycle hooks all apply exactly as they would to
 	 * any other new file; nothing here is a privileged back door.
 	 */
-	async function saveConflictCopy(fileId: string, name: string | undefined, text: string) {
+	async function saveConflictCopy(
+		fileId: string,
+		name: string | undefined,
+		text: string,
+		offered = false
+	): Promise<boolean> {
 		// The filename prop is optional (the standalone /collab route
 		// mounts without it), so fall back to the server's copy.
 		let originalName = name;
@@ -410,13 +422,49 @@
 		const copyName = conflictCopyName(originalName ?? 'document.txt', new Date());
 		try {
 			const copy = await uploadFile(folderId, new File([text], copyName, { type: 'text/plain' }));
-			conflict = { copyName, copy, error: false, deleted: false };
+			showConflict(fileId, { copyName, copy, error: false, deleted: false, text, offered });
+			return true;
 		} catch {
 			// The buffer is now the ONLY place this text exists. Say so
 			// instead of letting the banner imply it was saved — the
 			// editor keeps rendering the content, so the user can still
 			// copy it out by hand.
-			conflict = { copyName, copy: null, error: true, deleted: false };
+			showConflict(fileId, { copyName, copy: null, error: true, deleted: false, text, offered });
+			return false;
+		}
+	}
+
+	/** A success never covers text that is only in this editor, nor shows up
+	 *  in another file. A failure always shows. */
+	function showConflict(fileId: string, next: ConflictState) {
+		const onlyHere = conflict?.error && !conflict.offered;
+		if (next.error || (!onlyHere && fileId === openFileId)) conflict = next;
+	}
+
+	/** Texts this editor has dealt with. A copy that failed once is not tried
+	 *  again until the file is opened anew. */
+	const handledTexts: string[] = [];
+	/** The file shown now; answers for an earlier one are dropped. */
+	let openFileId = '';
+
+	/** Store what never reached the file as a copy, then let the server drop
+	 *  it. Without the confirmation it is offered again on the next open: a
+	 *  second copy is better than a lost text. */
+	async function rescueUnsavedTexts(fileId: string, name: string | undefined, stored?: string) {
+		try {
+			for (;;) {
+				const unsaved = await getUnsavedText(fileId);
+				if (!unsaved || handledTexts.includes(unsaved.hash) || fileId !== openFileId) return;
+				handledTexts.push(unsaved.hash);
+				const safe =
+					unsaved.text === stored || (await saveConflictCopy(fileId, name, unsaved.text, true));
+				if (!safe) return;
+				await confirmUnsavedText(fileId, unsaved.hash);
+			}
+		} catch (e) {
+			log
+				.getLogger('oxi:collab')
+				.warn('unsaved text not confirmed, it will be offered again', { fileId, error: e });
 		}
 	}
 
@@ -553,6 +601,11 @@
 		// type into a new file for the sub-second window between
 		// mount and the fresh subscribe ack.
 		canWrite = false;
+		if (openFileId !== currentFileId) {
+			conflict = null;
+			handledTexts.length = 0;
+		}
+		openFileId = currentFileId;
 
 		collab = new CollabDoc({
 			fileId: currentFileId,
@@ -564,7 +617,14 @@
 				// the doc is about to stop receiving updates and the
 				// component may unmount underneath us.
 				const rescued = collab?.yText().toString() ?? '';
-				void saveConflictCopy(currentFileId, currentFilename, rescued);
+				void (async () => {
+					const saved =
+						rescued !== '' && (await saveConflictCopy(currentFileId, currentFilename, rescued));
+					// If even this failed, the message stays: the editor has the
+					// newest text, and the server offers its own next time.
+					if (saved || rescued === '')
+						await rescueUnsavedTexts(currentFileId, currentFilename, rescued);
+				})();
 			},
 			onCapabilities: (caps) => {
 				// Record the permission only. Pushing it into the live
@@ -574,6 +634,7 @@
 				// reconfigure driven from this callback alone would
 				// leave the editor writable on a doc that never synced.
 				canWrite = caps.canWrite;
+				if (caps.canWrite) void rescueUnsavedTexts(currentFileId, currentFilename);
 			}
 		});
 		collab.connect();
@@ -863,12 +924,25 @@
 				</p>
 				{#if conflict.error}
 					<p class="collab-editor__conflict-body">
-						{tr(
-							'collab.conflict.save_failed',
-							undefined,
-							'Your unsaved changes could NOT be saved automatically. They exist only in this editor — copy them somewhere safe before leaving this page.'
-						)}
+						{conflict.offered
+							? tr(
+									'collab.conflict.offer_failed',
+									undefined,
+									'Earlier changes never reached this file, and a copy of them could not be saved. You can copy them here. They will be offered again the next time you open the file.'
+								)
+							: tr(
+									'collab.conflict.save_failed',
+									undefined,
+									'Your unsaved changes could NOT be saved automatically. They exist only in this editor — copy them somewhere safe before leaving this page.'
+								)}
 					</p>
+					<textarea
+						class="collab-editor__conflict-text"
+						readonly
+						rows="6"
+						aria-label={tr('collab.conflict.text_label', undefined, 'Unsaved text')}
+						data-testid="collab-editor-conflict-text">{conflict.text}</textarea
+					>
 				{:else if conflict.deleted}
 					<p class="collab-editor__conflict-body">
 						{tr('collab.conflict.deleted', { name: conflict.copyName }, 'Deleted {{name}}.')}
@@ -902,17 +976,27 @@
 							{tr('collab.conflict.delete_copy', undefined, 'Delete my saved copy')}
 						</button>
 					{/if}
-					<button
-						type="button"
-						class="collab-editor__conflict-btn collab-editor__conflict-btn--primary"
-						onclick={() => location.reload()}
-					>
-						{tr(
-							'collab.conflict.open_current',
-							{ name: filename ?? '' },
-							"Discard what's on screen and open the updated {{name}}"
-						)}
-					</button>
+					{#if conflict.offered}
+						<button
+							type="button"
+							class="collab-editor__conflict-btn collab-editor__conflict-btn--primary"
+							onclick={() => (conflict = null)}
+						>
+							{tr('common.close', undefined, 'Close')}
+						</button>
+					{:else}
+						<button
+							type="button"
+							class="collab-editor__conflict-btn collab-editor__conflict-btn--primary"
+							onclick={() => location.reload()}
+						>
+							{tr(
+								'collab.conflict.open_current',
+								{ name: filename ?? '' },
+								"Discard what's on screen and open the updated {{name}}"
+							)}
+						</button>
+					{/if}
 				</div>
 			</div>
 		{/if}
@@ -1037,6 +1121,13 @@
 		font-family: var(--font-mono, monospace);
 		word-break: break-all;
 		color: var(--color-text);
+	}
+
+	.collab-editor__conflict-text {
+		width: 100%;
+		font-family: var(--font-mono, monospace);
+		color: var(--color-text);
+		background: var(--color-bg);
 	}
 
 	.collab-editor__conflict-actions {

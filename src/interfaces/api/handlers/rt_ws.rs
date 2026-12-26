@@ -366,6 +366,15 @@ struct Sub {
     reader: JoinHandle<()>,
 }
 
+/// A read-only credential cannot store a copy, whatever its user may do.
+fn may_write_with(scopes: crate::application::ports::scope_ports::ScopeSet) -> bool {
+    use crate::application::{ports::scope_ports::ScopeReq, services::collab_wire::kind};
+    match Topic::collab_frame_scope(kind::UPDATE) {
+        ScopeReq::Areas(required) => scopes.satisfies(required),
+        _ => true,
+    }
+}
+
 fn is_subscribed(subs: &HashMap<String, Sub>, topic: &str) -> bool {
     subs.get(topic).is_some_and(|sub| !sub.reader.is_finished())
 }
@@ -548,7 +557,11 @@ async fn handle_session(
     // effect is the `rt.revoked` per evicted sub.
     install_subscription(
         Topic::UserAuthz(caller_id),
-        caller_id,
+        SessionCaller {
+            id: caller_id,
+            kind,
+            scopes,
+        },
         &mut subs,
         &out_tx,
         &state,
@@ -563,7 +576,11 @@ async fn handle_session(
     // on the next `GET /api/notifications`.
     install_subscription(
         Topic::UserNotifications(caller_id),
-        caller_id,
+        SessionCaller {
+            id: caller_id,
+            kind,
+            scopes,
+        },
         &mut subs,
         &out_tx,
         &state,
@@ -1476,7 +1493,7 @@ async fn handle_subscribe(
     // AuthZ passed — install the subscription and spawn a reader task
     // that forwards bus events to the outbound channel as `rt.event`
     // notifications.
-    install_subscription(topic, caller.id, subs, out_tx, state);
+    install_subscription(topic, caller, subs, out_tx, state);
 
     // Collab subscribes carry an extra `capabilities` object so the FE
     // can render read-only affordances without a second round trip.
@@ -1537,7 +1554,7 @@ fn install_subscription(
     // standing in for "skip authz", which is the pattern `AdmittedCaller`
     // replaced on the session path. A sentinel cannot be audited, cannot
     // be denied, and reads as a real user id to anything downstream.
-    caller_id: Uuid,
+    caller: SessionCaller,
     subs: &mut HashMap<String, Sub>,
     out_tx: &mpsc::Sender<SessionOut>,
     state: &Arc<AppState>,
@@ -1555,7 +1572,7 @@ fn install_subscription(
     // decision, not a runtime one; the operator sees it in the
     // `collab.service_enabled` audit line (or its absence).
     if let Topic::Collab(file_id) = topic {
-        let reader = spawn_collab_forwarder(file_id, caller_id, out_tx.clone(), state);
+        let reader = spawn_collab_forwarder(file_id, caller, out_tx.clone(), state);
         subs.insert(topic_wire, Sub { reader });
         return;
     }
@@ -1638,10 +1655,12 @@ fn install_subscription(
 /// subscribe ack'd but delivered nothing.
 fn spawn_collab_forwarder(
     file_id: Uuid,
-    caller_id: Uuid,
+    caller: SessionCaller,
     out_tx: mpsc::Sender<SessionOut>,
     state: &Arc<AppState>,
 ) -> JoinHandle<()> {
+    let caller_id = caller.id;
+    let writes = may_write_with(caller.scopes);
     let collab = state.collab_session_service.clone();
     tokio::spawn(async move {
         let Some(collab) = collab else {
@@ -1695,7 +1714,9 @@ fn spawn_collab_forwarder(
         let Some((session, mut rx)) = attached else {
             return;
         };
-        use crate::application::services::collab_session_service::INTERNAL_KIND_EVICTED;
+        use crate::application::services::collab_session_service::{
+            CONFLICT_REASON, INTERNAL_KIND_EVICTED,
+        };
         use crate::application::services::collab_wire::encode_binary_frame;
         let topic_wire = Topic::Collab(file_id).to_wire_key();
         loop {
@@ -1710,7 +1731,15 @@ fn spawn_collab_forwarder(
                         // UTF-8-decoded from the payload; a corrupt
                         // producer defaults to a generic marker so we
                         // still ship SOME signal to the client.
-                        let reason = std::str::from_utf8(&payload).unwrap_or("evicted");
+                        let mut reason = std::str::from_utf8(&payload).unwrap_or("evicted");
+                        let conflict = reason == CONFLICT_REASON;
+                        // Only a client that may store the text is told of it.
+                        let keeps_text = conflict
+                            && writes
+                            && collab.may_keep_unsaved_text(caller_id, file_id).await;
+                        if conflict && !keeps_text {
+                            reason = "external_write";
+                        }
                         let frame = revoked_notification(&topic_wire, reason);
                         let _ = out_tx.send(SessionOut::Frame(frame)).await;
                         return;
