@@ -940,9 +940,8 @@ Authorization: Bearer {{token}}
 
 HTTP 200
 [Captures]
-shared_contact_id: jsonpath "$[0].id"
-[Asserts]
-jsonpath "$" count == 1
+# The default book also holds contacts of the test files that ran before.
+shared_contact_id: jsonpath "$[?(@.uid=='shared-897')].id"
 
 
 # As a Viewer Bob cannot overwrite it.
@@ -1016,9 +1015,8 @@ Authorization: Bearer {{token}}
 
 HTTP 200
 [Asserts]
-jsonpath "$" count == 1
-jsonpath "$[0].id" == "{{shared_contact_id}}"
-jsonpath "$[0].full_name" == "Shared After"
+jsonpath "$[?(@.uid=='shared-897')].id" == "{{shared_contact_id}}"
+jsonpath "$[?(@.uid=='shared-897')].full_name" == "Shared After"
 
 
 # Step 30 — Alice revokes the grant.
