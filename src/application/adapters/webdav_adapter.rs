@@ -124,6 +124,20 @@ pub enum PropFindType {
     Prop(Vec<QualifiedName>),
 }
 
+impl PropFindType {
+    /// Whether the answer shows `getctag`, which costs an aggregate over the
+    /// whole collection.
+    pub fn wants_ctag(&self) -> bool {
+        match self {
+            Self::AllProp => true,
+            Self::PropName => false,
+            Self::Prop(props) => props
+                .iter()
+                .any(|p| p.name == "getctag" && &*p.namespace == "http://calendarserver.org/ns/"),
+        }
+    }
+}
+
 /// PROPFIND request
 #[derive(Debug)]
 pub struct PropFindRequest {
@@ -1984,6 +1998,21 @@ mod wire_shape_tests {
             xml.contains("<D:creationdate>2023-11-14T22:13:20+00:00</D:creationdate>"),
             "folder creationdate not in RFC 3339 (+00:00) shape; XML:\n{xml}"
         );
+    }
+
+    #[test]
+    fn getctag_is_only_computed_when_it_is_shown() {
+        let prop = |namespace: &str, name: &str| QualifiedName {
+            namespace: namespace.into(),
+            name: name.to_string(),
+        };
+        let ctag = prop("http://calendarserver.org/ns/", "getctag");
+        let display = prop("DAV:", "displayname");
+        let other = prop("DAV:", "getctag");
+        assert!(PropFindType::AllProp.wants_ctag());
+        assert!(PropFindType::Prop(vec![display.clone(), ctag]).wants_ctag());
+        assert!(!PropFindType::Prop(vec![display, other]).wants_ctag());
+        assert!(!PropFindType::PropName.wants_ctag());
     }
 
     /// Negative assertion: `D:getlastmodified` MUST NOT be RFC 3339.

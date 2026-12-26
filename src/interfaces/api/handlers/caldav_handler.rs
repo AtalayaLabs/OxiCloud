@@ -650,7 +650,7 @@ async fn handle_propfind(
     if path.is_empty() {
         // Root CalDAV path — return discovery properties + list user's calendars
         // At depth 0, only return root entry; at depth 1+, also include calendars
-        let calendars = if depth == "0" {
+        let mut calendars = if depth == "0" {
             vec![]
         } else {
             calendar_service
@@ -658,6 +658,9 @@ async fn handle_propfind(
                 .await
                 .map_err(AppError::from)?
         };
+        if propfind_request.prop_find_type.wants_ctag() {
+            calendar_service.attach_ctags(&mut calendars).await;
+        }
 
         let base_href = &format!("{}/caldav/", crate::common::config::server_base_path());
         let mut response_body = Vec::new();
@@ -725,7 +728,12 @@ async fn handle_propfind(
                 ))
             };
 
-            if let Ok(calendar) = calendar_result {
+            if let Ok(mut calendar) = calendar_result {
+                if propfind_request.prop_find_type.wants_ctag() {
+                    calendar_service
+                        .attach_ctags(std::slice::from_mut(&mut calendar))
+                        .await;
+                }
                 // Valid calendar ID — return calendar collection.
                 // Depth-1 streams the event listing page by page
                 // (whole-calendar responses used to materialise every
@@ -778,10 +786,13 @@ async fn handle_propfind(
             } else {
                 // Not a calendar ID — treat as user calendar home (e.g. /caldav/{username}/)
                 // List all calendars for this user
-                let calendars = calendar_service
+                let mut calendars = calendar_service
                     .list_my_calendars(user.id)
                     .await
                     .map_err(AppError::from)?;
+                if propfind_request.prop_find_type.wants_ctag() {
+                    calendar_service.attach_ctags(&mut calendars).await;
+                }
 
                 let base_href = &format!(
                     "{}/caldav/{}/",
@@ -819,10 +830,15 @@ async fn handle_propfind(
                 if sub_parts.len() == 1 {
                     // /caldav/{username}/{calendar_id}
                     // Try to get this as a calendar collection
-                    let cal = calendar_service
+                    let mut cal = calendar_service
                         .get_calendar_with_access(sub_parts[0], user.id)
                         .await
                         .map_err(|e| AppError::not_found(format!("Calendar not found: {}", e)))?;
+                    if propfind_request.prop_find_type.wants_ctag() {
+                        calendar_service
+                            .attach_ctags(std::slice::from_mut(&mut cal))
+                            .await;
+                    }
 
                     // Same streaming/buffered split as the
                     // single-segment collection branch above.

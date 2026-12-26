@@ -440,7 +440,7 @@ async fn handle_propfind(
     // addressbook-home-set so clients (DAVx5, Apple Contacts) can locate the
     // address books. Depth 0 → only the root entry; Depth 1+ → also the books.
     if path.is_empty() {
-        let address_books = if depth == "0" {
+        let mut address_books = if depth == "0" {
             vec![]
         } else {
             addressbook_service
@@ -448,6 +448,11 @@ async fn handle_propfind(
                 .await
                 .map_err(AppError::from)?
         };
+        if propfind_request.prop_find_type.wants_ctag() {
+            addressbook_service
+                .attach_address_book_ctags(&mut address_books)
+                .await;
+        }
 
         let mut response_body = Vec::new();
         CardDavAdapter::generate_root_propfind_response(
@@ -494,10 +499,15 @@ async fn handle_propfind(
 
     if effective_path.is_empty() {
         // User address-book home `/carddav/{username}/` — list the user's books.
-        let address_books = addressbook_service
+        let mut address_books = addressbook_service
             .list_user_address_books(user.id)
             .await
             .map_err(AppError::from)?;
+        if propfind_request.prop_find_type.wants_ctag() {
+            addressbook_service
+                .attach_address_book_ctags(&mut address_books)
+                .await;
+        }
 
         let user_part = path.split('/').next().unwrap_or(path);
         let base_href = format!(
@@ -525,10 +535,15 @@ async fn handle_propfind(
 
         if parts.len() == 1 {
             // Address book collection
-            let address_book = addressbook_service
+            let mut address_book = addressbook_service
                 .get_address_book(address_book_id, user.id)
                 .await
                 .map_err(|e| AppError::not_found(format!("Address book not found: {}", e)))?;
+            if propfind_request.prop_find_type.wants_ctag() {
+                addressbook_service
+                    .attach_address_book_ctags(std::slice::from_mut(&mut address_book))
+                    .await;
+            }
 
             // Depth-1 streams the contact listing page by page; depth-0
             // has no contact section and keeps the tiny buffered path.
