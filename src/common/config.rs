@@ -6799,9 +6799,7 @@ mod tests {
     // any post-test cleanup — safer against a panic mid-test.
     mod storage_entry_parser {
         use super::*;
-        use std::sync::Mutex;
-
-        static ENV_GUARD: Mutex<()> = Mutex::new(());
+        use crate::common::config::ENV_TEST_LOCK as ENV_GUARD;
 
         /// Every env var the parser reads. Wiped before each test so
         /// leftover state from another test (or from the developer's
@@ -7515,10 +7513,8 @@ mod db_connection_string_env_fallback_tests {
     //! `integration_tests`) and `just test` still cover them, and no
     //! other test in that build reads `DATABASE_URL`.
     use super::AppConfig;
+    use crate::common::config::ENV_TEST_LOCK as ENV_GUARD;
     use std::env;
-    use std::sync::Mutex;
-
-    static ENV_GUARD: Mutex<()> = Mutex::new(());
 
     const PRIMARY_KEY: &str = "OXICLOUD_DB_CONNECTION_STRING";
     const FALLBACK_KEY: &str = "DATABASE_URL";
