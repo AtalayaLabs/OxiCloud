@@ -1239,15 +1239,17 @@ async fn handle_put(
         .await
         .map_err(AppError::from)?;
 
-    // The stored object, not only what this PUT wrote: a body may carry just
-    // one occurrence of a series.
-    let uid = match (result.events.first(), result.todos.first()) {
-        (Some(event), _) => event.ical_uid.as_str(),
-        (None, Some(todo)) => todo.ical_uid.as_str(),
-        (None, None) => "",
+    // RFC 4791 §5.3.4: no ETag if the stored object is not what the client
+    // sent. A body with one occurrence leaves the rest of the series in place,
+    // so the client has to fetch the object again. The write is done, so a
+    // failed lookup must not turn the answer into an error.
+    let (uid, written) = match (result.events.first(), result.todos.first()) {
+        (Some(event), _) => (event.ical_uid.as_str(), first_object_etag(&result.events)),
+        (None, Some(todo)) => (todo.ical_uid.as_str(), first_object_etag(&result.todos)),
+        (None, None) => ("", None),
     };
-    let etag = current_object_etag(calendar_service, calendar_id, uid, user.id)
-        .await?
+    let stored = current_object_etag(calendar_service, calendar_id, uid, user.id)
+        .await
         .unwrap_or_default();
 
     let status = if result.any_inserted {
@@ -1256,11 +1258,11 @@ async fn handle_put(
         StatusCode::NO_CONTENT
     };
 
-    Ok(Response::builder()
-        .status(status)
-        .header(header::ETAG, format!("\"{etag}\""))
-        .body(Body::empty())
-        .unwrap())
+    let mut response = Response::builder().status(status);
+    if let Some(etag) = written.filter(|etag| stored.as_ref() == Some(etag)) {
+        response = response.header(header::ETAG, format!("\"{etag}\""));
+    }
+    Ok(response.body(Body::empty()).unwrap())
 }
 
 /// The ETag of the first object in `rows`, `None` if there is none.

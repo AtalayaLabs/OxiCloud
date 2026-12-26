@@ -203,6 +203,8 @@ END:VCALENDAR
 ```
 
 HTTP 204
+[Asserts]
+header "ETag" not exists
 
 
 GET {{base_url}}/caldav/{{cal_id}}/etag-series.ics
@@ -294,6 +296,91 @@ Authorization: Bearer {{token}}
 If-Match: {{etag_1}}
 
 HTTP 412
+
+
+# RFC 4791, 5.3.4: an ETag in the answer to a PUT says "stored as sent". Above
+# the body was only a part of the object, so there was none. The client gets it
+# with GET and goes on with it; a full body gets one again.
+PUT {{base_url}}/caldav/{{cal_id}}/etag-series.ics
+Authorization: Bearer {{token}}
+If-Match: {{etag_2}}
+Content-Type: text/calendar; charset=utf-8
+```
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Hurl//EN
+BEGIN:VEVENT
+UID:etag-series
+DTSTAMP:20270101T080000Z
+DTSTART:20270101T090000Z
+DTEND:20270101T100000Z
+SUMMARY:Series 2
+RRULE:FREQ=DAILY;COUNT=9
+END:VEVENT
+END:VCALENDAR
+```
+
+HTTP 204
+[Asserts]
+header "ETag" not exists
+
+
+GET {{base_url}}/caldav/{{cal_id}}/etag-series.ics
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Captures]
+etag_3: header "ETag"
+[Asserts]
+body contains "Third, edited"
+
+
+PUT {{base_url}}/caldav/{{cal_id}}/etag-series.ics
+Authorization: Bearer {{token}}
+If-Match: {{etag_3}}
+Content-Type: text/calendar; charset=utf-8
+```
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Hurl//EN
+BEGIN:VEVENT
+UID:etag-series
+DTSTAMP:20270101T080000Z
+DTSTART:20270101T090000Z
+DTEND:20270101T100000Z
+SUMMARY:Series 3
+RRULE:FREQ=DAILY;COUNT=9
+END:VEVENT
+BEGIN:VEVENT
+UID:etag-series
+DTSTAMP:20270101T080000Z
+DTSTART:20270103T090000Z
+DTEND:20270103T100000Z
+SUMMARY:Third 3
+RECURRENCE-ID:20270103T090000Z
+END:VEVENT
+BEGIN:VEVENT
+UID:etag-series
+DTSTAMP:20270101T080000Z
+DTSTART:20270105T090000Z
+DTEND:20270105T100000Z
+SUMMARY:Fifth 3
+RECURRENCE-ID:20270105T090000Z
+END:VEVENT
+END:VCALENDAR
+```
+
+HTTP 204
+[Captures]
+etag_4: header "ETag"
+
+
+GET {{base_url}}/caldav/{{cal_id}}/etag-series.ics
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Asserts]
+header "ETag" == "{{etag_4}}"
 
 
 # Tasks and another user: a viewer sees the same ETag, a stranger nothing.
@@ -423,7 +510,7 @@ Content-Type: application/xml
 
 HTTP 207
 [Asserts]
-body contains "Third, edited"
+body contains "Third 3"
 
 
 DELETE {{base_url}}/api/calendars/{{cal_id}}
