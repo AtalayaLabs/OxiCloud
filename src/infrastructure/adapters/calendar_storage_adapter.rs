@@ -26,6 +26,19 @@ use crate::infrastructure::repositories::pg::CalendarEventPgRepository;
 use crate::infrastructure::repositories::pg::CalendarPgRepository;
 use crate::infrastructure::repositories::pg::CalendarTodoPgRepository;
 
+/// Drops all but the last item per key: a body that repeats a component must
+/// not collide with itself.
+fn last_per_key<T, K: Eq + std::hash::Hash>(items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
+    let mut seen = std::collections::HashSet::new();
+    let mut kept: Vec<T> = items
+        .into_iter()
+        .rev()
+        .filter(|item| seen.insert(key(item)))
+        .collect();
+    kept.reverse();
+    kept
+}
+
 /// Adapter that implements CalendarStoragePort using domain repositories
 pub struct CalendarStorageAdapter {
     calendar_repository: Arc<CalendarPgRepository>,
@@ -350,109 +363,79 @@ impl CalendarStoragePort for CalendarStorageAdapter {
             }
         }
 
-        let mut events = Vec::with_capacity(parsed_events.len());
-        let mut todos = Vec::with_capacity(parsed_todos.len());
+        let parsed_events = last_per_key(parsed_events, |e| {
+            (e.ical_uid().to_string(), e.recurrence_id().copied())
+        });
+        let parsed_todos = last_per_key(parsed_todos, |t| {
+            (t.ical_uid().to_string(), t.recurrence_id().copied())
+        });
+
+        // Rows to replace. Delete-then-insert keeps the partial unique
+        // indexes happy and gives every write a fresh row id (= ETag).
+        // Insert-only mode never replaces: a row that appeared since the
+        // up-front check (concurrent PUT) must collide on the unique index,
+        // not be deleted and overwritten.
+        let mut old_events: Vec<Uuid> = Vec::new();
+        let mut old_todos: Vec<Uuid> = Vec::new();
         let mut any_inserted = false;
 
-        for event in parsed_events {
-            let ical_uid = event.ical_uid().to_string();
-
-            // Existing row lookup routes on the master/exception split.
+        for event in &parsed_events {
             // Master: (calendar_id, ical_uid) WHERE recurrence_id IS NULL
             // Exception: (calendar_id, ical_uid, recurrence_id)
-            // Insert-only mode never replaces: a row that appeared since
-            // the up-front check (concurrent PUT) must collide on the
-            // unique index, not be deleted and overwritten.
-            let existing = match event.recurrence_id().copied() {
+            let uid = event.ical_uid();
+            let existing = match event.recurrence_id() {
                 _ if !allow_replace => None,
                 Some(rid) => {
                     self.event_repository
-                        .find_event_by_ical_uid_and_recurrence_id(&calendar_id, &ical_uid, &rid)
+                        .find_event_by_ical_uid_and_recurrence_id(&calendar_id, uid, rid)
                         .await?
                 }
                 None => {
                     self.event_repository
-                        .find_event_by_ical_uid(&calendar_id, &ical_uid)
+                        .find_event_by_ical_uid(&calendar_id, uid)
                         .await?
                 }
             };
+            any_inserted |= existing.is_none();
+            old_events.extend(existing.map(|e| *e.id()));
 
-            // Delete-then-insert keeps the DB-level partial unique
-            // indexes happy and matches the pre-#528 update semantics
-            // of the single-event path (fresh row id per replace,
-            // ETag changes on update).
-            if let Some(existing_event) = existing {
-                self.event_repository
-                    .delete_event(existing_event.id())
-                    .await?;
-            } else {
-                any_inserted = true;
-            }
-
-            let created = self.event_repository.create_event(event).await?;
-            events.push(CalendarEventDto::from(created));
-        }
-
-        // A replacement master without an RRULE no longer has a series,
-        // so any surviving row carrying a RECURRENCE-ID for the same UID
-        // is an orphaned override. This runs AFTER the replacement loop:
-        // cleaning up before it would hide the pre-existing master from
-        // the `existing` lookup, make `any_inserted` true, and turn a
-        // plain CalDAV overwrite into a 201 instead of a 204.
-        if allow_replace {
-            let mut cleared_uids: Vec<String> = events
-                .iter()
-                .filter(|event| event.recurrence_id.is_none() && event.rrule.is_none())
-                .map(|event| event.ical_uid.clone())
-                .collect();
-            cleared_uids.sort_unstable();
-            cleared_uids.dedup();
-            for uid in cleared_uids {
-                let keep: Vec<Uuid> = events
-                    .iter()
-                    .filter(|event| event.ical_uid == uid)
-                    .filter_map(|event| Uuid::parse_str(&event.id).ok())
-                    .collect();
+            // A replacement master without an RRULE no longer has a series,
+            // so every stored override of the same UID is an orphan.
+            if allow_replace && event.recurrence_id().is_none() && event.rrule().is_none() {
                 let rows = self
                     .event_repository
-                    .find_events_by_ical_uids(&calendar_id, std::slice::from_ref(&uid))
+                    .find_events_by_ical_uids(&calendar_id, &[uid.to_string()])
                     .await?;
-                for row in rows {
-                    if !keep.contains(row.id()) {
-                        self.event_repository.delete_event(row.id()).await?;
-                    }
-                }
+                old_events.extend(rows.iter().map(|row| *row.id()));
             }
         }
 
-        for todo in parsed_todos {
-            let ical_uid = todo.ical_uid().to_string();
-
+        for todo in &parsed_todos {
             // Same master/exception routing as events — recurring
             // tasks override single occurrences via RECURRENCE-ID.
-            let existing = match todo.recurrence_id().copied() {
+            let uid = todo.ical_uid();
+            let existing = match todo.recurrence_id() {
                 _ if !allow_replace => None,
                 Some(rid) => {
                     self.todo_repository
-                        .find_todo_by_ical_uid_and_recurrence_id(&calendar_id, &ical_uid, &rid)
+                        .find_todo_by_ical_uid_and_recurrence_id(&calendar_id, uid, rid)
                         .await?
                 }
                 None => {
                     self.todo_repository
-                        .find_todo_by_ical_uid(&calendar_id, &ical_uid)
+                        .find_todo_by_ical_uid(&calendar_id, uid)
                         .await?
                 }
             };
-
-            if let Some(existing_todo) = existing {
-                self.todo_repository.delete_todo(existing_todo.id()).await?;
-            } else {
-                any_inserted = true;
-            }
-
-            let created = self.todo_repository.create_todo(todo).await?;
-            todos.push(CalendarTodoDto::from(created));
+            any_inserted |= existing.is_none();
+            old_todos.extend(existing.map(|t| *t.id()));
         }
+
+        self.event_repository
+            .replace_objects(&old_events, &old_todos, &parsed_events, &parsed_todos)
+            .await?;
+        let events = parsed_events.into_iter().map(Into::into).collect();
+        let todos = parsed_todos.into_iter().map(Into::into).collect();
 
         Ok(UpsertObjectsResult {
             events,

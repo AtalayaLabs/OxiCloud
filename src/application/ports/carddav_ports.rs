@@ -152,6 +152,14 @@ pub trait ContactUseCase: Send + Sync + 'static {
         &self,
         dto: CreateContactVCardDto,
     ) -> Result<ContactDto, DomainError>;
+    /// Replace an existing contact by a client's vCard, in one statement: it
+    /// keeps its row, so a failure loses nothing and its groups stay.
+    async fn replace_contact_from_vcard(
+        &self,
+        contact_id: &str,
+        vcard: &str,
+        user_id: Uuid,
+    ) -> Result<ContactDto, DomainError>;
     async fn update_contact(
         &self,
         contact_id: &str,

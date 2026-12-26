@@ -68,19 +68,7 @@ impl ContactGroupRepository for ContactGroupPgRepository {
     }
 
     async fn delete_group(&self, id: &Uuid) -> ContactRepositoryResult<()> {
-        // Delete memberships first
-        sqlx::query("DELETE FROM carddav.group_memberships WHERE group_id = $1")
-            .bind(id)
-            .execute(self.pool.as_ref())
-            .await
-            .map_err(|e| {
-                DomainError::new(
-                    ErrorKind::InternalError,
-                    "ContactGroup",
-                    format!("Failed to delete group memberships: {}", e),
-                )
-            })?;
-
+        // The foreign key takes the memberships along, in the same statement.
         sqlx::query("DELETE FROM carddav.contact_groups WHERE id = $1")
             .bind(id)
             .execute(self.pool.as_ref())

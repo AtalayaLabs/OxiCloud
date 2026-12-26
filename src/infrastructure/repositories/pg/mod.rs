@@ -40,6 +40,8 @@ pub mod folder_sync_change_pg_repository;
 pub mod sync_change_log_pg_repository;
 pub mod trash_db_repository;
 
+use crate::common::errors::DomainError;
+
 pub use address_book_pg_repository::AddressBookPgRepository;
 pub use app_password_pg_repository::AppPasswordPgRepository;
 pub use calendar_event_pg_repository::CalendarEventPgRepository;
@@ -92,4 +94,16 @@ pub fn like_escape(raw: &str) -> String {
         .replace('%', "\\%")
         .replace('_', "\\_");
     format!("%{escaped}%")
+}
+
+/// Error of a write that stores client data. Class 22 (data exception) means
+/// the value itself is refused, e.g. a NUL byte or a too long text. That is
+/// the client's fault: a sync client repeats a 500 for ever.
+pub(super) fn write_error(what: &str, e: sqlx::Error) -> DomainError {
+    match e.as_database_error() {
+        Some(db) if db.code().is_some_and(|code| code.starts_with("22")) => {
+            DomainError::validation_error(format!("{what}: {}", db.message()))
+        }
+        _ => DomainError::database_error(format!("{what}: {e}")),
+    }
 }

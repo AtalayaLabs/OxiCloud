@@ -136,7 +136,7 @@ impl ContactRepository for ContactPgRepository {
         .bind(*contact.updated_at())
         .fetch_one(&*self.pool)
         .await
-        .map_err(|e| DomainError::database_error(format!("Failed to create contact: {}", e)))?;
+        .map_err(|e| super::write_error("Failed to create contact", e))?;
 
         Self::row_to_contact(&row)
     }
@@ -198,7 +198,7 @@ impl ContactRepository for ContactPgRepository {
         .bind(updated_contact.id())
         .fetch_one(&*self.pool)
         .await
-        .map_err(|e| DomainError::database_error(format!("Failed to update contact: {}", e)))?;
+        .map_err(|e| super::write_error("Failed to update contact", e))?;
 
         Self::row_to_contact(&row)
     }

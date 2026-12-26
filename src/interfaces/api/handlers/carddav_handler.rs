@@ -27,6 +27,7 @@ use quick_xml::Writer;
 use std::sync::Arc;
 use uuid::Uuid;
 
+use super::dav_preconditions::DavPreconditions;
 use crate::application::adapters::carddav_adapter::{
     CardDavAdapter, CardDavReportType, contact_to_vcard,
 };
@@ -793,6 +794,7 @@ async fn handle_put(
     }
 
     let address_book_id = parts[0];
+    let preconditions = DavPreconditions::from_headers(req.headers());
 
     let body_bytes = body::to_bytes(req.into_body(), MAX_CARDDAV_BODY)
         .await
@@ -810,31 +812,37 @@ async fn handle_put(
         contact_svc
             .get_contact_by_uid(address_book_id, uid, user.id)
             .await
-            .unwrap_or_default()
+            // A failed lookup is not a missing contact: that stored the card a
+            // second time, whatever If-None-Match said.
+            .map_err(AppError::from)?
     } else {
         None
     };
 
-    if let Some(existing_contact) = existing {
-        // Update: delete + recreate from vCard. `AppError::from` maps
-        // the domain-error ErrorKind onto the right status code:
-        // NotFound → 404 (contact/address-book gone), AccessDenied →
-        // 403, InvalidInput → 400 (malformed vCard PUT from the
-        // client). Naive `internal_error(...)` wrapping used to hide
-        // all client-input bugs as 500 — same class of bug as the
-        // CalDAV `create_event_from_ical` path (see #545).
-        contact_svc
-            .delete_contact(&existing_contact.id, user.id)
-            .await
-            .map_err(AppError::from)?;
-
-        let create_dto = CreateContactVCardDto {
-            address_book_id: address_book_id.to_string(),
-            vcard: vcard_data,
-            user_id: user.id.to_string(),
+    // RFC 6352 §6.3.2 / RFC 7232: honour If-Match / If-None-Match before
+    // writing. The precondition is evaluated against the contact this PUT
+    // actually replaces — the one keyed by the vCard's UID (looked up
+    // above), regardless of the request path's file name; contacts are
+    // served back as `<UID>.vcf`. Only a vCard without a UID falls back to
+    // the UID taken from the request path. The ETag compared is the stored
+    // `contact.etag`, the same value GET / PUT / REPORT emit.
+    if !preconditions.is_empty() {
+        let current_etag = match (&vcard_uid, &existing) {
+            (Some(_), existing) => existing.as_ref().map(|c| c.etag.clone()),
+            (None, _) => contact_svc
+                .get_contact_by_uid(address_book_id, parts[1].trim_end_matches(".vcf"), user.id)
+                .await
+                .map_err(AppError::from)?
+                .map(|c| c.etag),
         };
+        preconditions.check(current_etag.as_deref())?;
+    }
+
+    if let Some(existing_contact) = existing {
+        // `AppError::from` keeps the domain error's kind (404, 403, 400), see
+        // #545 for the CalDAV twin.
         let contact = contact_svc
-            .create_contact_from_vcard(create_dto)
+            .replace_contact_from_vcard(&existing_contact.id, &vcard_data, user.id)
             .await
             .map_err(AppError::from)?;
 
@@ -939,6 +947,7 @@ async fn handle_delete(
     let user = extract_user(&req)?;
     let addressbook_service = get_addressbook_service(&state)?;
     let contact_svc = get_contact_service(&state)?;
+    let preconditions = DavPreconditions::from_headers(req.headers());
 
     let effective_path = strip_username_prefix(path);
     let parts: Vec<&str> = effective_path.splitn(2, '/').collect();
@@ -962,8 +971,13 @@ async fn handle_delete(
         let contact = contact_svc
             .get_contact_by_uid(address_book_id, contact_uid, user.id)
             .await
-            .map_err(AppError::from)?
+            .map_err(AppError::from)?;
+
+        // A missing contact is 404, with If-Match, too: preconditions only
+        // count if the request would succeed (RFC 7232 §5).
+        let contact = contact
             .ok_or_else(|| AppError::not_found(format!("Contact not found: {}", contact_uid)))?;
+        preconditions.check(Some(&contact.etag))?;
 
         contact_svc
             .delete_contact(&contact.id, user.id)

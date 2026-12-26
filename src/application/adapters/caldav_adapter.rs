@@ -191,7 +191,7 @@ pub(crate) fn vtimezone_tzid(chunk: &str) -> Option<&str> {
 /// #754) so the grouping, bundling and XML emitters below exist
 /// exactly once.
 pub trait CalendarObjectRow {
-    /// Row id — the ETag anchor.
+    /// Row id, new on every write — see [`object_etag`].
     fn row_id(&self) -> &str;
     /// iCalendar UID the object resource is addressed by.
     fn row_ical_uid(&self) -> &str;
@@ -285,6 +285,21 @@ pub(crate) fn group_objects_by_uid<'a, T: CalendarObjectRow>(rows: &'a [T]) -> V
         out.push(bucket);
     }
     out
+}
+
+/// ETag of a calendar object. Every write stores a row under a new id, so a
+/// series with exceptions needs the ids of all its rows: with the master's id
+/// alone an edited occurrence went unnoticed. A single row keeps its
+/// plain id. `bundle` must hold every row of the UID.
+pub(crate) fn object_etag<'a, T: CalendarObjectRow>(bundle: &[&'a T]) -> std::borrow::Cow<'a, str> {
+    if let [row] = bundle {
+        return row.row_id().into();
+    }
+    let mut ids: Vec<&str> = bundle.iter().map(|row| row.row_id()).collect();
+    ids.sort_unstable();
+    blake3::hash(ids.join(",").as_bytes()).to_hex()[..32]
+        .to_string()
+        .into()
 }
 
 /// Build the calendar-object-resource body for a bundle (master +
@@ -1359,7 +1374,7 @@ impl CalDavAdapter {
         let mut event_href = String::with_capacity(base_href.len() + 48);
         for bundle in group_objects_by_uid(rows) {
             // The master (sorted first by group_objects_by_uid)
-            // supplies the ETag anchor + getlastmodified. If
+            // supplies getlastmodified. If
             // the bundle is all exceptions (no master row),
             // fall back to the first exception.
             let anchor = match bundle.first() {
@@ -1383,9 +1398,9 @@ impl CalDavAdapter {
             // resourcetype (empty for non-collection)
             xml_writer.write_event(Event::Empty(BytesStart::new("D:resourcetype")))?;
 
-            // getetag — anchor row's id (borrowed pre-escaped quotes, §C1/§R4)
+            // getetag (borrowed pre-escaped quotes, §C1/§R4)
             xml_writer.write_event(Event::Start(BytesStart::new("D:getetag")))?;
-            write_quoted_etag(xml_writer, anchor.row_id())?;
+            write_quoted_etag(xml_writer, &object_etag(&bundle))?;
             xml_writer.write_event(Event::End(BytesEnd::new("D:getetag")))?;
 
             // getcontenttype — `component=VEVENT` / `component=VTODO` by kind
@@ -1510,7 +1525,7 @@ impl CalDavAdapter {
 
     /// Write a bundle (master + exception overrides sharing a
     /// UID) as one D:response. The bundle is emitted at one
-    /// href (base + uid.ics); ETag + getlastmodified anchor on
+    /// href (base + uid.ics); getlastmodified anchors on
     /// the first bundle entry (which `group_objects_by_uid` puts
     /// the master at); calendar-data contains every component.
     /// Generic over the object kind (VEVENT / VTODO — #754).
@@ -1565,8 +1580,8 @@ impl CalDavAdapter {
     }
 
     /// Write standard event properties for a UID bundle.
-    /// `anchor` supplies metadata (ETag, updated_at); `bundle`
-    /// supplies the full calendar-data payload (master + all
+    /// `anchor` supplies metadata (updated_at); `bundle`
+    /// supplies the ETag and the calendar-data payload (master + all
     /// exceptions concatenated into one VCALENDAR).
     fn write_event_standard_props<W: Write, T: CalendarObjectRow>(
         xml_writer: &mut Writer<W>,
@@ -1578,11 +1593,9 @@ impl CalDavAdapter {
         // Resource type (empty for non-collection)
         xml_writer.write_event(Event::Empty(BytesStart::new("D:resourcetype")))?;
 
-        // ETag anchored on the master (or first exception in a master-less
-        // bundle — pathological state today). Borrowed pre-escaped quotes
-        // (§C1/§R4), 0 allocs/event.
+        // Borrowed pre-escaped quotes (§C1/§R4), 0 allocs per single-row event.
         xml_writer.write_event(Event::Start(BytesStart::new("D:getetag")))?;
-        write_quoted_etag(xml_writer, anchor.row_id())?;
+        write_quoted_etag(xml_writer, &object_etag(bundle))?;
         xml_writer.write_event(Event::End(BytesEnd::new("D:getetag")))?;
 
         // Content type — `component=VEVENT` / `component=VTODO` by row kind.
@@ -1627,7 +1640,7 @@ impl CalDavAdapter {
                 }
                 ("DAV:", "getetag") => {
                     xml_writer.write_event(Event::Start(BytesStart::new("D:getetag")))?;
-                    write_quoted_etag(xml_writer, anchor.row_id())?;
+                    write_quoted_etag(xml_writer, &object_etag(bundle))?;
                     xml_writer.write_event(Event::End(BytesEnd::new("D:getetag")))?;
                 }
                 ("DAV:", "getcontenttype") => {
