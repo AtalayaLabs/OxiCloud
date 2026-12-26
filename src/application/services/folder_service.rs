@@ -15,7 +15,7 @@ use crate::application::dtos::upload_preflight_dto::{
     UploadPreflightResponse,
 };
 use crate::application::ports::authorization_ports::AuthorizationEngine;
-use crate::application::ports::external_mount_ports::MountEntry;
+use crate::application::ports::external_mount_ports::{MountEntry, MountLocation};
 use crate::application::ports::file_lifecycle::FileLifecycleHook;
 use crate::application::ports::folder_ports::FolderUseCase;
 use crate::application::services::external_mount_router::{MountRouter, ResolvedId};
@@ -23,8 +23,9 @@ use crate::application::services::file_lifecycle_service::FileLifecycleService;
 use crate::application::services::mount_dto::{
     audit_mount_write, mount_entry_folder_dto, mount_folder_dto, mount_parent_id,
 };
-use crate::application::services::mount_registry::MountConfig;
+use crate::application::services::mount_registry::{MountConfig, MountRegistry};
 use crate::common::errors::{DomainError, ErrorKind};
+use crate::domain::entities::folder::Folder;
 use crate::domain::repositories::folder_repository::FolderRepository;
 use crate::domain::services::authorization::{
     Grant, Permission, Resource, ResourceKind, Role, Subject,
@@ -122,6 +123,23 @@ impl FolderService {
                 Resource::Folder(cfg.mount_id),
             )
             .await
+    }
+
+    /// Run a rename/move of `id`, then point the registry at the new location
+    /// of any mount below it.
+    async fn relocating_mounts(
+        &self,
+        id: &str,
+        op: impl Future<Output = Result<Folder, DomainError>> + Send + 'static,
+    ) -> Result<Folder, DomainError> {
+        if self.mount_router.is_empty() {
+            return op.await;
+        }
+        let (repo, id) = (self.folder_storage.clone(), id.to_owned());
+        relocate_mounts_after(self.mount_router.registry().clone(), op, async move {
+            repo.live_mounts_in_subtree(&id).await
+        })
+        .await
     }
 
     /// If `id` addresses a mount directory (root or `ext:` child), return the
@@ -857,9 +875,11 @@ impl FolderUseCase for FolderService {
             )
             .await?;
 
+        let (repo, folder_id) = (self.folder_storage.clone(), id.to_owned());
         let renamed = self
-            .folder_storage
-            .rename_folder(id, dto.name, caller_id)
+            .relocating_mounts(id, async move {
+                repo.rename_folder(&folder_id, dto.name, caller_id).await
+            })
             .await
             .map_err(|e| {
                 // Preserve the inner `kind` — `AlreadyExists` from a
@@ -1057,10 +1077,12 @@ impl FolderUseCase for FolderService {
             .ok()
             .and_then(|f| f.parent_id().and_then(|p| Uuid::parse_str(p).ok()));
 
-        let parent_ref = dto.parent_id.as_deref();
+        let (repo, folder_id) = (self.folder_storage.clone(), id.to_owned());
         let folder = self
-            .folder_storage
-            .move_folder(id, parent_ref, caller_id)
+            .relocating_mounts(id, async move {
+                repo.move_folder(&folder_id, dto.parent_id.as_deref(), caller_id)
+                    .await
+            })
             .await
             .map_err(|e| {
                 // Same preservation as `rename_folder` above — a
@@ -1166,6 +1188,8 @@ impl FolderUseCase for FolderService {
             )
             .await?;
 
+        refuse_if_contains_mount(self.folder_storage.live_mounts_in_subtree(id)).await?;
+
         // Snapshot the file ids BEFORE the bulk DELETE — the rows are gone
         // afterward. Failure to enumerate is non-fatal (logged in the repo
         // method); the delete proceeds and only file-id-keyed cleanup is
@@ -1215,6 +1239,44 @@ impl FolderUseCase for FolderService {
 
         Ok(())
     }
+}
+
+/// Refuse to trash or delete a folder that is, or contains, a live external
+/// mount root: the cascade would take the mount configuration with it while the
+/// registry keeps serving the mount (#795). Call it after the authz check.
+pub(crate) async fn refuse_if_contains_mount(
+    mounts_in_subtree: impl Future<Output = Result<Vec<MountLocation>, DomainError>>,
+) -> Result<(), DomainError> {
+    if mounts_in_subtree.await?.is_empty() {
+        return Ok(());
+    }
+    Err(DomainError::new(
+        ErrorKind::Conflict,
+        "Folder",
+        "This folder is or contains an external mount. An administrator must remove the mount first.",
+    ))
+}
+
+/// Await `op`, then re-point the registry from `load`. Spawned so a client
+/// disconnect cannot stop between the commit and the registry update.
+async fn relocate_mounts_after<T: Send + 'static>(
+    registry: Arc<MountRegistry>,
+    op: impl Future<Output = Result<T, DomainError>> + Send + 'static,
+    load: impl Future<Output = Result<Vec<MountLocation>, DomainError>> + Send + 'static,
+) -> Result<T, DomainError> {
+    tokio::spawn(async move {
+        let done = op.await?;
+        // The change is committed, so a failed read must not fail the call.
+        if let Err(e) = registry.relocate(load).await {
+            tracing::error!(
+                target: "oxicloud::external_mounts",
+                "folder relocated, but mounts below it keep their old path until it is renamed or moved again, or the server restarts: {e}"
+            );
+        }
+        Ok(done)
+    })
+    .await
+    .map_err(|e| DomainError::internal_error("Folder", format!("relocation task: {e}")))?
 }
 
 /// The error returned when a move would cross a storage backend boundary
@@ -2454,6 +2516,124 @@ mod mount_listing_tests {
     }
 }
 
+#[cfg(test)]
+mod mount_ancestor_tests {
+    use super::*;
+    use crate::application::ports::external_mount_ports::{
+        ExternalMountRecord, ExternalMountRepositoryPort,
+    };
+    use crate::infrastructure::services::mount_provider_factory::DefaultMountProviderFactory;
+
+    struct OneMount(ExternalMountRecord);
+
+    #[async_trait::async_trait]
+    impl ExternalMountRepositoryPort for OneMount {
+        async fn list_all(&self) -> Result<Vec<ExternalMountRecord>, DomainError> {
+            Ok(vec![self.0.clone()])
+        }
+    }
+
+    fn at(mount: Uuid, drive: Uuid, path: &str) -> Vec<MountLocation> {
+        vec![MountLocation {
+            mount_folder_id: mount,
+            drive_id: drive,
+            mount_path: path.into(),
+        }]
+    }
+
+    async fn registry_at(
+        dir: &tempfile::TempDir,
+        mount: Uuid,
+        drive: Uuid,
+        path: &str,
+    ) -> Arc<MountRegistry> {
+        let registry = Arc::new(MountRegistry::empty());
+        let repo = OneMount(ExternalMountRecord {
+            mount_folder_id: mount,
+            kind: "local_fs".into(),
+            config: serde_json::json!({ "path": dir.path() }),
+            name: "Media".into(),
+            owner_id: Uuid::new_v4(),
+            read_only: false,
+            drive_id: drive,
+            mount_path: path.into(),
+        });
+        registry
+            .reload(&repo, &DefaultMountProviderFactory::new())
+            .await;
+        registry
+    }
+
+    /// #795: a mount root, or a folder above one, could be trashed or deleted.
+    #[tokio::test]
+    async fn guard_refuses_mounts_and_fails_closed() {
+        let ids = (Uuid::new_v4(), Uuid::new_v4());
+        let err = refuse_if_contains_mount(async move { Ok(at(ids.0, ids.1, "Root/Media")) })
+            .await
+            .expect_err("a mount in the subtree must refuse");
+        assert_eq!(err.kind, ErrorKind::Conflict);
+
+        let unread = async { Err(DomainError::database_error("down")) };
+        assert!(refuse_if_contains_mount(unread).await.is_err());
+
+        assert!(refuse_if_contains_mount(async { Ok(vec![]) }).await.is_ok());
+    }
+
+    /// #795: renaming an ancestor left the mount on its old path. The caller
+    /// going away mid-rename must not bring that back.
+    #[tokio::test]
+    async fn registry_follows_the_rename_even_if_the_caller_disconnects() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mount, drive) = (Uuid::new_v4(), Uuid::new_v4());
+        let registry = registry_at(&dir, mount, drive, "Old/Media").await;
+
+        let (commit, committed) = tokio::sync::oneshot::channel::<()>();
+        let request = tokio::spawn(relocate_mounts_after(
+            registry.clone(),
+            async move {
+                committed.await.unwrap();
+                Ok(())
+            },
+            async move { Ok(at(mount, drive, "New/Media")) },
+        ));
+        tokio::task::yield_now().await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        commit
+            .send(())
+            .expect("the rename must outlive the aborted request");
+
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(registry.find_mount_for_path(drive, "New/Media/a").is_some());
+        assert!(registry.find_mount_for_path(drive, "Old/Media/a").is_none());
+    }
+
+    #[tokio::test]
+    async fn registry_is_left_alone_when_the_rename_or_the_read_fails() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mount, drive) = (Uuid::new_v4(), Uuid::new_v4());
+        let registry = registry_at(&dir, mount, drive, "Old/Media").await;
+
+        let refused = relocate_mounts_after(
+            registry.clone(),
+            async { Err::<(), _>(DomainError::already_exists("Folder", "New")) },
+            async move { Ok(at(mount, drive, "New/Media")) },
+        )
+        .await;
+        assert_eq!(refused.unwrap_err().kind, ErrorKind::AlreadyExists);
+
+        // Already committed: report success even though the refresh failed.
+        relocate_mounts_after(registry.clone(), async { Ok(()) }, async {
+            Err(DomainError::database_error("down"))
+        })
+        .await
+        .expect("a committed rename is a success");
+        assert!(registry.find_mount_for_path(drive, "Old/Media").is_some());
+    }
+}
+
 #[cfg(all(test, feature = "integration_tests"))]
 mod mount_authz_integration {
     use super::*;
@@ -2794,6 +2974,92 @@ mod mount_authz_integration {
             .await
             .unwrap();
         assert_eq!(content, b"nested!");
+    }
+
+    /// #795: deleting a folder above a mount root cascaded into the mount row,
+    /// and renaming or moving it left the registry on the old path.
+    #[tokio::test]
+    async fn mount_ancestor_is_undeletable_and_relocatable() {
+        use crate::application::dtos::folder_dto::{MoveFolderDto, RenameFolderDto};
+        let (_c, pool) = fresh_db().await;
+        let host = tempfile::tempdir().unwrap();
+        std::fs::create_dir(host.path().join("inside")).unwrap();
+        let p = provision_folder(&pool, "owner", "Media").await;
+        let folders = Arc::new(FolderDbRepository::new(pool.clone()));
+        let mount_id = p.mount_folder_id.to_string();
+        let root = folders.get_folder(&mount_id).await.unwrap();
+        let root_id = root.parent_id().unwrap().to_string();
+        let mut made = Vec::new();
+        for name in ["Parent", "Target", "Plain"] {
+            let f = folders
+                .create_folder(name.into(), Some(root_id.clone()), p.owner_id)
+                .await
+                .unwrap();
+            made.push(f.id().to_string());
+        }
+        let [parent, target, plain] = &made[..] else {
+            unreachable!()
+        };
+        folders
+            .move_folder(&mount_id, Some(parent), p.owner_id)
+            .await
+            .unwrap();
+        insert_mount(&pool, &p, host.path().to_str().unwrap()).await;
+
+        let service = |registry| {
+            FolderService::new(
+                folders.clone(),
+                acl(&pool),
+                Arc::new(
+                    crate::application::services::file_lifecycle_service::FileLifecycleService::new(
+                    ),
+                ),
+                Arc::new(MountRouter::new(registry)),
+            )
+        };
+        let registry = Arc::new(MountRegistry::empty());
+        // Empty registry = a mount whose backend was offline at boot: its row
+        // still needs protecting.
+        for id in [parent, &mount_id] {
+            let err = service(registry.clone())
+                .delete_folder_with_perms(id, p.owner_id)
+                .await
+                .expect_err("must refuse");
+            assert_eq!(err.kind, ErrorKind::Conflict);
+        }
+
+        registry
+            .reload(
+                &ExternalMountPgRepository::new(pool.clone()),
+                &DefaultMountProviderFactory::new(),
+            )
+            .await;
+        let fs = service(registry);
+        let rename = RenameFolderDto {
+            name: "Renamed".into(),
+        };
+        let renamed = fs
+            .rename_folder_with_perms(parent, rename, p.owner_id)
+            .await
+            .expect("rename ancestor");
+        fs.get_folder_by_path(&format!("{}/Media/inside", renamed.path), p.drive_id)
+            .await
+            .expect("mount child reachable after rename");
+
+        let dto = MoveFolderDto {
+            parent_id: Some(target.clone()),
+        };
+        let moved = fs
+            .move_folder_with_perms(parent, dto, p.owner_id)
+            .await
+            .expect("move ancestor");
+        fs.get_folder_by_path(&format!("{}/Media/inside", moved.path), p.drive_id)
+            .await
+            .expect("mount child reachable after move");
+
+        fs.delete_folder_with_perms(plain, p.owner_id)
+            .await
+            .expect("a folder without a mount is still deletable");
     }
 
     /// P2: a move that would cross the mount boundary is forbidden.

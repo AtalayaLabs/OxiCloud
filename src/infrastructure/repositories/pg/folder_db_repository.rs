@@ -19,6 +19,7 @@ use super::transaction_utils::retry_on_deadlock;
 use crate::application::dtos::folder_dto::{
     FolderOrderBy, FolderResourceCursor, FolderResourceRow,
 };
+use crate::application::ports::external_mount_ports::MountLocation;
 use crate::common::errors::DomainError;
 use crate::domain::entities::folder::Folder;
 use crate::domain::repositories::folder_repository::FolderRepository;
@@ -1804,6 +1805,34 @@ impl FolderRepository for FolderDbRepository {
 // ── Extra helpers for blob-storage bootstrap ──
 
 impl FolderDbRepository {
+    /// Live external-mount roots at or below `folder_id`. Read from the table
+    /// rather than the registry, which omits mounts whose backend is offline.
+    pub async fn live_mounts_in_subtree(
+        &self,
+        folder_id: &str,
+    ) -> Result<Vec<MountLocation>, DomainError> {
+        let rows = sqlx::query_as::<_, (Uuid, Uuid, String)>(
+            "SELECT f.id, f.drive_id, f.path
+               FROM storage.external_mounts m
+               JOIN storage.folders f ON f.id = m.mount_folder_id
+              WHERE NOT f.is_trashed
+                AND f.lpath <@ (SELECT lpath FROM storage.folders WHERE id = $1::uuid)",
+        )
+        .bind(folder_id)
+        .fetch_all(self.pool())
+        .await
+        .map_err(|e| DomainError::internal_error("FolderDb", format!("mounts in subtree: {e}")))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(mount_folder_id, drive_id, mount_path)| MountLocation {
+                mount_folder_id,
+                drive_id,
+                mount_path,
+            })
+            .collect())
+    }
+
     /// Returns `drive_id` for a given folder. Drives the new permission-floor
     /// short-circuit in `PgAclEngine::check_inner` (a caller with any role
     /// on the folder's drive automatically passes the check — drive

@@ -12,10 +12,12 @@ use arc_swap::ArcSwap;
 use uuid::Uuid;
 
 use crate::application::ports::external_mount_ports::{
-    ExternalMountProvider, ExternalMountRepositoryPort, MountProviderFactory,
+    ExternalMountProvider, ExternalMountRepositoryPort, MountLocation, MountProviderFactory,
 };
+use crate::domain::errors::DomainError;
 
 /// One configured mount, with its live provider.
+#[derive(Clone)]
 pub struct MountConfig {
     /// Mount-root folder UUID — the mount's identity and the authz resource.
     pub mount_id: Uuid,
@@ -37,7 +39,7 @@ pub struct MountConfig {
 }
 
 /// Immutable snapshot swapped atomically on reload.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct MountIndex {
     /// mount-root folder UUID → config.
     by_folder: HashMap<Uuid, Arc<MountConfig>>,
@@ -45,9 +47,18 @@ struct MountIndex {
     by_path: HashMap<(Uuid, String), Uuid>,
 }
 
+/// Path keys carry no leading slash, so lookups normalize consistently
+/// (see [`MountRegistry::find_mount_for_path`]).
+fn path_key(drive_id: Uuid, mount_path: &str) -> (Uuid, String) {
+    (drive_id, mount_path.trim_start_matches('/').to_string())
+}
+
 /// Lock-free registry of mounts.
 pub struct MountRegistry {
     inner: ArcSwap<MountIndex>,
+    /// Serialises [`Self::relocate`] and [`Self::reload`], so an older read
+    /// never lands last.
+    relocating: tokio::sync::Mutex<()>,
 }
 
 impl Default for MountRegistry {
@@ -61,6 +72,7 @@ impl MountRegistry {
     pub fn empty() -> Self {
         Self {
             inner: ArcSwap::from_pointee(MountIndex::default()),
+            relocating: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -115,6 +127,39 @@ impl MountRegistry {
         }
     }
 
+    /// Re-point mounts whose ancestor was renamed or moved, keeping their
+    /// providers. `load` reads the current locations and must start only after
+    /// the change committed; it is awaited under the lock.
+    pub async fn relocate(
+        &self,
+        load: impl Future<Output = Result<Vec<MountLocation>, DomainError>>,
+    ) -> Result<(), DomainError> {
+        let _guard = self.relocating.lock().await;
+        let locations = load.await?;
+        if locations.is_empty() {
+            return Ok(());
+        }
+        self.inner.rcu(|current| {
+            let mut next = MountIndex::clone(current);
+            for loc in &locations {
+                let Some(cfg) = next.by_folder.get_mut(&loc.mount_folder_id) else {
+                    continue;
+                };
+                let mut moved = MountConfig::clone(cfg);
+                moved.drive_id = loc.drive_id;
+                moved.mount_path = loc.mount_path.clone();
+                *cfg = Arc::new(moved);
+                next.by_path.retain(|_, id| *id != loc.mount_folder_id);
+            }
+            for cfg in next.by_folder.values() {
+                next.by_path
+                    .insert(path_key(cfg.drive_id, &cfg.mount_path), cfg.mount_id);
+            }
+            next
+        });
+        Ok(())
+    }
+
     /// Rebuild the registry from persisted records, constructing each provider
     /// via the factory. A mount whose provider fails to build is skipped (logged)
     /// rather than failing the whole reload.
@@ -123,6 +168,7 @@ impl MountRegistry {
         repo: &dyn ExternalMountRepositoryPort,
         factory: &dyn MountProviderFactory,
     ) {
+        let _guard = self.relocating.lock().await;
         let records = match repo.list_all().await {
             Ok(r) => r,
             Err(e) => {
@@ -149,15 +195,7 @@ impl MountRegistry {
                     continue;
                 }
             };
-            // Store the path key without a leading slash so lookups normalize
-            // consistently (see `find_mount_for_path`).
-            by_path.insert(
-                (
-                    rec.drive_id,
-                    rec.mount_path.trim_start_matches('/').to_string(),
-                ),
-                rec.mount_folder_id,
-            );
+            by_path.insert(path_key(rec.drive_id, &rec.mount_path), rec.mount_folder_id);
             by_folder.insert(
                 rec.mount_folder_id,
                 Arc::new(MountConfig {
@@ -351,6 +389,70 @@ mod tests {
             !reg.is_mount_root(&first),
             "stale mount must be gone after reload"
         );
+    }
+
+    fn location(mount_id: Uuid, drive_id: Uuid, mount_path: &str) -> MountLocation {
+        MountLocation {
+            mount_folder_id: mount_id,
+            drive_id,
+            mount_path: mount_path.to_string(),
+        }
+    }
+
+    /// #795: renaming or moving an ancestor left the mount registered under its
+    /// old drive and path until restart.
+    #[tokio::test]
+    async fn relocate_follows_moved_mounts_and_keeps_the_rest() {
+        let dir = TempDir::new().unwrap();
+        let (drive, other_drive) = (Uuid::new_v4(), Uuid::new_v4());
+        let (moved, untouched) = (Uuid::new_v4(), Uuid::new_v4());
+        let repo = FakeRepo {
+            records: vec![
+                record(moved, drive, "Personal/Old/Media", dir.path()),
+                record(untouched, drive, "Personal/Stay", dir.path()),
+            ],
+        };
+        let reg = MountRegistry::empty();
+        reg.reload(&repo, &DefaultMountProviderFactory::new()).await;
+
+        reg.relocate(async { Ok(vec![location(moved, other_drive, "/Shared/New/Media")]) })
+            .await
+            .unwrap();
+
+        let (cfg, rem) = reg
+            .find_mount_for_path(other_drive, "Shared/New/Media/a.txt")
+            .expect("reachable through the new drive and path");
+        assert_eq!((cfg.mount_id, rem.as_str()), (moved, "a.txt"));
+        assert_eq!(cfg.drive_id, other_drive);
+        assert!(
+            reg.find_mount_for_path(drive, "Personal/Old/Media")
+                .is_none(),
+            "old path must be gone"
+        );
+        assert!(reg.find_mount_for_path(drive, "Personal/Stay").is_some());
+    }
+
+    #[tokio::test]
+    async fn relocate_ignores_unknown_mounts_and_failed_reads() {
+        let dir = TempDir::new().unwrap();
+        let (drive, mount) = (Uuid::new_v4(), Uuid::new_v4());
+        let repo = FakeRepo {
+            records: vec![record(mount, drive, "Personal/Media", dir.path())],
+        };
+        let reg = MountRegistry::empty();
+        reg.reload(&repo, &DefaultMountProviderFactory::new()).await;
+
+        // A mount whose provider failed to build has a row but no registry entry.
+        reg.relocate(async { Ok(vec![location(Uuid::new_v4(), drive, "Personal/Offline")]) })
+            .await
+            .unwrap();
+        assert!(reg.find_mount_for_path(drive, "Personal/Offline").is_none());
+
+        let failed = reg
+            .relocate(async { Err(DomainError::database_error("down".to_string())) })
+            .await;
+        assert!(failed.is_err());
+        assert!(reg.find_mount_for_path(drive, "Personal/Media").is_some());
     }
 
     #[tokio::test]

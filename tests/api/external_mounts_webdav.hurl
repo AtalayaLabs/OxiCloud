@@ -253,6 +253,140 @@ HTTP 404
 
 
 # ─────────────────────────────────────────────────────────────
+# #795 — trashing or deleting a mount root, or a folder above it, took
+# the mount down with it, and renaming that folder left the mount
+# served under its old path. A throwaway shared drive carries the mount;
+# `mount_ancestor_is_undeletable_and_relocatable` covers the folder above.
+# ─────────────────────────────────────────────────────────────
+GET {{base_url}}/api/auth/me
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Captures]
+admin_id: jsonpath "$.full.user.id"
+
+
+POST {{base_url}}/api/drives
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "kind": "shared", "name": "mount-795", "owner": { "type": "user", "id": "{{admin_id}}" } }
+
+HTTP 201
+[Captures]
+g_drive_id: jsonpath "$.id"
+g_root_id: jsonpath "$.root_folder_id"
+
+
+POST {{base_url}}/api/admin/external-mounts
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "guarded", "host_path": "{{mount_webdav_root}}", "read_only": false, "drive_id": "{{g_drive_id}}" }
+
+HTTP 201
+[Captures]
+g_mount_id: jsonpath "$.mount_folder_id"
+
+
+POST {{base_url}}/api/folders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "plain", "parent_id": "{{g_root_id}}" }
+
+HTTP 201
+[Captures]
+g_plain_id: jsonpath "$.id"
+
+
+# The mount root itself.
+DELETE {{base_url}}/api/trash/folders/{{g_mount_id}}
+Authorization: Bearer {{token}}
+
+HTTP 409
+[Asserts]
+jsonpath "$.error_type" == "Conflict"
+
+
+POST {{base_url}}/api/batch/trash
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "file_ids": [], "folder_ids": ["{{g_mount_id}}"] }
+
+HTTP 409
+[Asserts]
+jsonpath "$.stats.failed" == 1
+
+
+DELETE {{base_url}}/webdav/@drive/{{g_drive_id}}/guarded/
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 405
+
+
+DELETE {{base_url}}/remote.php/dav/files/{{username}}/hurl-dav-mount
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 409
+
+
+# MOVE with Overwrite must not replace a mount root either.
+MOVE {{base_url}}/webdav/@drive/{{g_drive_id}}/plain
+Destination: {{base_url}}/webdav/@drive/{{g_drive_id}}/guarded
+Overwrite: T
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 405
+
+
+# Renaming the folder above keeps the mount reachable, on the new path.
+PUT {{base_url}}/api/folders/{{g_root_id}}/rename
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "mount-795-renamed" }
+
+HTTP 200
+
+
+PROPFIND {{base_url}}/webdav/@drive/{{g_drive_id}}/guarded/hello.txt
+Depth: 0
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 207
+
+
+GET {{base_url}}/webdav/@drive/{{g_drive_id}}/guarded/hello.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "Hello from OxiCloud Hurl tests.\n"
+
+
+# Control: a sibling without a mount is trashed as before.
+DELETE {{base_url}}/api/trash/folders/{{g_plain_id}}
+Authorization: Bearer {{token}}
+
+HTTP 200
+
+
+# Once the mount is removed, nothing blocks the drive any more.
+DELETE {{base_url}}/api/admin/external-mounts/{{g_mount_id}}
+Authorization: Bearer {{token}}
+
+HTTP 204
+
+
+DELETE {{base_url}}/api/drives/{{g_drive_id}}
+Authorization: Bearer {{token}}
+
+HTTP 204
+
+
+# ─────────────────────────────────────────────────────────────
 # Cleanup — mount content first, through native WebDAV DELETE
 # (`resolve_or_legacy` + `delete_*_with_perms`, mount-aware; mounts
 # have no trash, so this is permanent), then the mount and the app

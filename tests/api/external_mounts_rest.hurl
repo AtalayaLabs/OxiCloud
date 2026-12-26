@@ -391,6 +391,13 @@ Authorization: Bearer {{eve_token}}
 HTTP 404
 
 
+# #795: the mount guard answers after authz, so it leaks nothing.
+DELETE {{base_url}}/api/trash/folders/{{mount_id}}
+Authorization: Bearer {{eve_token}}
+
+HTTP 404
+
+
 # ─────────────────────────────────────────────────────────────
 # Cleanup — permanent inside a mount.
 # ─────────────────────────────────────────────────────────────
