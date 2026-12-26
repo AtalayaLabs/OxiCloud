@@ -132,6 +132,87 @@ body contains "EMAIL;TYPE=work:regression@example.com"
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 4c — Regression pin: editing the contact over REST
+# replaced the stored vCard with the few properties REST models,
+# so one phone edit in the web UI deleted the photo. Only the
+# edited line may change.
+# ─────────────────────────────────────────────────────────────
+PUT {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{admin_token}}
+Content-Type: text/vcard
+```
+BEGIN:VCARD
+VERSION:3.0
+UID:dav-err-vcard-merge
+FN:Mergepin VCard
+N:VCard;Mergepin;Middle;;
+BDAY;VALUE=date:1980-02-29
+CATEGORIES:Friends,Club
+TEL;TYPE=cell,pref;VALUE=uri:tel:+15551234567
+TEL;TYPE=Work:+15550000000
+item1.URL:https://example.org
+item1.X-ABLabel:Blog
+PHOTO;ENCODING=b;TYPE=JPEG:AAAA
+ BBBB
+X-CUSTOM:kept
+END:VCARD
+```
+
+HTTP *
+[Asserts]
+status >= 200
+status < 300
+
+
+GET {{base_url}}/api/address-books/{{default_book_id}}/contacts?search=Mergepin
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Captures]
+merge_contact_id: jsonpath "$[0].id"
+merge_etag: jsonpath "$[0].etag"
+[Asserts]
+jsonpath "$" count == 1
+
+
+PUT {{base_url}}/api/address-books/{{default_book_id}}/contacts/{{merge_contact_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "phone": [
+    { "number": "+15559999999", "type": "mobile", "is_primary": true },
+    { "number": "+15550000000", "type": "work", "is_primary": false }
+  ]
+}
+
+HTTP 200
+[Asserts]
+jsonpath "$.etag" != {{merge_etag}}
+
+
+GET {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+body contains "N:VCard;Mergepin;Middle;;"
+body contains "BDAY;VALUE=date:1980-02-29"
+body contains "CATEGORIES:Friends,Club"
+body contains "TEL;TYPE=cell,pref:+15559999999"
+body contains "TEL;TYPE=Work:+15550000000"
+body contains "item1.X-ABLabel:Blog"
+body matches "PHOTO;ENCODING=b;TYPE=JPEG:AAAA\\r?\\n BBBB"
+body contains "X-CUSTOM:kept"
+body not contains "+15551234567"
+
+
+DELETE {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{admin_token}}
+
+HTTP 204
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 5 — Cleanup: delete the vCard so downstream files
 # (contacts.hurl in particular) don't inherit the fixture.
 # ─────────────────────────────────────────────────────────────

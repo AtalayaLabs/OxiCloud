@@ -978,10 +978,8 @@ impl CardDavAdapter {
     }
 }
 
-/// Returns the stored vCard if it is a complete `BEGIN:VCARD … END:VCARD`
-/// object, with a trailing CRLF guaranteed.
-fn stored_vcard(contact: &ContactDto) -> Option<String> {
-    let raw = contact.vcard.as_deref()?;
+/// The trimmed body if it is a complete `BEGIN:VCARD … END:VCARD` object.
+pub(crate) fn complete_vcard(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     let starts = trimmed
         .get(..11)
@@ -990,9 +988,12 @@ fn stored_vcard(contact: &ContactDto) -> Option<String> {
         && trimmed
             .get(trimmed.len() - 9..)
             .is_some_and(|p| p.eq_ignore_ascii_case("END:VCARD"));
-    if !(starts && ends) {
-        return None;
-    }
+    (starts && ends).then_some(trimmed)
+}
+
+/// Returns the stored vCard if it is complete, with a trailing CRLF guaranteed.
+fn stored_vcard(contact: &ContactDto) -> Option<String> {
+    let trimmed = complete_vcard(contact.vcard.as_deref()?)?;
     let mut out = String::with_capacity(trimmed.len() + 2);
     out.push_str(trimmed);
     out.push_str("\r\n");
