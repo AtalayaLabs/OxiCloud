@@ -5,7 +5,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::application::services::search_service::SearchService;
-use crate::domain::repositories::drive_repository::DriveRepository;
+use crate::domain::repositories::drive_repository::{DriveRepository, DriveRepositoryError};
 use crate::domain::repositories::folder_repository::FolderRepository;
 use crate::domain::services::authorization::{Permission, Resource, Role, Subject};
 use crate::infrastructure::repositories::pg::DrivePgRepository;
@@ -228,7 +228,10 @@ impl ShareService {
                 Ok(DrivePolicies::default())
             }
         };
-        let policies = policies.map_err(|e| ShareServiceError::Repository(e.to_string()))?;
+        let policies = policies.map_err(|e| match e {
+            DriveRepositoryError::NotFound(id) => ShareServiceError::ItemNotFound(id),
+            e => ShareServiceError::Repository(e.to_string()),
+        })?;
         Ok((
             policies,
             PublicLinkGateContext {
@@ -661,7 +664,12 @@ impl ShareUseCase for ShareService {
                 }
             }
             for target in targets {
-                let (policies, gate_ctx) = self.link_policies(requester_id, target).await?;
+                let (policies, gate_ctx) = match self.link_policies(requester_id, target).await {
+                    Ok(found) => found,
+                    // The item is gone, so nothing there needs protection.
+                    Err(e) if e.kind == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
                 refuse_loosening_edit(&policies, gate_ctx, &share, &dto)?;
             }
         }
@@ -1129,15 +1137,28 @@ mod link_edit_integration_tests {
         svc.update_shared_link(link.id, link.owner, password("LinkPass-1!"))
             .await
             .expect("setting a password");
+        // An ended grant counts: a new end date brings it back.
         sqlx::query(
             "INSERT INTO storage.role_grants
-                 (subject_type, subject_id, resource_type, resource_id, role, granted_by)
-             SELECT 'token', $1, 'folder', root_folder_id, 'viewer', $2
+                 (subject_type, subject_id, resource_type, resource_id, role, granted_by, expires_at)
+             SELECT 'token', $1, 'folder', root_folder_id, 'viewer', $2, now() - interval '1 day'
                FROM storage.drives WHERE id = $3",
         )
         .bind(link.id)
         .bind(link.owner)
         .bind(strict.drive)
+        .execute(pool.as_ref())
+        .await
+        .unwrap();
+
+        // Left over from an item that is gone; the link stays editable.
+        sqlx::query(
+            "INSERT INTO storage.role_grants
+                 (subject_type, subject_id, resource_type, resource_id, role, granted_by)
+             VALUES ('token', $1, 'file', gen_random_uuid(), 'viewer', $2)",
+        )
+        .bind(link.id)
+        .bind(link.owner)
         .execute(pool.as_ref())
         .await
         .unwrap();
