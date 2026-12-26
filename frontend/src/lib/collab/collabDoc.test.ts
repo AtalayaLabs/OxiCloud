@@ -610,6 +610,25 @@ describe('edits made offline', () => {
 		}
 	});
 
+	// Confirmed only means that the server had them in memory. After a restart
+	// with a lower limit this doc is the only copy.
+	it('are handed over when a reconnect finds the file too large', async () => {
+		vi.useFakeTimers();
+		const onUnsaved = vi.fn();
+		const onTooLarge = vi.fn();
+		const server = serverWith('one');
+		const doc = await openDoc(server, { onUnsaved, onTooLarge });
+		type(doc, ' two');
+		server.serve();
+		await vi.advanceTimersByTimeAsync(5_000);
+		bus.reopen();
+		bus.revoke('doc_too_large');
+		expect(onUnsaved).toHaveBeenCalledTimes(1);
+		expect(onTooLarge).toHaveBeenCalledTimes(1);
+		doc.destroy();
+		vi.useRealTimers();
+	});
+
 	it('leaves a reader alone', async () => {
 		bus.collabCapabilities.mockResolvedValue({ canWrite: false });
 		const onUnsaved = vi.fn();

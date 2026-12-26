@@ -269,6 +269,9 @@ export class CollabDoc {
 				// buffer while it is still exactly what the user typed. A
 				// tab that merely slept through the change has nothing
 				// unsent and must not leave a copy each time.
+				// After a server restart, confirmed edits may be gone as well, and
+				// a refused document cannot tell us.
+				if (reason === 'doc_too_large' && this.#resyncing && this.#edits > 0) this.#lost = true;
 				const unsent = this.#hasUnsent();
 				const replaced = reason === 'external_write' || reason === 'external_write_conflict';
 				// Another tab's old document can end ours, too: with nothing

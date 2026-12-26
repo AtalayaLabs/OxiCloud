@@ -444,7 +444,7 @@
 						<CollabEditor
 							fileId={file.id}
 							filename={file.name}
-							onTooLarge={() => (tooLargeId = file?.id ?? null)}
+							onTooLarge={(id) => (tooLargeId = id)}
 						>
 							{#snippet toolbar()}
 								<!-- Icon-only: this row belongs to the document, not to the

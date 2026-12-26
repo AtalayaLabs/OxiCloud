@@ -376,7 +376,7 @@
 		toolbar?: Snippet;
 		/** The server will not open this file for co-editing, it is too large.
 		 *  Not called while a message about unsaved text is on screen. */
-		onTooLarge?: () => void;
+		onTooLarge?: (fileId: string) => void;
 	}
 	let { fileId, filename, toolbar, onTooLarge }: Props = $props();
 
@@ -400,6 +400,11 @@
 	let conflict = $state<ConflictState | null>(null);
 	/** The text on screen may exist nowhere else: keep the editor mounted. */
 	let unsaved = $state(false);
+	/** The refused file. Reported once no message is on screen any more. */
+	let tooLarge = $state<string | null>(null);
+	$effect(() => {
+		if (tooLarge === fileId && !conflict && !unsaved) onTooLarge?.(fileId);
+	});
 	/** Bumped to open the document again from scratch. */
 	let attempt = $state(0);
 
@@ -659,6 +664,7 @@
 		if (openFileId !== currentFileId) {
 			conflict = null;
 			unsaved = false;
+			tooLarge = null;
 			handledTexts.length = 0;
 		}
 		openFileId = currentFileId;
@@ -704,7 +710,7 @@
 				void (async () => {
 					await rescue;
 					await rescueUnsavedTexts(currentFileId, currentFilename);
-					if (!conflict && !unsaved && openFileId === currentFileId) onTooLarge?.();
+					if (!cancelled) tooLarge = currentFileId;
 				})();
 			}
 		});

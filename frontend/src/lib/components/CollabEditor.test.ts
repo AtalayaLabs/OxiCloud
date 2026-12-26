@@ -191,11 +191,23 @@ describe('unsaved text waiting on the server', () => {
 		await waitFor(() => expect(banner()).not.toBeNull());
 		await waitFor(() => expect(unsaved.confirmUnsavedText).toHaveBeenCalledOnce());
 		expect(hidden).not.toHaveBeenCalled();
+		// Closing the message left an empty editor.
+		await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+		await waitFor(() => expect(hidden).toHaveBeenCalledExactlyOnceWith(FILE_ID));
 		first.unmount();
 
 		const shown = vi.fn();
 		await refused(shown);
 		await waitFor(() => expect(shown).toHaveBeenCalledOnce());
+
+		// Closed before the answer: the host may show another file by now.
+		let answer = (_: null) => {};
+		unsaved.getUnsavedText.mockReturnValueOnce(new Promise((r) => (answer = r)));
+		const late = vi.fn();
+		(await refused(late)).unmount();
+		answer(null);
+		await new Promise((r) => setTimeout(r, 50));
+		expect(late).not.toHaveBeenCalled();
 	});
 
 	it('is not asked for without write access', async () => {

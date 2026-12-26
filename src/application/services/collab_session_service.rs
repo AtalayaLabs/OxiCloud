@@ -1377,12 +1377,11 @@ impl CollabSessionService {
         };
         let text = doc_text(&doc_from_state(&row.state)?);
         let flushed = is_flushed(&row, &text);
-        if row.blob_hash.is_some() && row.blob_hash == current {
-            // From before the limit applied here. Unsaved text still opens, so
-            // that it reaches the file.
-            if flushed && row.state.len() > self.limits.max_doc_bytes + STATE_FRAMING_SLACK {
-                return Err(self.too_large(file_id));
-            }
+        // From before the limit was applied or lowered. The size of the file
+        // decides then, not that of its editing history.
+        let oversized = row.state.len() > self.limits.max_doc_bytes + STATE_FRAMING_SLACK;
+        // Unsaved text still opens, so that it reaches the file.
+        if row.blob_hash.is_some() && row.blob_hash == current && !(flushed && oversized) {
             // A crash before the flush: finish it, or the file keeps the old
             // text until somebody types.
             let unsaved_by = if flushed {
@@ -1397,9 +1396,10 @@ impl CollabSessionService {
             });
         }
 
-        // Another blob, or a row from before `blob_hash` existed.
+        // Another blob, a row from before `blob_hash` existed, or too much history.
         let content = self.read_file(caller_id, file_id).await?;
-        if content.as_deref() == Some(text.as_bytes()) {
+        let in_file = content.as_deref() == Some(text.as_bytes());
+        if in_file && !oversized {
             // Our own flush, whose record was lost in a crash.
             self.repo
                 .record_flush(file_id, &text_hash(&text), current.as_deref())
@@ -1410,12 +1410,17 @@ impl CollabSessionService {
         // as it is now. Before the size check: the text must be offered even
         // when the new file cannot be opened. Without unsaved text the file
         // simply moved on.
-        if !flushed {
+        if !flushed && !in_file {
             self.repo
                 .keep_unsaved_text(file_id, &text_hash(&text), &text)
                 .await?;
         }
-        let content = content.ok_or_else(|| self.too_large(file_id))?;
+        let Some(content) = content else {
+            // Nobody replaces the row now. Left behind, it would offer the same
+            // text again on every open.
+            self.repo.delete(file_id).await?;
+            return Err(self.too_large(file_id));
+        };
         Ok(start(SessionSource::File(content), current))
     }
 
@@ -3577,7 +3582,47 @@ mod tests {
             Err(CollabError::DocTooLarge { .. })
         ));
         let offer = svc.unsaved_text_with_perms(w.user, w.id).await.unwrap();
-        assert_eq!(offer.expect("the text is offered").1, text);
+        let (hash, offered) = offer.expect("the text is offered");
+        assert_eq!(offered, text);
+
+        // Confirmed once is enough: the refused open left its row behind, and
+        // every further one offered the same text again.
+        svc.confirm_unsaved_text_with_perms(w.user, w.id, &hash)
+            .await
+            .unwrap();
+        assert!(svc.attach_file(w.user, w.id).await.is_err());
+        let offer = svc.unsaved_text_with_perms(w.user, w.id).await.unwrap();
+        assert!(offer.is_none(), "offered again: {offer:?}");
+        // Nor does it come back over the restored original.
+        w.file.put("old");
+        let session = w.open(&w.boot()).await;
+        assert_eq!(session.get_text().await.unwrap(), "old");
+    }
+
+    /// The limit is about the file. A long editing history must not close it.
+    #[tokio::test]
+    async fn a_small_file_with_a_long_history_opens() {
+        let w = World::new("");
+        w.open(&w.boot()).await;
+        {
+            let mut rows = w.repo.rows.write().await;
+            let row = rows.get_mut(&w.id).unwrap();
+            for _ in 0..90 {
+                let doc = doc_from_state(&row.state).unwrap();
+                let content = doc.get_or_insert_text(ROOT_TEXT_NAME);
+                content.insert(&mut doc.transact_mut(), 0, "x");
+                let txn = doc.transact();
+                row.state = txn.encode_state_as_update_v1(&StateVector::default());
+            }
+            assert!(row.state.len() > 100 + STATE_FRAMING_SLACK);
+            w.file.put(&"x".repeat(90));
+            row.blob_hash = Some(w.file.hash());
+            row.last_flushed_content_hash = Some(text_hash(&"x".repeat(90)));
+        }
+        let session = w.open(&w.boot_limited(Arc::new(AllowAll), 100)).await;
+        assert_eq!(session.get_text().await.unwrap(), "x".repeat(90));
+        let offer = w.boot().unsaved_text_with_perms(w.user, w.id).await;
+        assert!(offer.unwrap().is_none());
     }
 
     /// A saved session over the limit, e.g. from before it applied to opening:
