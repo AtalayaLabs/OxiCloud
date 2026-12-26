@@ -237,6 +237,7 @@ jsonpath "$.items[?(@.resource.id == '{{ann_file}}')].modifier_id" not exists
 #      grant that has lapsed — for however long the cadence is. Both
 #      grant arms of the access filter carry the filter today; this
 #      pin is what notices if a "cleanup" refactor drops one.
+#      `newDate` is now, so it has lapsed by the next request.
 # ─────────────────────────────────────────────────────────────
 POST {{base_url}}/api/grants
 Authorization: Bearer {{ann_token}}
@@ -245,7 +246,7 @@ Content-Type: application/json
   "subject":    { "type": "user", "id": "{{bo_id}}" },
   "resource":   { "type": "file", "id": "{{ann_file}}" },
   "role":       "viewer",
-  "expires_at": "2020-01-01T00:00:00Z"
+  "expires_at": "{{newDate}}"
 }
 
 HTTP 201

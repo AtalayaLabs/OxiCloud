@@ -22,7 +22,7 @@
 	} from '$lib/api/endpoints/grants';
 	import { displayRole } from '$lib/utils/grantFormat';
 	import { emitRowFlags } from '$lib/utils/listActions';
-	import { expiryToIso, todayIso } from '$lib/utils/dateInput';
+	import { expiryToIso, isoToDate, todayIso } from '$lib/utils/dateInput';
 	import {
 		ensureResolvers,
 		isDirectoryAvailable,
@@ -135,7 +135,7 @@
 		grantIds: string[];
 		/** Representative grant id for notify (any grant on this subject). */
 		notifyGrantId?: string;
-		expiry: string | null; // YYYY-MM-DD or null
+		expiry: string | null; // ISO-8601 instant or null
 		/**
 		 * Set when this access comes from somewhere ABOVE the item — an
 		 * ancestor folder or the drive — rather than from a grant on the
@@ -237,10 +237,6 @@
 	const addGrantAction = useAsyncAction();
 	let searchTimer: ReturnType<typeof setTimeout> | null = null;
 
-	function isoToDate(iso: string | null | undefined): string | null {
-		return iso ? String(iso).slice(0, 10) : null;
-	}
-
 	function groupGrants(grants: Grant[]): Member[] {
 		// Transient scratch map used to fold grants into Member rows, then discarded.
 		// eslint-disable-next-line svelte/prefer-svelte-reactivity
@@ -261,7 +257,7 @@
 			// is the subject's role directly.
 			entry.role = displayRole(g.role);
 			entry.ids.push(g.id);
-			if (g.expires_at && !entry.expiry) entry.expiry = isoToDate(g.expires_at);
+			if (g.expires_at && !entry.expiry) entry.expiry = g.expires_at;
 			bySubject.set(key, entry);
 		}
 		return [...bySubject.values()].map((e) => ({
@@ -344,7 +340,7 @@
 						recipient: resolveRecipient(g.subject.type as 'user' | 'group', g.subject.id),
 						role: displayRole(g.role),
 						grantIds: [g.id],
-						expiry: isoToDate(g.expires_at),
+						expiry: g.expires_at ?? null,
 						inherited: {
 							label: isDrive ? driveName : (nameById.get(g.resource.id) ?? ''),
 							folderId: isDrive ? null : g.resource.id,
@@ -552,12 +548,7 @@
 	async function changeRole(m: Member, role: ShareRole) {
 		if (!item || role === m.role) return;
 		try {
-			await updateGrantRole(
-				m.subject,
-				{ type: item.kind, id: item.id },
-				role,
-				expiryToIso(m.expiry)
-			);
+			await updateGrantRole(m.subject, { type: item.kind, id: item.id }, role, m.expiry);
 			onchange?.(item.id);
 			await loadGrants();
 		} catch (e) {
@@ -674,10 +665,9 @@
 	const maxExpiryDate = $derived.by(() => {
 		const days = linkPolicies?.max_public_link_days;
 		if (typeof days !== 'number' || days <= 0) return null;
-		// Constructed from a timestamp rather than mutated with
-		// `setDate` — the lint bans mutable Date instances, and UTC
-		// arithmetic matches the server, which adds `Duration::days`.
-		return new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+		// The server caps at now + days, and a link lasts until its day ends,
+		// so the last day that fits is the one before.
+		return isoToDate(new Date(Date.now() + (days - 1) * 86_400_000).toISOString());
 	});
 
 	const passwordRequired = $derived(linkPolicies?.require_public_link_password === true);
@@ -859,12 +849,6 @@
 		else ui.notify(t('share.copy_failed', 'Could not copy link'), 'error');
 	}
 
-	function shareExpiryIso(s: ShareItem): string | null {
-		// `s.expires_at` is already an RFC 3339 UTC string post-pivot; render
-		// only the yyyy-mm-dd part for the `<input type="date">` control.
-		return s.expires_at ? s.expires_at.slice(0, 10) : null;
-	}
-
 	$effect(() => {
 		if (open && item) {
 			void loadGrants();
@@ -888,8 +872,8 @@
 
      `min={todayIso()}` (from `../../api/endpoints/grants`) hard-caps
      the picker to today-or-later so a past date can't be selected.
-     The `onchange` handler mirrors the same check as a belt-and-braces
-     guard against the min attribute being ignored.  -->
+     `min` does not stop typing, and a half-typed year is a change too, so a
+     past date is ignored, and gone from the field once it is left.  -->
 {#snippet expiryChip(value: string | null, onchange: (v: string | null) => void)}
 	{@const today = todayIso()}
 	<span class="chip-edit">
@@ -903,6 +887,9 @@
 					const v = (e.currentTarget as HTMLInputElement).value;
 					if (v && v < today) return;
 					onchange(v || null);
+				}}
+				onblur={(e) => {
+					if (e.currentTarget.value < today) e.currentTarget.value = value ?? '';
 				}}
 				aria-label={t('share.expiry', 'Expiry')}
 			/>
@@ -1256,7 +1243,7 @@
 											</a>
 										{/if}
 									{:else}
-										{@render expiryChip(m.expiry, (v) => changeMemberExpiry(m, v))}
+										{@render expiryChip(isoToDate(m.expiry), (v) => changeMemberExpiry(m, v))}
 										<select
 											class="role-select"
 											data-testid={`share-dialog-member-role-${m.subject.type}-${m.subject.id}`}
@@ -1327,9 +1314,7 @@
 							min={todayIso()}
 							max={maxExpiryDate ?? undefined}
 							onchange={(e) => {
-								const v = e.currentTarget.value;
-								if (v && v < todayIso()) return;
-								expiresAt = v || null;
+								expiresAt = e.currentTarget.value || null;
 							}}
 						/>
 					</label>
@@ -1433,7 +1418,7 @@
 									)}
 								</span>
 							{/if}
-							{@render expiryChip(shareExpiryIso(s), (v) => editLinkExpiry(s, v))}
+							{@render expiryChip(isoToDate(s.expires_at), (v) => editLinkExpiry(s, v))}
 							<button
 								class="btn-action"
 								class:btn-action--on={s.has_password}

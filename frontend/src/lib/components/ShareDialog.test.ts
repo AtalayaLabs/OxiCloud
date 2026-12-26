@@ -239,6 +239,24 @@ it('switches to the link tab and creates a public link', async () => {
 	);
 });
 
+// #640: a typed past date was dropped from the form state while still on screen,
+// so [Create] made a link that never expires and reported success.
+it('submits a typed past expiry and shows the refusal', async () => {
+	m(createShare).mockRejectedValue(new Error('expiry is in the past'));
+	render(ShareDialog, { props: { open: true, item } });
+	await fireEvent.click(await screen.findByTestId('share-dialog-link-tab'));
+	await fireEvent.change(screen.getByTestId('share-dialog-link-expires-input'), {
+		target: { value: '2020-01-01' }
+	});
+	await fireEvent.click(screen.getByTestId('share-dialog-create-btn'));
+
+	await waitFor(() =>
+		expect(createShare).toHaveBeenCalledWith(expect.objectContaining({ expiresAt: '2020-01-01' }))
+	);
+	expect((await screen.findByRole('alert')).textContent).toContain('expiry is in the past');
+	expect(ui.notify).not.toHaveBeenCalled();
+});
+
 it('does not load when closed', () => {
 	render(ShareDialog, { props: { open: false, item } });
 	expect(fetchGrantsForResource).not.toHaveBeenCalled();

@@ -7,7 +7,9 @@ use uuid::Uuid;
 use crate::application::services::search_service::SearchService;
 use crate::domain::repositories::drive_repository::DriveRepository;
 use crate::domain::repositories::folder_repository::FolderRepository;
-use crate::domain::services::authorization::{Permission, Resource, Role, Subject};
+use crate::domain::services::authorization::{
+    Permission, Resource, Role, Subject, validate_expiry,
+};
 use crate::infrastructure::repositories::pg::DrivePgRepository;
 use crate::infrastructure::repositories::pg::SharePgRepository;
 use crate::infrastructure::repositories::pg::file_blob_read_repository::FileBlobReadRepository;
@@ -336,6 +338,8 @@ impl ShareUseCase for ShareService {
             )
             .into());
         }
+        // Before the share row is written, or a refusal would orphan it.
+        validate_expiry(dto.expires_at, chrono::Utc::now())?;
 
         let item_type = ShareItemType::try_from(dto.item_type.as_str())
             .map_err(|e| ShareServiceError::InvalidItemType(e.to_string()))?;
@@ -560,6 +564,7 @@ impl ShareUseCase for ShareService {
     ) -> Result<ShareDto, DomainError> {
         // SECURITY: ownership-verified lookup — prevents IDOR
         let mut share = self.fetch_owned_share(id, requester_id).await?;
+        validate_expiry(dto.expires_at.flatten(), chrono::Utc::now())?;
 
         // Update password if provided (async, semaphore-bounded)
         if let Some(password) = dto.password {
@@ -583,8 +588,7 @@ impl ShareUseCase for ShareService {
 
         // Expiry is managed at the grant level; update all grants for this token.
         // `dto.expires_at` already arrives as `DateTime<Utc>`.
-        let new_expires_at = dto.expires_at;
-        if dto.expires_at.is_some() {
+        if let Some(new_expires_at) = dto.expires_at {
             self.authorization
                 .set_expiry_for_subject(Subject::Token(share.id()), new_expires_at)
                 .await
@@ -600,8 +604,8 @@ impl ShareUseCase for ShareService {
         // Use the requested expires_at for the response (subquery in update_share
         // runs before set_expiry_for_subject committed, so entity may lag).
         let mut response = ShareDto::from_entity(&updated_share, &self.base_url);
-        if dto.expires_at.is_some() {
-            response.expires_at = dto.expires_at;
+        if let Some(new_expires_at) = dto.expires_at {
+            response.expires_at = new_expires_at;
         }
         Ok(response)
     }

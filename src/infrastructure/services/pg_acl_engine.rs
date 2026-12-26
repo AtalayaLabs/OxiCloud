@@ -47,7 +47,7 @@ use crate::domain::entities::subject_group::INTERNAL_GROUP_ID;
 use crate::domain::repositories::subject_group_repository::SubjectGroupRepository;
 use crate::domain::services::authorization::{
     Grant, GrantCursor, IncomingGrantSummary, OutgoingGrantEntry, OutgoingResourceSummary,
-    Permission, Resource, ResourceKind, Role, Subject, roles_implying,
+    Permission, Resource, ResourceKind, Role, Subject, roles_implying, validate_expiry,
 };
 use crate::infrastructure::repositories::pg::SubjectGroupPgRepository;
 use crate::infrastructure::repositories::pg::file_blob_read_repository::FileBlobReadRepository;
@@ -2892,7 +2892,7 @@ impl AuthorizationEngine for PgAclEngine {
         // rather than riding the 30 s TTL reserved for indirect changes.
         //
         // It matters most in the direction that tightens: shortening a public
-        // share's expiry to a past instant IS a revocation, and the owner
+        // share's expiry to the present IS a revocation, and the owner
         // doing it has every reason to expect the link to stop working now.
         // The subject is not necessarily a File/Folder grant holder, so flush
         // unconditionally — the query above is subject-wide and we do not
@@ -2967,6 +2967,27 @@ impl AuthorizationEngine for PgAclEngine {
         resource: Resource,
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Grant, DomainError> {
+        // Every grant door ends here. A role change resends the expiry it
+        // read, so a lapsed grant may keep the one it already has.
+        if let Err(refusal) = validate_expiry(expires_at, chrono::Utc::now()) {
+            let unchanged: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM storage.role_grants \
+                  WHERE subject_type = $1 AND subject_id = $2 \
+                    AND resource_type = $3 AND resource_id = $4 AND expires_at = $5)",
+            )
+            .bind(subject.type_str())
+            .bind(subject.id())
+            .bind(resource.type_str())
+            .bind(resource.id())
+            .bind(expires_at)
+            .fetch_one(self.pool.as_ref())
+            .await
+            .map_err(|e| DomainError::internal_error("PgAcl", format!("set_role expiry: {e}")))?;
+            if !unchanged {
+                return Err(refusal);
+            }
+        }
+
         let row = sqlx::query_as::<
             _,
             (

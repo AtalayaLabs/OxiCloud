@@ -352,6 +352,30 @@ HTTP 400
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 16b — #640: a membership that is already over is refused,
+#            on add and on role change.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/drives/{{alice_shared_drive_id}}/members
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{
+  "subject": { "type": "user", "id": "{{admin_user_id}}" },
+  "role": "viewer",
+  "expires_at": "2020-01-01T00:00:00Z"
+}
+
+HTTP 400
+
+
+PATCH {{base_url}}/api/drives/{{alice_shared_drive_id}}/members/user/{{alice_user_id}}
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{ "role": "owner", "expires_at": "2020-01-01T00:00:00Z" }
+
+HTTP 400
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 17 — Empty group is refused (would orphan the drive's Owner).
 # ─────────────────────────────────────────────────────────────
 POST {{base_url}}/api/groups

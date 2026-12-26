@@ -4,13 +4,30 @@
  * to `$lib/utils/dateInput.ts` as generic date-picker plumbing (not
  * grant-specific).
  */
-import { describe, it, expect } from 'vitest';
-import { expiryToIso, todayIso } from './dateInput';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { expiryToIso, isoToDate, todayIso } from './dateInput';
 
 describe('expiryToIso', () => {
-	it('converts a date to an ISO string at UTC midnight', () => {
-		expect(expiryToIso('2030-01-02')).toBe('2030-01-02T00:00:00.000Z');
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.unstubAllEnvs();
 	});
+
+	// #640: midnight UTC made a link expiring "today" dead on arrival.
+	it.each(['UTC', 'Pacific/Kiritimati', 'America/Los_Angeles'])(
+		'keeps today in the future and round-trips in %s',
+		(zone) => {
+			vi.stubEnv('TZ', zone);
+			vi.useFakeTimers();
+			for (const now of ['2030-01-02T00:30:00Z', '2030-01-02T12:00:00Z', '2030-01-02T23:30:00Z']) {
+				vi.setSystemTime(new Date(now));
+				const today = todayIso();
+				const iso = expiryToIso(today)!;
+				expect(new Date(iso).getTime()).toBeGreaterThan(Date.now());
+				expect(isoToDate(iso)).toBe(today);
+			}
+		}
+	);
 	it('returns null for empty input', () => {
 		expect(expiryToIso(null)).toBeNull();
 		expect(expiryToIso(undefined)).toBeNull();
