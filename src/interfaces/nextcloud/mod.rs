@@ -13,12 +13,13 @@ pub mod webdav_handler;
 
 use std::collections::HashMap;
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue};
 
 use crate::application::dtos::timestamp_helpers::validate_client_mtime;
 use crate::infrastructure::repositories::pg::file_metadata_repository::{
     FileMetadataRepository, StoredMetadata,
 };
+use crate::infrastructure::services::path_resolver_service::ResolvedResource;
 use crate::interfaces::errors::AppError;
 
 /// Epoch seconds for the `nc:creation_time` PROPFIND property, or `None`
@@ -146,11 +147,10 @@ pub(crate) async fn nc_creation_times(
 /// one client is not the week's answer, but it is the first evidence, and
 /// it points at "no".
 ///
-/// Those two are reported every time and that is fine: both are advisory
-/// on a whole-file PUT, where `Content-Length` already gives the size and
-/// our own chunked protocol carries its own `total_size`. Worth knowing if
-/// a quota pre-check or an early reject on oversized uploads is ever added
-/// — `oc-total-length` is the value it would want, and it arrives before
+/// Both are advisory on a whole-file PUT, where `Content-Length` already
+/// gives the size and our own chunked protocol carries its own `total_size`.
+/// Worth knowing if a quota pre-check or an early reject on oversized uploads
+/// is ever added — `oc-total-length` is the value it would want, and it arrives before
 /// the body.
 ///
 /// Deliberately DEBUG rather than `info!(target: "audit")`: a client that
@@ -159,10 +159,10 @@ pub(crate) async fn nc_creation_times(
 /// keep watching. Nothing branches on it, so leaving it compiled in costs a
 /// header-map walk on the two NC upload paths when the level is disabled.
 fn log_unhandled_oc_headers(headers: &HeaderMap, surface: &str) {
-    // Headers this server ACTS ON. `x-oc-mtime` is the only one today —
-    // verified by grep, not assumed. Extend when a header starts being
-    // handled, or the probe reports it as unknown forever.
-    const HANDLED: &[&str] = &["x-oc-mtime"];
+    // Headers this server ACTS ON (`oc-total-length` on the assembly MOVE
+    // only). Extend when a header starts being handled, or the probe reports
+    // it as unknown forever.
+    const HANDLED: &[&str] = &["x-oc-mtime", "oc-total-length"];
 
     // No "known but ignored" list on purpose. The probe is DEBUG-only and
     // run deliberately, so reporting everything is cheaper than keeping a
@@ -230,5 +230,85 @@ pub(crate) fn parse_client_mtime(
             );
             Err(AppError::bad_request(rejection.message()))
         }
+    }
+}
+
+/// `Overwrite: F`; absent or anything else means `T` (RFC 4918 §10.6).
+fn overwrite_forbidden(headers: &HeaderMap) -> bool {
+    headers
+        .get("overwrite")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("F"))
+}
+
+/// May a chunked upload be assembled onto `existing`? Never onto a folder.
+fn check_assembly_target(
+    existing: Option<&ResolvedResource>,
+    headers: &HeaderMap,
+) -> Result<(), AppError> {
+    match existing {
+        Some(_) if overwrite_forbidden(headers) => Err(AppError::precondition_failed(
+            "Destination already exists and Overwrite is F",
+        )),
+        Some(ResolvedResource::Folder(_)) => Err(AppError::conflict("Destination is a directory")),
+        _ => Ok(()),
+    }
+}
+
+/// 400 unless the client's `OC-Total-Length` is the size of its chunks, so a
+/// missing chunk never becomes a truncated file. Desktop, web and iOS send the
+/// header with the assembly MOVE, Android only with the chunk PUTs.
+fn verify_total_length(expected: &HeaderValue, assembled: u64) -> Result<(), AppError> {
+    let expected = expected.to_str().ok().and_then(|v| v.trim().parse().ok());
+    if expected != Some(assembled) {
+        return Err(AppError::bad_request(format!(
+            "OC-Total-Length does not match the {assembled} bytes uploaded"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::dtos::{file_dto::FileDto, folder_dto::FolderDto};
+    use axum::http::StatusCode;
+
+    /// #907: a session with a missing chunk was assembled into a truncated
+    /// file and answered 201.
+    #[test]
+    fn total_length_must_match_the_uploaded_bytes() {
+        let check = |v| verify_total_length(&HeaderValue::from_static(v), 10);
+        assert!(check("10").is_ok());
+        for bad in ["9", "11", "", "-10", "ten"] {
+            let err = check(bad).expect_err(bad);
+            assert_eq!(err.status_code, StatusCode::BAD_REQUEST, "{bad}");
+        }
+    }
+
+    /// #907: `Overwrite: F` replaced the file, and a folder got a file of the
+    /// same name next to it.
+    #[test]
+    fn assembly_target_honours_overwrite_and_refuses_folders() {
+        let file = ResolvedResource::File(FileDto::empty());
+        let folder = ResolvedResource::Folder(FolderDto::empty());
+        let check = |existing: Option<&ResolvedResource>, overwrite: Option<&'static str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(v) = overwrite {
+                headers.insert("overwrite", HeaderValue::from_static(v));
+            }
+            check_assembly_target(existing, &headers)
+                .err()
+                .map(|e| e.status_code)
+        };
+        let precondition = Some(StatusCode::PRECONDITION_FAILED);
+
+        assert_eq!(check(None, Some("F")), None);
+        assert_eq!(check(Some(&file), None), None);
+        assert_eq!(check(Some(&file), Some("T")), None);
+        assert_eq!(check(Some(&file), Some("F")), precondition);
+        assert_eq!(check(Some(&folder), Some("F")), precondition);
+        assert_eq!(check(Some(&folder), None), Some(StatusCode::CONFLICT));
+        assert_eq!(check(Some(&folder), Some("T")), Some(StatusCode::CONFLICT));
     }
 }
