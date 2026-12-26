@@ -581,7 +581,7 @@ pub trait FileManagementUseCase: Send + Sync + 'static {
     /// Smart delete: trash-first with dedup reference cleanup.
     ///
     /// 1. Tries to move to trash (soft delete).
-    /// 2. Falls back to permanent delete if trash unavailable/failed.
+    /// 2. Deletes for good only without a trash. A failing trash is an error.
     /// 3. Decrements the dedup reference count for the content hash.
     ///
     /// Returns `Ok(true)` when trashed, `Ok(false)` when permanently deleted.

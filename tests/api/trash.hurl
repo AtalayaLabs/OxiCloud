@@ -214,6 +214,58 @@ jsonpath "$.items" count == 0
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 15b – Deleting an item that is already in the trash answers as before,
+#           but leaves it there: a client that repeats a DELETE whose answer
+#           got lost must not purge the item.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/folders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "deleted-twice", "parent_id": "{{home_folder_id}}" }
+
+HTTP 201
+[Captures]
+twice_folder_id: jsonpath "$.id"
+
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{token}}
+[MultipartFormData]
+folder_id: {{home_folder_id}}
+file: file,fixtures/hello-copy.txt; text/plain
+
+HTTP 201
+[Captures]
+twice_file_id: jsonpath "$.id"
+
+DELETE {{base_url}}/api/files/{{twice_file_id}}
+Authorization: Bearer {{token}}
+[Options]
+repeat: 2
+
+HTTP 204
+
+DELETE {{base_url}}/api/folders/{{twice_folder_id}}
+Authorization: Bearer {{token}}
+[Options]
+repeat: 2
+
+HTTP 204
+
+GET {{base_url}}/api/trash/resources
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.items[*].resource.id" contains {{twice_file_id}}
+jsonpath "$.items[*].resource.id" contains {{twice_folder_id}}
+
+DELETE {{base_url}}/api/trash/empty
+Authorization: Bearer {{token}}
+
+HTTP 200
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 16 – "to-delete" folder no longer exists in home folder
 # ─────────────────────────────────────────────────────────────
 GET {{base_url}}/api/folders/{{home_folder_id}}/resources?resource_types=folder

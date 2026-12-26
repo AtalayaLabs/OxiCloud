@@ -179,6 +179,24 @@ impl TrashService {
     }
 }
 
+/// Delete a native item: into the trash, or for good only where there is no
+/// trash. A failing trash is an error and never a reason to delete for good.
+/// Returns whether the item is in the trash now.
+pub async fn trash_or_delete(
+    trash: Option<&TrashService>,
+    item_id: &str,
+    item_type: &str,
+    caller_id: Uuid,
+    delete_for_good: impl Future<Output = Result<()>>,
+) -> Result<bool> {
+    let Some(trash) = trash else {
+        warn!("Trash service not available, using permanent delete");
+        return delete_for_good.await.map(|()| false);
+    };
+    trash.move_to_trash(item_id, item_type, caller_id).await?;
+    Ok(true)
+}
+
 impl TrashUseCase for TrashService {
     #[instrument(skip(self))]
     async fn get_trash_items(&self, user_id: Uuid) -> Result<Vec<TrashedItemDto>> {
@@ -242,6 +260,8 @@ impl TrashUseCase for TrashService {
                     Ok(_) => {
                         debug!("File physically moved to trash successfully: {}", item_id);
                     }
+                    // Already in the trash, a repeated delete.
+                    Err(e) if e.kind == ErrorKind::NotFound => return Ok(()),
                     Err(e) => {
                         error!("Error physically moving file to trash: {} - {}", item_id, e);
                         return Err(DomainError::new(
@@ -294,16 +314,22 @@ impl TrashUseCase for TrashService {
                 // fetch or trash-index write needed.
                 //
                 // §14: caller_id stamps `updated_by` on every cascade-trashed row.
-                self.folder_storage_port
+                match self
+                    .folder_storage_port
                     .move_to_trash(item_id, user_id)
                     .await
-                    .map_err(|e| {
-                        DomainError::new(
+                {
+                    Ok(()) => {}
+                    // Already in the trash, a repeated delete.
+                    Err(e) if e.kind == ErrorKind::NotFound => return Ok(()),
+                    Err(e) => {
+                        return Err(DomainError::new(
                             ErrorKind::InternalError,
                             "Folder",
                             format!("Error moving folder {} to trash: {}", item_id, e),
-                        )
-                    })?;
+                        ));
+                    }
+                }
 
                 debug!("Folder moved to trash: {}", item_id);
 
@@ -1125,5 +1151,69 @@ fn row_to_item_dto(row: TrashResourceRow) -> TrashResourceItemDto {
             drive_id: row.drive_id,
             resource: ResourceContentDto::File(dto),
         }
+    }
+}
+
+#[cfg(test)]
+mod trash_or_delete_tests {
+    use super::*;
+
+    /// Its database is unreachable, so every move to the trash fails.
+    fn broken_trash() -> TrashService {
+        let folders = Arc::new(FolderDbRepository::new(offline_pool()));
+        TrashService::new(
+            Arc::new(TrashDbRepository::new_stub()),
+            Arc::new(FileBlobWriteRepository::new_stub()),
+            folders.clone(),
+            Arc::new(BlobHandler::new_stub()),
+            None,
+            offline_authz(folders),
+            Arc::new(
+                crate::infrastructure::repositories::pg::DrivePgRepository::new(offline_pool()),
+            ),
+        )
+    }
+
+    fn offline_pool() -> Arc<sqlx::PgPool> {
+        Arc::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(std::time::Duration::from_millis(200))
+                .connect_lazy("postgres://oxicloud@127.0.0.1:1/oxicloud")
+                .unwrap(),
+        )
+    }
+
+    fn offline_authz(folders: Arc<FolderDbRepository>) -> Arc<PgAclEngine> {
+        use crate::infrastructure::repositories::pg::{
+            FileBlobReadRepository, SubjectGroupPgRepository,
+        };
+        Arc::new(PgAclEngine::new(
+            offline_pool(),
+            folders,
+            Arc::new(FileBlobReadRepository::new_stub()),
+            Arc::new(SubjectGroupPgRepository::new(offline_pool())),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ))
+    }
+
+    /// Any error of the trash, a lost database connection included, made the
+    /// delete permanent.
+    #[tokio::test]
+    async fn a_failing_trash_deletes_nothing() {
+        let trash = broken_trash();
+        for kind in ["file", "folder"] {
+            let id = Uuid::new_v4().to_string();
+            let result = trash_or_delete(Some(&trash), &id, kind, Uuid::new_v4(), async {
+                panic!("the {kind} was deleted for good")
+            })
+            .await;
+            assert!(result.is_err(), "{kind}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_trash_the_delete_is_permanent() {
+        let gone = trash_or_delete(None, "id", "file", Uuid::new_v4(), async { Ok(()) }).await;
+        assert!(!gone.unwrap());
     }
 }
