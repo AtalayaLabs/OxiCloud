@@ -280,6 +280,10 @@ OXICLOUD_BASE_URL=https://cloud.example.com
 # networks like traefik-net are carved from it). If you pinned a
 # narrower subnet with `--subnet=` on `docker network create`, use
 # that instead — tighter is better.
+#
+# X-Forwarded-For is read from the right, skipping the proxies listed
+# here. With a CDN in front of Traefik, add the CDN's ranges as well, or
+# every visitor is seen as the CDN and shares one rate limit.
 OXICLOUD_TRUST_PROXY_CIDR=172.16.0.0/12
 ```
 

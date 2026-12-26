@@ -189,7 +189,7 @@ Two distinct visibility regimes:
 
 An authenticated caller resending to themselves bypasses both send caps. The bypass signal is "presence (not validity) of an Authorization header or access cookie" — a stale-cookie holder gets a 401 from any other endpoint they touch, so the worst-case bypass is narrow.
 
-The per-IP backstop respects `OXICLOUD_TRUST_PROXY_CIDR` for client IP resolution: behind a reverse proxy, the upstream IP from `X-Forwarded-For` (leftmost) is used; without a configured trusted CIDR, the proxy's IP would be used and the backstop would effectively become a single bucket.
+The per-IP backstop respects `OXICLOUD_TRUST_PROXY_CIDR` for client IP resolution: behind a reverse proxy, the client IP from `X-Forwarded-For` (rightmost entry that is not a trusted proxy) is used; without a configured trusted CIDR, the proxy's IP would be used and the backstop would effectively become a single bucket.
 
 ## Defence-in-depth boundary protections
 
