@@ -100,6 +100,31 @@ HTTP 200
 jsonpath "$.user.full.user.username" == "oidcnopicture"
 
 
+# Groups that could not be fetched are not an allowed group: refused.
+POST {{oidc_issuer}}/control/userinfo-groups
+Content-Type: application/json
+{ "status": 503 }
+
+HTTP 200
+
+
+GET {{base_url}}/api/auth/oidc/authorize
+[Options]
+location: true
+location-trusted: true
+
+HTTP 200
+[Asserts]
+url matches "^{{base_url}}/login\\?login_error=group_not_allowed$"
+
+
+POST {{oidc_issuer}}/control/userinfo-groups
+Content-Type: application/json
+{}
+
+HTTP 200
+
+
 # Reset the IdP for later phases (set-sub also clears the OP session).
 POST {{oidc_issuer}}/control/set-sub
 Content-Type: application/json
