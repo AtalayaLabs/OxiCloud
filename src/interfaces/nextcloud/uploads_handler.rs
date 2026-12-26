@@ -15,6 +15,9 @@ use crate::common::mime_detect::filename_from_path;
 // `&#39;`), so both now call the single escaper. The numeric form won —
 // see `escape_markup` for why.
 use crate::common::text::escape_markup as xml_escape;
+use crate::infrastructure::services::nextcloud_chunked_upload_service::{
+    PART_PREFIX, is_internal_name,
+};
 use crate::interfaces::errors::AppError;
 use crate::interfaces::nextcloud::webdav_handler::with_nc_write_headers;
 use crate::interfaces::upload_ingest::{
@@ -322,7 +325,7 @@ async fn handle_put_chunk(
         return Err(AppError::bad_request("Missing chunk name"));
     }
     // Skipped by the chunk listing, so their bytes would never be counted.
-    if matches!(chunk_name, ".file" | ".assembled") {
+    if is_internal_name(chunk_name) {
         return Err(AppError::bad_request("Reserved chunk name"));
     }
 
@@ -337,43 +340,58 @@ async fn handle_put_chunk(
     let so_far = session_bytes_so_far(nc, &user.username, upload_id).await?;
     refuse_if_session_too_large(so_far, state.core.config.storage.max_upload_size)?;
     let declared_size = content_length_from(&req);
-    let projected = so_far.saturating_add(declared_size.unwrap_or(0));
-    refuse_if_over_quota(&state, user.id, chroot.drive_id, projected).await?;
 
     let chunk_path = nc
         .chunked_uploads
         .safe_chunk_path(&user.username, upload_id, chunk_name)
         .map_err(|e| AppError::bad_request(format!("Invalid chunk path: {}", e)))?;
+    // A resent chunk replaces its old bytes instead of adding to them.
+    let replaced = stored_chunk_size(&chunk_path).await?.unwrap_or(0);
+    let projected = so_far
+        .saturating_sub(replaced)
+        .saturating_add(declared_size.unwrap_or(0));
+    refuse_if_over_quota(&state, user.id, chroot.drive_id, projected).await?;
+
+    // Received next to the chunk and renamed once accepted. Written in place, a
+    // resend that broke off or was refused destroyed the chunk accepted before,
+    // and the MOVE stored a file with a hole. Dropping `part` deletes it.
+    let part = nc
+        .chunked_uploads
+        .safe_chunk_path(
+            &user.username,
+            upload_id,
+            &format!("{PART_PREFIX}{}", Uuid::new_v4()),
+        )
+        .map_err(|e| AppError::bad_request(format!("Invalid chunk path: {}", e)))?;
+    let part = tempfile::TempPath::try_from_path(part)
+        .map_err(|e| AppError::internal_error(format!("Failed to create chunk file: {e}")))?;
 
     let max_chunk = state.core.config.storage.chunk_max_bytes;
     // No client-side integrity contract on the NC chunked surface — the
     // NC desktop client validates the assembled-file ETag against the
     // server-side `oc:checksums` after MOVE. So we skip per-chunk
     // hashing here (peak heap stays at ~one HTTP frame).
-    //
-    // Retry detection (a re-PUT makes the running session counter stale)
-    // rides on the open itself now — `created_fresh` from the `create_new`
-    // probe replaces the extra per-chunk `stat` this path used to issue.
-    let streamed = stream_body_to_path(req.into_body(), &chunk_path, max_chunk, None).await?;
-    if !streamed.created_fresh {
+    let written = stream_body_to_path(req.into_body(), &part, max_chunk, None)
+        .await?
+        .bytes_written;
+    // Asked again: other requests went on while this body arrived.
+    let replaced = stored_chunk_size(&chunk_path).await?;
+    if declared_size.is_none() {
+        let projected = session_bytes_so_far(nc, &user.username, upload_id)
+            .await?
+            .saturating_sub(replaced.unwrap_or(0))
+            .saturating_add(written);
+        refuse_if_over_quota(&state, user.id, chroot.drive_id, projected).await?;
+    }
+    part.persist(&chunk_path)
+        .map_err(|e| AppError::internal_error(format!("Failed to store chunk: {e}")))?;
+
+    if replaced.is_some() {
         nc.chunked_uploads
             .forget_session_bytes(&user.username, upload_id);
     } else {
         nc.chunked_uploads
-            .bump_session_bytes(&user.username, upload_id, streamed.bytes_written);
-    }
-
-    if declared_size.is_none() {
-        // Counted again: a resent chunk replaced its old bytes.
-        let projected = session_bytes_so_far(nc, &user.username, upload_id).await?;
-        if let Err(e) = refuse_if_over_quota(&state, user.id, chroot.drive_id, projected).await {
-            nc.chunked_uploads
-                .forget_session_bytes(&user.username, upload_id);
-            tokio::fs::remove_file(&chunk_path).await.map_err(|io| {
-                AppError::internal_error(format!("Failed to remove refused chunk: {io}"))
-            })?;
-            return Err(e);
-        }
+            .bump_session_bytes(&user.username, upload_id, written);
     }
 
     Ok(Response::builder()
@@ -545,6 +563,17 @@ async fn handle_abort(
         .status(StatusCode::NO_CONTENT)
         .body(Body::empty())
         .unwrap())
+}
+
+/// Size of a chunk that is already stored, `None` if there is none.
+async fn stored_chunk_size(path: &std::path::Path) -> Result<Option<u64>, AppError> {
+    match tokio::fs::metadata(path).await {
+        Ok(meta) => Ok(Some(meta.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(AppError::internal_error(format!(
+            "Failed to look up chunk: {e}"
+        ))),
+    }
 }
 
 /// Read `Content-Length` off a request as a `u64`. Returns `None` if

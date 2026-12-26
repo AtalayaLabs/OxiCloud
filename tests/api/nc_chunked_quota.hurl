@@ -7,6 +7,8 @@
 #   1. first MOVE (new file)            → 201
 #   2. second MOVE (another new file)   → 507, nothing visible
 #   3. third MOVE (overwrites file 1)   → 201, an overwrite pays its delta
+# and a fourth one, with the chunk of 60 B sent again in several ways:
+#   4. the MOVE stores exactly the chunks that were accepted
 # =============================================================
 
 POST {{base_url}}/api/auth/login
@@ -107,52 +109,16 @@ PUT {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-c/00001
 HTTP 201
 
 
-# Without a Content-Length the size is checked after the transfer. A chunk
-# sent again (a lost answer) replaces its old bytes: they were counted on
-# top, so it was refused and the stored chunk deleted.
-MKCOL {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d
-[BasicAuth]
-{{nc_username}}: {{nc_password}}
-
-HTTP 201
-
-
-PUT {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/00001
-Transfer-Encoding: chunked
-[BasicAuth]
-{{nc_username}}: {{nc_password}}
-`dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd`
-
-HTTP 201
-
-
-PUT {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/00001
-Transfer-Encoding: chunked
-[BasicAuth]
-{{nc_username}}: {{nc_password}}
-`dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd`
-
-HTTP 201
-
-
-PUT {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/00001
-Transfer-Encoding: chunked
-[BasicAuth]
-{{nc_username}}: {{nc_password}}
-`ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd`
-
-HTTP 507
-
-
-DELETE {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d
-[BasicAuth]
-{{nc_username}}: {{nc_password}}
-
-HTTP 204
-
-
 # A reserved marker name is skipped by the listing, so it may not hold bytes.
 PUT {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-c/.assembled
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+`x`
+
+HTTP 400
+
+
+PUT {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-c/.part-1
 [BasicAuth]
 {{nc_username}}: {{nc_password}}
 `x`
@@ -221,6 +187,107 @@ HTTP 204
 
 
 DELETE {{base_url}}/remote.php/dav/files/{{nc_username}}/nc-quota-1.txt
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 204
+
+
+DELETE {{base_url}}/api/trash/empty
+Authorization: Bearer {{user_token}}
+
+HTTP 200
+
+
+POST {{base_url}}/api/admin/jobs/usage_reconcile/trigger
+Authorization: Bearer {{admin_token}}
+[Options]
+delay: 200ms
+
+HTTP 200
+
+
+# 4 — a refused resend leaves the chunk that was accepted before. It was
+# deleted, and the MOVE stored the file without it and answered 201.
+MKCOL {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 201
+
+
+PUT {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/00001
+Transfer-Encoding: chunked
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+`dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd`
+
+HTTP 201
+
+
+# The same chunk again (a lost answer) replaces its bytes, it adds none.
+PUT {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/00001
+Transfer-Encoding: chunked
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+`dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd`
+
+HTTP 201
+
+
+PUT {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/00001
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+`dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd`
+
+HTTP 201
+
+
+# Without a Content-Length the size is only known after the transfer.
+PUT {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/00002
+Transfer-Encoding: chunked
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+`eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee`
+
+HTTP 507
+
+
+PUT {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/00001
+Transfer-Encoding: chunked
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+`xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`
+
+HTTP 507
+
+
+PUT {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/00002
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+`eeeeeeeeeeeeeeeeeeeeeeeeeeeeee`
+
+HTTP 201
+
+
+MOVE {{base_url}}/remote.php/dav/uploads/{{nc_username}}/quota-d/.file
+Destination: {{base_url}}/remote.php/dav/files/{{nc_username}}/nc-quota-4.txt
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 201
+
+
+GET {{base_url}}/remote.php/dav/files/{{nc_username}}/nc-quota-4.txt
+[BasicAuth]
+{{nc_username}}: {{nc_password}}
+
+HTTP 200
+[Asserts]
+body == "ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
+
+DELETE {{base_url}}/remote.php/dav/files/{{nc_username}}/nc-quota-4.txt
 [BasicAuth]
 {{nc_username}}: {{nc_password}}
 

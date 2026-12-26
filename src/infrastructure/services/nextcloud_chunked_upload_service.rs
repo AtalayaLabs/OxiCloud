@@ -195,7 +195,7 @@ impl NextcloudChunkedUploadService {
             // `.file` is the NC-protocol assembly marker; `.assembled` is
             // the staging file older releases wrote — sessions in flight
             // across an upgrade may still contain one.
-            if name == ".file" || name == ".assembled" {
+            if is_internal_name(&name) {
                 continue;
             }
             entries.push(name);
@@ -269,7 +269,7 @@ impl NextcloudChunkedUploadService {
             // file pre-streaming releases wrote (kept for sessions in
             // flight across an upgrade). Surfacing either to the
             // client would confuse its chunk-count check.
-            if name == ".file" || name == ".assembled" {
+            if is_internal_name(&name) {
                 continue;
             }
             let meta = entry
@@ -312,6 +312,14 @@ pub struct ChunkInfo {
 pub struct SessionListing {
     pub session_mtime: u64,
     pub chunks: Vec<ChunkInfo>,
+}
+
+/// Prefix of a chunk that is still being received.
+pub const PART_PREFIX: &str = ".part-";
+
+/// Names in a session directory that are not chunks.
+pub fn is_internal_name(name: &str) -> bool {
+    name == ".file" || name == ".assembled" || name.starts_with(PART_PREFIX)
 }
 
 /// Assembly order of two chunk names. NextCloud chunking v2 names chunks
@@ -448,6 +456,10 @@ mod tests {
         svc.store_chunk("alice", "upload-005", ".assembled", b"old")
             .await
             .unwrap();
+        // A chunk another request is still receiving.
+        svc.store_chunk("alice", "upload-005", ".part-1", b"ha")
+            .await
+            .unwrap();
 
         let paths = svc
             .ordered_chunk_paths("alice", "upload-005")
@@ -455,6 +467,8 @@ mod tests {
             .unwrap();
         assert_eq!(paths.len(), 1, "markers must be filtered out");
         assert!(paths[0].ends_with("00001"));
+        let listed = svc.list_chunks("alice", "upload-005").await.unwrap();
+        assert_eq!(listed.unwrap().chunks.len(), 1);
     }
 
     #[tokio::test]
