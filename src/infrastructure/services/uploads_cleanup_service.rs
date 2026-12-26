@@ -42,6 +42,7 @@ use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobR
 use crate::infrastructure::services::chunked_upload_service::{
     ChunkedUploadService, UploadSession,
 };
+use crate::infrastructure::services::nextcloud_chunked_upload_service::NextcloudChunkedUploadService;
 
 pub struct UploadsCleanup {
     /// The live map, shared with the service rather than copied — the
@@ -84,7 +85,8 @@ impl JobHandler for UploadsCleanup {
     fn description(&self) -> &'static str {
         "Removes chunked-upload sessions past their 24 h expiry window and \
          their chunk directories, plus orphaned directories under the \
-         upload root that no live session claims. Without it, abandoned \
+         upload root that no live session claims and NextCloud upload \
+         sessions idle for 24 h. Without it, abandoned \
          uploads accumulate on disk — the classic 'disk fills up over the \
          weekend' failure under sustained sync load. Replaces an hourly \
          background task that had no run history and no way to report \
@@ -100,6 +102,12 @@ impl JobHandler for UploadsCleanup {
 
     async fn run(&self, _args: &JobRunArgs) -> JobOutcome {
         let report = ChunkedUploadService::cleanup_once(&self.sessions, &self.temp_base_dir).await;
+        let (nc_removed, nc_failures) = NextcloudChunkedUploadService::sweep_abandoned(
+            &self
+                .temp_base_dir
+                .join(NextcloudChunkedUploadService::SUBDIR),
+        )
+        .await;
 
         // `count` is what was reclaimed; the breakdown goes in `extra`.
         // A pass that failed every unlink still reports `ok` — the job
@@ -107,13 +115,76 @@ impl JobHandler for UploadsCleanup {
         // audit lines name each path, which is the difference between
         // "nothing to do" and "nothing worked".
         JobOutcome::ok_with(
-            report.sessions_expired + report.orphan_dirs_removed,
+            report.sessions_expired + report.orphan_dirs_removed + nc_removed,
             serde_json::json!({
                 "sessions_expired":    report.sessions_expired,
                 "orphan_dirs_removed": report.orphan_dirs_removed,
-                "failures":            report.failures,
+                "nc_sessions_removed": nc_removed,
+                "failures":            report.failures + nc_failures,
                 "sessions_live":       self.sessions.len(),
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::time::SystemTime;
+
+    fn set_mtime(path: &Path, to: SystemTime) {
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_WRITE_ATTRIBUTES + FILE_FLAG_BACKUP_SEMANTICS: opens
+            // directories too.
+            options.access_mode(0x0100).custom_flags(0x0200_0000);
+        }
+        options.open(path).unwrap().set_modified(to).unwrap();
+    }
+
+    /// The sweep skipped the `nextcloud/` tree as "not ours", so an abandoned
+    /// NC upload stayed on disk forever. An old directory whose chunk was
+    /// rewritten recently is a running upload and must survive.
+    #[tokio::test]
+    async fn abandoned_nextcloud_sessions_are_swept_and_active_ones_kept() {
+        let base = tempfile::tempdir().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(25 * 3600);
+        let session = |name: &str, chunk_mtime: SystemTime, dir_mtime: SystemTime| {
+            let dir = base.path().join("nextcloud/alice").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("00001"), b"data").unwrap();
+            set_mtime(&dir.join("00001"), chunk_mtime);
+            set_mtime(&dir, dir_mtime);
+            dir
+        };
+        let abandoned = session("abandoned", old, old);
+        let rewritten = session("rewritten", SystemTime::now(), old);
+        let fresh = session("fresh", old, SystemTime::now());
+
+        let job = UploadsCleanup::new(Arc::new(DashMap::new()), base.path().to_path_buf());
+        let JobOutcome::Ok { count, extra } = job.run(&JobRunArgs::default()).await else {
+            panic!("the job must succeed");
+        };
+
+        assert!(!abandoned.exists(), "the abandoned session survived");
+        assert!(rewritten.exists() && fresh.exists());
+        assert_eq!(count, 1);
+        assert_eq!(extra["nc_sessions_removed"], 1);
+        assert_eq!(extra["failures"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_missing_nextcloud_tree_is_not_a_failure() {
+        let base = tempfile::tempdir().unwrap();
+        let job = UploadsCleanup::new(Arc::new(DashMap::new()), base.path().to_path_buf());
+        let JobOutcome::Ok { count, extra } = job.run(&JobRunArgs::default()).await else {
+            panic!("the job must succeed");
+        };
+        assert_eq!((count, extra["failures"].as_u64()), (0, Some(0)));
     }
 }
