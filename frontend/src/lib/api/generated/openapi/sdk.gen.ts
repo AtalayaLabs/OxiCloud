@@ -2193,6 +2193,8 @@ export const listCalendars = <ThrowOnError extends boolean = false>(options?: Op
 
 /**
  * Create a calendar owned by the caller.
+ *
+ * Requires an INTERNAL user. An external (grant-only) account is refused: it is a guest invited to specific resources, and this surface aggregates more than that invitation implied.
  */
 export const createCalendar = <ThrowOnError extends boolean = false>(options: Options<CreateCalendarData, ThrowOnError>): RequestResult<CreateCalendarResponses, CreateCalendarErrors, ThrowOnError, 'data'> => (options.client ?? client).post<CreateCalendarResponses, CreateCalendarErrors, ThrowOnError, 'data'>({
     responseStyle: 'data',

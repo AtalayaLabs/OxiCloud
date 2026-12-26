@@ -11903,7 +11903,13 @@ export type CreateCalendarErrors = {
      * Invalid input
      */
     400: unknown;
+    /**
+     * External users cannot own calendars
+     */
+    403: ApiErrorBody;
 };
+
+export type CreateCalendarError = CreateCalendarErrors[keyof CreateCalendarErrors];
 
 export type CreateCalendarResponses = {
     /**
