@@ -4897,6 +4897,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "The user is the last owner of a shared drive; the message names the drives",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -13541,6 +13551,16 @@
           },
           "404": {
             "description": "Group not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The group is the last owner of a shared drive; the message names the drives",
             "content": {
               "application/json": {
                 "schema": {

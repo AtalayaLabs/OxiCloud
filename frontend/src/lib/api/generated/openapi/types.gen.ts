@@ -9717,6 +9717,10 @@ export type DeleteUserErrors = {
      * Admin required
      */
     403: ApiErrorBody;
+    /**
+     * The user is the last owner of a shared drive; the message names the drives
+     */
+    409: ApiErrorBody;
 };
 
 export type DeleteUserError = DeleteUserErrors[keyof DeleteUserErrors];
@@ -14095,6 +14099,10 @@ export type SubjectGroupDeleteErrors = {
      * Group not found
      */
     404: ApiErrorBody;
+    /**
+     * The group is the last owner of a shared drive; the message names the drives
+     */
+    409: ApiErrorBody;
 };
 
 export type SubjectGroupDeleteError = SubjectGroupDeleteErrors[keyof SubjectGroupDeleteErrors];
