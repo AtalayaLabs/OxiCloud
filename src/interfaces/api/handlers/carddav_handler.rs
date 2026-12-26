@@ -816,25 +816,10 @@ async fn handle_put(
     };
 
     if let Some(existing_contact) = existing {
-        // Update: delete + recreate from vCard. `AppError::from` maps
-        // the domain-error ErrorKind onto the right status code:
-        // NotFound → 404 (contact/address-book gone), AccessDenied →
-        // 403, InvalidInput → 400 (malformed vCard PUT from the
-        // client). Naive `internal_error(...)` wrapping used to hide
-        // all client-input bugs as 500 — same class of bug as the
-        // CalDAV `create_event_from_ical` path (see #545).
-        contact_svc
-            .delete_contact(&existing_contact.id, user.id)
-            .await
-            .map_err(AppError::from)?;
-
-        let create_dto = CreateContactVCardDto {
-            address_book_id: address_book_id.to_string(),
-            vcard: vcard_data,
-            user_id: user.id.to_string(),
-        };
+        // `AppError::from` keeps the domain error's kind (404, 403, 400), see
+        // #545 for the CalDAV twin.
         let contact = contact_svc
-            .create_contact_from_vcard(create_dto)
+            .replace_contact_from_vcard(&existing_contact.id, &vcard_data, user.id)
             .await
             .map_err(AppError::from)?;
 

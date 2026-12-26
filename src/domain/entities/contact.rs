@@ -414,6 +414,13 @@ impl Contact {
     pub fn set_updated_at(&mut self, updated_at: DateTime<Utc>) {
         self.updated_at = updated_at;
     }
+    /// Become the new version of `old`: same row, same place, same members.
+    pub fn take_identity_of(&mut self, old: &Contact) {
+        self.id = old.id;
+        self.address_book_id = old.address_book_id;
+        self.uid = old.uid.clone();
+        self.created_at = old.created_at;
+    }
     pub fn set_address_book_id(&mut self, id: Uuid) {
         self.address_book_id = id;
     }

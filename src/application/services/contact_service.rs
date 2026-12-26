@@ -645,6 +645,28 @@ impl ContactUseCase for ContactService {
         Ok(ContactDto::from(created_contact))
     }
 
+    async fn replace_contact_from_vcard(
+        &self,
+        contact_id: &str,
+        vcard: &str,
+        user_id: Uuid,
+    ) -> Result<ContactDto, DomainError> {
+        let id = Uuid::parse_str(contact_id)
+            .map_err(|_| DomainError::validation_error("Invalid contact ID format"))?;
+        let old = self
+            .contact_storage
+            .get_contact_by_id(&id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("Contact", "not found"))?;
+        self.require_address_book_perm(old.address_book_id(), &user_id, Permission::Update)
+            .await?;
+
+        let mut contact = Self::parse_vcard(vcard)?;
+        contact.take_identity_of(&old);
+        let updated = self.contact_storage.update_contact(contact).await?;
+        Ok(ContactDto::from(updated))
+    }
+
     async fn update_contact(
         &self,
         contact_id: &str,
