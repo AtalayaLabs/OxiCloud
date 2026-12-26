@@ -266,6 +266,66 @@ body not contains "NICKNAME"
 body not contains "NOTE"
 
 
+# Another user: a stranger sees nothing, a viewer reads the stored vCard, and
+# neither may edit.
+POST {{base_url}}/api/admin/users
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "username": "vcard_bob", "password": "AccessBob1!", "email": "vcard_bob@example.com", "role": "user" }
+
+HTTP 201
+[Captures]
+vcard_bob_id: jsonpath "$.user.id"
+
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "vcard_bob", "password": "AccessBob1!" }
+
+HTTP 200
+[Captures]
+vcard_bob_token: jsonpath "$.access_token"
+
+GET {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{vcard_bob_token}}
+
+HTTP 404
+
+PUT {{base_url}}/api/address-books/{{default_book_id}}/contacts/{{merge_contact_id}}
+Authorization: Bearer {{vcard_bob_token}}
+Content-Type: application/json
+{ "title": "Stranger" }
+
+HTTP 404
+
+POST {{base_url}}/api/grants
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "subject": { "type": "user", "id": "{{vcard_bob_id}}" }, "resource": { "type": "address_book", "id": "{{default_book_id}}" }, "role": "viewer" }
+
+HTTP 201
+
+GET {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{vcard_bob_token}}
+
+HTTP 200
+[Asserts]
+body contains "TITLE:Boss"
+
+PUT {{base_url}}/api/address-books/{{default_book_id}}/contacts/{{merge_contact_id}}
+Authorization: Bearer {{vcard_bob_token}}
+Content-Type: application/json
+{ "title": "Viewer" }
+
+HTTP 403
+
+GET {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+body contains "TITLE:Boss"
+
+
 DELETE {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
 Authorization: Bearer {{admin_token}}
 
