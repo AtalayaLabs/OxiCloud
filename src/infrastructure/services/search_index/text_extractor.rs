@@ -113,6 +113,10 @@ fn extract_pdf(bytes: &[u8], max_text_bytes: usize) -> Result<String, String> {
     }
 }
 
+/// Most compressed bytes read from one document. Several entries may point at
+/// the same data, so the size of the file is no limit.
+const MAX_ZIP_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+
 enum ZipSource {
     /// One well-known entry (docx body, xlsx shared strings, ODF content).
     Fixed(&'static str),
@@ -138,7 +142,7 @@ fn extract_zipped_xml(
     max_text_bytes: usize,
 ) -> Result<String, String> {
     match catch_unwind(AssertUnwindSafe(|| {
-        extract_zipped_xml_inner(bytes, source, max_text_bytes)
+        extract_zipped_xml_inner(bytes, source, max_text_bytes, MAX_ZIP_INPUT_BYTES)
     })) {
         Ok(result) => result,
         Err(_) => Err("zip: extractor panicked".to_owned()),
@@ -149,6 +153,7 @@ fn extract_zipped_xml_inner(
     bytes: &[u8],
     source: ZipSource,
     max_text_bytes: usize,
+    mut input_budget: u64,
 ) -> Result<String, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("zip: {e}"))?;
 
@@ -177,6 +182,13 @@ fn extract_zipped_xml_inner(
             // Tolerated: e.g. an xlsx with no shared strings table.
             continue;
         };
+        let Some(left) = input_budget.checked_sub(file.compressed_size()) else {
+            if text.trim().is_empty() {
+                return Err("zip: document is larger than its size limit".to_owned());
+            }
+            break;
+        };
+        input_budget = left;
         collect_xml_text(BufReader::new(file), &mut text, max_text_bytes)
             .map_err(|e| format!("{entry}: {e}"))?;
         if text.len() >= max_text_bytes {
@@ -273,6 +285,27 @@ mod tests {
             ExtractedText::Text(t) => t,
             other => panic!("expected Text, got {other:?}"),
         }
+    }
+
+    /// Entries may share their compressed data, so reading them is limited: the
+    /// first slide yields no text and still uses up the limit.
+    #[test]
+    fn compressed_input_is_limited_over_all_entries() {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, content) in [
+            ("ppt/slides/slide1.xml", "<a></a>".repeat(200)),
+            ("ppt/slides/slide2.xml", "<p>second</p>".to_owned()),
+        ] {
+            writer.start_file(name, stored).unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+
+        let read = |limit| extract_zipped_xml_inner(&bytes, ZipSource::Slides, 1024, limit);
+        assert_eq!(read(4000).unwrap(), "second");
+        assert!(read(1000).is_err(), "{:?}", read(1000));
     }
 
     #[test]
