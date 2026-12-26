@@ -937,15 +937,6 @@ impl TrashService {
         // decrements blob ref_counts for every deleted file row.
         self.trash_repository.clear_trash(drive_ids).await?;
 
-        // The PG trigger decremented ref_counts but cannot delete disk
-        // files or thumbnails. `garbage_collect()` removes any blobs
-        // whose ref_count reached 0, along with their blob-keyed
-        // thumbnail files. Failure here is non-fatal — the rows are
-        // gone in any case; the next GC pass mops up.
-        if let Err(e) = self.blob_handler.garbage_collect().await {
-            warn!("clear_trash_in: garbage_collect failed: {:?}", e);
-        }
-
         if let Some(cc) = &self.content_cache {
             for file_id in &trashed_file_ids {
                 cc.invalidate(file_id).await;
@@ -955,6 +946,16 @@ impl TrashService {
             for file_id in &trashed_file_ids {
                 hook.on_file_deleted(file_id);
             }
+        }
+
+        // The PG trigger decremented ref_counts but cannot delete disk
+        // files or thumbnails. `garbage_collect()` removes any blobs
+        // whose ref_count reached 0, along with their blob-keyed
+        // thumbnail files. Failure here is non-fatal — the rows are
+        // gone in any case; the next GC pass mops up. Last on purpose: it is
+        // the slow step, so a client that hangs up cuts off nothing else.
+        if let Err(e) = self.blob_handler.garbage_collect().await {
+            warn!("clear_trash_in: garbage_collect failed: {:?}", e);
         }
 
         info!(
