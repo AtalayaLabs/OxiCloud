@@ -22,7 +22,7 @@
 #
 # Prerequisites:
 #   - Server running at $base_url with admin credentials.
-#   - OXICLOUD_ENABLE_AUTH=true, OXICLOUD_NEXTCLOUD_ENABLED=true.
+#   - OXICLOUD_NEXTCLOUD_ENABLED=true.
 #   - jq, curl in PATH.
 # =============================================================
 

@@ -18,7 +18,6 @@
     OXICLOUD_DB_MAX_CONNECTIONS=${builtins.toString cfg.database.maxConnections}
     OXICLOUD_DB_MIN_CONNECTIONS=${builtins.toString cfg.database.minConnections}
 
-    OXICLOUD_ENABLE_AUTH=${lib.boolToString cfg.auth.enable}
     OXICLOUD_JWT_SECRET=${builtins.readFile cfg.auth.jwtSecret.file}
 
     OXICLOUD_ACCESS_TOKEN_EXPIRY_SECS=${builtins.toString cfg.auth.accessTokenExpirySecs}
@@ -129,7 +128,7 @@ in {
       enable = lib.mkOption {
         type = lib.types.bool;
         default = true;
-        description = "Enable authentication";
+        description = "Has no effect: authentication is always on.";
       };
 
       jwtSecret.file = lib.mkOption {

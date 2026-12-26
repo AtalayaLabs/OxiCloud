@@ -22,7 +22,6 @@ config:
     host: "0.0.0.0"
     baseUrl: "http://cloud.example.com"
   features:
-    enableAuth: "true"
     enableSharing: "true"
   mimalloc:
     purgeDelay: "0"
