@@ -37,16 +37,9 @@ use crate::interfaces::upload_ingest::{
 ///     session already holds on disk.
 ///   - MOVE : defence in depth via `file_upload_service`'s own gates.
 ///
-/// Both checks run because the two caps cover different cases:
-/// `check_drive_quota` is the per-drive `drives.quota_bytes` cap
-/// (shared drives carry a value; personal drives are `NULL` and
-/// short-circuit to OK). `check_storage_quota` is the user envelope
-/// `users.storage_quota_bytes` that caps the SUM across the caller's
-/// personal drives (shared-drive uploads short-circuit because the
-/// envelope only sums personal drives — see
-/// `project_user_envelope_quota_model`). Mirrors what every other
-/// upload entry point (multipart, native chunked, delta, instant)
-/// already does.
+/// `check_upload_quotas` covers both caps: the drive's own one, and for a
+/// personal drive the envelope of its owner. A shared drive counts against
+/// no user envelope.
 async fn refuse_if_over_quota(
     state: &AppState,
     user_id: Uuid,

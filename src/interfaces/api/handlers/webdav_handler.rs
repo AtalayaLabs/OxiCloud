@@ -29,7 +29,6 @@ use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::application::ports::file_ports::FileRetrievalUseCase;
 use crate::application::ports::file_ports::{FileManagementUseCase, FileUploadUseCase};
 use crate::application::ports::folder_ports::FolderUseCase;
-use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::application::services::file_retrieval_service::FileRetrievalService;
 use crate::application::services::file_upload_service::FileUploadService;
 use crate::application::services::folder_service::FolderService;
@@ -1975,6 +1974,7 @@ async fn handle_put(
     // defence-in-depth existence-proof (see project_webdav_authz_second_audit).
     let mut file_existed = false;
     let mut current_etag: Option<String> = None;
+    let mut old_size = 0;
     if let Some(resolver) = &state.path_resolver {
         match resolver.resolve_path_in_drive(&path, drive_id).await {
             Ok(ResolvedResource::File(f)) => {
@@ -1989,6 +1989,7 @@ async fn handle_put(
                     )
                     .await?;
                 file_existed = true;
+                old_size = f.size;
                 current_etag = Some(f.etag.clone());
             }
             Ok(ResolvedResource::Folder(_)) => {
@@ -2079,9 +2080,11 @@ async fn handle_put(
     .await?;
 
     // ── Quota enforcement ─────────────────────────────────────────────
-    if let Some(storage_svc) = state.storage_usage_service.as_ref()
+    let growth = ingested.size.saturating_sub(old_size);
+    if growth > 0
+        && let Some(storage_svc) = state.storage_usage_service.as_ref()
         && let Err(err) = storage_svc
-            .check_storage_quota(user.id, ingested.size)
+            .check_upload_quotas(user.id, drive_id, growth)
             .await
     {
         upload_ingest::discard_ingested(&state.core.blob_handler, &ingested).await;
@@ -2283,8 +2286,8 @@ pub(crate) async fn splice_patch_streams(
 /// Quota-check + compare-and-swap write for a PATCH edit already spliced and
 /// ingested into the chunk store (`ingested`). On quota rejection the blob
 /// reference just taken by ingest is released and `QuotaExceeded` (507) is
-/// returned; on success this is the CAS write keyed on `expected_hash` (the
-/// file's pre-splice content hash) that closes the race between two
+/// returned; on success this is the CAS write keyed on `existing`'s
+/// pre-splice content hash that closes the race between two
 /// concurrent PATCHes to disjoint ranges of the same file (see
 /// `FileBlobWritePort::swap_blob_hash`).
 ///
@@ -2299,12 +2302,14 @@ pub(crate) async fn cas_write_patch(
     drive_id: Uuid,
     ingested: &IngestedBlob,
     caller_id: Uuid,
-    expected_hash: &str,
+    existing: &FileDto,
     log_prefix: &str,
 ) -> Result<FileDto, AppError> {
-    if let Some(storage_svc) = state.storage_usage_service.as_ref()
+    let growth = ingested.size.saturating_sub(existing.size);
+    if growth > 0
+        && let Some(storage_svc) = state.storage_usage_service.as_ref()
         && let Err(err) = storage_svc
-            .check_storage_quota(caller_id, ingested.size)
+            .check_upload_quotas(caller_id, drive_id, growth)
             .await
     {
         discard_ingested(&state.core.blob_handler, ingested).await;
@@ -2331,7 +2336,7 @@ pub(crate) async fn cas_write_patch(
             &content_type,
             None,
             caller_id,
-            Some(expected_hash),
+            Some(&existing.content_hash),
         )
         .await
         .map_err(AppError::from)
@@ -2527,7 +2532,7 @@ async fn handle_patch(
         drive_id,
         &ingested,
         user.id,
-        &file.content_hash,
+        &file,
         "WEBDAV PATCH",
     )
     .await?;
@@ -3025,6 +3030,16 @@ async fn handle_move(
                 "Destination already exists and Overwrite is F",
             ));
         }
+        if src_drive_id != dst_drive_id {
+            refuse_overwrite_over_quota(
+                &state,
+                user.id,
+                &resolved,
+                Some(src_drive_id),
+                dst_drive_id,
+            )
+            .await?;
+        }
         // RFC 4918 §9.9.3: when Overwrite: T, perform a DELETE on the
         // destination before moving. Without this the rename/move fails
         // on a unique-index conflict (same name in same parent).
@@ -3191,6 +3206,42 @@ async fn handle_move(
         .unwrap())
 }
 
+/// Quota gate of a COPY, or of a MOVE out of `moved_from`, that replaces its
+/// destination. That destination is deleted first and for good, so the service's
+/// own check would refuse too late (#995).
+async fn refuse_overwrite_over_quota(
+    state: &AppState,
+    caller_id: Uuid,
+    source: &ResolvedResource,
+    moved_from: Option<Uuid>,
+    dst_drive_id: Uuid,
+) -> Result<(), AppError> {
+    let Some(storage_svc) = state.storage_usage_service.as_ref() else {
+        return Ok(());
+    };
+    let bytes = match source {
+        ResolvedResource::File(f) => f.size,
+        ResolvedResource::Folder(f) => match Uuid::parse_str(&f.id) {
+            Ok(id) => storage_svc.folder_subtree_bytes(id).await?.max(0) as u64,
+            // Inside an external mount: counts against no quota.
+            Err(_) => return Ok(()),
+        },
+    };
+    match moved_from {
+        Some(src) => {
+            storage_svc
+                .check_move_quotas(caller_id, src, dst_drive_id, bytes)
+                .await?
+        }
+        None => {
+            storage_svc
+                .check_upload_quotas(caller_id, dst_drive_id, bytes)
+                .await?
+        }
+    }
+    Ok(())
+}
+
 /**
  * Handles COPY requests to duplicate files or folders.
  *
@@ -3325,6 +3376,9 @@ async fn handle_copy(
             return Err(AppError::precondition_failed(
                 "Destination already exists and Overwrite is F",
             ));
+        }
+        if depth != "0" {
+            refuse_overwrite_over_quota(&state, user.id, &resolved, None, dst_drive_id).await?;
         }
         // RFC 4918 §9.8.4: when Overwrite: T, the server MUST perform a
         // DELETE on the destination before the copy. Without this the copy

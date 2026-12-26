@@ -262,3 +262,325 @@ DELETE {{base_url}}/api/admin/users/{{owner_user_id}}
 Authorization: Bearer {{admin_token}}
 
 HTTP 200
+
+
+# =============================================================
+# Part 2 — the gate looks at the target drive (#995, #979).
+#
+# The gate used to charge the CALLER's envelope: a grantee could
+# fill a full owner's drive, and a user with a full Personal drive
+# was refused on shared drives and in folders of owners with room.
+# Each case has its own target. Own users, own drive.
+# =============================================================
+POST {{base_url}}/api/admin/users
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "username": "ueg_owner",
+  "password": "UegOwnerPwd1!",
+  "email":    "ueg_owner@example.com",
+  "role":     "user"
+}
+
+HTTP 201
+
+POST {{base_url}}/api/admin/users
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "username": "ueg_guest",
+  "password": "UegGuestPwd1!",
+  "email":    "ueg_guest@example.com",
+  "role":     "user"
+}
+
+HTTP 201
+
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "ueg_owner", "password": "UegOwnerPwd1!" }
+
+HTTP 200
+[Captures]
+g_owner_token: jsonpath "$.access_token"
+g_owner_id:    jsonpath "$.user.full.user.id"
+
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "ueg_guest", "password": "UegGuestPwd1!" }
+
+HTTP 200
+[Captures]
+g_guest_token: jsonpath "$.access_token"
+g_guest_id:    jsonpath "$.user.full.user.id"
+
+GET {{base_url}}/api/folders
+Authorization: Bearer {{g_owner_token}}
+
+HTTP 200
+[Captures]
+g_owner_root: jsonpath "$[0].id"
+
+GET {{base_url}}/api/folders
+Authorization: Bearer {{g_guest_token}}
+
+HTTP 200
+[Captures]
+g_guest_root: jsonpath "$[0].id"
+
+POST {{base_url}}/api/folders
+Authorization: Bearer {{g_owner_token}}
+Content-Type: application/json
+{ "name": "ueg-drop", "parent_id": "{{g_owner_root}}" }
+
+HTTP 201
+[Captures]
+g_drop_id: jsonpath "$.id"
+
+POST {{base_url}}/api/grants
+Authorization: Bearer {{g_owner_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user",   "id": "{{g_guest_id}}" },
+  "resource": { "type": "folder", "id": "{{g_drop_id}}" },
+  "role":     "editor"
+}
+
+HTTP 201
+
+POST {{base_url}}/api/drives
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "kind": "shared",
+  "name": "ueg-shared",
+  "owner": { "type": "user", "id": "{{g_guest_id}}" }
+}
+
+HTTP 201
+[Captures]
+g_shared_id:   jsonpath "$.id"
+g_shared_root: jsonpath "$.root_folder_id"
+
+
+# Seed while nobody has a limit: 32 bytes in each Personal drive,
+# a 100-byte and a 10-byte blob the guest may reference by hash.
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{g_owner_token}}
+[MultipartFormData]
+folder_id: {{g_owner_root}}
+file: file,fixtures/hello.txt; text/plain
+
+HTTP 201
+
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{g_guest_token}}
+[MultipartFormData]
+folder_id: {{g_guest_root}}
+file: file,fixtures/hello-copy.txt; text/plain
+
+HTTP 201
+[Captures]
+g_small_id: jsonpath "$.id"
+
+POST {{base_url}}/api/folders
+Authorization: Bearer {{g_guest_token}}
+Content-Type: application/json
+{ "name": "ueg-large", "parent_id": "{{g_shared_root}}" }
+
+HTTP 201
+[Captures]
+g_large_dir: jsonpath "$.id"
+
+POST {{base_url}}/api/folders
+Authorization: Bearer {{g_guest_token}}
+Content-Type: application/json
+{ "name": "ueg-tiny", "parent_id": "{{g_shared_root}}" }
+
+HTTP 201
+[Captures]
+g_tiny_dir: jsonpath "$.id"
+
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{g_guest_token}}
+[MultipartFormData]
+folder_id: {{g_large_dir}}
+file: ueg-large-0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789
+
+HTTP 201
+[Captures]
+g_large_hash: jsonpath "$.content_hash"
+[Asserts]
+jsonpath "$.size" >= 100
+
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{g_guest_token}}
+[MultipartFormData]
+folder_id: {{g_tiny_dir}}
+file: ueg-tiny-1
+
+HTTP 201
+[Captures]
+g_tiny_hash: jsonpath "$.content_hash"
+[Asserts]
+jsonpath "$.size" == 10
+
+POST {{base_url}}/api/admin/jobs/usage_reconcile/trigger
+Authorization: Bearer {{admin_token}}
+[Options]
+delay: 200ms
+
+HTTP 200
+
+
+# ─────────────────────────────────────────────────────────────
+# (a) Owner at quota (32 of 50), guest with plenty of room: the
+#     guest's 32 bytes land in the owner's drive → 507. The text
+#     must not give the guest the owner's numbers.
+# ─────────────────────────────────────────────────────────────
+PUT {{base_url}}/api/admin/users/{{g_owner_id}}/quota
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "quota_bytes": 50 }
+
+HTTP 200
+
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{g_guest_token}}
+[MultipartFormData]
+folder_id: {{g_drop_id}}
+file: file,fixtures/hello.txt; text/plain
+
+HTTP 507
+[Asserts]
+jsonpath "$.error_type" == "QuotaExceeded"
+body not contains "available"
+body not contains "50 B"
+body not contains "18 B"
+
+
+# (a2) Same bytes through COPY: another door to the owner's drive.
+POST {{base_url}}/api/batch/files/copy
+Authorization: Bearer {{g_guest_token}}
+Content-Type: application/json
+{
+  "file_ids": ["{{g_small_id}}"],
+  "target_folder_id": "{{g_drop_id}}"
+}
+
+HTTP 507
+[Asserts]
+jsonpath "$.stats.successful" == 0
+
+
+# ─────────────────────────────────────────────────────────────
+# From here the guest is over quota (32 of 20), the owner has room.
+# ─────────────────────────────────────────────────────────────
+PUT {{base_url}}/api/admin/users/{{g_owner_id}}/quota
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "quota_bytes": 100000 }
+
+HTTP 200
+
+PUT {{base_url}}/api/admin/users/{{g_guest_id}}/quota
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "quota_bytes": 20 }
+
+HTTP 200
+
+# Control: their own Personal drive refuses, and tells them why.
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{g_guest_token}}
+[MultipartFormData]
+folder_id: {{g_guest_root}}
+file: file,fixtures/hello.txt; text/plain
+
+HTTP 507
+[Asserts]
+jsonpath "$.error_type" == "QuotaExceeded"
+jsonpath "$.message" matches /[0-9] B/
+
+
+# (a3) A refused COPY must not have deleted the file it was to replace.
+PUT {{base_url}}/webdav/ueg-target.txt
+Authorization: Bearer {{g_guest_token}}
+``
+
+HTTP 201
+
+COPY {{base_url}}/webdav/hello-copy.txt
+Authorization: Bearer {{g_guest_token}}
+Destination: {{base_url}}/webdav/ueg-target.txt
+Overwrite: T
+
+HTTP 507
+
+GET {{base_url}}/webdav/ueg-target.txt
+Authorization: Bearer {{g_guest_token}}
+
+HTTP 200
+
+
+# (b) A shared drive counts against no envelope.
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{g_guest_token}}
+[MultipartFormData]
+folder_id: {{g_shared_root}}
+file: file,fixtures/hello.txt; text/plain
+
+HTTP 201
+
+
+# (c) The owner pays for the drop folder, and the owner has room.
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{g_guest_token}}
+[MultipartFormData]
+folder_id: {{g_drop_id}}
+file: file,fixtures/hello.txt; text/plain
+
+HTTP 201
+
+
+# ─────────────────────────────────────────────────────────────
+# (d) #979: replacing by hash is charged for the growth, like the
+#     multipart replace, and a refusal leaves the content alone.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/files/by-hash
+Authorization: Bearer {{g_guest_token}}
+Content-Type: application/json
+{ "file_id": "{{g_small_id}}", "hash": "{{g_large_hash}}" }
+
+HTTP 507
+[Asserts]
+jsonpath "$.error_type" == "QuotaExceeded"
+
+GET {{base_url}}/api/files/{{g_small_id}}
+Authorization: Bearer {{g_guest_token}}
+
+HTTP 200
+[Asserts]
+bytes count == 32
+
+# Control: a shrinking replace is free, even over quota.
+POST {{base_url}}/api/files/by-hash
+Authorization: Bearer {{g_guest_token}}
+Content-Type: application/json
+{ "file_id": "{{g_small_id}}", "hash": "{{g_tiny_hash}}" }
+
+HTTP 200
+[Asserts]
+jsonpath "$.size" == 10
+
+
+# Cleanup. `storage_cleanup_check.sh` drains the shared drive.
+DELETE {{base_url}}/api/admin/users/{{g_owner_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+
+DELETE {{base_url}}/api/admin/users/{{g_guest_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
