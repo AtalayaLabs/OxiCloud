@@ -26,6 +26,7 @@ import type { RtWriteDeniedParams } from './frames';
 import type RtEventParams from '$lib/api/generated/asyncapi/RtEventParams';
 import type RtRevokedParams from '$lib/api/generated/asyncapi/RtRevokedParams';
 import {
+	isTransientSubscribeError,
 	parsePortMessage,
 	type LogLevel,
 	type LogMessage,
@@ -174,10 +175,9 @@ interface TopicEntry {
 	 *  Stored WITHOUT `capabilities` — see `cacheableAck`. The topic
 	 *  identity is shared; the caller's permissions on it are not. */
 	cachedAck: RtSubscribeAck | undefined;
-	/** Error cached if the upstream subscribe failed. Replayed to any
-	 *  late joiner so a Tab B that opens the same folder after a
-	 *  denied subscribe gets the same denial, not a hang. */
-	cachedError: MessageBusError | undefined;
+	/** The upstream subscribe, for ports joining before it is answered: a
+	 *  Tab B that opens the same folder gets the same denial, not a hang. */
+	upstream: Promise<RtSubscribeAck>;
 }
 
 /** Reverse-index entry on a port — tells cleanup what to walk. */
@@ -643,7 +643,11 @@ export class WorkerCore {
 		let entry = this.#topics.get(topic);
 		const isFirstPort = !entry;
 		if (!entry) {
-			entry = { ports: new Set(), cachedAck: undefined, cachedError: undefined };
+			entry = {
+				ports: new Set(),
+				cachedAck: undefined,
+				upstream: this.#transport.subscribe(topic)
+			};
 			this.#topics.set(topic, entry);
 		}
 		entry.ports.add(port);
@@ -651,25 +655,25 @@ export class WorkerCore {
 
 		if (isFirstPort) {
 			try {
-				const ack = await this.#transport.subscribe(topic);
+				const ack = await entry.upstream;
 				// Second port may have joined while we awaited; serve
 				// `cachedAck` to late joiners — minus `capabilities`, which
 				// belong to this caller alone.
 				entry.cachedAck = cacheableAck(ack);
-				entry.cachedError = undefined;
 				// Reply to THIS port with the FULL ack: it made the upstream
 				// call, so the capabilities in it are its own.
 				this.#send(port, { kind: 'ack', reqId, result: ack });
 			} catch (err) {
 				const error = toMessageBusError(err);
-				entry.cachedError = error;
-				entry.cachedAck = undefined;
 				this.#send(port, { kind: 'nack', reqId, error });
+				// The transport asks again after the reconnect; without the
+				// entry nobody here would hear the answer, or any event.
+				if (isTransientSubscribeError(error.message)) return;
 				// The upstream subscribe failed — drop the entry so a
 				// retry from a different port starts fresh. Clear the
 				// port set first; the one caller already got its nack.
 				entry.ports.clear();
-				this.#topics.delete(topic);
+				if (this.#topics.get(topic) === entry) this.#topics.delete(topic);
 			}
 			return;
 		}
@@ -679,31 +683,11 @@ export class WorkerCore {
 			this.#send(port, { kind: 'ack', reqId, result: entry.cachedAck });
 			return;
 		}
-		if (entry.cachedError !== undefined) {
-			this.#send(port, { kind: 'nack', reqId, error: entry.cachedError });
-			return;
-		}
-		// Still in flight — queue by racing the first port's response.
-		// The simplest implementation reuses the first port's cached
-		// ack / error once it lands by registering a one-shot waiter
-		// on the entry. For Gate 2 scope we accept a short wait: the
-		// transport resolves within one RTT, and the typical
-		// late-join window is sub-ms (two tabs opening the same URL
-		// at once).
-		await this.#waitForCachedResult(topic);
-		const resolved = this.#topics.get(topic);
-		if (!resolved) {
-			this.#send(port, {
-				kind: 'nack',
-				reqId,
-				error: { code: RtErrorCode.INTERNAL_ERROR, message: 'subscribe_lost' }
-			});
-			return;
-		}
-		if (resolved.cachedAck !== undefined) {
-			this.#send(port, { kind: 'ack', reqId, result: resolved.cachedAck });
-		} else if (resolved.cachedError !== undefined) {
-			this.#send(port, { kind: 'nack', reqId, error: resolved.cachedError });
+		try {
+			const ack = await entry.upstream;
+			this.#send(port, { kind: 'ack', reqId, result: cacheableAck(ack) });
+		} catch (err) {
+			this.#send(port, { kind: 'nack', reqId, error: toMessageBusError(err) });
 		}
 	}
 
@@ -864,7 +848,6 @@ export class WorkerCore {
 		const entry = this.#topics.get(topic);
 		if (!entry) return;
 		entry.cachedAck = cacheableAck(ack);
-		entry.cachedError = undefined;
 		for (const port of entry.ports) {
 			this.#send(port, { kind: 'subscribe-refresh', topic, ack });
 		}
@@ -918,18 +901,6 @@ export class WorkerCore {
 			}
 		}
 		this.#maxWantedLogLevel = max;
-	}
-
-	/** Poll loop for late-join subscribe: wait up to one tick for the
-	 *  cached result to appear. The transport's subscribe resolves on
-	 *  the next await point, so this is effectively "yield once". */
-	async #waitForCachedResult(topic: string): Promise<void> {
-		for (let i = 0; i < 100; i++) {
-			const entry = this.#topics.get(topic);
-			if (!entry) return;
-			if (entry.cachedAck !== undefined || entry.cachedError !== undefined) return;
-			await Promise.resolve();
-		}
 	}
 
 	#isTabToWorker(
