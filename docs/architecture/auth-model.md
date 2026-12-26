@@ -316,7 +316,7 @@ It refreshes the role as well as checking it — a demotion previously stayed in
 
 An **indeterminate** result keeps the socket open. Dropping every connection on a database blip is worse than a bounded delay in noticing a revocation, and the next tick retries 30 s later — the same reasoning as answering 503 rather than 403 on the HTTP path: don't act on an answer you don't have.
 
-**Why polling rather than a signal.** An eviction signal from the revoke path would be immediate and free when idle, and the plumbing exists (`EvictFolders` / `EvictCollab` already ride the outbound channel as internal control frames). It was not chosen because the message bus is **in-process** today — `BusReplicator` is the multi-instance seam and a day-1 noop — so on any deployment that grows a second node a signal would silently fail to reach sockets on other nodes, and the failure mode is "revocation didn't take effect". Polling is node-independent by construction.
+**Why polling rather than a signal.** An eviction signal from the revoke path would be immediate and free when idle, and the plumbing exists (`RecheckGrants` already rides the outbound channel as an internal control frame). It was not chosen because the message bus is **in-process** today — `BusReplicator` is the multi-instance seam and a day-1 noop — so on any deployment that grows a second node a signal would silently fail to reach sockets on other nodes, and the failure mode is "revocation didn't take effect". Polling is node-independent by construction.
 
 The upgrade path, when `BusReplicator` becomes real or 30 s proves too slow for an incident: keep this poll as a backstop and add the signal for immediacy. The poll is the half that survives a missed signal, so it is not wasted work.
 

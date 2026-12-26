@@ -592,21 +592,10 @@ pub async fn revoke_grant(
 
     // Message-bus eviction cascade — the revoke committed, so any WS
     // session that had the affected user auto-subscribed to
-    // `user:{u}:authz` gets an AuthzChanged event and drops any live
-    // subscriptions to the affected resource. Silent no-op when the
-    // subject isn't a User (Group / Token subjects don't have live
-    // sessions to notify — group cascade is Phase-B once group
-    // membership expansion ships).
-    //
-    // Two resource classes surface here today:
-    //   * `Folder` — folder-topic subscribers get `rt.revoked`.
-    //     A folder revoke does NOT cascade to collab sessions on
-    //     descendant files (would require enumerating the subtree
-    //     at revoke time — Phase-B).
-    //   * `File` — collab-topic subscribers get `rt.revoked` with
-    //     reason `grant_revoked`. Matches the FE's read-only slice:
-    //     a Viewer previously an Editor drops out of write mode
-    //     immediately without a reconnect.
+    // `user:{u}:authz` re-checks all its live subscriptions now and gets
+    // `rt.revoked` for each one it lost, including those on content below
+    // a revoked folder. Group and drive revokes are not signalled; the
+    // socket's own periodic re-check covers them.
     if let Subject::User(target_user) = subject {
         use crate::application::ports::message_bus_ports::{MessageBus, MessageBusEvent, Topic};
         let (affected_folders, affected_files) = match resource {

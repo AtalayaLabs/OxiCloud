@@ -1975,7 +1975,7 @@ set -e
 log "S26 OK (rt.write_denied fired; socket survived; ping ack'd)"
 
 # ── Scenario 27 — Collab grant-revoke eviction ─────────────────────────────
-# user1 owns a .md file in folder A and grants user2 a FILE-scoped
+# user1 owns a .md file in the drive root and grants user2 a FILE-scoped
 # Viewer role on it — so revoking the grant should fire an
 # `AuthzChanged { affected_files: [<file_id>] }` on
 # `user:{user2}:authz`. The WS handler translates that into an
@@ -1984,7 +1984,8 @@ log "S26 OK (rt.write_denied fired; socket survived; ping ack'd)"
 # read gate) stays stale until reconnect — a security regression.
 #
 # Steps:
-#   1. Upload a .md file in folder A as user1.
+#   1. Upload a .md file in the drive root as user1. Not folder A: user2
+#      holds Viewer there (S22) and would keep Read after the revoke.
 #   2. Grant user2 Viewer on the FILE (not the folder — file-level
 #      grants are what emit affected_files).
 #   3. user2 subscribes to `collab:<file_id>` in a background helper
@@ -1997,8 +1998,8 @@ tmp_md_s27="$(mktemp -t rtbus_s27_body.XXXXXX)"; : > "$tmp_md_s27"
 upload_resp_s27="$(mktemp -t rtbus_s27_resp.XXXXXX)"
 status=$(curl -sS -o "$upload_resp_s27" -w "%{http_code}" -X POST \
   -H "Authorization: Bearer $user1_token" \
-  -F "folder_id=$folder_a" \
-  -F "file=@$tmp_md_s27;filename=s27.md" \
+  -F "folder_id=$root_id" \
+  -F "file=@$tmp_md_s27;filename=s27_${suffix}.md" \
   "$base_url/api/files/upload")
 rm -f "$tmp_md_s27"
 if [[ "$status" -lt 200 || "$status" -ge 300 ]]; then
@@ -2062,6 +2063,38 @@ initial_can_write=$(jq -r '.subscribe_acks[0].result.capabilities.can_write' "$o
   || { cat "$out_s27"; die "S27: pre-revoke expected can_write=false, got $initial_can_write"; }
 rm -f "$out_s27"
 log "S27 OK (file grant revoked → collab:<id> evicted with grant_revoked)"
+
+# S27b — same, but the access is INHERITED: user2 reads the S22 file only
+# through the Viewer grant on its folder. Revoking that used to leave the
+# open document streaming, because only the revoked id itself was evicted.
+log "S27b: revoke the parent folder's grant → collab sub on a file inside is evicted."
+grant_a_viewer_id=$(printf '%s' "$grant_a_viewer" | jq -r '.grants[0].id')
+out_s27b="$(mktemp -t rtbus_s27b.XXXXXX)"
+ready_s27b="$(mktemp -t rtbus_s27b_ready.XXXXXX)"; rm -f "$ready_s27b"
+"$HELPER_BIN" subscribe-and-collect \
+  --url "$ws_url" \
+  --token "$user2_token" \
+  --subscribe "collab:$s22_file_id" \
+  --expect-events 0 \
+  --expect-revoked 1 \
+  --timeout 5s \
+  --ready-file "$ready_s27b" \
+  --output "$out_s27b" &
+helper_pid=$!
+wait_ready "$ready_s27b"
+curl -sS -X DELETE \
+  -H "Authorization: Bearer $user1_token" \
+  "$base_url/api/grants/$grant_a_viewer_id" > /dev/null
+if ! wait "$helper_pid"; then
+  cat "$out_s27b" >&2 || true
+  die "S27b: helper did not observe the inherited-grant eviction"
+fi
+[[ "$(jq -r '.revoked[0].topic' "$out_s27b")" == "collab:$s22_file_id" ]] \
+  || { cat "$out_s27b"; die "S27b: wrong topic"; }
+[[ "$(jq -r '.revoked[0].reason' "$out_s27b")" == "grant_revoked" ]] \
+  || { cat "$out_s27b"; die "S27b: wrong reason"; }
+rm -f "$out_s27b"
+log "S27b OK (folder grant revoked → collab sub on a file inside evicted)"
 
 # ── Scenario 28 — External-write eviction ─────────────────────────────────
 # user1 uploads an empty .md, subscribes to `collab:<id>`, then

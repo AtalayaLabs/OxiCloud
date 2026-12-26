@@ -275,11 +275,13 @@ enumeration invariant**. Audit reason (`no_read` /
 **On grant revocation:** the WS handler auto-subscribes each
 session to `user:{caller}:authz` (Class 2 below). When a
 `MessageBusEvent::AuthzChanged { affected_folders }` fires, the
-session's reader translates it to an internal `EvictFolders`
-signal → the main loop walks the sub set and drops any Class-1
-subscription whose resource was affected, emitting a client-visible
-`rt.revoked` notification per evicted topic. Same pattern applies
-to any Class-1 topic when the AuthZ model widens beyond folders.
+session's reader translates it to an internal `RecheckGrants`
+signal → the main loop re-runs the subscribe gate for every sub it
+holds and drops those that no longer pass, emitting a client-visible
+`rt.revoked` notification per evicted topic. The same re-check runs
+every 30 s, which catches what the event does not name: access lost
+through a parent folder, a drive, a group or an expiry. Worst case is
+that interval plus the engine's 30 s decision-cache TTL.
 
 ### Class 2 — Per-user, strict privacy (`AuthzCheck::IdentityMatch`)
 
