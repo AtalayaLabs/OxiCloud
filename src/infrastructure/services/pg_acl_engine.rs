@@ -1518,6 +1518,85 @@ impl PgAclEngine {
         Ok((!needed).then_some(tx))
     }
 
+    /// Names of the shared drives nobody could manage any more once `subject`, a
+    /// user or a group, is deleted. Counts who can really act: a group only
+    /// with a user in it, an owner whose grant ends not in place of one without
+    /// an end. Locks the owner grants until `tx` ends.
+    pub async fn drives_losing_their_owner(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        subject: Subject,
+    ) -> Result<Vec<String>, DomainError> {
+        let err =
+            |e: sqlx::Error| DomainError::internal_error("PgAcl", format!("owner guard: {e}"));
+        let drives: Vec<Uuid> = sqlx::query_scalar(
+            "WITH RECURSIVE above(id) AS ( \
+                 SELECT $1::uuid \
+                 UNION \
+                 SELECT m.group_id FROM auth.subject_group_members m \
+                   JOIN above a ON a.id IN (m.member_user_id, m.member_group_id) \
+             ) \
+             SELECT g.resource_id FROM storage.role_grants g \
+               JOIN storage.drives d ON d.id = g.resource_id AND d.kind = 'shared' \
+              WHERE g.resource_type = 'drive' AND g.role = 'owner' \
+                AND g.subject_type IN ('user', 'group') \
+                AND g.subject_id IN (SELECT id FROM above)",
+        )
+        .bind(subject.id())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(err)?;
+        if drives.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query(
+            "SELECT id FROM storage.role_grants \
+              WHERE resource_type = 'drive' AND resource_id = ANY($1) AND role = 'owner' \
+              ORDER BY id FOR UPDATE",
+        )
+        .bind(&drives)
+        .execute(&mut **tx)
+        .await
+        .map_err(err)?;
+        // `remains`: still reachable without the subject.
+        sqlx::query_scalar(
+            "WITH RECURSIVE owners AS ( \
+                 SELECT resource_id, subject_type, subject_id, expires_at IS NULL AS permanent \
+                   FROM storage.role_grants \
+                  WHERE resource_type = 'drive' AND resource_id = ANY($1) AND role = 'owner' \
+                    AND (expires_at IS NULL OR expires_at > now()) \
+             ), below(owner, id, remains) AS ( \
+                 SELECT subject_id, subject_id, subject_id <> $2 FROM owners \
+                  WHERE subject_type = 'group' \
+                 UNION \
+                 SELECT b.owner, m.member_group_id, b.remains AND m.member_group_id <> $2 \
+                   FROM below b JOIN auth.subject_group_members m ON m.group_id = b.id \
+                  WHERE m.member_group_id IS NOT NULL \
+             ), able AS ( \
+                 SELECT o.resource_id, o.permanent, u.id <> $2 AS remains \
+                   FROM owners o JOIN auth.users u ON u.id = o.subject_id \
+                  WHERE o.subject_type = 'user' \
+                 UNION ALL \
+                 SELECT o.resource_id, o.permanent, b.remains AND m.member_user_id <> $2 \
+                   FROM owners o \
+                   JOIN below b ON b.owner = o.subject_id \
+                   JOIN auth.subject_group_members m ON m.group_id = b.id \
+                  WHERE o.subject_type = 'group' AND m.member_user_id IS NOT NULL \
+             ) \
+             SELECT f.name FROM able a \
+               JOIN storage.drives d ON d.id = a.resource_id \
+               JOIN storage.folders f ON f.id = d.root_folder_id \
+              GROUP BY d.id, f.name \
+             HAVING NOT bool_or(a.remains) \
+                 OR (bool_or(a.permanent) AND NOT bool_or(a.permanent AND a.remains)) \
+              ORDER BY f.name",
+        )
+        .bind(&drives)
+        .bind(subject.id())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(err)
+    }
+
     /// `clear_role` for a drive member; `false` = refused, last owner.
     /// The caller flushes the drive caches.
     pub async fn clear_drive_role_keeping_owner(
