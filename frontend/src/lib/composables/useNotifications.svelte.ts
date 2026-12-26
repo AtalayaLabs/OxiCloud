@@ -42,6 +42,7 @@ import { session } from '$lib/stores/session.svelte';
 import { serverConfig } from '$lib/stores/serverConfig.svelte';
 import { ui } from '$lib/stores/ui.svelte';
 import { t } from '$lib/i18n/index.svelte';
+import { onUserSwitch, userEpoch } from '$lib/utils/userScope';
 import {
 	deleteNotification as apiDelete,
 	getUnreadCount,
@@ -158,15 +159,18 @@ class NotificationsStore {
 	 * delta fetch fails or a mutation reconciliation runs.
 	 */
 	async refresh(): Promise<void> {
+		const epoch = userEpoch();
 		this.#loading = true;
 		try {
 			const res = await listNotifications({ limit: PAGE_SIZE });
+			if (epoch !== userEpoch()) return;
 			this.#items = res.items;
 			this.#unread = res.unread_count;
 			this.#lastReceivedAt = res.items[0]?.created_at ?? this.#lastReceivedAt;
 			this.#hasMore = res.items.length === PAGE_SIZE;
 			this.#error = null;
 		} catch (e) {
+			if (epoch !== userEpoch()) return;
 			this.#error = e instanceof Error ? e.message : String(e);
 			bellLog.warn('notifications refresh failed', e);
 		} finally {
@@ -180,13 +184,16 @@ class NotificationsStore {
 	async loadOlder(): Promise<void> {
 		const oldest = this.#items.at(-1)?.created_at;
 		if (!oldest || this.#loadingOlder) return;
+		const epoch = userEpoch();
 		this.#loadingOlder = true;
 		try {
 			const res = await listNotifications({ before: oldest, limit: PAGE_SIZE });
+			if (epoch !== userEpoch()) return;
 			this.#items = mergeById(this.#items, res.items);
 			this.#hasMore = res.items.length === PAGE_SIZE;
 			this.#error = null;
 		} catch (e) {
+			if (epoch !== userEpoch()) return;
 			this.#error = e instanceof Error ? e.message : String(e);
 			bellLog.warn('notifications loadOlder failed', e);
 		} finally {
@@ -217,6 +224,7 @@ class NotificationsStore {
 			// caller doesn't need to distinguish the two cases.
 			return this.refresh();
 		}
+		const epoch = userEpoch();
 		try {
 			// `limit: 100` sized to cover realistic bell traffic per
 			// hour without paginating; a rare heavy sender who blows
@@ -226,6 +234,7 @@ class NotificationsStore {
 				after: this.#lastReceivedAt,
 				limit: 100
 			});
+			if (epoch !== userEpoch()) return;
 			if (res.items.length > 0) {
 				// Snapshot the pre-merge id set so we can identify
 				// which rows are genuinely fresh vs already-known
@@ -258,6 +267,7 @@ class NotificationsStore {
 			this.#unread = res.unread_count;
 			this.#error = null;
 		} catch (e) {
+			if (epoch !== userEpoch()) return;
 			this.#error = e instanceof Error ? e.message : String(e);
 			bellLog.warn('notifications delta failed', e);
 		}
@@ -266,7 +276,9 @@ class NotificationsStore {
 	/** Badge-only fast path — avoids fetching payloads. */
 	async refreshBadge(): Promise<void> {
 		try {
-			this.#unread = await getUnreadCount();
+			const epoch = userEpoch();
+			const unread = await getUnreadCount();
+			if (epoch === userEpoch()) this.#unread = unread;
 		} catch (e) {
 			bellLog.warn('badge refresh failed', e);
 		}
@@ -319,7 +331,7 @@ class NotificationsStore {
 		}
 	}
 
-	/** Reset — called on logout so a switch-user doesn't inherit the
+	/** Reset — runs on every account switch so a switch-user doesn't inherit the
 	 *  previous session's rows. */
 	reset(): void {
 		this.#items = [];
@@ -332,6 +344,7 @@ class NotificationsStore {
 
 /** Module-scoped singleton — one bell state per SPA lifetime. */
 export const notifications = new NotificationsStore();
+onUserSwitch(() => notifications.reset());
 
 /**
  * Mark EVERYTHING read — the toast history in `ui` and the persistent rows

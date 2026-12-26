@@ -25,6 +25,7 @@ import { updateProfile } from '$lib/api/endpoints/profile';
 import { session } from '$lib/stores/session.svelte';
 import { ui } from '$lib/stores/ui.svelte';
 import { t } from '$lib/i18n/index.svelte';
+import { userEpoch } from '$lib/utils/userScope';
 
 /**
  * Typed shape of the SPA-known keys inside `ui_preferences`. The bag
@@ -142,10 +143,12 @@ class PreferencesStore {
 		// there so the optimistic update / rollback matches the store shape
 		// (see `docs/plan/userdto-refactor.md` for the layering).
 		const previousMe = session.me;
+		const epoch = userEpoch();
 		try {
 			const updated = await updateProfile({ ui_preferences: patch });
-			session.me = updated;
+			if (epoch === userEpoch()) session.me = updated;
 		} catch {
+			if (epoch !== userEpoch()) return;
 			// Roll back to whatever the server last confirmed. The
 			// optimistic local mutation is discarded and the derived
 			// `hideDotfiles` / other getters snap back on the next

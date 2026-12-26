@@ -24,6 +24,7 @@
  *      fetches names it hasn't seen. Capped at 1 000 entries.
  */
 import type { FolderListing } from '$lib/api/endpoints/folders';
+import { onUserSwitch } from '$lib/utils/userScope';
 
 /** The row stored per folder in the listing cache — paired `listing`
  *  + optional `etag` for conditional revalidation. */
@@ -66,6 +67,11 @@ export function invalidateFolderCache(folderId?: string): void {
 
 const FOLDER_NAMES_MAX = 1000;
 const folderNames = new Map<string, string>();
+
+onUserSwitch(() => {
+	folderCache.clear();
+	folderNames.clear();
+});
 
 export function rememberFolderName(id: string, name: string): void {
 	folderNames.delete(id);

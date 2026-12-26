@@ -6,6 +6,7 @@ import { client as generatedClient } from '../generated/openapi/client.gen';
  */
 import { apiErrorFromResponse, apiFetch, apiJson } from '$lib/api/client';
 import { getCsrfHeaders } from '$lib/api/csrf';
+import { onUserSwitch } from '$lib/utils/userScope';
 import type {
 	AdminSessionsPage,
 	AdminUsersPage,
@@ -252,6 +253,7 @@ export function listUsers(limit: number, offset: number): Promise<AdminUsersPage
  * after `setUserQuota`) should call `invalidateAdminUserCache`.
  */
 const adminUserCache = new Map<string, Promise<FullUser | null>>();
+onUserSwitch(() => adminUserCache.clear());
 
 export function getUserAdmin(id: string): Promise<FullUser | null> {
 	const hit = adminUserCache.get(id);
