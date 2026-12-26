@@ -6375,7 +6375,7 @@
           "auth"
         ],
         "summary": "POST /api/auth/magic-link/send — request a sign-in link by email.",
-        "description": "Always returns 200 with a uniform message regardless of outcome, so\nthe response shape doesn't leak account existence. The real outcome\n(sent / no-account / has-credential / account-deactivated /\nmalformed-email) is recorded in the `audit` channel via\n`MagicLinkInviteService::send_login_link`.\n\n503 only when the magic-link feature isn't configured at all\n(SMTP env missing) — operators need to know about misconfiguration;\nit's not a state an anonymous caller can probe via timing because\nthe absence of the entire feature is visible from any other\nendpoint touching `/api/auth/magic-link/*`.\n\nPR 12 rate limits:\n- **Per-source-IP**, 200/hour — bounds the cost of one attacker\n  spreading low per-email volumes over many target addresses.\n- **Per-target-email**, 5/hour, keyed on the normalised email —\n  stops the endpoint from being an email-bombing primitive against\n  a single known recipient.\nBoth caps return the uniform 200 (never 429 to anonymous callers,\notherwise the status itself becomes an enumeration oracle); the\nreal reason is recorded in the audit channel.\nAuthenticated callers (Authorization header or access cookie\npresent) bypass both limits.\n\nReachable with NO credential at all.",
+        "description": "Always returns 200 with a uniform message regardless of outcome, so\nthe response shape doesn't leak account existence. The real outcome\n(sent / no-account / has-credential / account-deactivated /\nmalformed-email) is recorded in the `audit` channel via\n`MagicLinkInviteService::send_login_link`.\n\n503 only when the magic-link feature isn't configured at all\n(SMTP env missing) — operators need to know about misconfiguration;\nit's not a state an anonymous caller can probe via timing because\nthe absence of the entire feature is visible from any other\nendpoint touching `/api/auth/magic-link/*`.\n\nPR 12 rate limits:\n- **Per-source-IP**, 200/hour — bounds the cost of one attacker\n  spreading low per-email volumes over many target addresses.\n- **Per-target-email**, 5/hour, keyed on the normalised email —\n  stops the endpoint from being an email-bombing primitive against\n  a single known recipient.\nBoth caps return the uniform 200 (never 429 to anonymous callers,\notherwise the status itself becomes an enumeration oracle); the\nreal reason is recorded in the audit channel.\nAuthenticated callers (a valid token of a live user account) bypass\nboth limits.\n\nReachable with NO credential at all.",
         "operationId": "send_magic_link",
         "requestBody": {
           "content": {
@@ -7580,7 +7580,17 @@
             }
           },
           "401": {
-            "description": "Refresh token missing, expired, or revoked",
+            "description": "Refresh token missing, expired, or revoked, or its key-bound session presented no valid DPoP proof",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
             "content": {
               "application/json": {
                 "schema": {

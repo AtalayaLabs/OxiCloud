@@ -289,17 +289,15 @@ impl DeviceAuthService {
             self.token_service.refresh_token_expiry_days(),
             Uuid::new_v4(),
             crate::domain::entities::session::SessionOrigin::Device,
-        );
+        )
         // The device code's STORED scope set — already narrowed to the
         // device-flow ceiling at `authorize`, so this freezes into the
-        // token exactly what the user saw and approved on the consent
-        // screen.
-        let access_token = self.token_service.generate_access_token(
-            user,
-            Some(session.id()),
-            None,
-            Some(dc.scopes()),
-        )?;
+        // session, and every token minted from it, exactly what the user
+        // saw and approved on the consent screen.
+        .with_scope(Some(dc.scopes().to_string()));
+        let access_token = self
+            .token_service
+            .generate_session_access_token(user, &session)?;
         self.session_storage.create_session(session).await?;
 
         // Store tokens on the device code entity

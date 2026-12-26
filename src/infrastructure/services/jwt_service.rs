@@ -386,6 +386,56 @@ mod tests {
         assert_eq!(&*claims.email, user.email());
     }
 
+    /// A device paired for `files:ro` got a token without a scope claim on
+    /// its first refresh, which every reader takes as "all scopes".
+    #[test]
+    fn refresh_keeps_a_device_session_inside_its_scope() {
+        use crate::application::ports::scope_ports::ScopeSet;
+        use crate::domain::entities::admitted_caller::AdmittedCaller;
+        use crate::domain::entities::session::{Session, SessionOrigin};
+
+        let service = JwtTokenService::new("secret".to_string(), 3600, 86400);
+        let admitted = AdmittedCaller::admitted_for_test(create_test_user());
+        let session = |origin, scope: Option<&str>| {
+            Session::new(
+                &admitted,
+                "refresh".to_string(),
+                None,
+                None,
+                30,
+                Uuid::new_v4(),
+                origin,
+            )
+            .with_scope(scope.map(str::to_owned))
+        };
+        let refreshed_scope = |session: Session| {
+            let next = session
+                .rotated(&admitted, "next".to_string(), None, 30)
+                .rotated(&admitted, "after-next".to_string(), None, 30);
+            let token = service.generate_session_access_token(admitted.user(), &next)?;
+            let claims = service.validate_token(&token)?;
+            Ok::<_, DomainError>(ScopeSet::from_credential(claims.scope.as_deref()))
+        };
+
+        let read_only = "oxicloud:files:ro";
+        assert_eq!(
+            refreshed_scope(session(SessionOrigin::Device, Some(read_only))).unwrap(),
+            ScopeSet::parse(read_only).unwrap()
+        );
+        // A row that never recorded its scope must not read as "everything",
+        // and neither must one that will not parse.
+        assert!(refreshed_scope(session(SessionOrigin::Device, None)).is_err());
+        assert_eq!(
+            refreshed_scope(session(SessionOrigin::Device, Some("garbage"))).unwrap(),
+            ScopeSet::empty()
+        );
+        // Interactive logins stay unrestricted.
+        assert_eq!(
+            refreshed_scope(session(SessionOrigin::Password, None)).unwrap(),
+            ScopeSet::full()
+        );
+    }
+
     #[test]
     fn test_refresh_token_is_unique() {
         let service = JwtTokenService::new("secret".to_string(), 3600, 86400);

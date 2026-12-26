@@ -513,6 +513,7 @@ Content-Type: application/json
 HTTP 200
 [Captures]
 dev_token: jsonpath "$.access_token"
+dev_refresh: jsonpath "$.refresh_token"
 [Asserts]
 jsonpath "$.scope" == "oxicloud:files:ro"
 
@@ -592,3 +593,31 @@ DELETE {{base_url}}/api/auth/app-passwords/{{legacy_id}}
 Authorization: Bearer {{admin_token}}
 
 HTTP 200
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 24 — The scope survives a refresh.
+#
+# Regression: the refreshed token carried no scope claim, which reads
+# as "every scope", so a files:ro device became unrestricted with one
+# refresh. Last in the file because the refresh sets session cookies.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/auth/refresh
+Content-Type: application/json
+{ "refresh_token": "{{dev_refresh}}" }
+
+HTTP 200
+[Captures]
+dev_token_refreshed: jsonpath "$.access_token"
+
+
+GET {{base_url}}/api/folders
+Authorization: Bearer {{dev_token_refreshed}}
+
+HTTP 200
+
+
+GET {{base_url}}/api/calendars
+Authorization: Bearer {{dev_token_refreshed}}
+
+HTTP 403
