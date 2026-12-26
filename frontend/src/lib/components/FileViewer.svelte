@@ -175,6 +175,9 @@
 		}
 	}
 
+	/** Refused by the server as too large for co-editing: show the preview. */
+	let tooLargeId = $state<string | null>(null);
+
 	/**
 	 * Whether to hand this file to the collaborative editor rather than
 	 * the plain text preview.
@@ -197,8 +200,6 @@
 	 * `readOnly`, nor a future route that authenticates differently,
 	 * re-opens the hole on its own.
 	 */
-	/** Refused by the server as too large for co-editing: show the preview. */
-	let tooLargeId = $state<string | null>(null);
 	const collabForFile = $derived(
 		!!file &&
 			!readOnly &&
