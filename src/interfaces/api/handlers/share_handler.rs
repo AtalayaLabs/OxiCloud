@@ -15,7 +15,7 @@ use crate::application::services::share_service::ShareService;
 use crate::infrastructure::services::{share_ring, share_unlock_cookie};
 use crate::{
     application::{
-        dtos::share_dto::{CreateShareDto, UpdateShareDto},
+        dtos::share_dto::{CreateShareDto, UnlockedShare, UpdateShareDto},
         ports::share_ports::ShareUseCase,
     },
     common::errors::ErrorKind,
@@ -46,10 +46,10 @@ fn unlock_jwt_from_headers(headers: &HeaderMap, share_token: &str) -> Option<Str
 fn attach_ring_cookie(
     share_use_case: &ShareService,
     headers: &HeaderMap,
-    share_id: &str,
+    unlocked: UnlockedShare,
     response: &mut Response,
 ) {
-    let Ok(share_id) = Uuid::parse_str(share_id) else {
+    let Ok(share_id) = Uuid::parse_str(&unlocked.share.id) else {
         return;
     };
     let existing = headers
@@ -57,7 +57,7 @@ fn attach_ring_cookie(
         .and_then(|h| h.to_str().ok())
         .and_then(share_ring::extract_from_cookie_header);
 
-    match share_use_case.grant_ring(existing, share_id) {
+    match share_use_case.grant_ring(existing, share_id, unlocked.password_version) {
         Ok(jwt) => {
             let cookie = share_ring::build_set_cookie(&jwt, share_ring::DEFAULT_TTL_SECS);
             if let Ok(value) = header::HeaderValue::from_str(&cookie) {
@@ -289,8 +289,8 @@ pub async fn access_shared_item(
             // exactly the condition for handing over a ring, so the visitor of
             // a password-less share is session-bearing from the first request
             // with no extra round-trip.
-            let mut response = (StatusCode::OK, Json(&item)).into_response();
-            attach_ring_cookie(&share_use_case, req.headers(), &item.id, &mut response);
+            let mut response = (StatusCode::OK, Json(&item.share)).into_response();
+            attach_ring_cookie(&share_use_case, req.headers(), item, &mut response);
             response
         }
         Err(err) => {
@@ -339,18 +339,20 @@ pub async fn verify_shared_item_password(
         .await
     {
         Ok(item) => {
-            let mut response = match share_use_case.issue_unlock_jwt(&token) {
+            let unlock = share_use_case.issue_unlock_jwt(&token, item.password_version.as_deref());
+            let share = Json(&item.share);
+            let mut response = match unlock {
                 Ok(jwt) => {
                     let cookie = share_unlock_cookie::build_set_cookie(
                         &token,
                         &jwt,
                         share_unlock_cookie::DEFAULT_TTL_SECS,
                     );
-                    (StatusCode::OK, [(header::SET_COOKIE, cookie)], Json(&item)).into_response()
+                    (StatusCode::OK, [(header::SET_COOKIE, cookie)], share).into_response()
                 }
-                Err(_) => (StatusCode::OK, Json(&item)).into_response(),
+                Err(_) => (StatusCode::OK, share).into_response(),
             };
-            attach_ring_cookie(&share_use_case, &headers, &item.id, &mut response);
+            attach_ring_cookie(&share_use_case, &headers, item, &mut response);
             response
         }
         Err(err) => {
