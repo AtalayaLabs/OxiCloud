@@ -49,7 +49,11 @@ pub struct FileBlobWriteRepository {
 const INSERT_FILE_CTE_SQL: &str = concat!(
     r#"
     WITH parent AS (
-        SELECT id, drive_id, path FROM storage.folders WHERE id = $2::uuid
+        SELECT id, drive_id, path FROM storage.folders fo WHERE id = $2::uuid
+           -- Files of an external mount live on its provider. A row here would
+           -- be invisible in every listing (#919), so the folder is "not found".
+           AND NOT EXISTS (SELECT 1 FROM storage.external_mounts m
+                            WHERE m.mount_folder_id = fo.id)
     ),
     new_file AS (
     INSERT INTO storage.files
@@ -948,6 +952,9 @@ impl FileWritePort for FileBlobWriteRepository {
                    updated_at = NOW(),
                    updated_by = $3
              WHERE f.id = $2::uuid AND NOT f.is_trashed
+               -- Not below a mount root, see INSERT_FILE_CTE_SQL.
+               AND NOT EXISTS (SELECT 1 FROM storage.external_mounts m
+                                WHERE m.mount_folder_id = $1::uuid)
             RETURNING f.id::text, f.name, f.folder_id::text, f.size, f.mime_type,
                       EXTRACT(EPOCH FROM f.created_at)::bigint,
                       EXTRACT(EPOCH FROM f.content_modified_at)::bigint,
@@ -1106,6 +1113,9 @@ impl FileWritePort for FileBlobWriteRepository {
                       FROM storage.folders
                      WHERE id = COALESCE($2::uuid,
                                          (SELECT folder_id FROM src))
+                       -- Not below a mount root, see INSERT_FILE_CTE_SQL.
+                       AND NOT EXISTS (SELECT 1 FROM storage.external_mounts m
+                                        WHERE m.mount_folder_id = storage.folders.id)
                 ),
                 new_file AS (
                     INSERT INTO storage.files
@@ -1607,7 +1617,9 @@ impl FileWritePort for FileBlobWriteRepository {
 
         let row = sqlx::query_as::<_, (String, i64, i64)>(
             "SELECT new_root_id, folders_copied, files_copied \
-               FROM storage.copy_folder_tree($1::uuid, $2::uuid, $3)",
+               FROM storage.copy_folder_tree($1::uuid, $2::uuid, $3) \
+              WHERE NOT EXISTS (SELECT 1 FROM storage.external_mounts \
+                                 WHERE mount_folder_id = $2::uuid)",
         )
         .bind(source_folder_id)
         .bind(&target_parent_id)
@@ -1615,6 +1627,13 @@ impl FileWritePort for FileBlobWriteRepository {
         .fetch_one(self.pool.as_ref())
         .await
         .map_err(|e| {
+            // Target is a mount root, which holds no native rows (#919).
+            if matches!(e, sqlx::Error::RowNotFound) {
+                return DomainError::not_found(
+                    "Folder",
+                    target_parent_id.as_deref().unwrap_or(source_folder_id),
+                );
+            }
             // Map PG P0002 (no_data_found) to NotFound
             if let sqlx::Error::Database(ref db_err) = e {
                 if db_err.code().as_deref() == Some("P0002") {
@@ -2070,6 +2089,275 @@ mod content_provenance_tests {
                 .collect::<Vec<_>>(),
             vec![alice]
         );
+    }
+
+    /// Every upload door ends in this INSERT, and a mount root is a real
+    /// folder row: bytes stored under it vanished from all listings (#919).
+    #[tokio::test]
+    async fn an_upload_below_a_mount_root_leaves_no_row() {
+        use crate::domain::repositories::folder_repository::FolderRepository as _;
+        let (pool, scope) = test_pool("mount").await;
+        let (root, drive) = seeded_root(&pool).await;
+        let alice = user(&pool, &scope, "alice").await;
+        let mount: Uuid = sqlx::query_scalar(
+            "INSERT INTO storage.folders (name, parent_id, drive_id, created_by, updated_by)
+             VALUES ($1, $2, $3, $4, $4) RETURNING id",
+        )
+        .bind(format!("{scope}root"))
+        .bind(root)
+        .bind(drive)
+        .bind(alice)
+        .fetch_one(pool.as_ref())
+        .await
+        .expect("seed folder");
+        let save = async |policy| {
+            repo(pool.clone())
+                .save_file_with_blob_on_conflict(
+                    format!("{scope}upload.txt"),
+                    Some(mount.to_string()),
+                    "text/plain".to_string(),
+                    HASH_A,
+                    3,
+                    alice,
+                    None,
+                    policy,
+                )
+                .await
+        };
+        save(ConflictPolicy::Fail)
+            .await
+            .expect("still a plain folder");
+        sqlx::query("DELETE FROM storage.files WHERE folder_id = $1")
+            .bind(mount)
+            .execute(pool.as_ref())
+            .await
+            .expect("clear");
+
+        sqlx::query(
+            "INSERT INTO storage.external_mounts
+                 (mount_folder_id, kind, config, name, owner_id)
+             VALUES ($1, 'local_fs', '{}'::jsonb, 'm', $2)",
+        )
+        .bind(mount)
+        .bind(alice)
+        .execute(pool.as_ref())
+        .await
+        .expect("seed mount");
+        for policy in [ConflictPolicy::Fail, ConflictPolicy::Rename] {
+            let err = save(policy).await.unwrap_err();
+            assert_eq!(err.kind, crate::domain::errors::ErrorKind::NotFound);
+            let folders =
+                crate::infrastructure::repositories::pg::FolderDbRepository::new(pool.clone());
+            let err = folders
+                .create_folder_on_conflict(
+                    format!("{scope}sub"),
+                    Some(mount.to_string()),
+                    alice,
+                    policy,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, crate::domain::errors::ErrorKind::NotFound);
+        }
+        // Nor may an existing entry move there, as it could while the host
+        // path was missing at boot and the mount looked like a plain folder.
+        let folders =
+            crate::infrastructure::repositories::pg::FolderDbRepository::new(pool.clone());
+        let plain = folders
+            .create_folder(format!("{scope}plain"), Some(root.to_string()), alice)
+            .await
+            .expect("plain folder");
+        let file = repo(pool.clone())
+            .save_file_with_blob_on_conflict(
+                format!("{scope}upload.txt"),
+                Some(plain.id().to_string()),
+                "text/plain".to_string(),
+                HASH_A,
+                3,
+                alice,
+                None,
+                ConflictPolicy::Fail,
+            )
+            .await
+            .expect("plain file");
+        let mount_id = mount.to_string();
+        let file_moved = repo(pool.clone())
+            .move_file(file.id(), Some(mount_id.clone()), alice)
+            .await;
+        let folder_moved = folders
+            .move_folder(plain.id(), Some(&mount_id), alice)
+            .await;
+        assert!(file_moved.is_err() && folder_moved.is_err());
+        let copies = repo(pool.clone());
+        let file_copied = copies
+            .copy_file(file.id(), Some(mount_id.clone()), None, alice)
+            .await;
+        let tree_copied = copies
+            .copy_folder_tree(plain.id(), Some(mount_id), None)
+            .await;
+        assert!(file_copied.is_err() && tree_copied.is_err());
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM storage.files WHERE folder_id = $1")
+                .bind(mount)
+                .fetch_one(pool.as_ref())
+                .await
+                .expect("count");
+        assert_eq!(rows, 0);
+        sqlx::query("DELETE FROM storage.folders WHERE id = $1")
+            .bind(mount)
+            .execute(pool.as_ref())
+            .await
+            .expect("cleanup");
+    }
+
+    /// The one-time move of uploads hidden below a mount. Runs inside a
+    /// transaction that is rolled back, since it covers every mount there is.
+    #[tokio::test]
+    async fn hidden_uploads_are_moved_next_to_their_mount() {
+        let (pool, scope) = test_pool("rescue").await;
+        let (root, drive) = seeded_root(&pool).await;
+        let alice = user(&pool, &scope, "alice").await;
+        // The migration touches every mount in the shared database. Without all
+        // locks up front it deadlocks with the tests running beside it.
+        let mut tx = loop {
+            let mut tx = pool.begin().await.expect("begin");
+            let locked = sqlx::query(
+                "LOCK TABLE storage.folders, storage.files, storage.blobs,
+                            storage.external_mounts IN EXCLUSIVE MODE NOWAIT",
+            )
+            .execute(&mut *tx)
+            .await;
+            match locked {
+                Ok(_) => break tx,
+                Err(e)
+                    if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("55P03") => {
+                }
+                Err(e) => panic!("lock: {e}"),
+            }
+            tx.rollback().await.expect("rollback");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        let mut folder = async |name: String, parent: Uuid, trashed: bool, mount: bool| -> Uuid {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO storage.folders
+                     (name, parent_id, drive_id, created_by, updated_by, is_trashed, trashed_at,
+                      original_parent_id)
+                 VALUES ($1, $2, $3, $4, $4, $5, CASE WHEN $5 THEN now() END,
+                         CASE WHEN $5 THEN $2 END)
+                 RETURNING id",
+            )
+            .bind(&name)
+            .bind(parent)
+            .bind(drive)
+            .bind(alice)
+            .bind(trashed)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("seed folder");
+            sqlx::query(
+                "INSERT INTO storage.files
+                     (name, folder_id, drive_id, blob_hash, size, mime_type, created_by,
+                      updated_by, is_trashed, original_folder_id)
+                 SELECT n, $1, $2, $3, 3, 'text/plain', $4, $4, n = 'gone.txt',
+                        CASE WHEN n = 'gone.txt' THEN $1 END
+                   FROM UNNEST(ARRAY['kept.txt', 'gone.txt']) n",
+            )
+            .bind(id)
+            .bind(drive)
+            .bind(HASH_A)
+            .bind(alice)
+            .execute(&mut *tx)
+            .await
+            .expect("seed files");
+            if mount {
+                sqlx::query(
+                    "INSERT INTO storage.external_mounts
+                         (mount_folder_id, kind, config, name, owner_id)
+                     VALUES ($1, 'local_fs', '{}'::jsonb, 'm', $2)",
+                )
+                .bind(id)
+                .bind(alice)
+                .execute(&mut *tx)
+                .await
+                .expect("seed mount");
+            }
+            id
+        };
+        let outer = folder(format!("{scope}outer"), root, false, true).await;
+        let inner = folder("inner".to_string(), outer, false, true).await;
+        let trashed = folder(format!("{scope}trashed"), root, true, true).await;
+        sqlx::query(
+            "INSERT INTO storage.role_grants
+                 (subject_type, subject_id, resource_type, resource_id, role, granted_by)
+             SELECT s, $2, 'folder', $1, 'viewer', $2 FROM UNNEST(ARRAY['user', 'token']) s",
+        )
+        .bind(outer)
+        .bind(alice)
+        .execute(&mut *tx)
+        .await
+        .expect("seed grants");
+
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261227120000_rescue_uploads_below_mounts.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .expect("migration");
+
+        // Path below the drive root, file, folder trashed, file restorable there.
+        let rows: Vec<(String, String, bool, bool)> = sqlx::query_as(
+            "SELECT split_part(fo.path, '/', 2) || '/' || split_part(fo.path, '/', 3), fi.name,
+                    fo.is_trashed, coalesce(fi.original_folder_id = fo.id, false)
+               FROM storage.files fi JOIN storage.folders fo ON fo.id = fi.folder_id
+              WHERE fo.path LIKE '%/' || $1 || '%'
+              ORDER BY 1, 2 DESC",
+        )
+        .bind(&scope)
+        .fetch_all(&mut *tx)
+        .await
+        .expect("rows");
+        let below: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM storage.folder_sync_changes c
+              WHERE c.collection_folder_id = ANY($1)
+                AND NOT EXISTS (SELECT 1 FROM storage.folder_sync_watermark w
+                                 WHERE w.collection_folder_id = c.collection_folder_id)",
+        )
+        .bind(vec![outer, inner, trashed])
+        .fetch_one(&mut *tx)
+        .await
+        .expect("log");
+        let grants: Vec<String> = sqlx::query_scalar(
+            "SELECT g.subject_type FROM storage.role_grants g
+               JOIN storage.folders fo ON fo.id = g.resource_id
+              WHERE fo.name LIKE '%(recovered uploads)' AND g.subject_id = $1",
+        )
+        .bind(alice)
+        .fetch_all(&mut *tx)
+        .await
+        .expect("grants");
+        tx.rollback().await.expect("rollback");
+
+        let rescued = |mount: &str| {
+            let cut: String = format!("{scope}{mount}").chars().take(40).collect();
+            format!("{cut} (recovered uploads)")
+        };
+        let expected: Vec<(String, String, bool, bool)> = [
+            (format!("{}/", rescued("outer")), false),
+            (
+                format!("{}/inner (recovered uploads)", rescued("outer")),
+                false,
+            ),
+            (format!("{}/", rescued("trashed")), true),
+        ]
+        .into_iter()
+        .flat_map(|(path, trashed)| {
+            [("kept.txt", false), ("gone.txt", true)]
+                .map(|(name, back)| (path.clone(), name.to_string(), trashed, back))
+        })
+        .collect();
+        assert_eq!(rows, expected);
+        assert_eq!(below, 0);
+        assert_eq!(grants, ["user"]);
     }
 
     /// Removing a mount deleted its root folder with every upload stored

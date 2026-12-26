@@ -243,6 +243,340 @@ HEAD {{base_url}}/remote.php/dav/files/{{username}}/hurl-dav-mount/hello.txt
 HTTP 200
 
 
+# ─────────────────────────────────────────────────────────────
+# #919 — writes below a mount go to the provider. PUT used to answer 201
+# and store a native `storage.files` row under the mount root: GET found
+# it, no listing did, and nothing reached the disk.
+# ─────────────────────────────────────────────────────────────
+PUT {{base_url}}/webdav/hurl-dav-mount/put.txt
+Content-Type: text/plain
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+v1
+```
+
+HTTP 201
+[Asserts]
+header "ETag" exists
+
+
+# Listed by the mount under an `ext:` id: the provider has it.
+GET {{base_url}}/api/folders/{{mount_id}}/resources
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.items[?(@.resource.name=='put.txt')].resource.id" startsWith "ext:"
+
+
+GET {{base_url}}/webdav/hurl-dav-mount/put.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "v1\n"
+
+
+PUT {{base_url}}/webdav/hurl-dav-mount/put.txt
+Content-Type: text/plain
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+v2
+```
+
+HTTP 204
+
+
+GET {{base_url}}/webdav/hurl-dav-mount/put.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "v2\n"
+
+
+PUT {{base_url}}/webdav/hurl-dav-mount/put.txt
+If-None-Match: *
+Content-Type: text/plain
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+v3
+```
+
+HTTP 412
+
+
+# Below a subdirectory, and below a missing one.
+PUT {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/put.txt
+Content-Type: text/plain
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+sub
+```
+
+HTTP 201
+
+
+PUT {{base_url}}/webdav/hurl-dav-mount/no-such-dir/put.txt
+Content-Type: text/plain
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+x
+```
+
+HTTP 409
+
+
+MKCOL {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/deep/
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 201
+
+
+# MOVE: `Overwrite: F` keeps both files, `T` replaces the file, and a
+# directory is never replaced.
+MOVE {{base_url}}/webdav/hurl-dav-mount/put.txt
+Destination: {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/put.txt
+Overwrite: F
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 412
+
+
+GET {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/put.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "sub\n"
+
+
+MOVE {{base_url}}/webdav/hurl-dav-mount/put.txt
+Destination: {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/deep
+Overwrite: T
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 409
+
+
+MOVE {{base_url}}/webdav/hurl-dav-mount/put.txt
+Destination: {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/put.txt
+Overwrite: T
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 204
+
+
+GET {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/put.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "v2\n"
+
+
+GET {{base_url}}/webdav/hurl-dav-mount/put.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 404
+
+
+# Across the mount boundary: refused BEFORE the `Overwrite: T` delete, so
+# the destination survives.
+PUT {{base_url}}/webdav/hurl-919-native.txt
+Content-Type: text/plain
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+native
+```
+
+HTTP 201
+
+
+MOVE {{base_url}}/webdav/hurl-919-native.txt
+Destination: {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/put.txt
+Overwrite: T
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 405
+
+
+COPY {{base_url}}/webdav/hurl-919-native.txt
+Destination: {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/put.txt
+Overwrite: T
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 405
+
+
+GET {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/put.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "v2\n"
+
+
+COPY {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/put.txt
+Destination: {{base_url}}/webdav/hurl-919-native.txt
+Overwrite: T
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 405
+
+
+GET {{base_url}}/webdav/hurl-919-native.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "native\n"
+
+
+DELETE {{base_url}}/webdav/hurl-919-native.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 204
+
+
+# The same on the NextCloud surface.
+PUT {{base_url}}/remote.php/dav/files/{{username}}/hurl-dav-mount/put.txt
+Content-Type: text/plain
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+nc1
+```
+
+HTTP 201
+
+
+GET {{base_url}}/api/folders/{{mount_id}}/resources
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.items[?(@.resource.name=='put.txt')].resource.id" startsWith "ext:"
+
+
+PUT {{base_url}}/remote.php/dav/files/{{username}}/hurl-dav-mount/put.txt
+Content-Type: text/plain
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+nc2
+```
+
+HTTP 204
+
+
+GET {{base_url}}/webdav/hurl-dav-mount/put.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "nc2\n"
+
+
+MOVE {{base_url}}/remote.php/dav/files/{{username}}/hurl-dav-mount/put.txt
+Destination: {{base_url}}/remote.php/dav/files/{{username}}/hurl-dav-mount/hurl-dav-sub/put.txt
+Overwrite: F
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 412
+
+
+MOVE {{base_url}}/remote.php/dav/files/{{username}}/hurl-dav-mount/put.txt
+Destination: {{base_url}}/remote.php/dav/files/{{username}}/hurl-dav-mount/hurl-dav-sub/put.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 204
+
+
+GET {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/put.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "nc2\n"
+
+
+# Chunked upload: the assembling MOVE lands on the provider too.
+MKCOL {{base_url}}/remote.php/dav/uploads/{{username}}/hurl-919
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 201
+
+
+PUT {{base_url}}/remote.php/dav/uploads/{{username}}/hurl-919/00001
+Content-Type: text/plain
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+chunked
+```
+
+HTTP 201
+
+
+MOVE {{base_url}}/remote.php/dav/uploads/{{username}}/hurl-919/.file
+Destination: {{base_url}}/remote.php/dav/files/{{username}}/hurl-dav-mount/put.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 201
+
+
+GET {{base_url}}/api/folders/{{mount_id}}/resources
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.items[?(@.resource.name=='put.txt')].resource.id" startsWith "ext:"
+
+
+GET {{base_url}}/webdav/hurl-dav-mount/put.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "chunked\n"
+
+
+DELETE {{base_url}}/webdav/hurl-dav-mount/put.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 204
+
+
 # A path that does not exist below the mount is still a clean 404.
 PROPFIND {{base_url}}/webdav/hurl-dav-mount/does-not-exist/
 Depth: 0

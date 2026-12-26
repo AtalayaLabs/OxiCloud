@@ -200,6 +200,20 @@ impl FileManagementService {
         }
     }
 
+    /// Copies are native rows on both ends: refuse them when either side is in
+    /// a mount, or the copy ends up as a hidden row below the mount root (#919).
+    fn refuse_mount_copy(&self, source: &str, target: Option<&str>) -> Result<(), DomainError> {
+        for id in std::iter::once(source).chain(target) {
+            if !matches!(self.classify(id), ResolvedId::Regular) {
+                return Err(DomainError::operation_not_supported(
+                    "File",
+                    "copying to or from external mounts is not supported",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Registers the read/write access hook (Recent list recorder).
     pub fn with_resource_access_hook(mut self, hook: Arc<dyn ResourceAccessHook>) -> Self {
         self.resource_access_hook = Some(hook);
@@ -498,7 +512,10 @@ impl FileManagementUseCase for FileManagementService {
                     .await?;
                 self.require_mount_perm(&cfg, Permission::Create, caller_id)
                     .await?;
-                let stat = cfg.provider.move_within(&node_id, &dest).await?;
+                let stat = cfg
+                    .provider
+                    .move_within(&node_id, &dest, None, false)
+                    .await?;
                 audit_mount_write("move", &cfg, caller_id, stat.node_id.as_str());
                 let parent = mount_parent_id(&cfg, stat.node_id.as_str());
                 return Ok(mount_file_dto(&cfg, &parent, &stat));
@@ -642,6 +659,7 @@ impl FileManagementUseCase for FileManagementService {
         target_folder_id: Option<String>,
         new_name: Option<String>,
     ) -> Result<FileDto, DomainError> {
+        self.refuse_mount_copy(file_id, target_folder_id.as_deref())?;
         // Copy = Read on the source file + Create on the target folder.
         self.require_file_perm(file_id, Permission::Read, caller_id)
             .await?;
@@ -840,6 +858,7 @@ impl FileManagementUseCase for FileManagementService {
         target_parent_id: Option<String>,
         dest_name: Option<String>,
     ) -> Result<CopyFolderTreeResult, DomainError> {
+        self.refuse_mount_copy(source_folder_id, target_parent_id.as_deref())?;
         // copy_folder_tree = Read on the source folder + Create on the target parent.
         self.require_target_folder_perm(Some(source_folder_id), Permission::Read, caller_id)
             .await?;

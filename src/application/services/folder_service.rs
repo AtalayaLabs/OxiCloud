@@ -955,7 +955,10 @@ impl FolderUseCase for FolderService {
                     .await?;
                 self.require_mount_perm(&cfg, Permission::Create, caller_id)
                     .await?;
-                let stat = cfg.provider.move_within(&node_id, &dest).await?;
+                let stat = cfg
+                    .provider
+                    .move_within(&node_id, &dest, None, false)
+                    .await?;
                 audit_mount_write("move", &cfg, caller_id, stat.node_id.as_str());
                 let parent = mount_parent_id(&cfg, stat.node_id.as_str());
                 return Ok(mount_folder_dto(&cfg, &parent, &stat));
@@ -2667,7 +2670,7 @@ mod mount_authz_integration {
         let body: MountByteStream<'static> =
             Box::pin(stream::once(async { Ok(Bytes::from_static(b"uploaded")) }));
         let dto = upload
-            .write_file(&cfg, &NodeId::default(), "new.txt", body, p.owner_id)
+            .write_file(&cfg, &NodeId::default(), "new.txt", body, false, p.owner_id)
             .await
             .expect("owner may upload");
         assert_eq!(dto.size, 8);
@@ -2681,7 +2684,7 @@ mod mount_authz_integration {
             Box::pin(stream::once(async { Ok(Bytes::from_static(b"x")) }));
         assert!(
             upload
-                .write_file(&cfg, &NodeId::default(), "evil.txt", body2, stranger)
+                .write_file(&cfg, &NodeId::default(), "evil.txt", body2, false, stranger)
                 .await
                 .is_err()
         );

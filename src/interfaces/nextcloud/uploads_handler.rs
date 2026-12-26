@@ -15,6 +15,7 @@ use crate::common::mime_detect::filename_from_path;
 // `&#39;`), so both now call the single escaper. The numeric form won —
 // see `escape_markup` for why.
 use crate::common::text::escape_markup as xml_escape;
+use crate::interfaces::api::handlers::webdav_handler::{mount_put_target, write_mount_file};
 use crate::interfaces::errors::AppError;
 use crate::interfaces::nextcloud::webdav_handler::with_nc_write_headers;
 use crate::interfaces::upload_ingest::{
@@ -436,6 +437,22 @@ async fn handle_assemble(
     // root names now work.
     let internal_path =
         crate::interfaces::nextcloud::webdav_handler::nc_to_internal_path(chroot, &dest_subpath)?;
+
+    // External mount: the parts go to the provider, never into the blob store.
+    if let Some(target) = mount_put_target(&state, &internal_path, drive_id, user.id).await? {
+        let parts = stream_from_files(chunk_paths);
+        let dto = write_mount_file(&state, target, parts, usize::MAX, user.id).await?;
+        let _ = nc.chunked_uploads.cleanup(&user.username, upload_id).await;
+        return Ok(with_nc_write_headers(
+            Response::builder().status(StatusCode::CREATED),
+            &dto,
+            oc_mtime,
+            Some(&nc.file_ids),
+        )
+        .await
+        .body(Body::empty())
+        .unwrap());
+    }
 
     let filename = filename_from_path(&dest_subpath).to_string();
     let ingested = ingest_stream_to_cas(

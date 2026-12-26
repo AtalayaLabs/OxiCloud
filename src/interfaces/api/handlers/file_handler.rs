@@ -438,7 +438,7 @@ impl FileHandler {
                         return match state
                             .applications
                             .external_upload_service
-                            .write_file(&cfg, &parent_node, &filename, body, auth_user.id)
+                            .write_file(&cfg, &parent_node, &filename, body, false, auth_user.id)
                             .await
                         {
                             Ok(file) => Ok((file, String::new())),
