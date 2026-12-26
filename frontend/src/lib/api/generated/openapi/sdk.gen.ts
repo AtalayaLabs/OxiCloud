@@ -1625,7 +1625,8 @@ export const oidcCallback = <ThrowOnError extends boolean = false>(options: Opti
  * Exchange a one-time OIDC code for access + refresh tokens.
  *
  * The frontend calls this after being redirected back with `?oidc_code=…`.
- * The exchange code is valid for a single use and expires in 60 s.
+ * The exchange code is valid for a single use, only in the browser that
+ * started the login, and expires in 60 s.
  *
  * Reachable with NO credential at all.
  */

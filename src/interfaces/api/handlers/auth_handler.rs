@@ -1708,7 +1708,7 @@ pub async fn oidc_authorize(
     // NextCloud-specific `/login/v2/flow/{token}/oidc` route went away,
     // because that route was where the association used to be made.
     Query(params): Query<std::collections::HashMap<String, String>>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Result<Response, AppError> {
     let auth_service = state
         .auth_service
         .as_ref()
@@ -1724,17 +1724,33 @@ pub async fn oidc_authorize(
         ));
     }
 
+    let origin = request_origin(&headers);
+    let pending_flow = params.get("flow").map(String::as_str);
+
+    // Restart on the origin the IdP will return to, once: behind a proxy that
+    // hides the real host the origins never match.
+    if !params.contains_key("restarted")
+        && let Some(url) = auth_app.oidc_config().and_then(|c| {
+            c.redirect_for_origin(origin.as_deref())
+                .authorize_url_if_foreign(origin.as_deref())
+        })
+    {
+        let flow = pending_flow
+            .map(|f| format!("&flow={}", urlencoding::encode(f)))
+            .unwrap_or_default();
+        return Ok(Redirect::temporary(&format!("{url}?restarted=1{flow}")).into_response());
+    }
+
     // Prepare OIDC authorization flow (generates CSRF state, PKCE pair, nonce)
-    let authorize_url = auth_app
-        .prepare_oidc_authorize(
-            params.get("flow").map(String::as_str),
-            request_origin(&headers).as_deref(),
-        )
+    let flow = auth_app
+        .prepare_oidc_authorize(pending_flow, origin.as_deref())
         .await?;
 
     tracing::info!("OIDC authorize redirect generated");
 
-    Ok(Redirect::temporary(&authorize_url))
+    let mut response = Redirect::temporary(&flow.authorize_url).into_response();
+    cookie_auth::append_oidc_flow_cookie(response.headers_mut(), &flow);
+    Ok(response)
 }
 
 /// Start a self-service OIDC linking flow for the currently-authenticated
@@ -1773,13 +1789,16 @@ pub async fn oidc_link_start(
         ));
     }
 
-    let authorize_url = auth_app
+    let flow = auth_app
         .prepare_oidc_link(user_id, request_origin(&headers).as_deref())
         .await?;
 
-    Ok(Json(serde_json::json!({
-        "authorize_url": authorize_url,
-    })))
+    let mut response = Json(serde_json::json!({
+        "authorize_url": flow.authorize_url,
+    }))
+    .into_response();
+    cookie_auth::append_oidc_flow_cookie(response.headers_mut(), &flow);
+    Ok(response)
 }
 
 /// Unlink the current user's OIDC identity. Refuses when the user has
@@ -1899,6 +1918,7 @@ pub async fn oidc_callback(
         .oidc_callback(
             &query.code,
             &query.state,
+            cookie_auth::oidc_flow_nonce(&headers, &query.state),
             &state.locale_registry,
             Some(client_ip),
             user_agent,
@@ -2016,7 +2036,8 @@ pub async fn oidc_callback(
 /// Exchange a one-time OIDC code for access + refresh tokens.
 ///
 /// The frontend calls this after being redirected back with `?oidc_code=…`.
-/// The exchange code is valid for a single use and expires in 60 s.
+/// The exchange code is valid for a single use, only in the browser that
+/// started the login, and expires in 60 s.
 #[utoipa::path(
     post,
     path = "/api/auth/oidc/exchange",
@@ -2031,6 +2052,7 @@ pub async fn oidc_callback(
 )]
 pub async fn oidc_exchange(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(body): Json<OidcExchangeDto>,
 ) -> Result<Response, AppError> {
     let auth_service = state
@@ -2040,7 +2062,9 @@ pub async fn oidc_exchange(
 
     let auth_response = auth_service
         .auth_application_service
-        .exchange_oidc_token(&body.code)
+        .exchange_oidc_token(&body.code, |flow| {
+            cookie_auth::oidc_flow_nonce(&headers, flow)
+        })
         .map_err(|e| {
             tracing::warn!("OIDC token exchange failed: {}", e);
             AppError::from(e)

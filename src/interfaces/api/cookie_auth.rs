@@ -272,6 +272,42 @@ pub fn append_magic_request_cookie(headers: &mut HeaderMap, value: &str, max_age
     }
 }
 
+/// One cookie per flow, so two logins started side by side both finish.
+fn oidc_flow_cookie_name(state: &str) -> String {
+    format!("oxicloud_oidc_{}", state.get(..16).unwrap_or(state))
+}
+
+/// Bind an OIDC flow to the browser that started it.
+///
+/// Lax because the IdP's redirect back is a cross-site top-level navigation.
+/// `Path` and `Secure` follow the `redirect_uri`, base path and plain-http
+/// origins included. It outlives the callback, because the code exchange (and a
+/// duplicate callback, #510) needs it too: 600 s for the flow + 60 s for the code.
+pub fn append_oidc_flow_cookie(
+    headers: &mut HeaderMap,
+    flow: &crate::application::services::auth_application_service::OidcFlowStart,
+) {
+    let secure = if flow.redirect.origin.starts_with("https:") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let val = format!(
+        "{}={}; HttpOnly; SameSite=Lax; Path={}; Max-Age=660{secure}",
+        oidc_flow_cookie_name(&flow.state),
+        flow.browser_nonce,
+        flow.redirect.flow_cookie_path(),
+    );
+    if let Ok(hv) = HeaderValue::from_str(&val) {
+        headers.append(SET_COOKIE, hv);
+    }
+}
+
+/// The binding this browser holds for the flow `state`, if it started it.
+pub fn oidc_flow_nonce<'h>(headers: &'h HeaderMap, state: &str) -> Option<&'h str> {
+    extract_cookie_str(headers, &oidc_flow_cookie_name(state))
+}
+
 /// Clear the `oxicloud_magic_request` cookie after redemption — the
 /// challenge is single-use, so we don't want a stale cookie on the
 /// browser confusing a later flow.
@@ -364,6 +400,66 @@ mod tests {
             "the nonce is never read by script"
         );
         assert!(set.contains("challenge-value"));
+    }
+
+    /// Strict or a wrong path would withhold the cookie on the IdP's redirect
+    /// back, and `Secure` on a plain-http origin would drop it at once: each
+    /// of them breaks every SSO login there.
+    #[test]
+    fn the_oidc_flow_cookie_reaches_the_callback() {
+        let set_cookie = |redirect_uri: &str, frontend_url: &str| {
+            let config = crate::common::config::OidcConfig {
+                redirect_uri: redirect_uri.into(),
+                frontend_url: frontend_url.into(),
+                ..Default::default()
+            };
+            let mut h = HeaderMap::new();
+            append_oidc_flow_cookie(
+                &mut h,
+                &crate::application::services::auth_application_service::OidcFlowStart {
+                    authorize_url: String::new(),
+                    state: "0123456789abcdef0123".into(),
+                    browser_nonce: "nonce".into(),
+                    redirect: config.redirect_for_origin(None),
+                },
+            );
+            h[SET_COOKIE].to_str().expect("ascii").to_string()
+        };
+        // The prefix also covers `/oidc/exchange`, which needs the cookie too.
+        assert_eq!(
+            set_cookie(
+                "https://cloud.example/oxi/api/auth/oidc/callback",
+                "https://cloud.example/oxi"
+            ),
+            "oxicloud_oidc_0123456789abcdef=nonce; HttpOnly; SameSite=Lax; \
+             Path=/oxi/api/auth/oidc; Max-Age=660; Secure"
+        );
+        let lan = set_cookie(
+            "http://192.168.1.10:8086/api/auth/oidc/callback",
+            "http://192.168.1.10:8086",
+        );
+        assert!(lan.contains("Path=/api/auth/oidc;") && !lan.contains("Secure"));
+        // A proxy that maps the callback elsewhere leaves no common prefix.
+        for callback in ["/sso/return", "/oxi/api/auth/oidc/callback"] {
+            let set = set_cookie(
+                &format!("https://cloud.example{callback}"),
+                "https://cloud.example",
+            );
+            assert!(set.contains("Path=/;"), "{callback}: {set}");
+        }
+
+        let mut request = HeaderMap::new();
+        request.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_static("a=b; oxicloud_oidc_0123456789abcdef=nonce"),
+        );
+        assert_eq!(
+            oidc_flow_nonce(&request, "0123456789abcdef0123"),
+            Some("nonce")
+        );
+        assert_eq!(oidc_flow_nonce(&request, "ffff"), None);
+        // Attacker-chosen states must not slice inside a character.
+        assert_eq!(oidc_flow_nonce(&request, "aaaaaaaaaaaaaaaé"), None);
     }
 
     /// RFC 6265 path-matching drives these shapes: under a base path the
