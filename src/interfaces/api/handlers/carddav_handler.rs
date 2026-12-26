@@ -812,7 +812,9 @@ async fn handle_put(
         contact_svc
             .get_contact_by_uid(address_book_id, uid, user.id)
             .await
-            .unwrap_or_default()
+            // A failed lookup is not a missing contact: that stored the card a
+            // second time, whatever If-None-Match said.
+            .map_err(AppError::from)?
     } else {
         None
     };
