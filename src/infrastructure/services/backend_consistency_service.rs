@@ -536,6 +536,7 @@ impl RecoverableJobHandler for BackendConsistencyCheck {
             };
         let mut already_queued_count = 0u64;
         let mut parked_count = 0u64;
+        let mut reported_unknowns = std::collections::HashSet::new();
 
         loop {
             // Cancel poll between batches.
@@ -609,11 +610,16 @@ impl RecoverableJobHandler for BackendConsistencyCheck {
             // Grace-window filter applies here too — a temp file
             // being written should not fire a notice.
             for unknown in &page.unknowns {
+                // A later page may walk the same shard again.
+                if reported_unknowns.contains(&unknown.path) {
+                    continue;
+                }
                 if let Some(mtime) = unknown.mtime
                     && mtime > grace_cutoff
                 {
                     continue;
                 }
+                reported_unknowns.insert(unknown.path.clone());
                 finding_count += 1;
                 record_or_log(
                     store,
@@ -631,36 +637,57 @@ impl RecoverableJobHandler for BackendConsistencyCheck {
                 .await;
             }
 
-            if page.blobs.is_empty() && page.next_cursor.is_none() {
-                // Nothing more to enumerate. Empty-blobs batches
-                // with unknowns still emitted above are fine — we
-                // fall through to completion.
-                tracing::info!(
-                    target: "oxicloud::consistency",
-                    event = "backend_consistency.completed",
-                    run_id = %store.run_id(),
-                    finding_count = finding_count,
-                    verified = verified_count,
-                    "backend_consistency completed with {} finding(s)",
-                    finding_count
-                );
-                return RunOutcome::completed_with(serde_json::json!({
-                    "deep":          deep,
-                    "verified":      verified_count,
-                    "backend":       backend.backend_type(),
-                    "storage_entry": audited_entry,
-                    "scoped":        probed_storage.is_some(),
-                    // Orphans the deletion queue already held. Reported even
-                    // when zero: "none were already queued" and "the queue
-                    // could not be read" are different facts, and the warn
-                    // on the snapshot failure is the only other trace of the
-                    // latter.
-                    "already_queued": already_queued_count,
-                    // Queued but PARKED — the drain gave up on these. Each is
-                    // also a finding, because nothing retries them until a
-                    // human intervenes.
-                    "reclaim_parked": parked_count,
-                }));
+            if page.blobs.is_empty() {
+                if page.next_cursor.is_some() {
+                    return RunOutcome::Failed {
+                        message: format!(
+                            "backend enumeration on {} returned a page without a blob before \
+                             its end; it cannot be compared with the registry",
+                            backend.backend_type()
+                        ),
+                    };
+                }
+                let rows = match self.rows_without_any_blob(backend.as_ref(), &cursor).await {
+                    Ok(rows) => rows,
+                    Err(outcome) => return outcome,
+                };
+                let idle_entry = match &probed_storage {
+                    Some(name) if cursor.is_none() => !self.is_active_entry(name).await,
+                    _ => false,
+                };
+                match empty_listing(rows, idle_entry) {
+                    EmptyListing::Continue => {}
+                    EmptyListing::IdleEntry => {
+                        tracing::info!(
+                            target: "oxicloud::consistency",
+                            event = "backend_consistency.entry_empty",
+                            run_id = %store.run_id(),
+                            registry_rows = rows,
+                            "the audited entry is not the active one and holds no blob; \
+                             registry rows were not compared"
+                        );
+                        return RunOutcome::completed_with(serde_json::json!({
+                            "deep":          deep,
+                            "verified":      0,
+                            "backend":       backend.backend_type(),
+                            "storage_entry": audited_entry,
+                            "scoped":        true,
+                            "entry_empty":   true,
+                            "registry_rows_not_compared": rows,
+                        }));
+                    }
+                    EmptyListing::Suspicious => {
+                        return RunOutcome::Failed {
+                            message: format!(
+                                "the {} backend lists no blob at all, but storage.blobs has \
+                                 {rows} rows. Check that the storage is mounted and that the \
+                                 entry names the right directory or bucket. If it does, all of \
+                                 these blobs are lost",
+                                backend.backend_type()
+                            ),
+                        };
+                    }
+                }
             }
 
             // ── Merge-join, not a one-sided probe ────────────────
@@ -705,26 +732,14 @@ impl RecoverableJobHandler for BackendConsistencyCheck {
                 }
             };
 
-            // The two pages cover different ranges, so only the overlap can
-            // be judged. Beyond `horizon` a hash missing from one side may
-            // simply be on the next page of the other, and emitting there
-            // would invent findings in both directions. When a side is
-            // exhausted its entries cannot be "on a later page", so the
-            // other side's tail becomes judgeable.
-            let backend_last = page.blobs.last().map(|e| e.hash.as_str());
-            let db_last = db_hashes.last().map(|s| s.as_str());
             let backend_done = page.next_cursor.is_none();
             let db_done = db_hashes.len() < BATCH_SIZE;
-
-            let horizon: Option<&str> = match (backend_last, db_last) {
-                _ if backend_done && db_done => None, // judge everything
-                (Some(b), Some(d)) if backend_done => Some(b.max(d)),
-                (Some(b), Some(d)) if db_done => Some(b.max(d)),
-                (Some(b), Some(d)) => Some(b.min(d)),
-                (Some(b), None) => Some(b),
-                (None, Some(d)) => Some(d),
-                (None, None) => None,
-            };
+            let horizon = horizon(
+                page.blobs.last().map(|e| e.hash.as_str()),
+                backend_done,
+                db_hashes.last().map(|s| s.as_str()),
+                db_done,
+            );
             let in_range = |h: &str| horizon.is_none_or(|limit| h <= limit);
 
             let mut bi = page.blobs.iter().peekable();
@@ -1007,18 +1022,6 @@ impl RecoverableJobHandler for BackendConsistencyCheck {
                 horizon.map(|h| h.to_string())
             };
 
-            // Neither side exhausted yet no horizon means neither returned a
-            // row — nothing left to compare, and continuing would spin on the
-            // same empty pages forever.
-            if cursor.is_none() && !exhausted && horizon.is_none() {
-                tracing::debug!(
-                    target: "oxicloud::consistency",
-                    event = "backend_consistency.no_horizon",
-                    run_id = %store.run_id(),
-                    "both sides returned no rows before exhaustion; ending the sweep"
-                );
-            }
-
             let cursor_bytes = cursor
                 .as_ref()
                 .map(|s| s.as_bytes().to_vec())
@@ -1066,7 +1069,88 @@ impl RecoverableJobHandler for BackendConsistencyCheck {
     }
 }
 
+/// Up to which hash a pair of pages can be judged; `None` means all of it.
+///
+/// Beyond the last hash of a side that has more pages, a hash missing there may
+/// be on its next page. A finished side sets no limit: it has nothing more.
+fn horizon<'a>(
+    backend_last: Option<&'a str>,
+    backend_done: bool,
+    db_last: Option<&'a str>,
+    db_done: bool,
+) -> Option<&'a str> {
+    match (backend_done, db_done) {
+        (true, true) => None,
+        (true, false) => db_last,
+        (false, true) => backend_last,
+        (false, false) => backend_last.min(db_last),
+    }
+}
+
+/// What an audit makes of a backend that lists no blob at all.
+#[derive(Debug, PartialEq)]
+enum EmptyListing {
+    /// Not empty, or the registry has no rows either.
+    Continue,
+    /// `?storage=` names an entry the instance does not run on, such as a fresh
+    /// migration target. Empty is legitimate there.
+    IdleEntry,
+    /// A lost mount, a wrong bucket or real loss of everything: the listing
+    /// cannot tell. One `data_loss` finding per blob would outlive a mount that
+    /// comes back, so the run fails once and names the causes.
+    Suspicious,
+}
+
+fn empty_listing(rows: i64, idle_entry: bool) -> EmptyListing {
+    match (rows, idle_entry) {
+        (0, _) => EmptyListing::Continue,
+        (_, true) => EmptyListing::IdleEntry,
+        (_, false) => EmptyListing::Suspicious,
+    }
+}
+
 impl BackendConsistencyCheck {
+    /// Number of registry rows if the backend holds no blob at all, else 0.
+    async fn rows_without_any_blob(
+        &self,
+        backend: &dyn BlobStorageBackend,
+        cursor: &Option<String>,
+    ) -> Result<i64, RunOutcome> {
+        // Behind a cursor an empty page is the normal end, unless the storage
+        // went away since.
+        if cursor.is_some() {
+            match backend.list_blob_hashes(None, 1).await {
+                Ok(first) if first.blobs.is_empty() => {}
+                Ok(_) => return Ok(0),
+                Err(e) => {
+                    return Err(RunOutcome::from_domain_error(
+                        cursor.as_ref().map(|c| c.as_bytes()),
+                        "backend enumeration re-check",
+                        &e,
+                    ));
+                }
+            }
+        }
+        sqlx::query_scalar("SELECT COUNT(*) FROM storage.blobs")
+            .fetch_one(self.pool.as_ref())
+            .await
+            .map_err(|e| RunOutcome::Failed {
+                message: format!("count registry rows: {e}"),
+            })
+    }
+
+    /// Whether `name` is the entry the instance runs on. `true` when that
+    /// cannot be read: an empty listing then fails the run instead of passing.
+    async fn is_active_entry(&self, name: &str) -> bool {
+        use crate::infrastructure::services::entry_backend::{ActiveEntry, resolve_active_entry};
+        match resolve_active_entry(self.pool.as_ref(), &self.storage_entries).await {
+            Ok(ActiveEntry::Explicit(entry)) => entry.name == name,
+            // Boot falls back to the first entry.
+            Ok(ActiveEntry::Unset) => self.storage_entries.first().is_none_or(|e| e.name == name),
+            Err(_) => true,
+        }
+    }
+
     /// Deep-mode per-blob verification. Reads the blob back, re-hashes it,
     /// and records what it finds. Returns the number of findings recorded
     /// (0 or 1) so the caller's counter stays the single tally.
@@ -1220,4 +1304,307 @@ async fn recompute_hash(
     }
 
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+#[cfg(test)]
+mod horizon_tests {
+    use super::{EmptyListing, empty_listing, horizon};
+
+    // The larger of the two last hashes was the limit once one side was done,
+    // so rows and objects on the other side's next page were judged missing.
+    #[test]
+    fn the_unfinished_side_sets_the_limit() {
+        assert_eq!(horizon(Some("f"), true, Some("5"), false), Some("5"));
+        assert_eq!(horizon(Some("5"), false, Some("f"), true), Some("5"));
+        // The other way round the finished side has simply nothing beyond.
+        assert_eq!(horizon(Some("5"), true, Some("f"), false), Some("f"));
+        assert_eq!(horizon(Some("f"), false, Some("5"), true), Some("f"));
+        assert_eq!(horizon(None, true, Some("5"), false), Some("5"));
+        assert_eq!(horizon(Some("5"), false, None, true), Some("5"));
+    }
+
+    #[test]
+    fn two_unfinished_sides_meet_at_the_smaller_hash() {
+        assert_eq!(horizon(Some("5"), false, Some("f"), false), Some("5"));
+        assert_eq!(horizon(Some("f"), false, Some("5"), false), Some("5"));
+        // Both pages end at the same hash.
+        assert_eq!(horizon(Some("5"), false, Some("5"), false), Some("5"));
+    }
+
+    #[test]
+    fn two_finished_sides_have_no_limit() {
+        assert_eq!(horizon(Some("5"), true, Some("f"), true), None);
+        assert_eq!(horizon(None, true, None, true), None);
+    }
+
+    #[test]
+    fn an_empty_backend_is_only_suspicious_where_rows_expect_blobs() {
+        assert_eq!(empty_listing(0, false), EmptyListing::Continue);
+        assert_eq!(empty_listing(0, true), EmptyListing::Continue);
+        assert_eq!(empty_listing(3, true), EmptyListing::IdleEntry);
+        assert_eq!(empty_listing(3, false), EmptyListing::Suspicious);
+    }
+}
+
+#[cfg(feature = "integration_tests")]
+#[allow(dead_code, unused_imports)]
+mod horizon_integration_tests {
+    use super::*;
+    use crate::common::config::{NamedStorageEntry, StorageBackendType};
+    use crate::infrastructure::scheduler::{JobParamValue, OpenedRun, PgJobStoreProvider};
+    use crate::infrastructure::services::backend_reclaim_service::{BackendReclaim, Settled};
+    use crate::infrastructure::services::local_blob_backend::LocalBlobBackend;
+    use std::path::Path;
+
+    /// More than two pages.
+    const N: usize = 2 * BATCH_SIZE + 100;
+
+    /// Ascending, and before every real hash of the shared database.
+    fn hashes(tag: &str) -> Vec<String> {
+        (0..N).map(|i| format!("0000{tag:0>56}{i:04x}")).collect()
+    }
+
+    /// Older than the grace window.
+    fn write_object(root: &Path, hash: &str) {
+        let shard = root.join(".blobs").join(&hash[..2]);
+        std::fs::create_dir_all(&shard).unwrap();
+        let file = std::fs::File::create(shard.join(format!("{hash}.blob"))).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+            .unwrap();
+    }
+
+    async fn clear(pool: &PgPool, hashes: &[String]) {
+        for sql in [
+            "DELETE FROM storage.pending_actions WHERE hash = ANY($1)",
+            "DELETE FROM storage.blobs WHERE hash = ANY($1)",
+        ] {
+            sqlx::query(sql).bind(hashes).execute(pool).await.unwrap();
+        }
+    }
+
+    async fn insert_rows(pool: &PgPool, hashes: &[String]) {
+        sqlx::query("INSERT INTO storage.blobs (hash, size) SELECT h, 0 FROM UNNEST($1::text[]) h")
+            .bind(hashes)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// An entry over the sweep's own root.
+    fn entry(name: &str) -> NamedStorageEntry {
+        NamedStorageEntry {
+            name: name.to_string(),
+            backend: StorageBackendType::Local,
+            root_dir: None,
+            s3: None,
+            azure: None,
+            encryption: None,
+        }
+    }
+
+    /// Sweeps `root` with repair on; returns the outcome and `(kind, hash)` of
+    /// the findings about `hashes`.
+    async fn sweep(
+        pool: &Arc<PgPool>,
+        tag: &str,
+        root: &Path,
+        storage: Option<&str>,
+        hashes: &[String],
+    ) -> (RunOutcome, Vec<(String, String)>) {
+        // Own job name: one run per name may be active in the shared database.
+        let job = format!("test_horizon_{tag}");
+        sqlx::query("DELETE FROM jobs.recoverable_runs WHERE job_name = $1")
+            .bind(&job)
+            .execute(pool.as_ref())
+            .await
+            .unwrap();
+        let OpenedRun::Fresh { store } = PgJobStoreProvider::new(pool.clone())
+            .open_or_start(&job, false)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a fresh run");
+        };
+        let backend = Arc::new(LocalBlobBackend::new(root));
+        let check = BackendConsistencyCheck::new(
+            pool.clone(),
+            backend,
+            vec![entry("first"), entry("other")],
+            root.to_path_buf(),
+        );
+        let args = JobRunArgs::new(
+            [
+                ("repair".to_string(), JobParamValue::Boolean(true)),
+                (
+                    "storage".to_string(),
+                    JobParamValue::String(storage.map(str::to_string)),
+                ),
+            ]
+            .into(),
+        );
+        let outcome = check.run_resumable(store.as_ref(), &args, None).await;
+        let findings = sqlx::query_as(
+            "SELECT kind, detail->>'hash' FROM jobs.run_findings
+              WHERE run_id = $1 AND detail->>'hash' = ANY($2)",
+        )
+        .bind(store.run_id())
+        .bind(hashes)
+        .fetch_all(pool.as_ref())
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM jobs.recoverable_runs WHERE job_name = $1")
+            .bind(&job)
+            .execute(pool.as_ref())
+            .await
+            .unwrap();
+        (outcome, findings)
+    }
+
+    async fn test_pool() -> Arc<PgPool> {
+        let url = crate::integration_test_support::test_db_url();
+        Arc::new(PgPool::connect(&url).await.expect("connect to test DB"))
+    }
+
+    fn count(findings: &[(String, String)], kind: &str) -> usize {
+        findings.iter().filter(|(k, _)| k == kind).count()
+    }
+
+    /// Few objects, many rows: a healthy object on a later page of rows was an
+    /// orphan, queued for deletion, and the rows before it were never judged.
+    #[tokio::test]
+    async fn an_object_beyond_the_page_of_rows_is_no_orphan() {
+        let pool = test_pool().await;
+        let hashes = hashes("a1");
+        clear(&pool, &hashes).await;
+        let dir = tempfile::tempdir().unwrap();
+        insert_rows(&pool, &hashes).await;
+        let healthy = &hashes[N - 1];
+        write_object(dir.path(), healthy);
+
+        let (outcome, findings) = sweep(&pool, "rows", dir.path(), None, &hashes).await;
+        let queued: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM storage.pending_actions WHERE hash = $1")
+                .bind(healthy)
+                .fetch_one(pool.as_ref())
+                .await
+                .unwrap();
+        clear(&pool, &hashes).await;
+
+        assert!(
+            matches!(outcome, RunOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        assert!(
+            !findings.iter().any(|(_, h)| h == healthy),
+            "healthy blob reported"
+        );
+        assert_eq!(queued, 0);
+        assert_eq!(count(&findings, "blob_missing_from_backend"), N - 1);
+        assert_eq!(findings.len(), N - 1);
+    }
+
+    /// Few rows, many objects: a healthy row on a later page of objects was
+    /// reported as data loss, and the orphans before it were skipped.
+    #[tokio::test]
+    async fn a_row_beyond_the_page_of_objects_is_not_lost() {
+        let pool = test_pool().await;
+        let hashes = hashes("b2");
+        clear(&pool, &hashes).await;
+        let dir = tempfile::tempdir().unwrap();
+        for hash in &hashes {
+            write_object(dir.path(), hash);
+        }
+        let healthy = &hashes[N - 1];
+        insert_rows(&pool, std::slice::from_ref(healthy)).await;
+
+        let (outcome, findings) = sweep(&pool, "objects", dir.path(), None, &hashes).await;
+        clear(&pool, &hashes).await;
+
+        assert!(
+            matches!(outcome, RunOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        assert!(
+            !findings.iter().any(|(_, h)| h == healthy),
+            "healthy row reported"
+        );
+        assert_eq!(count(&findings, "orphan_blob_queued"), N - 1);
+        assert_eq!(findings.len(), N - 1);
+    }
+
+    /// An unmounted disk lists nothing. That was a clean, completed run.
+    #[tokio::test]
+    async fn an_empty_backend_with_rows_fails_without_judging_them() {
+        let pool = test_pool().await;
+        let hashes = hashes("c3");
+        clear(&pool, &hashes).await;
+        let dir = tempfile::tempdir().unwrap();
+        insert_rows(&pool, &hashes[..1]).await;
+
+        let (outcome, findings) = sweep(&pool, "empty", dir.path(), None, &hashes).await;
+        clear(&pool, &hashes).await;
+
+        match outcome {
+            RunOutcome::Failed { message } => assert!(message.contains("mounted"), "{message}"),
+            other => panic!("an empty backend must not pass, got {other:?}"),
+        }
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    /// A fresh migration target is empty for a good reason, the active entry is
+    /// not, even when it is audited by name.
+    #[tokio::test]
+    async fn an_empty_entry_fails_only_when_it_is_the_active_one() {
+        let pool = test_pool().await;
+        let hashes = hashes("e5");
+        clear(&pool, &hashes).await;
+        let dir = tempfile::tempdir().unwrap();
+        insert_rows(&pool, &hashes[..1]).await;
+
+        // No active entry is stored, so the first one is active.
+        let (idle, idle_findings) = sweep(&pool, "idle", dir.path(), Some("other"), &hashes).await;
+        let (active, _) = sweep(&pool, "active", dir.path(), Some("first"), &hashes).await;
+        clear(&pool, &hashes).await;
+
+        let RunOutcome::Completed { extra_stats } = idle else {
+            panic!("an idle entry may be empty, got {idle:?}");
+        };
+        assert_eq!(extra_stats["entry_empty"], true);
+        assert!(extra_stats["registry_rows_not_compared"].as_i64() >= Some(1));
+        assert!(idle_findings.is_empty(), "{idle_findings:?}");
+        assert!(matches!(active, RunOutcome::Failed { .. }), "{active:?}");
+    }
+
+    /// The second line of defence: a wrong deletion intent for a blob that is
+    /// still referenced is dropped, and the object stays.
+    #[tokio::test]
+    async fn reclaim_keeps_an_object_that_is_still_referenced() {
+        let pool = test_pool().await;
+        let hashes = &hashes("d4")[..2];
+        clear(&pool, hashes).await;
+        let dir = tempfile::tempdir().unwrap();
+        insert_rows(&pool, &hashes[..1]).await;
+        for hash in hashes {
+            write_object(dir.path(), hash);
+            sqlx::query(
+                "INSERT INTO storage.pending_actions (hash, action, object, size_bytes)
+                 VALUES ($1, 'deletion', 'blob', 0)",
+            )
+            .bind(hash)
+            .execute(pool.as_ref())
+            .await
+            .unwrap();
+        }
+        let backend = Arc::new(LocalBlobBackend::new(dir.path()));
+        let reclaim = BackendReclaim::new(pool.clone(), backend.clone());
+        let referenced = reclaim.settle_one(&hashes[0], None).await;
+        let orphan = reclaim.settle_one(&hashes[1], None).await;
+        clear(&pool, hashes).await;
+
+        assert!(matches!(referenced, Settled::Cancelled));
+        assert!(backend.blob_exists(&hashes[0]).await.unwrap());
+        // Control: the same intent on an unreferenced object does delete.
+        assert!(matches!(orphan, Settled::Reclaimed { .. }));
+        assert!(!backend.blob_exists(&hashes[1]).await.unwrap());
+    }
 }
