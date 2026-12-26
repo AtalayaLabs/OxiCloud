@@ -554,3 +554,26 @@ describe('WsBusTransport — sessionRefreshed recovery', () => {
 		expect(FakeSocket.instances).toHaveLength(0);
 	});
 });
+
+// An editor that mounts twice did this. The server was left without the
+// subscription: no edits from others, and the idle sweep ended the session.
+it('subscribes again after an unsubscribe that overtook the first answer', async () => {
+	const { t, needs } = makeTransport();
+	void t.subscribe('folder:A').catch(() => {});
+	await flushN();
+	t.provideTicket('sp-1', needs[0]!);
+	await flushN();
+	const ws = FakeSocket.instances[0]!;
+	ws.fireOpen();
+	await flushN();
+
+	void t.subscribe('collab:f1').catch(() => {});
+	void t.unsubscribe('collab:f1');
+	void t.subscribe('collab:f1').catch(() => {});
+	await flushN();
+	const sent = ws.sent
+		.map((s) => JSON.parse(s as string) as { method: string; params: { topic: string } })
+		.filter((f) => f.params.topic === 'collab:f1')
+		.map((f) => f.method);
+	expect(sent).toEqual(['rt.subscribe', 'rt.unsubscribe', 'rt.subscribe']);
+});

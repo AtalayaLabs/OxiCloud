@@ -161,9 +161,15 @@ export class WsBusTransport implements BusTransport {
 	}
 
 	subscribe(topic: string): Promise<RtSubscribeAck> {
+		const dropped = !this.#activeTopics.has(topic);
 		this.#activeTopics.add(topic);
 		const existing = this.#topicWaiters.get(topic);
-		if (existing) return existing.promise;
+		if (existing) {
+			// Unsubscribed while the first answer was pending: the server has
+			// dropped the topic by now and has to be asked again.
+			if (dropped && this.#state === 'connected') this.#sendSubscribeFrame(topic);
+			return existing.promise;
+		}
 
 		let resolve!: (a: RtSubscribeAck) => void;
 		let reject!: (e: MessageBusError) => void;

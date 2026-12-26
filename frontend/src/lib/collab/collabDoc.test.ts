@@ -283,3 +283,92 @@ describe('external-write conflict', () => {
 		doc.destroy();
 	});
 });
+
+// A laptop that wakes up after the file was changed elsewhere left a copy of
+// the old text every time, although nothing had been typed on it.
+describe('text the server may not have', () => {
+	const FILE = '11111111-2222-3333-4444-555555555555';
+	const SETTLE = 1_300;
+	async function connected() {
+		const conflict = vi.fn<(unsent: boolean) => void>();
+		const doc = new CollabDoc({ fileId: FILE, onExternalWriteConflict: conflict });
+		bus.collabCapabilities.mockResolvedValue({ canWrite: true });
+		void doc.connect();
+		await bus.open();
+		await flushMicrotasks();
+		return { doc, conflict, revoke: bus.revoke, type: (t: string) => doc.yText().insert(0, t) };
+	}
+	const settle = () => new Promise((r) => setTimeout(r, SETTLE));
+
+	it('is none when nothing was typed, or the server answered since', async () => {
+		const { doc, conflict, revoke, type } = await connected();
+		type('received');
+		await settle();
+		bus.reopen();
+		revoke('external_write_conflict');
+		expect(conflict).toHaveBeenCalledExactlyOnceWith(false);
+		doc.destroy();
+	});
+
+	it('is what was typed just now, also when the server saw no conflict', async () => {
+		const { doc, conflict, revoke, type } = await connected();
+		type('on its way');
+		revoke('external_write');
+		expect(conflict).toHaveBeenCalledExactlyOnceWith(true);
+		doc.destroy();
+	});
+
+	it('is what was typed while disconnected, whatever is answered later', async () => {
+		const { doc, conflict, revoke, type } = await connected();
+		bus.collabCapabilities.mockResolvedValue(null);
+		type('offline');
+		await settle();
+		bus.collabCapabilities.mockResolvedValue({ canWrite: true });
+		bus.reopen();
+		type('online again');
+		await settle();
+		revoke('external_write_conflict');
+		expect(conflict).toHaveBeenCalledExactlyOnceWith(true);
+		doc.destroy();
+	});
+
+	it('is what the server refused, although it answers', async () => {
+		const { doc, conflict, revoke, type } = await connected();
+		const denied = (
+			bus.registerWriteDeniedHandler.mock.calls.at(-1) as unknown as [
+				string,
+				(p: { file_id: string; reason: string }) => void
+			]
+		)[1];
+		type('refused');
+		denied({ file_id: FILE, reason: 'no_edit' });
+		await settle();
+		revoke('external_write');
+		expect(conflict).toHaveBeenCalledExactlyOnceWith(true);
+		doc.destroy();
+	});
+});
+
+// Two tabs share one socket. The one still showing the replaced document took
+// the other's sync reply for its own and showed both texts as one.
+it('takes nothing from the wire once revoked', async () => {
+	const unregister = vi.fn();
+	bus.registerBinaryHandler.mockReturnValueOnce(unregister);
+	const onCapabilities = vi.fn();
+	const doc = new CollabDoc({
+		fileId: '11111111-2222-3333-4444-555555555555',
+		onCapabilities
+	});
+	let answer: (caps: { canWrite: boolean }) => void = () => {};
+	bus.collabCapabilities.mockReturnValueOnce(new Promise((r) => (answer = r)));
+	void doc.connect();
+	await bus.open();
+	bus.revoke('external_write');
+	expect(unregister).toHaveBeenCalledOnce();
+	// Asked before the end, answered after it.
+	answer({ canWrite: true });
+	await flushMicrotasks();
+	expect(onCapabilities).not.toHaveBeenCalled();
+	expect(doc.canWrite).toBe(false);
+	doc.destroy();
+});

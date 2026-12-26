@@ -85,18 +85,15 @@ export interface CollabDocOpts {
 	 *  UPDATE frames MUST be suppressed (server would reject them
 	 *  and, today, drop the WS). */
 	onCapabilities?: (caps: CollabCapabilities) => void;
-	/** The server ended this session because the file was replaced from
-	 *  outside it — a WebDAV PUT, a WOPI save, a re-upload — while this
-	 *  doc still held edits that had not reached the blob.
-	 *
-	 *  Distinct from a plain `external_write` eviction, which means the
-	 *  file changed but nothing of the user's was pending. This reason
-	 *  is the server's promise that unsaved text exists, and it is the
-	 *  consumer's cue to preserve the local buffer before re-attaching:
-	 *  the CRDT's edits can never reach the original file now, so a
-	 *  silent reload would discard them. */
-	onExternalWriteConflict?: () => void;
+	/** The file was replaced from outside this session, and text typed here
+	 *  may not be in it. What the server had received it keeps, see
+	 *  `getUnsavedText`. `unsent`: this doc may hold more than that, so its
+	 *  text has to be stored before it is given up. */
+	onExternalWriteConflict?: (unsent: boolean) => void;
 }
+
+/** Pause in typing after which receipt is checked. */
+const CONFIRM_MS = 1_000;
 
 export class CollabDoc {
 	readonly fileId: string;
@@ -111,7 +108,7 @@ export class CollabDoc {
 	#syncState: SyncState = 'idle';
 	#onSyncStateChange?: (state: SyncState) => void;
 	#onCapabilities?: (caps: CollabCapabilities) => void;
-	#onExternalWriteConflict?: () => void;
+	#onExternalWriteConflict?: (unsent: boolean) => void;
 	/** Dispose fn returned by `messageBus.registerWriteDeniedHandler`,
 	 *  cleared in `destroy()`. */
 	#unregisterWriteDenied: (() => void) | null = null;
@@ -136,6 +133,14 @@ export class CollabDoc {
 		  ) => void)
 		| null = null;
 	#destroyed = false;
+	/** Local edits the server has not provably received yet. */
+	#unconfirmed = false;
+	/** Edits refused, or unconfirmed when the connection changed: nothing
+	 *  sends them again. */
+	#lost = false;
+	#edits = 0;
+	#revoked = false;
+	#confirmTimer: ReturnType<typeof setTimeout> | undefined;
 	/** Guards `announceDeparture` — `pagehide` and `destroy()` both
 	 *  call it and either may fire first. A second announce would
 	 *  bump the awareness clock again for a client that is already
@@ -181,6 +186,7 @@ export class CollabDoc {
 		// firing UPDATE frames, and the caller's `onCapabilities`
 		// callback flips the editor into read-only.
 		this.#unregisterWriteDenied = messageBus.registerWriteDeniedHandler(this.fileId, (params) => {
+			this.#lost = true;
 			collabLog.warn('server refused write — dropping to read-only', {
 				fileId: this.fileId,
 				reason: params.reason
@@ -230,14 +236,23 @@ export class CollabDoc {
 				// treat unknown reasons defensively anyway.
 				const reason: string = revoked.reason;
 				this.#setSyncState(reason === 'subscribe_denied' ? 'denied' : 'disconnected');
+				// This document is over. Another tab may have the file open
+				// anew: syncing here would end its session, and its frames
+				// would be merged into the old text here.
+				this.#revoked = true;
+				this.#offReconnect?.();
+				this.#offReconnect = null;
+				this.#unregisterHandler?.();
+				this.#unregisterHandler = null;
 
-				// The server could not save our text and never will:
-				// the file was replaced from outside this session while
-				// we still held unflushed edits. Fired BEFORE the
+				// Our text can never reach this file now. Fired BEFORE the
 				// read-only flip below so the consumer can capture the
-				// buffer while it is still exactly what the user typed.
-				if (reason === 'external_write_conflict') {
-					this.#onExternalWriteConflict?.();
+				// buffer while it is still exactly what the user typed. A
+				// tab that merely slept through the change has nothing
+				// unsent and must not leave a copy each time.
+				const unsent = this.#unconfirmed || this.#lost;
+				if (reason === 'external_write_conflict' || (reason === 'external_write' && unsent)) {
+					this.#onExternalWriteConflict?.(unsent);
 				}
 
 				// A revocation always means "you no longer have Update on
@@ -286,6 +301,10 @@ export class CollabDoc {
 			if (!this.#canWrite) return; // read-only: swallow local edits
 			const frame = encodeFrame(KIND_UPDATE, this.fileId, update);
 			messageBus.sendBinary(frame);
+			this.#edits++;
+			this.#unconfirmed = true;
+			clearTimeout(this.#confirmTimer);
+			this.#confirmTimer = setTimeout(() => void this.#confirmReceived(), CONFIRM_MS);
 		};
 		this.doc.on('update', this.#docUpdateHandler);
 
@@ -320,6 +339,7 @@ export class CollabDoc {
 		// dropped mid-session comes back with a doc nobody re-synced.
 		this.#offReconnect = messageBus.onReconnect(() => {
 			if (this.#destroyed) return;
+			this.#lost ||= this.#unconfirmed;
 			this.#sendSyncStep1();
 			// Re-ask what we may do, too. A reconnect is the one moment we
 			// know the server has re-authorized everything — and a grant
@@ -350,7 +370,7 @@ export class CollabDoc {
 	 */
 	async #refreshCapabilities(): Promise<void> {
 		const caps = await messageBus.collabCapabilities(this.fileId);
-		if (this.#destroyed) return;
+		if (this.#destroyed || this.#revoked) return;
 		const canWrite = caps?.canWrite === true;
 		if (canWrite === this.#canWrite) return;
 		this.#canWrite = canWrite;
@@ -361,6 +381,15 @@ export class CollabDoc {
 	#sendSyncStep1(): void {
 		const sv = Y.encodeStateVector(this.doc);
 		messageBus.sendBinary(encodeFrame(KIND_SYNC, this.fileId, sv));
+	}
+
+	/** The server handles a socket's frames in order, so an answer to a
+	 *  request sent after the edits proves that it has them. */
+	async #confirmReceived(): Promise<void> {
+		const edits = this.#edits;
+		const answer = await messageBus.collabCapabilities(this.fileId).catch(() => null);
+		// Handled is not accepted: a refusal is reported on its own.
+		if (answer?.canWrite && edits === this.#edits) this.#unconfirmed = false;
 	}
 
 	/** Tell peers this client is leaving, by removing its own entry
@@ -407,6 +436,7 @@ export class CollabDoc {
 	destroy(): void {
 		if (this.#destroyed) return;
 		this.#destroyed = true;
+		clearTimeout(this.#confirmTimer);
 		// FIRST — see `announceDeparture`. Everything below detaches
 		// the very machinery the announcement travels through.
 		this.announceDeparture();
