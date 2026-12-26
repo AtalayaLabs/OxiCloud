@@ -2142,7 +2142,10 @@ mod oidc_groups_config_tests {
     #[test]
     fn env_sets_groups_claim_and_allowed_groups() {
         const VARS: [&str; 2] = ["OXICLOUD_OIDC_GROUPS_CLAIM", "OXICLOUD_OIDC_ALLOWED_GROUPS"];
-        // SAFETY: only this test touches these two keys.
+        let _g = super::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // SAFETY: ENV_TEST_LOCK serialises every test touching these keys.
         unsafe {
             std::env::set_var(VARS[0], "realm_access.roles");
             std::env::set_var(VARS[1], "staff, admins");
@@ -4295,6 +4298,11 @@ fn non_empty_url(var: Result<String, env::VarError>) -> Option<String> {
         .map(|v| v.trim_end_matches('/').to_string())
         .filter(|v| !v.is_empty())
 }
+
+/// Serialises tests that mutate process env (edition 2024: `set_var` is
+/// `unsafe` because concurrent readers race).
+#[cfg(test)]
+pub(crate) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Default for AppConfig {
     fn default() -> Self {
