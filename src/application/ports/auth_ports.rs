@@ -399,7 +399,8 @@ pub struct OidcIdClaims {
     pub given_name: Option<String>,
     /// Standard OpenID claim `family_name` (last name). See `given_name`.
     pub family_name: Option<String>,
-    pub groups: Vec<String>,
+    /// Groups at `OXICLOUD_OIDC_GROUPS_CLAIM`; `None` = claim absent (#1001).
+    pub groups: Option<Vec<String>>,
     pub picture: Option<String>,
     /// Standard OpenID claim `locale` (BCP-47 language tag, e.g.
     /// `"fr"`, `"zh-TW"`). Populated on the new `User` row at OIDC JIT

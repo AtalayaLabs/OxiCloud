@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -12,7 +13,7 @@ use crate::infrastructure::repositories::pg::SettingsPgRepository;
 use crate::infrastructure::services::oidc_service::OidcService;
 
 /// Env var → admin-panel field it pins.
-const OIDC_ENV_FIELDS: [(&str, &str); 10] = [
+const OIDC_ENV_FIELDS: [(&str, &str); 12] = [
     ("OXICLOUD_OIDC_ENABLED", "enabled"),
     ("OXICLOUD_OIDC_ISSUER_URL", "issuer_url"),
     ("OXICLOUD_OIDC_CLIENT_ID", "client_id"),
@@ -24,6 +25,8 @@ const OIDC_ENV_FIELDS: [(&str, &str); 10] = [
         "auto_link_email_match",
     ),
     ("OXICLOUD_OIDC_ADMIN_GROUPS", "admin_groups"),
+    ("OXICLOUD_OIDC_GROUPS_CLAIM", "groups_claim"),
+    ("OXICLOUD_OIDC_ALLOWED_GROUPS", "allowed_groups"),
     (
         "OXICLOUD_OIDC_DISABLE_PASSWORD_LOGIN",
         "disable_password_login",
@@ -105,6 +108,12 @@ impl AdminSettingsService {
         if std::env::var("OXICLOUD_OIDC_ADMIN_GROUPS").is_ok() {
             config.admin_groups = e.admin_groups.clone();
         }
+        if std::env::var("OXICLOUD_OIDC_GROUPS_CLAIM").is_ok() {
+            config.groups_claim = e.groups_claim.clone();
+        }
+        if std::env::var("OXICLOUD_OIDC_ALLOWED_GROUPS").is_ok() {
+            config.allowed_groups = e.allowed_groups.clone();
+        }
         if std::env::var("OXICLOUD_OIDC_DISABLE_PASSWORD_LOGIN").is_ok() {
             config.disable_password_login = e.disable_password_login;
         }
@@ -116,7 +125,13 @@ impl AdminSettingsService {
     /// Load the effective OIDC config: DB settings + env var overrides + defaults.
     pub async fn load_effective_oidc_config(&self) -> Result<OidcConfig, DomainError> {
         let db = self.settings_repo.get_by_category("oidc").await?;
+        Ok(self.effective_from_db(&db))
+    }
+
+    fn effective_from_db(&self, db: &HashMap<String, String>) -> OidcConfig {
         let d = OidcConfig::default();
+        // Login breaks on a blank scope, claim path or button label, so blank = default.
+        let non_blank = |key: &str| db.get(key).filter(|v| !v.trim().is_empty()).cloned();
 
         let mut config = OidcConfig {
             enabled: db
@@ -130,7 +145,7 @@ impl AdminSettingsService {
                 .cloned()
                 .unwrap_or(d.client_secret),
             redirect_uri: self.callback_url(),
-            scopes: db.get("oidc.scopes").cloned().unwrap_or(d.scopes),
+            scopes: non_blank("oidc.scopes").unwrap_or(d.scopes),
             frontend_url: self.server_base_url.clone(),
             auto_provision: db
                 .get("oidc.auto_provision")
@@ -140,14 +155,16 @@ impl AdminSettingsService {
                 .get("oidc.admin_groups")
                 .cloned()
                 .unwrap_or(d.admin_groups),
+            groups_claim: non_blank("oidc.groups_claim").unwrap_or(d.groups_claim),
+            allowed_groups: db
+                .get("oidc.allowed_groups")
+                .cloned()
+                .unwrap_or(d.allowed_groups),
             disable_password_login: db
                 .get("oidc.disable_password_login")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(d.disable_password_login),
-            provider_name: db
-                .get("oidc.provider_name")
-                .cloned()
-                .unwrap_or(d.provider_name),
+            provider_name: non_blank("oidc.provider_name").unwrap_or(d.provider_name),
             auto_link_email_match: db
                 .get("oidc.auto_link_email_match")
                 .and_then(|v| v.parse().ok())
@@ -156,7 +173,7 @@ impl AdminSettingsService {
 
         // Env vars override DB
         self.apply_env_overrides(&mut config);
-        Ok(config)
+        config
     }
 
     /// Get OIDC settings for display in admin UI (secrets masked).
@@ -195,6 +212,8 @@ impl AdminSettingsService {
             scopes: effective.scopes,
             auto_provision: effective.auto_provision,
             admin_groups: effective.admin_groups,
+            groups_claim: effective.groups_claim,
+            allowed_groups: effective.allowed_groups,
             disable_password_login: effective.disable_password_login,
             provider_name: effective.provider_name,
             callback_url,
@@ -221,6 +240,8 @@ impl AdminSettingsService {
             "scopes" => text(&dto.scopes, &e.scopes),
             "auto_provision" => dto.auto_provision.is_some_and(|v| v != e.auto_provision),
             "admin_groups" => text(&dto.admin_groups, &e.admin_groups),
+            "groups_claim" => text(&dto.groups_claim, &e.groups_claim),
+            "allowed_groups" => text(&dto.allowed_groups, &e.allowed_groups),
             "disable_password_login" => dto
                 .disable_password_login
                 .is_some_and(|v| v != e.disable_password_login),
@@ -247,6 +268,40 @@ impl AdminSettingsService {
                 format!(
                     "{var} is set in the server environment and overrides this setting; change it there"
                 ),
+            ));
+        }
+        // Without both nothing is reloaded: the old provider and its group rules
+        // stayed in force after a 200.
+        if dto.enabled && (dto.issuer_url.trim().is_empty() || dto.client_id.trim().is_empty()) {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "OidcSettings",
+                "OIDC needs an issuer URL and a client ID to be enabled",
+            ));
+        }
+        if dto.enabled
+            && dto.client_secret.as_deref().unwrap_or("").is_empty()
+            && self
+                .load_effective_oidc_config()
+                .await?
+                .client_secret
+                .is_empty()
+        {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "OidcSettings",
+                "OIDC needs a client secret to be enabled",
+            ));
+        }
+        // #1001: refuse a bad path here, not at the next login. Blank = default.
+        if let Some(ref v) = dto.groups_claim
+            && !v.trim().is_empty()
+            && let Err(msg) = crate::common::config::ClaimPath::parse(v)
+        {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "OidcSettings",
+                msg,
             ));
         }
         let cat = "oidc";
@@ -282,6 +337,16 @@ impl AdminSettingsService {
         if let Some(ref v) = dto.admin_groups {
             self.settings_repo
                 .set("oidc.admin_groups", v, cat, false, by)
+                .await?;
+        }
+        if let Some(ref v) = dto.groups_claim {
+            self.settings_repo
+                .set("oidc.groups_claim", v.trim(), cat, false, by)
+                .await?;
+        }
+        if let Some(ref v) = dto.allowed_groups {
+            self.settings_repo
+                .set("oidc.allowed_groups", v, cat, false, by)
                 .await?;
         }
         if let Some(v) = dto.disable_password_login {
@@ -540,6 +605,7 @@ mod tests {
     fn service() -> AdminSettingsService {
         let pool = Arc::new(
             sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(std::time::Duration::from_millis(100))
                 .connect_lazy("postgres://oxicloud@127.0.0.1:1/oxicloud")
                 .expect("lazy pool"),
         );
@@ -568,6 +634,84 @@ mod tests {
             auth,
             "http://127.0.0.1".to_string(),
         )
+    }
+
+    fn cleared_dto() -> SaveOidcSettingsDto {
+        let blank = || Some(String::new());
+        SaveOidcSettingsDto {
+            enabled: false,
+            issuer_url: String::new(),
+            client_id: String::new(),
+            client_secret: None,
+            scopes: blank(),
+            auto_provision: None,
+            admin_groups: blank(),
+            groups_claim: blank(),
+            allowed_groups: blank(),
+            disable_password_login: None,
+            provider_name: blank(),
+        }
+    }
+
+    // A cleared group list is really empty; a cleared scope, claim path or
+    // name reads back as its default, since login breaks on a blank one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn cleared_fields_read_back_as_empty_or_default() {
+        let _g = crate::common::config::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let db = [
+            "scopes",
+            "admin_groups",
+            "groups_claim",
+            "allowed_groups",
+            "provider_name",
+        ]
+        .map(|f| (format!("oidc.{f}"), String::new()))
+        .into();
+        let cfg = service().effective_from_db(&db);
+        assert_eq!(cfg.allowed_groups, "");
+        assert_eq!(cfg.admin_groups, "");
+        assert_eq!(cfg.scopes, "openid profile email");
+        assert_eq!(cfg.groups_claim, "groups");
+        assert_eq!(cfg.provider_name, "SSO");
+    }
+
+    // Clearing the claim path was refused with 400. The save now gets past
+    // validation and stops at the unreachable test DB.
+    #[test]
+    fn cleared_groups_claim_passes_validation() {
+        let _g = crate::common::config::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let err = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                service()
+                    .save_oidc_settings(cleared_dto(), Uuid::nil())
+                    .await
+            })
+            .expect_err("no database");
+        assert_eq!(err.kind, ErrorKind::InternalError, "{err}");
+    }
+
+    // The form sends every field: an env-locked one may be echoed back, even
+    // when empty, but clearing a locked value stays refused.
+    #[tokio::test(flavor = "current_thread")]
+    async fn env_locked_field_can_be_echoed_but_not_cleared() {
+        let _g = crate::common::config::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // SAFETY: ENV_TEST_LOCK serialises every test touching these keys.
+        unsafe { std::env::set_var("OXICLOUD_OIDC_ALLOWED_GROUPS", "x") };
+        let mut svc = service();
+        svc.env_oidc_config.allowed_groups = String::new();
+        let echoed = svc.env_locked_conflict(&cleared_dto());
+        svc.env_oidc_config.allowed_groups = "staff".into();
+        let cleared = svc.env_locked_conflict(&cleared_dto());
+        unsafe { std::env::remove_var("OXICLOUD_OIDC_ALLOWED_GROUPS") };
+        assert_eq!(echoed, None);
+        assert_eq!(cleared, Some("OXICLOUD_OIDC_ALLOWED_GROUPS"));
     }
 
     #[tokio::test(flavor = "current_thread")]

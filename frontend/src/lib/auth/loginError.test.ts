@@ -38,6 +38,15 @@ describe('loginErrorMessage', () => {
 		expect(msg).toMatch(/administrator/i);
 	});
 
+	// #1001: allowed-groups gate; a missing case would fall to the generic copy.
+	it('group_not_allowed → admin escalation', () => {
+		expect(loginErrorMessage('group_not_allowed')).toMatch(/group.*administrator/i);
+	});
+
+	it('groups_claim_missing → admin escalation', () => {
+		expect(loginErrorMessage('groups_claim_missing')).toMatch(/group membership.*administrator/i);
+	});
+
 	// ── Auto-link refusals (docs/plan/oidc-account-linking.md § Auto-link)
 	it('auto_link_disabled → server-policy explanation', () => {
 		expect(loginErrorMessage('auto_link_disabled')).toMatch(/auto-link/i);

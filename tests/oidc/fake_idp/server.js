@@ -74,6 +74,17 @@ const TEST_USER_NO_PICTURE_USERNAME = 'oidcnopicture';
 // every Authentik/Keycloak/Entra deployment uses to map IdP groups to
 // app roles.
 const TEST_USER_GROUPS = ['admin-users'];
+// #1001: nested group claim for OXICLOUD_OIDC_GROUPS_CLAIM=roles[].group_name.
+// Distinct from `groups` so a pass proves the configured path was read.
+const TEST_USER_NESTED_ROLES = [{ group_name: 'nested-members' }, { group_name: 42 }];
+// Swappable via `POST /control/set-groups` ({"groups": [...]}, {} resets) so
+// a test can drop an existing user out of the allowed group (#1001).
+let groupsOverride = null;
+
+// `POST /control/userinfo-groups` ({"status": 0}): the ID token omits `groups`,
+// so they come from UserInfo only; a status other than 0 is what UserInfo then
+// answers instead of the claims. {} puts `groups` back into the ID token.
+let userInfoStatus = null;
 
 // OxiCloud's base URL — derived from the callback URI so run.sh only
 // has one place (test.env) to change the port. Used by the BCL control
@@ -250,6 +261,7 @@ const configuration = {
       'preferred_username',
       'picture',
       'groups',
+      'roles',
     ],
   },
 
@@ -261,7 +273,7 @@ const configuration = {
       // Return EVERY claim the OIDC client could ask for. The provider
       // filters by the consented scope before issuing — values not in
       // a granted scope are dropped from the ID token / userinfo.
-      async claims() {
+      async claims(use) {
         // Which of the two fixtures is signing in. Everything that must
         // be unique per account keys off this.
         const noPicture = currentSub === TEST_USER_SUB_NO_PICTURE;
@@ -287,7 +299,10 @@ const configuration = {
           // The claim is omitted ENTIRELY for that sub: `picture: ""` is
           // still a claim, and OxiCloud's rule turns on it being absent.
           ...(noPicture ? {} : { picture: TEST_USER_PICTURE }),
-          groups: TEST_USER_GROUPS,
+          ...(use === 'id_token' && userInfoStatus !== null
+            ? {}
+            : { groups: groupsOverride ?? TEST_USER_GROUPS }),
+          roles: TEST_USER_NESTED_ROLES,
         };
       },
     };
@@ -391,6 +406,30 @@ async function handleControl(req, res) {
   // session/grant/interaction cookies are documented in
   // https://github.com/panva/node-oidc-provider/blob/main/docs/README.md#cookies
   // — we clear the ones the client-side cookie jar can hold.
+  if (req.method === 'POST' && url.pathname === '/control/set-groups') {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    let parsed;
+    try {
+      parsed = body ? JSON.parse(body) : {};
+    } catch {
+      res.statusCode = 400;
+      res.setHeader('content-type', 'application/json');
+      return res.end(JSON.stringify({ error: 'invalid_json' }));
+    }
+    groupsOverride = Array.isArray(parsed.groups) ? parsed.groups : null;
+    res.statusCode = 200;
+    res.setHeader('content-type', 'application/json');
+    return res.end(JSON.stringify({ groups: groupsOverride ?? TEST_USER_GROUPS }));
+  }
+  if (req.method === 'POST' && url.pathname === '/control/userinfo-groups') {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    userInfoStatus = JSON.parse(body || '{}').status ?? null;
+    res.statusCode = 200;
+    res.setHeader('content-type', 'application/json');
+    return res.end(JSON.stringify({ status: userInfoStatus }));
+  }
   if (req.method === 'POST' && url.pathname === '/control/set-sub') {
     let body = '';
     for await (const chunk of req) body += chunk;
@@ -540,6 +579,11 @@ const server = http.createServer(async (req, res) => {
 
     if (autoMatch) {
       return await handleAuto(req, res);
+    }
+
+    if (userInfoStatus && url.pathname === '/me') {
+      res.statusCode = userInfoStatus;
+      return res.end();
     }
 
     // Record the id_token `sid` on the way out of the token endpoint so

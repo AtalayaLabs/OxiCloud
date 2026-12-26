@@ -12,7 +12,7 @@ use tokio::sync::RwLock;
 use crate::application::ports::auth_ports::{
     OidcIdClaims, OidcLogoutClaims, OidcServicePort, OidcTokenSet,
 };
-use crate::common::config::OidcConfig;
+use crate::common::config::{ClaimPath, ClaimPathSegment, OidcConfig};
 use crate::common::errors::{DomainError, ErrorKind};
 
 /// How long discovery/JWKS documents stay cached before re-fetching.
@@ -80,7 +80,6 @@ struct IdTokenClaims {
     name: Option<String>,
     given_name: Option<String>,
     family_name: Option<String>,
-    groups: Option<Vec<String>>,
     nonce: Option<String>,
     picture: Option<String>,
     locale: Option<String>,
@@ -97,6 +96,9 @@ struct IdTokenClaims {
     exp: Option<i64>,
     #[allow(dead_code)]
     iat: Option<i64>,
+    /// Every other claim; the groups come from `OXICLOUD_OIDC_GROUPS_CLAIM` here (#1001).
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// OIDC Back-Channel Logout 1.0, §2.4 — the logout_token JWT.
@@ -134,9 +136,11 @@ struct UserInfoResponse {
     name: Option<String>,
     given_name: Option<String>,
     family_name: Option<String>,
-    groups: Option<Vec<String>>,
     picture: Option<String>,
     locale: Option<String>,
+    /// See `IdTokenClaims::extra`.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 // ============================================================================
@@ -185,6 +189,16 @@ impl OidcService {
             discovery: RwLock::new(None),
             jwks: RwLock::new(None),
         }
+    }
+
+    /// Groups at the configured claim path; an unparseable path (refused at
+    /// startup) yields `None` so an allow-list gate fails closed.
+    fn groups_from(
+        &self,
+        extra: serde_json::Map<String, serde_json::Value>,
+    ) -> Option<Vec<String>> {
+        let path = self.config.groups_claim_path().ok()?;
+        extract_groups(&serde_json::Value::Object(extra), &path)
     }
 
     /// Authoritative issuer URL from the IdP's discovery document —
@@ -577,7 +591,7 @@ impl OidcServicePort for OidcService {
             name: claims.name,
             given_name: claims.given_name,
             family_name: claims.family_name,
-            groups: claims.groups.unwrap_or_default(),
+            groups: self.groups_from(claims.extra),
             picture: claims.picture,
             locale: claims.locale,
             sid: claims.sid,
@@ -607,13 +621,15 @@ impl OidcServicePort for OidcService {
             .send()
             .await
             .map_err(|e| {
-                DomainError::new(
-                    ErrorKind::InternalError,
-                    "OIDC",
-                    format!("UserInfo request failed: {}", e),
-                )
+                DomainError::transient_backend("OIDC", format!("UserInfo request failed: {}", e))
             })?;
 
+        if resp.status().is_server_error() {
+            return Err(DomainError::transient_backend(
+                "OIDC",
+                format!("UserInfo returned status {}", resp.status()),
+            ));
+        }
         if !resp.status().is_success() {
             return Err(DomainError::new(
                 ErrorKind::AccessDenied,
@@ -639,7 +655,7 @@ impl OidcServicePort for OidcService {
             name: info.name,
             given_name: info.given_name,
             family_name: info.family_name,
-            groups: info.groups.unwrap_or_default(),
+            groups: self.groups_from(info.extra),
             picture: info.picture,
             locale: info.locale,
             // UserInfo endpoint doesn't emit sid — it's an id_token-only
@@ -847,11 +863,44 @@ mod urlencoding {
     }
 }
 
+/// Group names at `path` in `claims` (#1001). String leaves only (a single
+/// string is one group, non-strings are skipped); `None` = path not present.
+pub(crate) fn extract_groups(claims: &serde_json::Value, path: &ClaimPath) -> Option<Vec<String>> {
+    use serde_json::Value;
+    let mut nodes = vec![claims];
+    for segment in &path.0 {
+        let mut next = Vec::new();
+        for node in nodes {
+            match (segment, node) {
+                (ClaimPathSegment::Key(k), Value::Object(map)) => next.extend(map.get(k)),
+                (ClaimPathSegment::Each, Value::Array(items)) => next.extend(items),
+                _ => {}
+            }
+        }
+        nodes = next;
+    }
+    nodes.retain(|n| !n.is_null());
+    if nodes.is_empty() {
+        return None;
+    }
+    let mut groups = Vec::new();
+    for node in nodes {
+        match node {
+            Value::String(s) => groups.push(s.clone()),
+            Value::Array(items) => {
+                groups.extend(items.iter().filter_map(|v| v.as_str().map(str::to_owned)))
+            }
+            _ => {}
+        }
+    }
+    Some(groups)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[derive(Clone)]
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);
@@ -1066,6 +1115,8 @@ mod tests {
         );
         tokio::spawn(async move {
             if let Ok((mut stream, _)) = listener.accept().await {
+                // Closing with the request unread resets the connection on Windows.
+                let _ = stream.read(&mut [0u8; 4096]).await;
                 let _ = stream.write_all(raw.as_bytes()).await;
             }
         });
@@ -1089,6 +1140,7 @@ mod tests {
                     break;
                 };
                 hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.read(&mut [0u8; 4096]).await;
                 let _ = stream.write_all(raw.as_bytes()).await;
             }
         });
@@ -1112,6 +1164,39 @@ mod tests {
         let second = svc.get_discovery().await.expect("cached discovery");
         assert_eq!(second.issuer, first.issuer);
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // Login keeps an admin role when UserInfo failed for a transient reason.
+    // Anything the IdP repeats at every login must not count, or a revoked
+    // admin keeps the role.
+    #[tokio::test]
+    async fn only_an_outage_of_user_info_is_transient() {
+        async fn transient(endpoint: Option<String>) -> bool {
+            let svc = OidcService::new(issuer_config("http://unused.example".to_string()));
+            *svc.discovery.write().await = Some(Cached::new(OidcDiscovery {
+                issuer: "https://idp.example".into(),
+                authorization_endpoint: String::new(),
+                token_endpoint: String::new(),
+                userinfo_endpoint: endpoint,
+                jwks_uri: String::new(),
+                end_session_endpoint: None,
+            }));
+            let err = svc.fetch_user_info("token").await.expect_err("must fail");
+            err.is_transient()
+        }
+        assert!(!transient(None).await, "no endpoint");
+        let addr = closing_listener().await;
+        assert!(transient(Some(format!("http://{addr}"))).await, "closed");
+        for (status, body, want) in [
+            ("503 Service Unavailable", "", true),
+            ("403 Forbidden", "", false),
+            ("429 Too Many Requests", "", false),
+            ("200 OK", r#"{"sub":"u","email_verified":"true"}"#, false),
+        ] {
+            let addr = spawn_http(status, body).await;
+            let got = transient(Some(format!("http://{addr}"))).await;
+            assert_eq!(got, want, "{status} {body}");
+        }
     }
 
     #[tokio::test]
@@ -1146,5 +1231,78 @@ mod tests {
             json_err.message
         );
         assert!(!json_err.message.contains(DISCOVERY_CONNECTION_HINT));
+    }
+
+    fn groups_at(claims: serde_json::Value, path: &str) -> Option<Vec<String>> {
+        extract_groups(&claims, &ClaimPath::parse(path).unwrap())
+    }
+
+    // #1001: group claim path resolution.
+    #[test]
+    fn extract_groups_resolves_flat_nested_and_array_paths() {
+        let claims = serde_json::json!({
+            "groups": ["a", "b"],
+            "realm_access": { "roles": ["kc-admin"] },
+            "roles": [{ "group_name": "g1" }, { "group_name": "g2" }, { "other": 1 }],
+        });
+        assert_eq!(
+            groups_at(claims.clone(), "groups"),
+            Some(vec!["a".into(), "b".into()])
+        );
+        assert_eq!(
+            groups_at(claims.clone(), "realm_access.roles"),
+            Some(vec!["kc-admin".into()])
+        );
+        assert_eq!(
+            groups_at(claims, "roles[].group_name"),
+            Some(vec!["g1".into(), "g2".into()])
+        );
+    }
+
+    #[test]
+    fn extract_groups_missing_path_is_none() {
+        let claims = serde_json::json!({ "groups": null, "realm_access": {}, "roles": "x" });
+        assert_eq!(groups_at(claims.clone(), "groups"), None);
+        assert_eq!(groups_at(claims.clone(), "realm_access.roles"), None);
+        assert_eq!(groups_at(claims.clone(), "nope"), None);
+        // `[]` on a non-array does not resolve.
+        assert_eq!(groups_at(claims, "roles[].group_name"), None);
+    }
+
+    #[test]
+    fn extract_groups_keeps_string_leaves_only() {
+        let claims = serde_json::json!({
+            "groups": ["a", 1, null, { "x": "y" }, ["nested"], "b"],
+            "single": "solo",
+            "number": 7,
+            "roles": [{ "group_name": "g" }, { "group_name": 5 }],
+        });
+        assert_eq!(
+            groups_at(claims.clone(), "groups"),
+            Some(vec!["a".into(), "b".into()])
+        );
+        assert_eq!(
+            groups_at(claims.clone(), "single"),
+            Some(vec!["solo".into()])
+        );
+        // Present but not a string: the claim exists, so no fallback to "missing".
+        assert_eq!(groups_at(claims.clone(), "number"), Some(vec![]));
+        assert_eq!(
+            groups_at(claims, "roles[].group_name"),
+            Some(vec!["g".into()])
+        );
+    }
+
+    #[test]
+    fn id_token_claims_keep_unknown_claims_for_the_group_path() {
+        let claims: IdTokenClaims = serde_json::from_value(serde_json::json!({
+            "sub": "s", "email": "e@x", "groups": ["a"], "aud": "c",
+            "realm_access": { "roles": ["r"] },
+        }))
+        .unwrap();
+        assert_eq!(claims.email.as_deref(), Some("e@x"));
+        let all = serde_json::Value::Object(claims.extra);
+        assert_eq!(groups_at(all.clone(), "groups"), Some(vec!["a".into()]));
+        assert_eq!(groups_at(all, "realm_access.roles"), Some(vec!["r".into()]));
     }
 }

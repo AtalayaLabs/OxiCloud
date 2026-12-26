@@ -58,6 +58,16 @@ export function loginErrorMessage(key: string): string {
 				'auth.login_error_email_verification_required',
 				'This server requires a verified email. Your identity provider did not include an email-verification claim. Contact your administrator.'
 			);
+		case 'group_not_allowed':
+			return t(
+				'auth.login_error_group_not_allowed',
+				'Your account is not in a group that may sign in to this server. Contact your administrator.'
+			);
+		case 'groups_claim_missing':
+			return t(
+				'auth.login_error_groups_claim_missing',
+				'Your identity provider did not send the group membership this server requires. Contact your administrator.'
+			);
 		default:
 			return t('auth.login_error_generic', 'SSO sign-in was refused. Please try again.');
 	}

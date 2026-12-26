@@ -22,6 +22,10 @@
 #             → the OIDC-bootstrapped admin keeps /api/setup closed (#112)
 #             Driven by sso-bootstrap-closes-setup.hurl.
 #
+#   Phase D/E — Phase B config + OXICLOUD_OIDC_ALLOWED_GROUPS (#1001),
+#             flat then nested (roles[].group_name) claim path.
+#             Driven by allowed-groups.hurl / allowed-groups-nested.hurl.
+#
 # Phase order matters: A runs first because it doesn't touch DB state
 # (no admin bootstrap). B runs second and does the admin bootstrap via
 # JIT provisioning. Restarting OxiCloud between phases is cheap
@@ -213,6 +217,31 @@ hurl --variables-file "$OIDC_DIR/sso-only.env" \
      --test --jobs 1 \
      "$OIDC_DIR/sso-bootstrap-closes-setup.hurl"
 log "Phase C passed."
+stop_oxicloud
+
+# ══════════════════════════════════════════════════════════════════════════
+# Phase D/E — OIDC allowed-groups gate (#1001), SSO-only config again
+# ══════════════════════════════════════════════════════════════════════════
+log ""
+log "════════════ Phase D: allowed groups, flat claim ════════════"
+start_oxicloud "$COMMON/server-with-oidc-only.env" OXICLOUD_OIDC_ALLOWED_GROUPS=admin-users
+hurl --variables-file "$OIDC_DIR/sso-only.env" \
+     --file-root "$REPO_ROOT/tests" \
+     --test --jobs 1 \
+     "$OIDC_DIR/allowed-groups.hurl"
+log "Phase D passed."
+stop_oxicloud
+
+log ""
+log "════════════ Phase E: allowed groups, nested claim path ════════════"
+start_oxicloud "$COMMON/server-with-oidc-only.env" \
+  "OXICLOUD_OIDC_GROUPS_CLAIM=roles[].group_name" \
+  OXICLOUD_OIDC_ALLOWED_GROUPS=nested-members
+hurl --variables-file "$OIDC_DIR/sso-only.env" \
+     --file-root "$REPO_ROOT/tests" \
+     --test --jobs 1 \
+     "$OIDC_DIR/allowed-groups-nested.hurl"
+log "Phase E passed."
 
 log ""
 log "SSO-only tests (all phases) passed."

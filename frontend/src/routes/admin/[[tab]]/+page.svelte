@@ -550,8 +550,10 @@
 	async function loadOidc() {
 		try {
 			oidc = await getOidcSettings();
+			return true;
 		} catch (e) {
 			oidcMsg = { text: errorMessage(e), ok: false };
+			return false;
 		}
 	}
 	async function runOidcTest() {
@@ -571,15 +573,25 @@
 				issuer_url: oidc.issuer_url.trim(),
 				client_id: oidc.client_id.trim(),
 				client_secret: oidc.client_secret || null,
-				scopes: oidc.scopes || null,
+				// null = keep, so a cleared field must go out as ''.
+				scopes: oidc.scopes,
 				auto_provision: oidc.auto_provision,
-				admin_groups: oidc.admin_groups || null,
+				admin_groups: oidc.admin_groups,
+				groups_claim: oidc.groups_claim,
+				allowed_groups: oidc.allowed_groups,
 				disable_password_login: oidc.disable_password_login,
-				provider_name: oidc.provider_name || null
+				provider_name: oidc.provider_name
 			});
+			// Show what is in effect: a cleared scope or claim path is back to its default.
+			const reloaded = await loadOidc();
 			oidcMsg = {
-				text: t('admin.settings_saved_ok', 'Settings saved.'),
-				ok: true
+				text: reloaded
+					? t('admin.settings_saved_ok', 'Settings saved.')
+					: t(
+							'admin.settings_saved_not_reloaded',
+							'Settings saved, but loading them again failed. The form may not show what is in effect.'
+						),
+				ok: reloaded
 			};
 		} catch (e) {
 			oidcMsg = { text: errorMessage(e), ok: false };
@@ -2767,6 +2779,32 @@
 							bind:value={oidc.admin_groups}
 							data-testid="admin-oidc-admin-groups-input"
 							disabled={isEnvLocked(oidc.env_overrides, 'admin_groups')}
+						/></label
+					>
+					<label
+						><span
+							>{t('admin.oidc_groups_claim', 'Groups claim path')}{@render envBadge(
+								isEnvLocked(oidc.env_overrides, 'groups_claim')
+							)}</span
+						>
+						<input
+							bind:value={oidc.groups_claim}
+							data-testid="admin-oidc-groups-claim-input"
+							placeholder="groups"
+							disabled={isEnvLocked(oidc.env_overrides, 'groups_claim')}
+						/></label
+					>
+					<label
+						><span
+							>{t(
+								'admin.oidc_allowed_groups',
+								'Allowed groups (empty = everyone)'
+							)}{@render envBadge(isEnvLocked(oidc.env_overrides, 'allowed_groups'))}</span
+						>
+						<input
+							bind:value={oidc.allowed_groups}
+							data-testid="admin-oidc-allowed-groups-input"
+							disabled={isEnvLocked(oidc.env_overrides, 'allowed_groups')}
 						/></label
 					>
 					<label class="section-check">

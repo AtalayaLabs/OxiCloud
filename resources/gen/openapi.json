@@ -3633,6 +3633,16 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid groups claim path",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized",
             "content": {
@@ -23431,6 +23441,8 @@
           "scopes",
           "auto_provision",
           "admin_groups",
+          "groups_claim",
+          "allowed_groups",
           "disable_password_login",
           "provider_name",
           "callback_url",
@@ -23440,6 +23452,10 @@
         "properties": {
           "admin_groups": {
             "type": "string"
+          },
+          "allowed_groups": {
+            "type": "string",
+            "description": "Comma-separated; non-empty restricts OIDC login to these groups (#1001)."
           },
           "auto_provision": {
             "type": "boolean"
@@ -23474,6 +23490,10 @@
               "type": "string"
             },
             "description": "Field names overridden by environment variables (read-only in UI)"
+          },
+          "groups_claim": {
+            "type": "string",
+            "description": "Claim path to the group names, e.g. `realm_access.roles` (#1001)."
           },
           "issuer_url": {
             "type": "string"
@@ -25033,6 +25053,12 @@
               "null"
             ]
           },
+          "allowed_groups": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "auto_provision": {
             "type": [
               "boolean",
@@ -25057,6 +25083,12 @@
           },
           "enabled": {
             "type": "boolean"
+          },
+          "groups_claim": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "issuer_url": {
             "type": "string"
