@@ -6249,8 +6249,9 @@ impl AuthApplicationService {
                         "Failed to fetch UserInfo (continuing with ID token claims): {}",
                         e
                     );
-                    // An IdP without a UserInfo endpoint has nothing more to say.
-                    user_info_failed = e.kind != ErrorKind::UnsupportedOperation;
+                    // A refusal or an unusable answer would come back at every
+                    // login and keep a revoked admin; only an outage passes.
+                    user_info_failed = e.is_transient();
                     claims
                 }
             }

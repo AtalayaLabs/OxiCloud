@@ -608,7 +608,7 @@ impl OidcServicePort for OidcService {
 
         let userinfo_url = discovery.userinfo_endpoint.ok_or_else(|| {
             DomainError::new(
-                ErrorKind::UnsupportedOperation,
+                ErrorKind::InternalError,
                 "OIDC",
                 "No userinfo_endpoint in OIDC discovery",
             )
@@ -621,13 +621,15 @@ impl OidcServicePort for OidcService {
             .send()
             .await
             .map_err(|e| {
-                DomainError::new(
-                    ErrorKind::InternalError,
-                    "OIDC",
-                    format!("UserInfo request failed: {}", e),
-                )
+                DomainError::transient_backend("OIDC", format!("UserInfo request failed: {}", e))
             })?;
 
+        if resp.status().is_server_error() {
+            return Err(DomainError::transient_backend(
+                "OIDC",
+                format!("UserInfo returned status {}", resp.status()),
+            ));
+        }
         if !resp.status().is_success() {
             return Err(DomainError::new(
                 ErrorKind::AccessDenied,
@@ -1164,24 +1166,37 @@ mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    // Login keeps an admin role when the UserInfo call failed. An IdP without
-    // that endpoint would then never demote, so the two must stay apart.
+    // Login keeps an admin role when UserInfo failed for a transient reason.
+    // Anything the IdP repeats at every login must not count, or a revoked
+    // admin keeps the role.
     #[tokio::test]
-    async fn missing_userinfo_endpoint_is_not_a_failed_call() {
-        let body = r#"{"issuer":"https://idp.example","authorization_endpoint":"https://idp.example/auth","token_endpoint":"https://idp.example/token","jwks_uri":"https://idp.example/jwks"}"#;
-        let addr = spawn_http("200 OK", body).await;
-        let missing = OidcService::new(issuer_config(format!("http://{addr}")))
-            .fetch_user_info("token")
-            .await
-            .expect_err("no endpoint");
-        assert_eq!(missing.kind, ErrorKind::UnsupportedOperation);
-
-        let addr = spawn_http("503 Service Unavailable", "").await;
-        let failed = OidcService::new(issuer_config(format!("http://{addr}")))
-            .fetch_user_info("token")
-            .await
-            .expect_err("discovery down");
-        assert_ne!(failed.kind, ErrorKind::UnsupportedOperation);
+    async fn only_an_outage_of_user_info_is_transient() {
+        async fn transient(endpoint: Option<String>) -> bool {
+            let svc = OidcService::new(issuer_config("http://unused.example".into()));
+            *svc.discovery.write().await = Some(Cached::new(OidcDiscovery {
+                issuer: "https://idp.example".into(),
+                authorization_endpoint: String::new(),
+                token_endpoint: String::new(),
+                userinfo_endpoint: endpoint,
+                jwks_uri: String::new(),
+                end_session_endpoint: None,
+            }));
+            let err = svc.fetch_user_info("token").await.expect_err("must fail");
+            err.is_transient()
+        }
+        assert!(!transient(None).await, "no endpoint");
+        let addr = closing_listener().await;
+        assert!(transient(Some(format!("http://{addr}"))).await, "closed");
+        for (status, body, want) in [
+            ("503 Service Unavailable", "", true),
+            ("403 Forbidden", "", false),
+            ("429 Too Many Requests", "", false),
+            ("200 OK", r#"{"sub":"u","email_verified":"true"}"#, false),
+        ] {
+            let addr = spawn_http(status, body).await;
+            let got = transient(Some(format!("http://{addr}"))).await;
+            assert_eq!(got, want, "{status} {body}");
+        }
     }
 
     #[tokio::test]

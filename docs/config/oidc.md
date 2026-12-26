@@ -62,7 +62,8 @@ When `OXICLOUD_OIDC_ADMIN_GROUPS` is configured, the mapping is applied on every
 successful SSO sign-in, including returning users. A matching group grants the
 Admin role; users without a match receive the User role. Instance owners and
 external accounts are not remapped. If the groups are not in the ID token and the
-UserInfo request fails, an existing role is kept for that sign-in;
+UserInfo endpoint cannot be reached or answers with a server error, an existing
+role is kept for that sign-in;
 `OXICLOUD_OIDC_ALLOWED_GROUPS` still refuses it. Leaving the setting empty preserves manually
 assigned roles on existing accounts.
 
