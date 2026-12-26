@@ -598,7 +598,7 @@ impl DriveManagementService {
     ) -> Result<Option<i64>, DomainError> {
         // Normalise sentinel values: `0` and negative numbers on the
         // wire all mean "unlimited" — same convention the storage
-        // service uses on the query side (see `check_drive_quota`).
+        // service uses on the query side (see `check_upload_quotas`).
         // Doing this once here (rather than in every caller) keeps the
         // audit line + DB row consistent.
         let quota_bytes = quota_bytes.filter(|&q| q > 0);

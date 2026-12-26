@@ -288,6 +288,16 @@ STATUS=$(nc_req PUT \
 [[ "$STATUS" == "507" ]] || fail "PUT over-quota chunk: got $STATUS, expected 507"
 pass "PUT over-quota chunk rejected (status=$STATUS)"
 
+# Same chunk without a Content-Length: the gate used to be skipped
+# entirely, so the chunk was stored and the quota never applied.
+STATUS=$(nc_req PUT \
+    "/remote.php/dav/uploads/$username/$UPLOAD_ID_QUOTA/00001" \
+    -H "Content-Type: application/octet-stream" \
+    -H "Transfer-Encoding: chunked" \
+    --data-binary "@$FIXTURE_200B")
+[[ "$STATUS" == "507" ]] || fail "PUT over-quota chunk (no length): got $STATUS, expected 507"
+pass "PUT over-quota chunk without Content-Length rejected (status=$STATUS)"
+
 # 3e. Abort the leftover session.
 STATUS=$(nc_req DELETE "/remote.php/dav/uploads/$username/$UPLOAD_ID_QUOTA")
 [[ "$STATUS" =~ ^(204|404)$ ]] || fail "DELETE quota session: got $STATUS"

@@ -18,7 +18,7 @@
 #      default Personal drive (no per-drive cap) still works.
 #
 # The check is layered on top of the existing per-user quota
-# (`storage_usage_service::check_storage_quota`) — both run at the
+# (`storage_usage_service::check_upload_quotas`) — both run at the
 # multipart handler; either refusal yields 507.
 #
 # Self-contained: provisions `dq_owner` and a fresh shared drive
@@ -350,7 +350,7 @@ jsonpath "$.outcome.extra.bytes_reclaimed" exists
 #           Silent gap before 2026-07-06:
 #           `move_file_with_perms` / `move_folder_with_perms`
 #           / `copy_file_with_perms` / `copy_folder_tree_with_perms`
-#           never called `check_drive_quota` on the destination.
+#           never checked the drive cap on the destination.
 #           A user could bypass a tight drive's cap by uploading
 #           to their unlimited personal drive first and MOVE-ing
 #           (or COPY-ing) into the tight drive afterwards.

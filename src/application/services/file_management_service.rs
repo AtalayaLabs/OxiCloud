@@ -548,8 +548,7 @@ impl FileManagementUseCase for FileManagementService {
                     },
                 )?;
                 // Destination drive quota: same pre-write check the
-                // upload path already runs (`file_upload_service.rs`
-                // `check_storage_quota`), applied here so a caller
+                // upload path already runs, applied here so a caller
                 // can't sneak content past the drive cap via MOVE.
                 // Denial → `DomainError::QuotaExceeded` → 507
                 // Insufficient Storage. Skipped when `storage_usage`
@@ -560,7 +559,7 @@ impl FileManagementUseCase for FileManagementService {
                     && let Ok(size_u64) = u64::try_from(size_bytes)
                 {
                     storage_usage
-                        .check_drive_quota(dst_drive_id, size_u64)
+                        .check_move_quotas(caller_id, src_drive_id, dst_drive_id, size_u64)
                         .await?;
                 }
                 cross_drive = Some((src_drive_id, dst_drive_id));
@@ -667,7 +666,7 @@ impl FileManagementUseCase for FileManagementService {
                 && let Ok(size_u64) = u64::try_from(size_bytes)
             {
                 storage_usage
-                    .check_drive_quota_by_folder(target_folder_uuid, size_u64)
+                    .check_upload_quotas_by_folder(caller_id, target_folder_uuid, size_u64)
                     .await?;
             }
         }
@@ -860,7 +859,7 @@ impl FileManagementUseCase for FileManagementService {
             let subtree_bytes = storage_usage.folder_subtree_bytes(source_uuid).await?;
             if let Ok(subtree_u64) = u64::try_from(subtree_bytes) {
                 storage_usage
-                    .check_drive_quota_by_folder(target_parent_uuid, subtree_u64)
+                    .check_upload_quotas_by_folder(caller_id, target_parent_uuid, subtree_u64)
                     .await?;
             }
         }

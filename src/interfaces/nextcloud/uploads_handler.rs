@@ -15,6 +15,9 @@ use crate::common::mime_detect::filename_from_path;
 // `&#39;`), so both now call the single escaper. The numeric form won —
 // see `escape_markup` for why.
 use crate::common::text::escape_markup as xml_escape;
+use crate::infrastructure::services::nextcloud_chunked_upload_service::{
+    PART_PREFIX, is_internal_name,
+};
 use crate::interfaces::errors::AppError;
 use crate::interfaces::nextcloud::webdav_handler::with_nc_write_headers;
 use crate::interfaces::upload_ingest::{
@@ -34,19 +37,14 @@ use crate::interfaces::upload_ingest::{
 ///   - PUT  : refuse if `used + already_uploaded_for_session +
 ///     content-length` would breach either cap.
 ///     `already_uploaded_for_session` is the sum of chunk sizes the
-///     session already holds on disk.
-///   - MOVE : defence in depth via `file_upload_service`'s own gates.
+///     session already holds on disk. Without a Content-Length the same
+///     check runs after the chunk is streamed, and the chunk is removed.
+///   - MOVE : authoritative — `update_file_streaming_with_perms` charges
+///     the target drive for the assembled size.
 ///
-/// Both checks run because the two caps cover different cases:
-/// `check_drive_quota` is the per-drive `drives.quota_bytes` cap
-/// (shared drives carry a value; personal drives are `NULL` and
-/// short-circuit to OK). `check_storage_quota` is the user envelope
-/// `users.storage_quota_bytes` that caps the SUM across the caller's
-/// personal drives (shared-drive uploads short-circuit because the
-/// envelope only sums personal drives — see
-/// `project_user_envelope_quota_model`). Mirrors what every other
-/// upload entry point (multipart, native chunked, delta, instant)
-/// already does.
+/// `check_upload_quotas` covers both caps: the drive's own one, and for a
+/// personal drive the envelope of its owner. A shared drive counts against
+/// no user envelope.
 async fn refuse_if_over_quota(
     state: &AppState,
     user_id: Uuid,
@@ -103,6 +101,16 @@ async fn session_bytes_so_far(
     nc.chunked_uploads
         .set_session_bytes(username, upload_id, total);
     Ok(total)
+}
+
+/// 413 once a session holds more bytes than one file may have.
+fn refuse_if_session_too_large(session_bytes: u64, max_upload: usize) -> Result<(), AppError> {
+    if session_bytes > max_upload as u64 {
+        return Err(AppError::payload_too_large(format!(
+            "Upload exceeds the maximum file size of {max_upload} bytes"
+        )));
+    }
+    Ok(())
 }
 
 /// Dispatch Nextcloud chunked upload WebDAV requests.
@@ -316,44 +324,74 @@ async fn handle_put_chunk(
     if chunk_name.is_empty() {
         return Err(AppError::bad_request("Missing chunk name"));
     }
+    // Skipped by the chunk listing, so their bytes would never be counted.
+    if is_internal_name(chunk_name) {
+        return Err(AppError::bad_request("Reserved chunk name"));
+    }
 
     // Per-chunk quota gate (D4): refuse 507 BEFORE accepting body
     // bytes when `drive.used_bytes + session_so_far + chunk_size`
     // would cross the drive cap. Closes the wasted-bandwidth wart
     // where over-quota clients only learned at MOVE.
     //
-    // Without a Content-Length we can't project ahead — fall back to
-    // the assemble-time check. NC desktop / Android / iOS clients
-    // always send CL on PUT chunks (they read the chunk file into a
-    // length-known body), so this branch is rare in practice.
+    // Without a Content-Length (chunked transfer encoding) the chunk's
+    // size is only known after streaming, so the check runs again below.
     let chroot = session.require_chroot()?;
-    if let Some(chunk_size) = content_length_from(&req) {
-        let so_far = session_bytes_so_far(nc, &user.username, upload_id).await?;
-        let projected = so_far.saturating_add(chunk_size);
-        refuse_if_over_quota(&state, user.id, chroot.drive_id, projected).await?;
-    }
+    let so_far = session_bytes_so_far(nc, &user.username, upload_id).await?;
+    refuse_if_session_too_large(so_far, state.core.config.storage.max_upload_size)?;
+    let declared_size = content_length_from(&req);
 
     let chunk_path = nc
         .chunked_uploads
         .safe_chunk_path(&user.username, upload_id, chunk_name)
         .map_err(|e| AppError::bad_request(format!("Invalid chunk path: {}", e)))?;
+    // A resent chunk replaces its old bytes instead of adding to them.
+    let replaced = stored_chunk_size(&chunk_path).await?.unwrap_or(0);
+    let projected = so_far
+        .saturating_sub(replaced)
+        .saturating_add(declared_size.unwrap_or(0));
+    refuse_if_over_quota(&state, user.id, chroot.drive_id, projected).await?;
+
+    // Received next to the chunk and renamed once accepted. Written in place, a
+    // resend that broke off or was refused destroyed the chunk accepted before,
+    // and the MOVE stored a file with a hole. Dropping `part` deletes it.
+    let part = nc
+        .chunked_uploads
+        .safe_chunk_path(
+            &user.username,
+            upload_id,
+            &format!("{PART_PREFIX}{}", Uuid::new_v4()),
+        )
+        .map_err(|e| AppError::bad_request(format!("Invalid chunk path: {}", e)))?;
+    let part = tempfile::TempPath::try_from_path(part)
+        .map_err(|e| AppError::internal_error(format!("Failed to create chunk file: {e}")))?;
 
     let max_chunk = state.core.config.storage.chunk_max_bytes;
     // No client-side integrity contract on the NC chunked surface — the
     // NC desktop client validates the assembled-file ETag against the
     // server-side `oc:checksums` after MOVE. So we skip per-chunk
     // hashing here (peak heap stays at ~one HTTP frame).
-    //
-    // Retry detection (a re-PUT makes the running session counter stale)
-    // rides on the open itself now — `created_fresh` from the `create_new`
-    // probe replaces the extra per-chunk `stat` this path used to issue.
-    let streamed = stream_body_to_path(req.into_body(), &chunk_path, max_chunk, None).await?;
-    if !streamed.created_fresh {
+    let written = stream_body_to_path(req.into_body(), &part, max_chunk, None)
+        .await?
+        .bytes_written;
+    // Asked again: other requests went on while this body arrived.
+    let replaced = stored_chunk_size(&chunk_path).await?;
+    if declared_size.is_none() {
+        let projected = session_bytes_so_far(nc, &user.username, upload_id)
+            .await?
+            .saturating_sub(replaced.unwrap_or(0))
+            .saturating_add(written);
+        refuse_if_over_quota(&state, user.id, chroot.drive_id, projected).await?;
+    }
+    part.persist(&chunk_path)
+        .map_err(|e| AppError::internal_error(format!("Failed to store chunk: {e}")))?;
+
+    if replaced.is_some() {
         nc.chunked_uploads
             .forget_session_bytes(&user.username, upload_id);
     } else {
         nc.chunked_uploads
-            .bump_session_bytes(&user.username, upload_id, streamed.bytes_written);
+            .bump_session_bytes(&user.username, upload_id, written);
     }
 
     Ok(Response::builder()
@@ -408,6 +446,13 @@ async fn handle_assemble(
     let dest_subpath = extract_files_subpath(&destination, &session.raw_username)
         .ok_or_else(|| AppError::bad_request("Invalid Destination URL"))?;
 
+    // Counted on disk, not from the in-memory counter, before any ingest.
+    let max_upload = state.core.config.storage.max_upload_size;
+    nc.chunked_uploads
+        .forget_session_bytes(&user.username, upload_id);
+    let total = session_bytes_so_far(nc, &user.username, upload_id).await?;
+    refuse_if_session_too_large(total, max_upload)?;
+
     // Stream the chunk parts, in order, straight into the CDC chunk store —
     // no assembled temp file is ever written. Chunking (FastCDC), BLAKE3
     // hashing, dedup checks and MIME sniffing (magic bytes off the first
@@ -443,7 +488,7 @@ async fn handle_assemble(
         &state.core.blob_handler,
         &filename,
         "application/octet-stream",
-        usize::MAX,
+        max_upload,
         None,
     )
     .await?;
@@ -520,10 +565,20 @@ async fn handle_abort(
         .unwrap())
 }
 
+/// Size of a chunk that is already stored, `None` if there is none.
+async fn stored_chunk_size(path: &std::path::Path) -> Result<Option<u64>, AppError> {
+    match tokio::fs::metadata(path).await {
+        Ok(meta) => Ok(Some(meta.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(AppError::internal_error(format!(
+            "Failed to look up chunk: {e}"
+        ))),
+    }
+}
+
 /// Read `Content-Length` off a request as a `u64`. Returns `None` if
 /// the header is absent or malformed — the PUT-chunk quota gate
-/// (`handle_put_chunk`) treats that as "skip the early gate, the
-/// stream cap + MOVE-time check will still catch over-quota writes".
+/// (`handle_put_chunk`) then checks the size it actually received.
 fn content_length_from(req: &Request<Body>) -> Option<u64> {
     req.headers()
         .get(header::CONTENT_LENGTH)
@@ -552,4 +607,18 @@ fn extract_files_subpath(dest: &str, username: &str) -> Option<String> {
     decoded
         .strip_prefix(prefix.trim_end_matches('/'))
         .map(|s| s.trim_start_matches('/').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Assembly ran with `usize::MAX`, so many small chunks added up to a file
+    /// far above the configured maximum.
+    #[test]
+    fn a_session_above_the_file_size_limit_is_refused() {
+        assert!(refuse_if_session_too_large(100, 100).is_ok());
+        let err = refuse_if_session_too_large(101, 100).unwrap_err();
+        assert_eq!(err.status_code, StatusCode::PAYLOAD_TOO_LARGE);
+    }
 }
