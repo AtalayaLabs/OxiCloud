@@ -1120,6 +1120,9 @@
 	let sentinel = $state<HTMLElement | null>(null);
 	$effect(() => {
 		const el = sentinel;
+		// Re-observe on every list change: the observer only fires on an edge, so
+		// a page that adds no height (all rows hidden, #529) would stall paging.
+		void items;
 		if (!el || typeof IntersectionObserver === 'undefined') return;
 		const obs = new IntersectionObserver(
 			(entries) => {
@@ -1604,11 +1607,12 @@
 		<!-- Only renders after the 150 ms delay elapses AND we're still
 		     loading with no items — fast loads skip this entirely. -->
 		<SkeletonList count={SKELETON.length} />
-	{:else if isEmpty && !loading}
+	{:else if isEmpty && !loading && !hasMore}
 		<!-- Empty state gates on `!loading` (not just `isEmpty`) so
 		     mid-load empty-content windows don't flash the "Folder is
 		     empty" banner. Renders only when the fetch has definitively
-		     completed with zero items. -->
+		     completed with zero items. `!hasMore`: a page of only hidden
+		     dotfiles is not an empty list, keep paging (#529). -->
 		<EmptyState
 			icon={emptyIcon}
 			title={emptyText ?? t('common.empty', 'Nothing here yet.')}

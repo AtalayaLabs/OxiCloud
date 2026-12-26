@@ -21,8 +21,24 @@ vi.mock('$lib/api/endpoints/files', () => ({
 
 import { fetchPhotos } from '$lib/api/endpoints/photos';
 import { peopleEnabled } from '$lib/api/endpoints/people';
+import { preferences } from '$lib/stores/preferences.svelte';
 import { serverConfig } from '$lib/stores/serverConfig.svelte';
 import PhotosPage from './+page.svelte';
+
+/** Sentinel permanently in view: one callback per `observe()`, like a browser. */
+class VisibleObserver {
+	#timer: ReturnType<typeof setTimeout> | undefined;
+	#cb: (entries: { isIntersecting: boolean }[]) => void;
+	constructor(cb: (entries: { isIntersecting: boolean }[]) => void) {
+		this.#cb = cb;
+	}
+	observe() {
+		this.#timer = setTimeout(() => this.#cb([{ isIntersecting: true }]));
+	}
+	disconnect() {
+		clearTimeout(this.#timer);
+	}
+}
 
 const m = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
 
@@ -104,4 +120,23 @@ it('shows the People tab when face detection is enabled', async () => {
 	setFeatures({ faces: true });
 	render(PhotosPage);
 	await waitFor(() => expect(screen.getByTestId('photos-tab-people')).toBeTruthy());
+});
+
+// #529: the observer fires on an edge only, so a first page of nothing but
+// hidden dotfiles never moved the sentinel and the timeline stayed blank.
+it('keeps paging past a page of only hidden dotfiles', async () => {
+	vi.stubGlobal('IntersectionObserver', VisibleObserver);
+	vi.spyOn(preferences, 'hideDotfiles', 'get').mockReturnValue(true);
+	m(fetchPhotos)
+		.mockResolvedValueOnce({ items: [photo('.a')], nextCursor: 'c1' })
+		.mockResolvedValueOnce({ items: [photo('.b')], nextCursor: 'c2' })
+		.mockResolvedValueOnce({ items: [photo('.c')], nextCursor: null });
+	try {
+		render(PhotosPage);
+		await waitFor(() => expect(fetchPhotos).toHaveBeenCalledTimes(3));
+		expect(m(fetchPhotos).mock.calls.map((c) => c[1].cursor)).toEqual([null, 'c1', 'c2']);
+	} finally {
+		vi.unstubAllGlobals();
+		vi.restoreAllMocks();
+	}
 });
