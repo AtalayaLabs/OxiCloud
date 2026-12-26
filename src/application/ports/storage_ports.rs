@@ -473,15 +473,6 @@ pub trait StorageUsagePort: Send + Sync + 'static {
     /// populate `JobOutcome::Ok.count`.
     async fn update_all_users_storage_usage(&self) -> Result<u64, DomainError>;
 
-    /// Checks if a user has enough quota for an additional upload.
-    /// Returns Ok(()) if the upload is allowed, or Err(QuotaExceeded) with a
-    /// descriptive message otherwise.
-    async fn check_storage_quota(
-        &self,
-        user_id: Uuid,
-        additional_bytes: u64,
-    ) -> Result<(), DomainError>;
-
     /// Returns (used_bytes, quota_bytes) for a user.
     async fn get_user_storage_info(&self, user_id: Uuid) -> Result<(i64, i64), DomainError>;
 
@@ -509,18 +500,4 @@ pub trait StorageUsagePort: Send + Sync + 'static {
     /// Returns the number of drive rows actually corrected — used by
     /// the periodic-scheduler `JobHandler` to populate `JobOutcome::Ok.count`.
     async fn update_all_drives_storage_usage(&self) -> Result<u64, DomainError>;
-
-    /// Pre-upload quota check on a single drive.
-    ///
-    /// Returns `Ok(())` when `used_bytes + additional_bytes` fits under
-    /// `quota_bytes`, or `Err(QuotaExceeded)` otherwise.
-    /// `quota_bytes IS NULL` short-circuits to `Ok(())` — unlimited
-    /// drive. Single read-only `SELECT` on `storage.drives`; the
-    /// check/write window is a soft cap by design (same semantics as
-    /// the user-quota path), bounded by the sweep interval.
-    async fn check_drive_quota(
-        &self,
-        drive_id: Uuid,
-        additional_bytes: u64,
-    ) -> Result<(), DomainError>;
 }

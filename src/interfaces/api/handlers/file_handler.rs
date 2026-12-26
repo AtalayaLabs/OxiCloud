@@ -18,7 +18,7 @@ use crate::application::ports::file_ports::{
     OptimizedFileContent, RangeContent,
 };
 use crate::application::ports::folder_ports::FolderUseCase;
-use crate::application::ports::storage_ports::{FileReadPort, StorageUsagePort};
+use crate::application::ports::storage_ports::FileReadPort;
 use crate::application::ports::thumbnail_ports::ThumbnailPort;
 use crate::application::services::external_mount_router::ResolvedId;
 use crate::application::services::mount_registry::MountConfig;
@@ -390,28 +390,6 @@ impl FileHandler {
                     return Err(Self::domain_error_response(err));
                 }
 
-                // ── Early quota check (before spooling to disk) ──────
-                if let Some(storage_svc) = state.storage_usage_service.as_ref() {
-                    let estimated_size = field
-                        .headers()
-                        .get(header::CONTENT_LENGTH)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    if let Err(err) = storage_svc
-                        .check_storage_quota(auth_user.id, estimated_size)
-                        .await
-                    {
-                        tracing::warn!(
-                            "⛔ UPLOAD REJECTED (early quota): user={}, file={}, est_size={}",
-                            auth_user.username,
-                            filename,
-                            estimated_size
-                        );
-                        return Err(Self::quota_error_response(err));
-                    }
-                }
-
                 // ── External mount destination? Stream to the provider ──
                 // Detected BEFORE the CAS ingest so the bytes never touch
                 // BLAKE3/dedup. Authorization happens inside the service.
@@ -447,6 +425,33 @@ impl FileHandler {
                     }
                 }
 
+                // ── Early quota check (before spooling to disk) ──────
+                // After the mount branch: mount bytes count against no quota.
+                if let Some(storage_svc) = state.storage_usage_service.as_ref()
+                    && let Some(fid) = folder_id
+                        .as_deref()
+                        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                {
+                    let estimated_size = field
+                        .headers()
+                        .get(header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if let Err(err) = storage_svc
+                        .check_upload_quotas_by_folder(auth_user.id, fid, estimated_size)
+                        .await
+                    {
+                        tracing::warn!(
+                            "⛔ UPLOAD REJECTED (early quota): user={}, file={}, est_size={}",
+                            auth_user.username,
+                            filename,
+                            estimated_size
+                        );
+                        return Err(Self::quota_error_response(err));
+                    }
+                }
+
                 // ── Stream the field into the CDC chunk store ────────
                 // Chunking (FastCDC) + hashing (BLAKE3) + dedup checks +
                 // MIME sniffing all happen while the bytes arrive; chunks
@@ -472,24 +477,7 @@ impl FileHandler {
                 };
 
                 // ── Quota enforcement (exact size now known) ─────────
-                if let Some(storage_svc) = state.storage_usage_service.as_ref()
-                    && let Err(err) = storage_svc
-                        .check_storage_quota(auth_user.id, ingested.size)
-                        .await
-                {
-                    upload_ingest::discard_ingested(dedup, &ingested).await;
-                    tracing::warn!(
-                        "⛔ UPLOAD REJECTED (user quota): user={}, file={}, size={}",
-                        auth_user.username,
-                        filename,
-                        ingested.size
-                    );
-                    return Err(Self::quota_error_response(err));
-                }
-
-                // ── Per-drive quota enforcement (D4) ─────────────────
-                // Sibling to the per-user check above: same read-only
-                // SELECT shape, same discard-then-507 outcome. Skipped
+                // Owner envelope and drive cap in one read. Skipped
                 // when there's no folder_id (root-level upload — no
                 // drive to charge; folder service refuses these
                 // independently). Unlimited-quota drives (`NULL`)
@@ -498,12 +486,12 @@ impl FileHandler {
                     && let Some(fid_str) = folder_id.as_deref()
                     && let Ok(fid) = uuid::Uuid::parse_str(fid_str)
                     && let Err(err) = storage_svc
-                        .check_drive_quota_by_folder(fid, ingested.size)
+                        .check_upload_quotas_by_folder(auth_user.id, fid, ingested.size)
                         .await
                 {
                     upload_ingest::discard_ingested(dedup, &ingested).await;
                     tracing::warn!(
-                        "⛔ UPLOAD REJECTED (drive quota): user={}, folder={}, file={}, size={}",
+                        "⛔ UPLOAD REJECTED (quota): user={}, folder={}, file={}, size={}",
                         auth_user.username,
                         fid,
                         filename,
@@ -662,7 +650,13 @@ impl FileHandler {
                     ));
                 }
 
-                if let Some(storage_svc) = state.storage_usage_service.as_ref() {
+                let target_folder = existing
+                    .folder_id
+                    .as_deref()
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok());
+                if let Some(storage_svc) = state.storage_usage_service.as_ref()
+                    && let Some(fid) = target_folder
+                {
                     let estimated_size = field
                         .headers()
                         .get(header::CONTENT_LENGTH)
@@ -672,7 +666,7 @@ impl FileHandler {
                     let estimated_growth = estimated_size.saturating_sub(existing.size);
                     if estimated_growth > 0
                         && let Err(err) = storage_svc
-                            .check_storage_quota(auth_user.id, estimated_growth)
+                            .check_upload_quotas_by_folder(auth_user.id, fid, estimated_growth)
                             .await
                     {
                         return Self::quota_error_response(err);
@@ -698,20 +692,13 @@ impl FileHandler {
                 let growth = ingested.size.saturating_sub(existing.size);
                 if growth > 0
                     && let Some(storage_svc) = state.storage_usage_service.as_ref()
+                    && let Some(fid) = target_folder
+                    && let Err(err) = storage_svc
+                        .check_upload_quotas_by_folder(auth_user.id, fid, growth)
+                        .await
                 {
-                    if let Err(err) = storage_svc.check_storage_quota(auth_user.id, growth).await {
-                        upload_ingest::discard_ingested(dedup, &ingested).await;
-                        return Self::quota_error_response(err);
-                    }
-                    if let Some(fid) = existing
-                        .folder_id
-                        .as_deref()
-                        .and_then(|s| uuid::Uuid::parse_str(s).ok())
-                        && let Err(err) = storage_svc.check_drive_quota_by_folder(fid, growth).await
-                    {
-                        upload_ingest::discard_ingested(dedup, &ingested).await;
-                        return Self::quota_error_response(err);
-                    }
+                    upload_ingest::discard_ingested(dedup, &ingested).await;
+                    return Self::quota_error_response(err);
                 }
 
                 match state

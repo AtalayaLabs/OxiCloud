@@ -6904,7 +6904,7 @@ export type UpdateDrivePoliciesDto = {
  *
  * `quota_bytes = null` (or ≤ 0) means unlimited — matches the DB
  * convention where NULL on the row is treated as "no cap" by
- * `storage_usage_service::check_drive_quota`. The service
+ * `storage_usage_service::check_upload_quotas`. The service
  * normalises 0/negative to None before writing.
  */
 export type UpdateDriveQuotaDto = {

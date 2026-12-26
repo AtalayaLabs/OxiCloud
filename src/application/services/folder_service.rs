@@ -1037,7 +1037,7 @@ impl FolderUseCase for FolderService {
                     let subtree_bytes = storage_usage.folder_subtree_bytes(src_folder_uuid).await?;
                     if let Ok(subtree_u64) = u64::try_from(subtree_bytes) {
                         storage_usage
-                            .check_drive_quota(dst_drive_id, subtree_u64)
+                            .check_move_quotas(caller_id, src_drive_id, dst_drive_id, subtree_u64)
                             .await?;
                     }
                 }

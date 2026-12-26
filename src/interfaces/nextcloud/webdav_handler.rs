@@ -22,7 +22,6 @@ use crate::application::ports::file_ports::{
     FileManagementUseCase, FileRetrievalUseCase, FileUploadUseCase,
 };
 use crate::application::ports::folder_ports::FolderUseCase;
-use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::application::ports::trash_ports::TrashUseCase;
 use crate::common::di::AppState;
 use crate::common::mime_detect::filename_from_path;
@@ -999,9 +998,12 @@ async fn handle_put(
     let existed = existing.is_some();
 
     // ── Quota enforcement ─────────────────────────────────────────────
-    if let Some(storage_svc) = state.storage_usage_service.as_ref()
+    let old_size = existing.as_ref().map_or(0, |f| f.size);
+    let growth = ingested.size.saturating_sub(old_size);
+    if growth > 0
+        && let Some(storage_svc) = state.storage_usage_service.as_ref()
         && let Err(err) = storage_svc
-            .check_storage_quota(session.user.id, ingested.size)
+            .check_upload_quotas(session.user.id, chroot.drive_id, growth)
             .await
     {
         discard_ingested(&state.core.blob_handler, &ingested).await;
@@ -1254,7 +1256,7 @@ async fn handle_patch(
         chroot.drive_id,
         &ingested,
         session.user.id,
-        &file.content_hash,
+        &file,
         "NC WEBDAV PATCH",
     )
     .await?;

@@ -808,7 +808,7 @@ impl AppServiceFactory {
             // `forbid_cross_drive_move` without a separate construction path.
             .with_drive_repo(drive_repo.clone())
             // Destination-drive quota pre-check on cross-drive folder
-            // MOVE. Reuses the `check_drive_quota` the upload path
+            // MOVE. Reuses the quota gate the upload path
             // already runs. Without this, a Move that would push the
             // destination past its cap succeeds silently.
             .with_storage_usage(storage_usage.clone())

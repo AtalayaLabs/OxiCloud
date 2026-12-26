@@ -14,7 +14,6 @@ use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::application::ports::file_lifecycle::FileLifecycleHook;
 use crate::application::ports::message_bus_ports::{MessageBus, MessageBusEvent, Topic};
 use crate::application::ports::storage_ports::FileWritePort;
-use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::application::ports::trash_ports::TrashUseCase;
 use crate::application::services::storage_usage_service::StorageUsageService;
 use crate::common::errors::{DomainError, ErrorKind, Result};
@@ -434,11 +433,7 @@ impl TrashUseCase for TrashService {
                             {
                                 let size_u64 = size.max(0) as u64;
                                 storage_svc
-                                    .check_storage_quota(user_id, size_u64)
-                                    .await
-                                    .map_err(|e| DomainError::new(e.kind, "File", e.message))?;
-                                storage_svc
-                                    .check_drive_quota_by_folder(folder_uuid, size_u64)
+                                    .check_upload_quotas_by_folder(user_id, folder_uuid, size_u64)
                                     .await
                                     .map_err(|e| DomainError::new(e.kind, "File", e.message))?;
                             }
@@ -510,7 +505,7 @@ impl TrashUseCase for TrashService {
                         // the quota computation matches exactly what the
                         // UPDATE would un-trash.
                         //
-                        // `check_drive_quota_by_folder` resolves the
+                        // `check_upload_quotas_by_folder` resolves the
                         // drive from the folder itself (trash doesn't
                         // change `drive_id`), so passing the folder's
                         // id lands on the right drive even though the
@@ -523,11 +518,11 @@ impl TrashUseCase for TrashService {
                             let subtree_u64 = subtree_bytes.max(0) as u64;
                             if subtree_u64 > 0 {
                                 storage_svc
-                                    .check_storage_quota(user_id, subtree_u64)
-                                    .await
-                                    .map_err(|e| DomainError::new(e.kind, "Folder", e.message))?;
-                                storage_svc
-                                    .check_drive_quota_by_folder(original_uuid, subtree_u64)
+                                    .check_upload_quotas_by_folder(
+                                        user_id,
+                                        original_uuid,
+                                        subtree_u64,
+                                    )
                                     .await
                                     .map_err(|e| DomainError::new(e.kind, "Folder", e.message))?;
                             }
