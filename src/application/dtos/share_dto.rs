@@ -50,13 +50,10 @@ pub struct CreateShareDto {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct UpdateShareDto {
     pub password: Option<String>,
-    /// See [`CreateShareDto::expires_at`] for the lenient wire contract.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_flex_datetime_option"
-    )]
-    pub expires_at: Option<DateTime<Utc>>,
+    /// Absent leaves the expiry alone; `null` removes it; a date sets it.
+    /// See [`CreateShareDto::expires_at`] for the accepted forms.
+    #[serde(default, deserialize_with = "present_flex_datetime")]
+    pub expires_at: Option<Option<DateTime<Utc>>>,
     /// Absent leaves the cap alone; `null` removes it; a number sets it.
     // A double `Option` is required: plain `Option<u32>` maps absent and
     // `null` onto the same `None`, making "unlimited" unreachable.
@@ -70,6 +67,13 @@ where
     D: serde::Deserializer<'de>,
 {
     T::deserialize(deserializer).map(Some)
+}
+
+fn present_flex_datetime<'de, D>(deserializer: D) -> Result<Option<Option<DateTime<Utc>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_flex_datetime_option(deserializer).map(Some)
 }
 
 impl ShareDto {
@@ -108,5 +112,21 @@ mod tests {
 
         let set: UpdateShareDto = serde_json::from_str(r#"{"max_downloads":5}"#).unwrap();
         assert_eq!(set.max_downloads, Some(Some(5)));
+    }
+
+    /// `null` used to read as absent: the link kept its expiry, with a 200.
+    #[test]
+    fn update_share_dto_can_clear_the_expiry() {
+        let parse = |json| {
+            serde_json::from_str::<UpdateShareDto>(json)
+                .unwrap()
+                .expires_at
+        };
+        assert_eq!(parse("{}"), None);
+        assert_eq!(parse(r#"{"expires_at":null}"#), Some(None));
+        assert!(matches!(
+            parse(r#"{"expires_at":1700000000}"#),
+            Some(Some(_))
+        ));
     }
 }

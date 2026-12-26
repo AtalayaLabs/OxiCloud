@@ -157,6 +157,25 @@ Content-Type: application/json
 HTTP 200
 
 
+# `null` removes the expiry. It used to answer 200 and keep the date.
+PUT {{base_url}}/api/shares/{{lapsed_share_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "expires_at": null }
+
+HTTP 200
+[Asserts]
+jsonpath "$.expires_at" not exists
+
+
+GET {{base_url}}/api/shares/{{lapsed_share_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.expires_at" not exists
+
+
 DELETE {{base_url}}/api/shares/{{lapsed_share_id}}
 Authorization: Bearer {{admin_token}}
 
