@@ -12299,6 +12299,16 @@
                 }
               }
             }
+          },
+          "405": {
+            "description": "Drive root, or a move the drive's policy forbids",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
