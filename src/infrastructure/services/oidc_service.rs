@@ -898,7 +898,7 @@ pub(crate) fn extract_groups(claims: &serde_json::Value, path: &ClaimPath) -> Op
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[derive(Clone)]
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);
@@ -1113,6 +1113,8 @@ mod tests {
         );
         tokio::spawn(async move {
             if let Ok((mut stream, _)) = listener.accept().await {
+                // Closing with the request unread resets the connection on Windows.
+                let _ = stream.read(&mut [0u8; 4096]).await;
                 let _ = stream.write_all(raw.as_bytes()).await;
             }
         });
@@ -1136,6 +1138,7 @@ mod tests {
                     break;
                 };
                 hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.read(&mut [0u8; 4096]).await;
                 let _ = stream.write_all(raw.as_bytes()).await;
             }
         });
