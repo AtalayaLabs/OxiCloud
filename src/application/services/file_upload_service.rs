@@ -6,9 +6,9 @@ use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::application::ports::file_lifecycle::{FileLifecycleHook, WriteSource};
 use crate::application::ports::file_ports::{FileUploadUseCase, StoredBlob};
 use crate::application::ports::resource_access_hook::ResourceAccessHook;
-use crate::application::ports::storage_ports::{FileReadPort, FileWritePort, StorageUsagePort};
+use crate::application::ports::storage_ports::{FileReadPort, FileWritePort};
 use crate::application::services::storage_usage_service::StorageUsageService;
-use crate::common::errors::DomainError;
+use crate::common::errors::{DomainError, ErrorKind};
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::name_conflict::ConflictPolicy;
 use crate::infrastructure::repositories::pg::FileBlobReadRepository;
@@ -256,25 +256,10 @@ impl FileUploadService {
 
         // ── Quota on the logical size, before taking any reference ──
         //
-        // Two caps apply, same order and same comparison as every other
-        // upload path:
-        //   1. User envelope (`auth.users.storage_quota_bytes`) — caps
-        //      the SUM across the caller's personal drives.
-        //   2. Per-drive (`storage.drives.quota_bytes`) — caps the drive
-        //      the target folder lives in. Pre-fix the instant path ran
-        //      only step 1, which admitted dedup-hit uploads past a
-        //      shared/explicit drive quota: the user envelope is
-        //      typically far looser than a per-drive cap (or NULL for
-        //      admins), so a tenant well under envelope could still blow
-        //      the drive's budget and `drives.used_bytes` would compound
-        //      past `quota_bytes`. Sibling paths that already enforce
-        //      step 2: `file_handler.rs::upload_file_impl` line 462,
-        //      `chunked_upload_handler.rs::finish_upload` line 236,
-        //      `delta_upload_service.rs::commit_delta_upload` line 393,
-        //      `nextcloud/webdav_handler.rs::put_file` line ~1000.
-        quota.check_storage_quota(caller_id, metadata.size).await?;
+        // Pre-fix this path ran only the user envelope, which admitted
+        // dedup-hit uploads past a drive's own cap.
         quota
-            .check_drive_quota_by_folder(folder_uuid, metadata.size)
+            .check_upload_quotas_by_folder(caller_id, folder_uuid, metadata.size)
             .await?;
 
         // The manifest knows the original content type; fall back to the
@@ -451,17 +436,13 @@ impl FileUploadService {
                 .storage_usage_service
                 .as_ref()
                 .or_else(|| self.instant_upload.as_ref().map(|d| &d.quota))
+            && let Some(folder_uuid) = file.folder_id().and_then(|s| Uuid::parse_str(s).ok())
+            && let Err(e) = quota
+                .check_upload_quotas_by_folder(caller_id, folder_uuid, growth)
+                .await
         {
-            if let Err(e) = quota.check_storage_quota(caller_id, growth).await {
-                self.file_write.release_uncommitted_blob(&blob.hash).await;
-                return Err(e);
-            }
-            if let Some(folder_uuid) = file.folder_id().and_then(|s| Uuid::parse_str(s).ok())
-                && let Err(e) = quota.check_drive_quota_by_folder(folder_uuid, growth).await
-            {
-                self.file_write.release_uncommitted_blob(&blob.hash).await;
-                return Err(e);
-            }
+            self.file_write.release_uncommitted_blob(&blob.hash).await;
+            return Err(e);
         }
 
         let (new_hash, updated_at) = self
@@ -606,6 +587,17 @@ enum StreamingTarget {
         parent_id: Option<String>,
         filename: String,
     },
+}
+
+impl StreamingTarget {
+    /// Bytes the write adds to the drive: an overwrite only pays its delta,
+    /// so an over-quota user can still save a file that does not grow.
+    fn growth(&self, new_size: u64) -> u64 {
+        match self {
+            Self::Overwrite(file) => new_size.saturating_sub(file.size()),
+            Self::Create { .. } => new_size,
+        }
+    }
 }
 
 impl FileUploadService {
@@ -891,6 +883,28 @@ impl FileUploadUseCase for FileUploadService {
             }
         };
 
+        let growth = target.growth(blob.size);
+        if growth > 0
+            && let Some(quota) = &self.storage_usage_service
+            && let Err(e) = quota.check_upload_quotas(caller_id, drive_id, growth).await
+        {
+            self.file_write.release_uncommitted_blob(&blob.hash).await;
+            tracing::info!(
+                target: "audit",
+                event = "file_upload.rejected",
+                reason = if e.kind == ErrorKind::QuotaExceeded {
+                    "quota_exceeded"
+                } else {
+                    "quota_check_failed"
+                },
+                caller_id = %caller_id,
+                drive_id = %drive_id,
+                growth_bytes = growth,
+                "👮🏻‍♂️ Upload rejected by the drive's quota gate",
+            );
+            return Err(e);
+        }
+
         let (parent_id, filename) = match target {
             StreamingTarget::Overwrite(file) => {
                 let old_size = file.size();
@@ -978,5 +992,37 @@ impl FileUploadUseCase for FileUploadService {
         }
         self.notify_file_accessed(caller_id, &dto.id);
         Ok(dto)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::entities::file::File;
+    use crate::domain::services::path_service::StoragePath;
+
+    /// The NC assemble and WOPI doors had no quota gate at all; the shared one
+    /// must charge an overwrite its delta and a new file its whole size.
+    #[test]
+    fn a_write_is_charged_for_what_it_adds() {
+        let file = File::new(
+            "id-1".to_string(),
+            "a.txt".to_string(),
+            StoragePath::from_string("/a.txt"),
+            100,
+            "text/plain".to_string(),
+            None,
+        )
+        .unwrap();
+        let overwrite = StreamingTarget::Overwrite(file);
+        assert_eq!(overwrite.growth(150), 50);
+        assert_eq!(overwrite.growth(100), 0);
+        assert_eq!(overwrite.growth(10), 0);
+
+        let create = StreamingTarget::Create {
+            parent_id: None,
+            filename: "b.txt".to_string(),
+        };
+        assert_eq!(create.growth(150), 150);
     }
 }

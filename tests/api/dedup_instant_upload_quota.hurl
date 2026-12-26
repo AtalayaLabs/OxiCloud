@@ -7,8 +7,8 @@
 # ── The regression this guards ──
 # Pre-fix, `create_file_from_owned_blob_with_perms`
 # (`src/application/services/file_upload_service.rs:256`) only
-# enforced the user envelope quota (`check_storage_quota`) and
-# NOT the per-drive quota (`check_drive_quota_by_folder`). Every
+# enforced the user envelope quota (owner envelope) and
+# NOT the per-drive quota (drive cap). Every
 # other upload path already enforced BOTH caps:
 #   - `file_handler.rs::upload_file_impl` (multipart)        line 462
 #   - `chunked_upload_handler.rs::finish_upload`              line 236
@@ -151,7 +151,7 @@ jsonpath "$.hash"          == "{{first_file_hash}}"
 # Pre-fix, this request succeeded (201 with the new file row)
 # because the service skipped the per-drive check. Post-fix,
 # `create_file_from_owned_blob_with_perms` now runs
-# `check_drive_quota_by_folder(folder_uuid, metadata.size)`
+# `check_upload_quotas_by_folder(..., metadata.size)`
 # right after the user-envelope check at line 258 (same
 # comparison, same bytes, same ErrorKind — consistent with
 # every other upload path).

@@ -159,10 +159,10 @@ pub(crate) async fn nc_creation_times(
 /// keep watching. Nothing branches on it, so leaving it compiled in costs a
 /// header-map walk on the two NC upload paths when the level is disabled.
 fn log_unhandled_oc_headers(headers: &HeaderMap, surface: &str) {
-    // Headers this server ACTS ON. `x-oc-mtime` is the only one today —
-    // verified by grep, not assumed. Extend when a header starts being
-    // handled, or the probe reports it as unknown forever.
-    const HANDLED: &[&str] = &["x-oc-mtime"];
+    // Headers this server ACTS ON: `oc-total-length` on the MOVE that
+    // completes a chunked upload, `x-oc-mtime` on every write. Extend when a
+    // header starts being handled, or the probe reports it as unknown forever.
+    const HANDLED: &[&str] = &["x-oc-mtime", "oc-total-length"];
 
     // No "known but ignored" list on purpose. The probe is DEBUG-only and
     // run deliberately, so reporting everything is cheaper than keeping a
