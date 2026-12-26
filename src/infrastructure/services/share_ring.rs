@@ -33,6 +33,14 @@
 //! A logged-in user carries both, and authorization tries their own grants
 //! first and the ring second. An anonymous visitor carries only the ring.
 //!
+//! ## Bound to the password
+//!
+//! Each entry carries the [`password_version`] it was unlocked under, and
+//! [`SignedRing::live`] drops the ones whose link has another password now:
+//! rotating a leaked password must also lock out whoever already used it
+//! (#912). Rings minted before entries existed do not parse, so their holder
+//! opens the link again.
+//!
 //! ## The cap
 //!
 //! [`MAX_RING_SIZE`] bounds the list, evicting oldest-first. Not for DoS —
@@ -85,13 +93,66 @@ struct RingClaims {
     /// exists so one visitor's requests can be correlated in logs, and so
     /// `CurrentCaller.id` has something honest to hold.
     vid: Uuid,
-    /// `storage.shares.id` values, oldest first.
-    shares: Vec<Uuid>,
+    /// Oldest first.
+    shares: Vec<RingEntry>,
+    /// The latest entry's expiry; each entry also has its own.
     exp: i64,
     iat: i64,
 }
 
-/// What a valid ring carries.
+/// One unlocked share.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingEntry {
+    /// `storage.shares.id`.
+    pub id: Uuid,
+    /// [`password_version`] at unlock; `None` = the link had no password.
+    pub pwv: Option<String>,
+    /// Kept across appends, so opening another link never extends this one.
+    pub exp: i64,
+}
+
+/// A ring whose signature and expiry hold, but whose entries may predate a
+/// password change. Only [`SignedRing::live`] turns it into a credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedRing {
+    pub visitor_id: Uuid,
+    pub entries: Vec<RingEntry>,
+}
+
+impl SignedRing {
+    /// Keep the entries still bound to their link's current password.
+    ///
+    /// `current` yields the [`password_version`] now in force, `None` for a
+    /// link without a password: anyone may open that one, so any entry holds.
+    pub fn live(self, current: impl Fn(Uuid) -> Option<String>) -> Ring {
+        Ring {
+            visitor_id: self.visitor_id,
+            shares: self
+                .entries
+                .into_iter()
+                .filter(|e| match current(e.id) {
+                    None => true,
+                    now => e.pwv == now,
+                })
+                .map(|e| e.id)
+                .collect(),
+        }
+    }
+}
+
+/// Identifies a link password without revealing anything about its hash: the
+/// cookie payload is readable by its holder, so the digest is keyed. The
+/// stored hash is salted, so re-setting the same password is a new version.
+pub fn password_version(secret: &str, share_id: Uuid, password_hash: &str) -> String {
+    let key = blake3::derive_key("OxiCloud share link password version v1", secret.as_bytes());
+    let mut hasher = blake3::Hasher::new_keyed(&key);
+    hasher.update(share_id.as_bytes());
+    hasher.update(password_hash.as_bytes());
+    // 128 bits: the ring rides on every request.
+    hasher.finalize().to_hex()[..32].to_string()
+}
+
+/// What a valid ring grants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ring {
     /// Stable per-visitor id — see [`RingClaims::vid`].
@@ -100,13 +161,8 @@ pub struct Ring {
     pub shares: Vec<Uuid>,
 }
 
-/// Mint a ring holding `shares` (already capped by the caller via [`append`]).
-pub fn issue(
-    secret: &str,
-    visitor_id: Uuid,
-    shares: &[Uuid],
-    ttl_secs: i64,
-) -> Result<String, DomainError> {
+/// Sign `entries` (already capped by [`append`]).
+fn issue(secret: &str, visitor_id: Uuid, entries: Vec<RingEntry>) -> Result<String, DomainError> {
     if secret.is_empty() {
         return Err(DomainError::internal_error(
             "ShareRing",
@@ -117,8 +173,8 @@ pub fn issue(
     let claims = RingClaims {
         typ: RING_TYP.to_string(),
         vid: visitor_id,
-        shares: shares.to_vec(),
-        exp: now + ttl_secs,
+        exp: entries.iter().map(|e| e.exp).max().unwrap_or(now),
+        shares: entries,
         iat: now,
     };
     encode(
@@ -136,7 +192,7 @@ pub fn issue(
 /// difference between "tampered", "expired" and "absent" — in all three the
 /// bearer has unlocked nothing — and distinguishing them in a response would
 /// tell an attacker which of their guesses was closer.
-pub fn verify(secret: &str, jwt: &str) -> Option<Ring> {
+pub fn verify(secret: &str, jwt: &str) -> Option<SignedRing> {
     if secret.is_empty() {
         return None;
     }
@@ -155,13 +211,18 @@ pub fn verify(secret: &str, jwt: &str) -> Option<Ring> {
     if data.claims.typ != RING_TYP {
         return None;
     }
-    Some(Ring {
+    let now = chrono::Utc::now().timestamp();
+    let mut entries = data.claims.shares;
+    entries.retain(|e| e.exp > now);
+    Some(SignedRing {
         visitor_id: data.claims.vid,
-        shares: data.claims.shares,
+        entries,
     })
 }
 
-/// Add `share_id` to the ring carried in `existing`, returning a fresh token.
+/// Add `share_id`, unlocked under password version `pwv`, to the ring carried
+/// in `existing`, returning a fresh token. The other entries keep the version
+/// and expiry they had.
 ///
 /// An unreadable `existing` is treated as an empty ring rather than an error:
 /// an expired or tampered cookie should not block a visitor from unlocking a
@@ -174,6 +235,7 @@ pub fn append(
     secret: &str,
     existing: Option<&str>,
     share_id: Uuid,
+    pwv: Option<String>,
     ttl_secs: i64,
 ) -> Result<String, DomainError> {
     let held = existing.and_then(|jwt| verify(secret, jwt));
@@ -182,18 +244,22 @@ pub fn append(
     // correlatable in logs as they unlock more links. A ring that could not
     // be read starts a new visitor rather than failing — see the doc above.
     let visitor_id = held.as_ref().map_or_else(Uuid::new_v4, |r| r.visitor_id);
-    let mut shares = held.map(|r| r.shares).unwrap_or_default();
+    let mut entries = held.map(|r| r.entries).unwrap_or_default();
 
-    shares.retain(|&s| s != share_id);
-    shares.push(share_id);
+    entries.retain(|e| e.id != share_id);
+    entries.push(RingEntry {
+        id: share_id,
+        pwv,
+        exp: chrono::Utc::now().timestamp() + ttl_secs,
+    });
 
     // Oldest-first eviction. `saturating_sub` keeps this correct if
     // MAX_RING_SIZE is ever lowered below the length of a ring already in the
     // wild — the excess is dropped rather than panicking on a bad range.
-    let overflow = shares.len().saturating_sub(MAX_RING_SIZE);
-    shares.drain(..overflow);
+    let overflow = entries.len().saturating_sub(MAX_RING_SIZE);
+    entries.drain(..overflow);
 
-    issue(secret, visitor_id, &shares, ttl_secs)
+    issue(secret, visitor_id, entries)
 }
 
 /// Find the ring token in a `Cookie:` header value.
@@ -231,14 +297,108 @@ mod tests {
 
     /// Most assertions care only about the share list.
     fn shares_of(jwt: &str) -> Option<Vec<Uuid>> {
-        verify(SECRET, jwt).map(|r| r.shares)
+        verify(SECRET, jwt).map(|r| r.entries.into_iter().map(|e| e.id).collect())
+    }
+
+    fn entry(id: Uuid, ttl: i64) -> RingEntry {
+        RingEntry {
+            id,
+            pwv: None,
+            exp: chrono::Utc::now().timestamp() + ttl,
+        }
+    }
+
+    /// #912: whoever had unlocked a link kept access through this cookie
+    /// after its password was rotated, which is the response to a leak.
+    #[test]
+    fn an_entry_dies_with_the_password_it_was_unlocked_under() {
+        let id = Uuid::new_v4();
+        let old = password_version(SECRET, id, "$argon2id$old");
+        let new = password_version(SECRET, id, "$argon2id$new");
+        let live = |jwt: &str, now: Option<&String>| {
+            verify(SECRET, jwt).unwrap().live(|_| now.cloned()).shares
+        };
+
+        let ring = append(SECRET, None, id, Some(old.clone()), TTL).unwrap();
+        assert_eq!(live(&ring, Some(&old)), vec![id]);
+        assert!(live(&ring, Some(&new)).is_empty());
+
+        // Unlocked while the link was open, then given a password.
+        let open = append(SECRET, None, id, None, TTL).unwrap();
+        assert!(live(&open, Some(&new)).is_empty());
+        assert_eq!(live(&open, None), vec![id]);
+
+        // The new password unlocks it again.
+        let again = append(SECRET, Some(&ring), id, Some(new.clone()), TTL).unwrap();
+        assert_eq!(live(&again, Some(&new)), vec![id]);
+    }
+
+    /// The payload is readable by the visitor, and a version must not be
+    /// transferable to another link.
+    #[test]
+    fn password_version_is_keyed_and_per_share() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let v = password_version(SECRET, a, "hash");
+        assert_eq!(v, password_version(SECRET, a, "hash"));
+        assert_ne!(v, password_version("another-secret", a, "hash"));
+        assert_ne!(v, password_version(SECRET, b, "hash"));
+    }
+
+    /// #912: every append re-signed the whole ring with a fresh lifetime, so
+    /// opening any other link kept an old unlock alive for good.
+    #[test]
+    fn append_keeps_the_other_entries_version_and_expiry() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let first = append(SECRET, None, a, Some("v1".into()), 60).unwrap();
+        let before = verify(SECRET, &first).unwrap().entries[0].clone();
+
+        let second = append(SECRET, Some(&first), b, None, 8 * 3600).unwrap();
+        let entries = verify(SECRET, &second).unwrap().entries;
+        assert_eq!(entries[0], before);
+        assert!(entries[1].exp > before.exp);
+    }
+
+    /// The ring outlives its older entries, so each one is checked.
+    #[test]
+    fn an_expired_entry_is_dropped_from_a_live_ring() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let jwt = issue(SECRET, Uuid::new_v4(), vec![entry(a, -10), entry(b, TTL)]).unwrap();
+        assert_eq!(shares_of(&jwt), Some(vec![b]));
+    }
+
+    /// A ring from before the upgrade says nothing about passwords, so it
+    /// must not be accepted as if it did.
+    #[test]
+    fn a_ring_without_versions_is_rejected() {
+        #[derive(Serialize)]
+        struct OldRing {
+            typ: &'static str,
+            vid: Uuid,
+            shares: Vec<Uuid>,
+            exp: i64,
+            iat: i64,
+        }
+        let now = chrono::Utc::now().timestamp();
+        let old = encode(
+            &Header::default(),
+            &OldRing {
+                typ: RING_TYP,
+                vid: Uuid::new_v4(),
+                shares: vec![Uuid::new_v4()],
+                exp: now + TTL,
+                iat: now,
+            },
+            &EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(verify(SECRET, &old), None);
     }
 
     #[test]
     fn a_ring_round_trips() {
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
-        let jwt = issue(SECRET, Uuid::new_v4(), &[a, b], TTL).unwrap();
+        let jwt = issue(SECRET, Uuid::new_v4(), vec![entry(a, TTL), entry(b, TTL)]).unwrap();
         assert_eq!(shares_of(&jwt), Some(vec![a, b]));
     }
 
@@ -247,10 +407,10 @@ mod tests {
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
 
-        let first = append(SECRET, None, a, TTL).unwrap();
+        let first = append(SECRET, None, a, None, TTL).unwrap();
         assert_eq!(shares_of(&first), Some(vec![a]));
 
-        let second = append(SECRET, Some(&first), b, TTL).unwrap();
+        let second = append(SECRET, Some(&first), b, None, TTL).unwrap();
         assert_eq!(shares_of(&second), Some(vec![a, b]));
     }
 
@@ -258,10 +418,10 @@ mod tests {
     /// their requests could not be correlated in logs across a visit.
     #[test]
     fn the_visitor_id_survives_appends() {
-        let first = append(SECRET, None, Uuid::new_v4(), TTL).unwrap();
+        let first = append(SECRET, None, Uuid::new_v4(), None, TTL).unwrap();
         let vid = verify(SECRET, &first).unwrap().visitor_id;
 
-        let second = append(SECRET, Some(&first), Uuid::new_v4(), TTL).unwrap();
+        let second = append(SECRET, Some(&first), Uuid::new_v4(), None, TTL).unwrap();
         assert_eq!(verify(SECRET, &second).unwrap().visitor_id, vid);
     }
 
@@ -272,9 +432,9 @@ mod tests {
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
 
-        let r = append(SECRET, None, a, TTL).unwrap();
-        let r = append(SECRET, Some(&r), b, TTL).unwrap();
-        let r = append(SECRET, Some(&r), a, TTL).unwrap();
+        let r = append(SECRET, None, a, None, TTL).unwrap();
+        let r = append(SECRET, Some(&r), b, None, TTL).unwrap();
+        let r = append(SECRET, Some(&r), a, None, TTL).unwrap();
 
         assert_eq!(shares_of(&r), Some(vec![b, a]));
     }
@@ -287,7 +447,7 @@ mod tests {
 
         let mut ring = None;
         for id in &ids {
-            ring = Some(append(SECRET, ring.as_deref(), *id, TTL).unwrap());
+            ring = Some(append(SECRET, ring.as_deref(), *id, None, TTL).unwrap());
         }
 
         let held = shares_of(ring.as_deref().unwrap()).unwrap();
@@ -304,8 +464,7 @@ mod tests {
         let jwt = issue(
             "some-other-secret-at-least-32-bytes-long!!",
             Uuid::new_v4(),
-            &[Uuid::new_v4()],
-            TTL,
+            vec![entry(Uuid::new_v4(), TTL)],
         )
         .unwrap();
         assert_eq!(verify(SECRET, &jwt), None);
@@ -319,7 +478,8 @@ mod tests {
         #[derive(Serialize)]
         struct NotARing {
             typ: String,
-            shares: Vec<Uuid>,
+            vid: Uuid,
+            shares: Vec<RingEntry>,
             exp: i64,
             iat: i64,
         }
@@ -328,7 +488,8 @@ mod tests {
             &Header::default(),
             &NotARing {
                 typ: "access".to_string(),
-                shares: vec![Uuid::new_v4()],
+                vid: Uuid::new_v4(),
+                shares: vec![entry(Uuid::new_v4(), TTL)],
                 exp: now + TTL,
                 iat: now,
             },
@@ -341,7 +502,7 @@ mod tests {
 
     #[test]
     fn an_expired_ring_is_rejected() {
-        let jwt = issue(SECRET, Uuid::new_v4(), &[Uuid::new_v4()], -10).unwrap();
+        let jwt = issue(SECRET, Uuid::new_v4(), vec![entry(Uuid::new_v4(), -10)]).unwrap();
         assert_eq!(verify(SECRET, &jwt), None);
     }
 
@@ -350,7 +511,7 @@ mod tests {
     #[test]
     fn append_treats_an_unreadable_ring_as_empty() {
         let a = Uuid::new_v4();
-        let fresh = append(SECRET, Some("not.a.jwt"), a, TTL).unwrap();
+        let fresh = append(SECRET, Some("not.a.jwt"), a, None, TTL).unwrap();
         assert_eq!(shares_of(&fresh), Some(vec![a]));
     }
 

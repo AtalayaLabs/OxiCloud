@@ -27,6 +27,14 @@ pub struct ShareDto {
     pub download_count: u64,
 }
 
+/// A link the visitor may open, with the password version it was opened under.
+/// Not serialisable: the version belongs in the signed cookies only.
+#[derive(Debug, Clone)]
+pub struct UnlockedShare {
+    pub share: ShareDto,
+    pub password_version: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CreateShareDto {
     pub item_id: String,
