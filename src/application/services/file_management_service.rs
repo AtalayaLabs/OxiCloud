@@ -6,11 +6,10 @@ use crate::application::ports::file_lifecycle::FileLifecycleHook;
 use crate::application::ports::file_ports::FileManagementUseCase;
 use crate::application::ports::resource_access_hook::ResourceAccessHook;
 use crate::application::ports::storage_ports::{CopyFolderTreeResult, FileReadPort, FileWritePort};
-use crate::application::ports::trash_ports::TrashUseCase;
 use crate::application::services::external_mount_router::{MountRouter, ResolvedId};
 use crate::application::services::mount_dto::{audit_mount_write, mount_file_dto, mount_parent_id};
 use crate::application::services::mount_registry::MountConfig;
-use crate::application::services::trash_service::TrashService;
+use crate::application::services::trash_service::{TrashService, trash_or_delete};
 use crate::common::errors::DomainError;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::external_mount_id::NodeId;
@@ -800,37 +799,22 @@ impl FileManagementUseCase for FileManagementService {
                 .await;
         }
 
-        // Step 1: Try trash (soft delete — file row stays, blob stays referenced)
-        if let Some(trash) = &self.trash_service {
-            info!("Moving file to trash: {}", id);
-            match trash.move_to_trash(id, "file", caller_id).await {
-                Ok(_) => {
-                    info!("File successfully moved to trash: {}", id);
-                    // Invalidate content cache — trashed files must not be served.
-                    if let Some(cc) = &self.content_cache {
-                        cc.invalidate(id).await;
-                    }
-                    // Do NOT decrement blob ref here — the file row still exists
-                    // (is_trashed = TRUE). The trigger will decrement when the
-                    // row is actually DELETEd during trash emptying.
-                    self.publish_file_deleted(caller_id, snapshot);
-                    return Ok(true); // trashed
-                }
-                Err(err) => {
-                    error!("Could not move file to trash: {:?}", err);
-                    warn!("Falling back to permanent delete");
-                    // fall through
-                }
-            }
-        } else {
-            warn!("Trash service not available, using permanent delete");
+        // Trashing keeps the row and its blob reference; the PG trigger
+        // releases the reference when the row is really deleted.
+        let trashed = trash_or_delete(
+            self.trash_service.as_deref(),
+            id,
+            "file",
+            caller_id,
+            self.delete_file(id),
+        )
+        .await?;
+        // Trashed files must not be served.
+        if let (true, Some(cc)) = (trashed, &self.content_cache) {
+            cc.invalidate(id).await;
         }
-
-        // Step 2: Permanent delete — trigger handles blob ref_count
-
-        self.delete_file(id).await?;
         self.publish_file_deleted(caller_id, snapshot);
-        Ok(false) // permanently deleted
+        Ok(trashed)
     }
 
     async fn copy_folder_tree_with_perms(

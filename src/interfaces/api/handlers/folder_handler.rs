@@ -19,10 +19,10 @@ use crate::application::dtos::upload_preflight_dto::{
 };
 use crate::application::ports::external_mount_ports::MountEntry;
 use crate::application::ports::folder_ports::FolderUseCase;
-use crate::application::ports::trash_ports::TrashUseCase;
 use crate::application::services::external_mount_router::ResolvedId;
 use crate::application::services::folder_service::FolderService;
 use crate::application::services::mount_registry::MountConfig;
+use crate::application::services::trash_service::trash_or_delete;
 use crate::common::di::AppState as GlobalAppState;
 use crate::domain::entities::file::File;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
@@ -285,32 +285,20 @@ impl FolderHandler {
             };
         }
 
-        // Check if trash service is available
-        // FIXME: permissions !!
-        if let Some(trash_service) = &state.trash_service {
-            tracing::info!("Moving folder to trash: {}", id);
-
-            // Try to move to trash first
-            match trash_service.move_to_trash(&id, "folder", user_id).await {
-                Ok(_) => {
-                    tracing::info!("Folder successfully moved to trash: {}", id);
-                    return StatusCode::NO_CONTENT.into_response();
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "Could not move folder to trash, falling back to permanent delete: {}",
-                        err
-                    );
-                    // Fall through to regular delete if trash fails
-                }
-            }
-        }
-
-        // Fallback to permanent delete if trash is unavailable or failed
-        let folder_service = &state.applications.folder_service;
-        match folder_service.delete_folder_with_perms(&id, user_id).await {
-            Ok(_) => {
-                tracing::info!("Folder permanently deleted: {}", id);
+        match trash_or_delete(
+            state.trash_service.as_deref(),
+            &id,
+            "folder",
+            user_id,
+            state
+                .applications
+                .folder_service
+                .delete_folder_with_perms(&id, user_id),
+        )
+        .await
+        {
+            Ok(trashed) => {
+                tracing::info!(trashed, "Folder deleted: {}", id);
                 StatusCode::NO_CONTENT.into_response()
             }
             Err(err) => AppError::from(err).into_response(),
