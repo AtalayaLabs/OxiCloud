@@ -843,7 +843,8 @@
 		if (shiftRangeSelect) selectionAnchor = id;
 		return false;
 	}
-	function clearSelection() {
+	/** Exported: a page that finished a batch action has to untick the rows too. */
+	export function clearSelection() {
 		selected.clear();
 		onselectionchange?.(selected);
 	}

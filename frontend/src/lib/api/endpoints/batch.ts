@@ -33,7 +33,8 @@ async function post(url: string, body: unknown): Promise<void> {
 		headers: { ...JSON_HEADERS, ...getCsrfHeaders() },
 		body: JSON.stringify(body)
 	});
-	if (res.ok) return;
+	// 206 = some items failed; it is `ok`, but it is not a success (#100).
+	if (res.ok && res.status !== 206) return;
 
 	const payload = (await res.json().catch(() => null)) as {
 		error?: string;
@@ -66,4 +67,27 @@ export function copyFolders(folderIds: string[], targetFolderId: string | null):
 		folder_ids: folderIds,
 		target_folder_id: targetFolderId
 	});
+}
+
+/**
+ * Copy files and folders. Does not reject: `copied` tells whether anything went
+ * through, because repeating the whole set would then copy those twice (#100).
+ */
+export async function copyItems(
+	items: { id: string; kind: 'file' | 'folder' }[],
+	targetFolderId: string | null
+): Promise<{ error: unknown; copied: boolean }> {
+	const ids = (kind: string) => items.filter((it) => it.kind === kind).map((it) => it.id);
+	const calls: Promise<void>[] = [];
+	if (ids('file').length) calls.push(copyFiles(ids('file'), targetFolderId));
+	if (ids('folder').length) calls.push(copyFolders(ids('folder'), targetFolderId));
+	const results = await Promise.allSettled(calls);
+	return {
+		error: results.find((r) => r.status === 'rejected')?.reason ?? null,
+		copied: results.some((r) => r.status === 'fulfilled' || isPartialFailure(r.reason))
+	};
+}
+
+function isPartialFailure(err: unknown): boolean {
+	return err instanceof ApiError && err.status === 206;
 }

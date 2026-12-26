@@ -2,7 +2,7 @@
 	import { errorToast } from '$lib/utils/errors';
 	import { listFolder, moveFolder } from '$lib/api/endpoints/folders';
 	import { moveFile } from '$lib/api/endpoints/files';
-	import { copyFiles, copyFolders } from '$lib/api/endpoints/batch';
+	import { copyItems } from '$lib/api/endpoints/batch';
 	import type { Drive, DriveRole, FolderItem } from '$lib/api/types';
 	import Icon from '$lib/icons/Icon.svelte';
 	import Modal from '$lib/components/Modal.svelte';
@@ -139,29 +139,41 @@
 
 	async function confirmMove() {
 		if (!targets.length || !currentId) return;
+		let partial = false;
 		const ok = await action.run(async () => {
+			let error: unknown = null;
+			let done = false;
 			if (mode === 'copy') {
-				const fileIds = targets.filter((x) => x.kind === 'file').map((x) => x.id);
-				const folderIds = targets.filter((x) => x.kind === 'folder').map((x) => x.id);
-				await copyFiles(fileIds, currentId!);
-				await copyFolders(folderIds, currentId!);
+				({ error, copied: done } = await copyItems(targets, currentId));
 			} else {
 				for (const tgt of targets) {
 					if (tgt.id === currentId) continue;
-					if (tgt.kind === 'file') await moveFile(tgt.id, currentId!);
-					else await moveFolder(tgt.id, currentId!);
+					try {
+						if (tgt.kind === 'file') await moveFile(tgt.id, currentId!);
+						else await moveFolder(tgt.id, currentId!);
+						done = true;
+					} catch (err) {
+						error ??= err;
+					}
 				}
 			}
+			if (!error) return;
+			if (!done) throw error;
+			// Some went through: close and refresh, a retry would repeat them (#100).
+			partial = true;
+			errorToast(error);
 		});
 		if (ok) {
 			// Toast kept for success — a user who just saw the dialog
 			// close may not notice the row appeared/disappeared from
 			// the listing without this breadcrumb. Only the failure
 			// path moved from toast to inline.
-			ui.notify(
-				mode === 'copy' ? t('files.copied', 'Copied') : t('files.moved', 'Moved'),
-				'success'
-			);
+			if (!partial) {
+				ui.notify(
+					mode === 'copy' ? t('files.copied', 'Copied') : t('files.moved', 'Moved'),
+					'success'
+				);
+			}
 			open = false;
 			onmoved?.();
 		}

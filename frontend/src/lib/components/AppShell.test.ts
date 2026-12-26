@@ -105,6 +105,7 @@ import { moveFolder } from '$lib/api/endpoints/folders';
 import { copyFiles, copyFolders } from '$lib/api/endpoints/batch';
 import { session } from '$lib/stores/session.svelte';
 import { serverConfig } from '$lib/stores/serverConfig.svelte';
+import { ui } from '$lib/stores/ui.svelte';
 import AppShell from './AppShell.svelte';
 
 const m = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
@@ -390,6 +391,29 @@ it('moves dropped items into a drive root, and copies them with the modifier hel
 	expect(m(copyFolders)).toHaveBeenCalledWith([], 'root-b');
 	// The copy must NOT also move — the two branches are exclusive.
 	expect(m(moveFile)).not.toHaveBeenCalledWith('f2', 'root-b');
+});
+
+// #100: the success toast counted every dropped item, including refused ones.
+it('counts only the items that really moved, and claims nothing when none did', async () => {
+	const notify = vi.spyOn(ui, 'notify');
+	const successes = () => notify.mock.calls.filter((c) => c[1] === 'success').map((c) => c[0]);
+	const errors = () => notify.mock.calls.filter((c) => c[1] === 'error');
+	render(AppShell, { props: { children } });
+	const row = await waitFor(() => screen.getByTestId('drive-picker-row-drive-b'));
+	const files = ['f1', 'f2'].map((id) => ({ id, name: id, kind: 'file' as const }));
+
+	m(moveFile).mockRejectedValueOnce(new Error('denied'));
+	dropOn(row, files);
+	await waitFor(() => expect(successes()).toEqual(['Moved 1 item(s) to Team']));
+	expect(errors()).toHaveLength(1);
+
+	notify.mockClear();
+	m(moveFile).mockRejectedValueOnce(new Error('denied')).mockRejectedValueOnce(new Error('denied'));
+	dropOn(row, files);
+	await waitFor(() => expect(errors()).toHaveLength(2));
+	await new Promise((r) => setTimeout(r));
+	expect(successes()).toEqual([]);
+	notify.mockRestore();
 });
 
 it('refuses a drop onto the drive whose root is already on screen', async () => {

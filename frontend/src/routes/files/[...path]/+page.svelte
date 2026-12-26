@@ -56,7 +56,7 @@
 		getEditorUrlWithFallback
 	} from '$lib/api/endpoints/wopi';
 	import { addTracks, createPlaylist, listPlaylists } from '$lib/api/endpoints/music';
-	import { copyFiles, copyFolders } from '$lib/api/endpoints/batch';
+	import { copyItems } from '$lib/api/endpoints/batch';
 	import { apiFetch, withBase } from '$lib/api/client';
 	import { getCsrfHeaders } from '$lib/api/csrf';
 	import { deleteConfirmLabel } from '$lib/utils/deleteConfirm';
@@ -1463,8 +1463,11 @@
 	// batch buttons see the same set as the row template does.
 	const selected = new SvelteSet<string>();
 
+	let resourceList = $state<{ clearSelection: () => void }>();
+
 	function clearSelection() {
 		selected.clear();
+		resourceList?.clearSelection();
 	}
 
 	/**
@@ -1825,7 +1828,9 @@
 		).filter((err) => err !== null);
 		if (failures.length > 0) {
 			errorToast(failures[0]);
-			return;
+			// Nothing moved: keep the selection for a retry. Otherwise the
+			// rows that did move must leave the listing (#100).
+			if (failures.length === items.length) return;
 		}
 		clearSelection();
 		await reload();
@@ -1834,25 +1839,16 @@
 	/**
 	 * Copy variant of `moveInto` used when the drop happens with the copy
 	 * modifier held (Ctrl on Win/Linux, ⌘ on macOS). Files and folders go
-	 * through the batch copy endpoints (`copyFiles` / `copyFolders`) —
+	 * through the batch copy endpoints (`copyItems`) —
 	 * there's no per-item copy in the REST API today, only batch.
 	 */
 	async function copyInto(targetFolderId: string, e: DragEvent) {
 		const items = dragPayload(e).filter((it) => it.id !== targetFolderId);
 		if (items.length === 0) return;
-		const fileIds = items.filter((it) => it.kind === 'file').map((it) => it.id);
-		const folderIds = items.filter((it) => it.kind === 'folder').map((it) => it.id);
-		try {
-			// Two batch calls in parallel — the endpoints are independent
-			// and the aggregate error surface is a single toast anyway.
-			await Promise.all([
-				copyFiles(fileIds, targetFolderId),
-				copyFolders(folderIds, targetFolderId)
-			]);
-		} catch (err) {
-			errorToast(err);
-			return;
-		}
+		const { error, copied } = await copyItems(items, targetFolderId);
+		if (error) errorToast(error);
+		// Nothing copied: keep the selection for a retry (#100).
+		if (!copied) return;
 		clearSelection();
 		await reloadAndTrackNew();
 	}
@@ -2781,6 +2777,7 @@
 	/>
 
 	<ResourceList
+		bind:this={resourceList}
 		title={t('nav.files', 'Files')}
 		titleInToolbar
 		items={rlItems}
