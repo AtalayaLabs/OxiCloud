@@ -30,10 +30,16 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "oxicloud.fullname" . }}-config
-          {{- if .Values.envs }}
           env:
-            {{- toYaml .Values.envs | nindent 12 }}
-          {{- end }}
+            - name: OXICLOUD_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret | default (printf "%s-secret" (include "oxicloud.fullname" .)) }}
+                  key: OXICLOUD_JWT_SECRET
+                  optional: true
+            {{- with .Values.envs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           volumeMounts:
             - name: storage-data
               mountPath: {{ .Values.persistence.mountPath | default "/app/storage" }}

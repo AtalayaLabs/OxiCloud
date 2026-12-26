@@ -38,6 +38,7 @@ persistence:
 
 secrets:
   # If you don't set `wopi.collabora.admin.password`, you may want to store the wopi admin password in this secret in WOPI_ADMIN_PASSWORD key.
+  # An OXICLOUD_JWT_SECRET key in it signs the sessions; without one the server generates its own.
   existingSecret: ""
   # Set jwt for the instance.
   #jwtSecret: ""
