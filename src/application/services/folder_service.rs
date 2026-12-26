@@ -971,6 +971,27 @@ impl FolderUseCase for FolderService {
             )
             .await?;
 
+        // A drive IS its root folder: moving it elsewhere strips the drive of
+        // its content for every member, so nobody may, not even an Owner.
+        let source_folder = self.folder_storage.get_folder(id).await?;
+        let Some(source_parent_id) = source_folder.parent_id() else {
+            tracing::info!(
+                target: "audit",
+                event = "move.rejected",
+                reason = "drive_root",
+                caller_id = %caller_id,
+                resource_type = "folder",
+                resource_id = %id,
+                "👮🏻‍♂️ folder move refused: source is a drive root",
+            );
+            return Err(DomainError::operation_not_supported(
+                "Folder",
+                "The root folder of a drive cannot be moved.",
+            ));
+        };
+        // Snapshot BEFORE the move, for the bus publish below.
+        let source_parent_uuid = Uuid::parse_str(source_parent_id).ok();
+
         if let Some(parent_id) = &dto.parent_id {
             // Cannot move a folder into itself (cycle guard).
             if parent_id == id {
@@ -1044,18 +1065,6 @@ impl FolderUseCase for FolderService {
                 cross_drive = Some((src_drive_id, dst_drive_id));
             }
         }
-
-        // Snapshot source parent BEFORE the move — the post-move
-        // `folder.parent_id()` is the destination. Best-effort: if the
-        // lookup fails or the folder has no parent (root — can't be
-        // moved anyway per drive_semantics), the publish path below
-        // silently skips.
-        let source_parent_uuid = self
-            .folder_storage
-            .get_folder(id)
-            .await
-            .ok()
-            .and_then(|f| f.parent_id().and_then(|p| Uuid::parse_str(p).ok()));
 
         let parent_ref = dto.parent_id.as_deref();
         let folder = self

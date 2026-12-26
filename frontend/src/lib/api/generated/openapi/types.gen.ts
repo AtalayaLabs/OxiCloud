@@ -13541,6 +13541,10 @@ export type MoveFolderErrors = {
      * Folder or destination not found
      */
     404: ApiErrorBody;
+    /**
+     * Drive root, or a move the drive's policy forbids
+     */
+    405: ApiErrorBody;
 };
 
 export type MoveFolderError = MoveFolderErrors[keyof MoveFolderErrors];
