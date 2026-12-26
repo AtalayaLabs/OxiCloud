@@ -1436,18 +1436,15 @@ mod tests {
             if share.is_expired() {
                 return Err(ShareServiceError::Expired.into());
             }
-            match share.password_hash() {
-                Some(hash) => {
-                    let valid = self.password_hasher.verify_password(password, hash).await?;
-                    if !valid {
-                        return Err(DomainError::new(
-                            crate::common::errors::ErrorKind::AccessDenied,
-                            "Share",
-                            "Invalid share password",
-                        ));
-                    }
+            if let Some(hash) = share.password_hash() {
+                let valid = self.password_hasher.verify_password(password, hash).await?;
+                if !valid {
+                    return Err(DomainError::new(
+                        crate::common::errors::ErrorKind::AccessDenied,
+                        "Share",
+                        "Invalid share password",
+                    ));
                 }
-                None => {}
             }
             Ok(UnlockedShare {
                 share: ShareDto::from_entity(&share, &self.base_url),
