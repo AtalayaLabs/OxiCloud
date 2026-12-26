@@ -63,7 +63,7 @@ mod tests {
             notes: Some("Met at conference".to_string()),
             photo_url: None,
             birthday: Some(NaiveDate::from_ymd_opt(1990, 5, 15).unwrap()),
-            anniversary: None,
+            anniversary: Some(NaiveDate::from_ymd_opt(2010, 6, 1).unwrap()),
             created_at: Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap(),
             updated_at: Utc.with_ymd_and_hms(2025, 3, 10, 8, 30, 0).unwrap(),
             etag: "etag-abc123".to_string(),
@@ -129,6 +129,11 @@ mod tests {
             "Should contain notes"
         );
         assert!(vcard.contains("BDAY:1990-05-15"), "Should contain birthday");
+        // Regression pin (#964): an anniversary set over REST never reached CardDAV clients.
+        assert!(
+            vcard.contains("\r\nANNIVERSARY:2010-06-01\r\n"),
+            "Should contain anniversary"
+        );
         assert!(
             vcard.contains("UID:uid-contact-001@oxicloud"),
             "Should contain UID"
@@ -157,6 +162,10 @@ mod tests {
         assert!(!vcard.contains("ORG:"), "Should not have org");
         assert!(!vcard.contains("TITLE:"), "Should not have title");
         assert!(!vcard.contains("BDAY:"), "Should not have birthday");
+        assert!(
+            !vcard.contains("ANNIVERSARY"),
+            "Should not have anniversary"
+        );
     }
 
     // ========================

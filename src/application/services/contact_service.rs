@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -34,6 +34,25 @@ fn merge_text(new: Option<String>, old: Option<String>) -> Option<String> {
         Some(value) => Some(value),
         None => old,
     }
+}
+
+/// `merge_text` for dates: `None` keeps the old value, `Some(None)` clears it.
+fn merge_date(new: Option<Option<NaiveDate>>, old: Option<NaiveDate>) -> Option<NaiveDate> {
+    new.unwrap_or(old)
+}
+
+/// Date part of a `BDAY` / `ANNIVERSARY` line, basic or extended ISO form.
+/// Dates without a year are not stored: a `DATE` column would need an invented one.
+fn parse_vcard_date(line: &str) -> Option<NaiveDate> {
+    let (name, value) = line.split_once(':')?;
+    // Apple writes a placeholder year (1604) when the year is unknown.
+    if ascii_ci_contains(name.as_bytes(), b"X-APPLE-OMIT-YEAR") {
+        return None;
+    }
+    let date = value.trim().split('T').next()?;
+    NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .or_else(|_| NaiveDate::parse_from_str(date, "%Y%m%d"))
+        .ok()
 }
 
 /// Contact service — the CardDAV / REST entry point for every
@@ -124,6 +143,7 @@ impl ContactService {
         // `line.to_ascii_uppercase()` copy (benches/ROUND20.md §A3).
         for line in vcard_data.lines() {
             let line = line.trim();
+            let property = line.split([':', ';']).next().unwrap_or_default();
 
             if let Some(stripped) = line.strip_prefix("FN:") {
                 contact.set_full_name(Some(stripped.to_string()));
@@ -257,6 +277,10 @@ impl ContactService {
                 contact.set_title(Some(stripped.to_string()));
             } else if let Some(stripped) = line.strip_prefix("NOTE:") {
                 contact.set_notes(Some(stripped.to_string()));
+            } else if property == "BDAY" {
+                contact.set_birthday(parse_vcard_date(line));
+            } else if matches!(property, "ANNIVERSARY" | "X-ANNIVERSARY") {
+                contact.set_anniversary(parse_vcard_date(line));
             } else if let Some(stripped) = line.strip_prefix("UID:") {
                 contact.set_uid(stripped.to_string());
             }
@@ -269,7 +293,7 @@ impl ContactService {
         Ok(contact)
     }
 
-    fn generate_vcard(&self, contact: &Contact) -> String {
+    fn generate_vcard(contact: &Contact) -> String {
         // `write!` formats straight into `vcard`; the old
         // `push_str(&format!(…))` allocated a throwaway String per emitted
         // line (benches/ROUND11.md §10: 766 → 357 ns, 21 → 5 allocs).
@@ -348,6 +372,9 @@ impl ContactService {
         // Birthday
         if let Some(birthday) = contact.birthday() {
             let _ = write!(vcard, "BDAY:{}\r\n", birthday.format("%Y%m%d"));
+        }
+        if let Some(anniversary) = contact.anniversary() {
+            let _ = write!(vcard, "ANNIVERSARY:{}\r\n", anniversary.format("%Y%m%d"));
         }
 
         // Revision (last update) — stack renderer, see benches/ROUND19.md §V2.
@@ -601,7 +628,7 @@ impl ContactUseCase for ContactService {
         );
 
         // Generate vCard data
-        let vcard = self.generate_vcard(&contact);
+        let vcard = Self::generate_vcard(&contact);
         contact.set_vcard(vcard);
         let contact_with_vcard = contact;
 
@@ -717,6 +744,12 @@ impl ContactUseCase for ContactService {
             parts.address
         };
 
+        // Contacts synced before BDAY was parsed carry their dates only in the
+        // stored vCard, which is regenerated below.
+        let stored = Self::parse_vcard(&parts.vcard)?;
+        let old_birthday = parts.birthday.or(stored.birthday().copied());
+        let old_anniversary = parts.anniversary.or(stored.anniversary().copied());
+
         // Update the contact object
         let mut updated_contact = Contact::from_raw(
             id,
@@ -733,8 +766,8 @@ impl ContactUseCase for ContactService {
             merge_text(update.title, parts.title),
             merge_text(update.notes, parts.notes),
             merge_text(update.photo_url, parts.photo_url),
-            update.birthday.or(parts.birthday),
-            update.anniversary.or(parts.anniversary),
+            merge_date(update.birthday, old_birthday),
+            merge_date(update.anniversary, old_anniversary),
             parts.vcard,                // Will be regenerated
             Uuid::new_v4().to_string(), // Generate new ETag
             parts.created_at,
@@ -742,7 +775,7 @@ impl ContactUseCase for ContactService {
         );
 
         // Generate new vCard data
-        let vcard = self.generate_vcard(&updated_contact);
+        let vcard = Self::generate_vcard(&updated_contact);
         updated_contact.set_vcard(vcard);
         let contact_with_vcard = updated_contact;
 
@@ -1510,5 +1543,69 @@ mod parse_vcard_tests {
             merge_text(Some("Grace".into()), Some("Ada".into())),
             Some("Grace".into())
         );
+    }
+
+    // ── BDAY / ANNIVERSARY ────────────────────────────────────
+
+    fn date(y: i32, m: u32, d: u32) -> Option<NaiveDate> {
+        NaiveDate::from_ymd_opt(y, m, d)
+    }
+
+    #[test]
+    fn dates_from_clients_are_parsed() {
+        // Regression pin (#964): BDAY and ANNIVERSARY had no parser branch, so
+        // dates synced over CardDAV never reached the web UI.
+        for line in [
+            "BDAY:19900515",
+            "BDAY:1990-05-15",
+            "BDAY;VALUE=date:1990-05-15",
+            "BDAY:1990-05-15T00:00:00Z",
+            "BDAY;VALUE=date-time:19900515T230000Z",
+        ] {
+            let c = ContactService::parse_vcard(&vcard(&[line])).expect("valid vcard");
+            assert_eq!(c.birthday().copied(), date(1990, 5, 15), "{line}");
+        }
+        for line in [
+            "ANNIVERSARY:20100601",
+            "X-ANNIVERSARY;VALUE=date:2010-06-01",
+        ] {
+            let c = ContactService::parse_vcard(&vcard(&[line])).expect("valid vcard");
+            assert_eq!(c.anniversary().copied(), date(2010, 6, 1), "{line}");
+        }
+    }
+
+    #[test]
+    fn dates_without_a_year_are_not_invented() {
+        for line in [
+            "BDAY:--0515",
+            "BDAY:--05-15",
+            "BDAY;X-APPLE-OMIT-YEAR=1604:1604-05-15",
+            "BDAY;VALUE=text:circa 1800",
+        ] {
+            let c = ContactService::parse_vcard(&vcard(&[line])).expect("valid vcard");
+            assert_eq!(c.birthday(), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn generated_vcard_round_trips_both_dates() {
+        // Regression pin (#964): ANNIVERSARY was never written.
+        let mut c = Contact::default();
+        c.set_birthday(date(1990, 5, 15));
+        c.set_anniversary(date(2010, 6, 1));
+        let body = ContactService::generate_vcard(&c);
+        assert!(body.contains("\r\nANNIVERSARY:20100601\r\n"), "{body}");
+        let parsed = ContactService::parse_vcard(&body).expect("valid vcard");
+        assert_eq!(parsed.birthday(), c.birthday());
+        assert_eq!(parsed.anniversary(), c.anniversary());
+    }
+
+    #[test]
+    fn merge_date_distinguishes_absent_from_clear() {
+        // Regression pin (#964): a date once set could never be removed.
+        let old = date(1990, 5, 15);
+        assert_eq!(merge_date(None, old), old);
+        assert_eq!(merge_date(Some(None), old), None);
+        assert_eq!(merge_date(Some(date(2010, 6, 1)), old), date(2010, 6, 1));
     }
 }

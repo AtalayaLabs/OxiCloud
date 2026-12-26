@@ -215,6 +215,57 @@ it('edits a contact and swaps the updated row into the list', async () => {
 	);
 });
 
+// Regression (#964): both dates were shown read-only and missing from the form.
+it('sends both dates when they are edited', async () => {
+	m(listContacts).mockResolvedValue([contact({ birthday: '1990-05-15' })]);
+	m(updateContact).mockResolvedValue(contact());
+	render(ContactsPage);
+	await fireEvent.click(await screen.findByTestId('contacts-edit'));
+
+	const birthday = screen.getByTestId('contacts-field-birthday') as HTMLInputElement;
+	expect(birthday.value).toBe('1990-05-15');
+	await fireEvent.input(birthday, { target: { value: '1990-05-16' } });
+	await fireEvent.input(screen.getByTestId('contacts-field-anniversary'), {
+		target: { value: '2010-06-01' }
+	});
+	await fireEvent.submit(screen.getByTestId('contacts-form'));
+
+	await waitFor(() => expect(updateContact).toHaveBeenCalled());
+	expect(m(updateContact).mock.calls[0][2]).toEqual(
+		expect.objectContaining({ birthday: '1990-05-16', anniversary: '2010-06-01' })
+	);
+});
+
+// The API keeps a date on null; only '' removes it.
+it('sends an empty string for a cleared date', async () => {
+	m(listContacts).mockResolvedValue([
+		contact({ birthday: '1990-05-15', anniversary: '2010-06-01' })
+	]);
+	m(updateContact).mockResolvedValue(contact());
+	render(ContactsPage);
+	await fireEvent.click(await screen.findByTestId('contacts-edit'));
+
+	await fireEvent.input(screen.getByTestId('contacts-field-birthday'), { target: { value: '' } });
+	await fireEvent.submit(screen.getByTestId('contacts-form'));
+
+	await waitFor(() => expect(updateContact).toHaveBeenCalled());
+	expect(m(updateContact).mock.calls[0][2]).toEqual(
+		expect.objectContaining({ birthday: '', anniversary: '2010-06-01' })
+	);
+});
+
+it('does not touch the dates of a contact that has none', async () => {
+	m(updateContact).mockResolvedValue(contact());
+	render(ContactsPage);
+	await fireEvent.click(await screen.findByTestId('contacts-edit'));
+	await fireEvent.submit(screen.getByTestId('contacts-form'));
+
+	await waitFor(() => expect(updateContact).toHaveBeenCalled());
+	const sent = m(updateContact).mock.calls[0][2];
+	expect(sent.birthday).toBeUndefined();
+	expect(sent.anniversary).toBeUndefined();
+});
+
 it('opens a clicked contact read-only until Edit is selected', async () => {
 	m(listContacts).mockResolvedValue([
 		contact(),

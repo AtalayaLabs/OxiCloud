@@ -250,6 +250,98 @@ HTTP 412
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 9b – Birthday and anniversary: REST and CardDAV must agree (#964).
+#           ANNIVERSARY was never written, BDAY never parsed, and a
+#           date once set could not be cleared.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/address-books/{{book_id}}/contacts
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "full_name": "Dated Contact" }
+
+HTTP 201
+[Captures]
+dated_id: jsonpath "$.id"
+dated_uid: jsonpath "$.uid"
+
+
+PUT {{base_url}}/api/address-books/{{book_id}}/contacts/{{dated_id}}
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "birthday": "1990-05-15", "anniversary": "2010-06-01" }
+
+HTTP 200
+[Asserts]
+jsonpath "$.birthday" == "1990-05-15"
+jsonpath "$.anniversary" == "2010-06-01"
+
+
+GET {{base_url}}/carddav/{{book_id}}/{{dated_uid}}.vcf
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Asserts]
+body matches /(?m)^BDAY:1990-?05-?15\r?$/
+body matches /(?m)^ANNIVERSARY:2010-?06-?01\r?$/
+
+
+# `""` clears; an absent or null date is kept.
+PUT {{base_url}}/api/address-books/{{book_id}}/contacts/{{dated_id}}
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "birthday": "", "anniversary": null }
+
+HTTP 200
+[Asserts]
+jsonpath "$.birthday" == null
+jsonpath "$.anniversary" == "2010-06-01"
+
+
+GET {{base_url}}/carddav/{{book_id}}/{{dated_uid}}.vcf
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Asserts]
+body not contains "BDAY"
+body contains "ANNIVERSARY"
+
+
+# A client's own dates must reach REST.
+PUT {{base_url}}/carddav/{{book_id}}/{{dated_uid}}.vcf
+Authorization: Bearer {{token}}
+Content-Type: text/vcard
+```
+BEGIN:VCARD
+VERSION:3.0
+UID:{{dated_uid}}
+FN:Dated Contact
+N:Contact;Dated;;;
+BDAY;VALUE=date:1985-12-24
+END:VCARD
+```
+
+HTTP 204
+
+
+GET {{base_url}}/api/address-books/{{book_id}}/contacts?search=dated
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Captures]
+dated_id: jsonpath "$[0].id"
+[Asserts]
+jsonpath "$" count == 1
+jsonpath "$[0].birthday" == "1985-12-24"
+jsonpath "$[0].anniversary" == null
+
+
+DELETE {{base_url}}/api/address-books/{{book_id}}/contacts/{{dated_id}}
+Authorization: Bearer {{token}}
+
+HTTP 204
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 10 – Delete John Doe (uses refreshed ETag from step 8)
 # ─────────────────────────────────────────────────────────────
 DELETE {{base_url}}/api/address-books/{{book_id}}/contacts/{{contact_id}}
