@@ -332,6 +332,11 @@ pub struct DashboardStatsDto {
     pub total_bytes_stored: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dedup_ratio: Option<f64>,
+    /// Filesystem holding the active local storage directory. Absent on
+    /// S3 / Azure, and when the filesystem cannot be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = DiskSpaceDto)]
+    pub disk_space: Option<DiskSpaceDto>,
     pub registration_enabled: bool,
     /// `true` when the active storage backend is remote (S3 / Azure)
     /// and the local-disk blob cache is NOT enabled — i.e., every
@@ -407,6 +412,14 @@ pub struct DashboardStatsDto {
     /// bar.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend_cache: Option<BackendCacheInfoDto>,
+}
+
+/// Physical size of a filesystem (see [`DashboardStatsDto::disk_space`]).
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct DiskSpaceDto {
+    pub total_bytes: u64,
+    /// Space the server can still write, without root-reserved blocks.
+    pub available_bytes: u64,
 }
 
 /// Moka content-cache occupancy snapshot (see [`DashboardStatsDto::content_cache`]).

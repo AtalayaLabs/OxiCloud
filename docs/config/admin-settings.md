@@ -116,6 +116,7 @@ Typical dashboard fields include:
 - whether quotas are enabled
 - total, active, and admin user counts
 - quota usage totals and percentage
+- total and available disk space of the active local storage directory (absent on S3 and Azure)
 
 ## User Management Endpoints
 

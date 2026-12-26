@@ -2593,6 +2593,21 @@
 										: '—'}
 								</dd>
 							</div>
+							{#if dashboard.disk_space}
+								<div>
+									<dt>{t('admin.backend_disk', 'Free disk space')}</dt>
+									<dd data-testid="admin-dashboard-disk-space">
+										{t(
+											'admin.backend_disk_value',
+											{
+												available: formatBytes(dashboard.disk_space.available_bytes),
+												total: formatBytes(dashboard.disk_space.total_bytes)
+											},
+											'{{available}} of {{total}}'
+										)}
+									</dd>
+								</div>
+							{/if}
 						</dl>
 					{:else}
 						<p class="muted">—</p>

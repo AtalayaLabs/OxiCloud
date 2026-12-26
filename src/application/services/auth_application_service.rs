@@ -1433,20 +1433,8 @@ impl AuthApplicationService {
         cap_quota_to_available(
             base_quota,
             role.as_str(),
-            Self::available_disk_space(&self.storage_path),
+            crate::common::disk_space::disk_space(&self.storage_path).map(|d| d.available_bytes),
         )
-    }
-
-    /// Query the available space on the filesystem that contains `path`.
-    fn available_disk_space(path: &std::path::Path) -> Option<u64> {
-        use fs2::available_space;
-        match available_space(path) {
-            Ok(space) => Some(space),
-            Err(e) => {
-                tracing::warn!("Failed to query disk space for {:?}: {}", path, e);
-                None
-            }
-        }
     }
 
     /// Configures the user-lifecycle dispatcher. Wired by the DI factory

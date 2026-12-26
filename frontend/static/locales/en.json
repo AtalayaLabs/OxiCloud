@@ -1751,6 +1751,8 @@
     "backend_storage": "Backend storage",
     "backend_stored": "Stored",
     "backend_dedup_ratio": "Dedup ratio",
+    "backend_disk": "Free disk space",
+    "backend_disk_value": "{{available}} of {{total}}",
     "backend_referenced": "Referenced",
     "backend_referenced_hint": "Sum of blob references (size × ref_count). Can exceed the drive total because thumbnails, derived assets, and blobs pending garbage collection still hold references.",
     "appearance": {

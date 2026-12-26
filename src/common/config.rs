@@ -1,5 +1,5 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::infrastructure::services::timeout_blob_backend::TimeoutPolicy;
@@ -976,6 +976,14 @@ pub struct NamedStorageEntry {
 }
 
 impl NamedStorageEntry {
+    /// Root directory of a `Local` entry: `_ROOT_DIR`, or `fallback` (the
+    /// ambient storage path) when unset.
+    pub fn local_root(&self, fallback: &Path) -> PathBuf {
+        self.root_dir
+            .as_ref()
+            .map_or_else(|| fallback.to_path_buf(), PathBuf::from)
+    }
+
     /// Head pair — the one used for writes (K1) and, once K2 wires
     /// the header, for read-dispatch of blobs whose header advertises
     /// the head pair's `key_fp`.
@@ -4240,6 +4248,20 @@ impl AppConfig {
                 .all(|e| e.backend == StorageBackendType::Local)
     }
 
+    /// Directory the active entry stores blobs in, or `None` when that entry
+    /// is remote (S3, Azure). The legacy flat backend decides only when no
+    /// entry has this name: with named entries it stays at its `Local`
+    /// default whatever the real backend is.
+    pub fn active_local_storage_root(&self, active_entry: &str) -> Option<PathBuf> {
+        match self.storage_entries.iter().find(|e| e.name == active_entry) {
+            Some(e) => {
+                (e.backend == StorageBackendType::Local).then(|| e.local_root(&self.storage_path))
+            }
+            None => (self.storage.backend == StorageBackendType::Local)
+                .then(|| self.storage_path.clone()),
+        }
+    }
+
     pub fn from_env() -> Self {
         let mut config = Self {
             // Absent means the feature is off. A present-but-unusable path is
@@ -6239,6 +6261,42 @@ mod tests {
         config.storage_entries.clear();
         config.storage.backend = StorageBackendType::Azure;
         assert!(!config.blob_storage_is_local_only());
+    }
+
+    /// The admin dashboard shows disk space for this path, so a remote entry
+    /// must yield none rather than the server's own disk (#752).
+    #[test]
+    fn active_local_storage_root_follows_the_active_entry() {
+        let entry = |name: &str, backend, root: Option<&str>| NamedStorageEntry {
+            name: name.to_string(),
+            backend,
+            root_dir: root.map(str::to_string),
+            s3: None,
+            azure: None,
+            encryption: None,
+        };
+        let mut config = AppConfig {
+            storage_path: PathBuf::from("/data"),
+            ..AppConfig::default()
+        };
+        let root = |c: &AppConfig, name: &str| c.active_local_storage_root(name);
+
+        assert_eq!(root(&config, "legacy"), Some(PathBuf::from("/data")));
+
+        config.storage_entries = vec![
+            entry("main", StorageBackendType::Local, None),
+            entry("big", StorageBackendType::Local, Some("/mnt/big")),
+            entry("s3", StorageBackendType::S3, None),
+            entry("az", StorageBackendType::Azure, None),
+        ];
+        assert_eq!(root(&config, "main"), Some(PathBuf::from("/data")));
+        assert_eq!(root(&config, "big"), Some(PathBuf::from("/mnt/big")));
+        assert_eq!(root(&config, "s3"), None);
+        assert_eq!(root(&config, "az"), None);
+
+        config.storage_entries.clear();
+        config.storage.backend = StorageBackendType::S3;
+        assert_eq!(root(&config, "legacy"), None);
     }
 
     #[test]

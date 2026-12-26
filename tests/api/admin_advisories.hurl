@@ -111,3 +111,6 @@ jsonpath "$.notification_sink_missing" == false
 #     (`OXICLOUD_AUTH_METHODS=password,magic_link`), so a `true` would
 #     mean the mode check regressed, not the method check.
 jsonpath "$.opaque_migration_recommended" == false
+# Physical disk behind the active local entry (#752). Absent on S3/Azure.
+jsonpath "$.disk_space.total_bytes" > 0
+jsonpath "$.disk_space.available_bytes" >= 0
