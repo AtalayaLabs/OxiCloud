@@ -99,8 +99,27 @@ pub struct UpdateContactRequest {
     pub title: Option<String>,
     pub notes: Option<String>,
     pub photo_url: Option<String>,
-    pub birthday: Option<NaiveDate>,
-    pub anniversary: Option<NaiveDate>,
+    #[serde(default, deserialize_with = "clearable_date")]
+    #[schema(value_type = Option<NaiveDate>)]
+    pub birthday: Option<Option<NaiveDate>>,
+    #[serde(default, deserialize_with = "clearable_date")]
+    #[schema(value_type = Option<NaiveDate>)]
+    pub anniversary: Option<Option<NaiveDate>>,
+}
+
+/// Same contract as the text fields: absent or `null` keeps the stored date, `""` clears it.
+fn clearable_date<'de, D>(deserializer: D) -> Result<Option<Option<NaiveDate>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<String>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(s) if s.trim().is_empty() => Ok(Some(None)),
+        Some(s) => s
+            .parse()
+            .map(|date| Some(Some(date)))
+            .map_err(serde::de::Error::custom),
+    }
 }
 
 /// Request body for creating or renaming a group.
@@ -1129,5 +1148,26 @@ pub async fn remove_contact_from_group(
             error!("Error removing contact from group {}: {}", group_id, err);
             domain_err_to_response(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_dates_distinguish_absent_null_and_clear() {
+        // Regression pin (#964): `""` was a 422 and `null` keeps the value, so
+        // no request body could remove a date.
+        let birthday =
+            |json: &str| serde_json::from_str::<UpdateContactRequest>(json).map(|r| r.birthday);
+        assert_eq!(birthday("{}").unwrap(), None);
+        assert_eq!(birthday(r#"{"birthday":null}"#).unwrap(), None);
+        assert_eq!(birthday(r#"{"birthday":""}"#).unwrap(), Some(None));
+        assert_eq!(
+            birthday(r#"{"birthday":"1990-05-15"}"#).unwrap(),
+            Some(NaiveDate::from_ymd_opt(1990, 5, 15))
+        );
+        assert!(birthday(r#"{"birthday":"1990-13-01"}"#).is_err());
     }
 }
