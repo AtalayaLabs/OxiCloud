@@ -1467,6 +1467,87 @@ impl PgAclEngine {
         Self::row_to_grant(row)
     }
 
+    /// Applies a write that gives nothing new: no permission the grant does not
+    /// have, no later end. `None` = no such grant, so the caller has to ask the
+    /// drive policies. One conditional UPDATE, so a grant that is removed at the
+    /// same moment does not come back. The granter stays: who takes rights away
+    /// does not become the one who gave them.
+    pub async fn lower_role(
+        &self,
+        subject: Subject,
+        role: Role,
+        resource: Resource,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Option<Grant>, DomainError> {
+        let err = |e: sqlx::Error| DomainError::internal_error("PgAcl", format!("lower_role: {e}"));
+        let mut tx = match resource {
+            // The last owner is refused by the regular write, with its reason.
+            Resource::Drive(id) if role != Role::Owner || expires_at.is_some() => {
+                match self.begin_unless_sole_owner(id, subject).await? {
+                    Some(tx) => tx,
+                    None => return Ok(None),
+                }
+            }
+            _ => self.pool.begin().await.map_err(err)?,
+        };
+        let containing: Vec<&str> = roles_implying(Permission::Read)
+            .iter()
+            .filter(|current| role.is_within(**current))
+            .map(|current| current.as_str())
+            .collect();
+        let row = sqlx::query_as(
+            r#"
+            UPDATE storage.role_grants
+               SET role = $5::storage.grant_role, expires_at = $6
+             WHERE subject_type = $1 AND subject_id = $2
+               AND resource_type = $3 AND resource_id = $4
+               AND role::text = ANY($7)
+               AND (expires_at IS NULL OR $6 <= expires_at)
+            RETURNING id, subject_type, subject_id, resource_type, resource_id,
+                      role::text, granted_by, granted_at, expires_at
+            "#,
+        )
+        .bind(subject.type_str())
+        .bind(subject.id())
+        .bind(resource.type_str())
+        .bind(resource.id())
+        .bind(role.as_str())
+        .bind(expires_at)
+        .bind(&containing)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(err)?;
+        tx.commit().await.map_err(err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        self.flush_grant_caches(resource).await;
+        Self::row_to_grant(row).map(Some)
+    }
+
+    /// After every grant write: the next check has to see it.
+    async fn flush_grant_caches(&self, resource: Resource) {
+        // Membership write on a drive — drop every cached
+        // `(subject, drive_id)` entry pointing at this drive so the next
+        // authz check resolves against the fresh role.
+        if let Resource::Drive(drive_id) = resource {
+            self.invalidate_drive_role_cache_for_drive(drive_id).await;
+        }
+        // File/Folder grant write — a share can widen or narrow the cascade
+        // decision for descendant files; flush the cascade cache so the next
+        // thumbnail/read check sees it immediately.
+        if matches!(resource, Resource::File(_) | Resource::Folder(_)) {
+            self.invalidate_cascade_grant_cache_all().await;
+        }
+        // Same immediacy contract for the memoised top-level decisions.
+        if matches!(
+            resource,
+            Resource::Calendar(_) | Resource::AddressBook(_) | Resource::Playlist(_)
+        ) {
+            self.direct_grant_cache.invalidate_all();
+        }
+    }
+
     async fn delete_role_row(
         exec: impl sqlx::PgExecutor<'_>,
         subject: Subject,
@@ -3110,52 +3191,14 @@ impl AuthorizationEngine for PgAclEngine {
         )
         .await?;
 
-        // Membership write on a drive — drop every cached
-        // `(subject, drive_id)` entry pointing at this drive so the next
-        // authz check resolves against the fresh role.
-        if let Resource::Drive(drive_id) = resource {
-            self.invalidate_drive_role_cache_for_drive(drive_id).await;
-        }
-        // File/Folder grant write — a new share can widen the cascade
-        // decision for descendant files; flush the cascade cache so the next
-        // thumbnail/read check sees it immediately.
-        if matches!(resource, Resource::File(_) | Resource::Folder(_)) {
-            self.invalidate_cascade_grant_cache_all().await;
-        }
-        // Same immediacy contract for the memoised top-level decisions.
-        if matches!(
-            resource,
-            Resource::Calendar(_) | Resource::AddressBook(_) | Resource::Playlist(_)
-        ) {
-            self.direct_grant_cache.invalidate_all();
-        }
-
+        self.flush_grant_caches(resource).await;
         Ok(grant)
     }
 
     async fn clear_role(&self, subject: Subject, resource: Resource) -> Result<(), DomainError> {
         Self::delete_role_row(self.pool.as_ref(), subject, resource).await?;
 
-        // Symmetric with `set_role` — drop cached drive-role entries on
-        // membership revocation so a viewer who just got removed doesn't
-        // keep passing the precheck for up to 30 s.
-        if let Resource::Drive(drive_id) = resource {
-            self.invalidate_drive_role_cache_for_drive(drive_id).await;
-        }
-        // Revoking a File/Folder share must stop passing the cascade check
-        // now, not in ≤30 s — flush the cascade cache (see `set_role`).
-        if matches!(resource, Resource::File(_) | Resource::Folder(_)) {
-            self.invalidate_cascade_grant_cache_all().await;
-        }
-        // A revoked calendar/address-book/playlist grant must fail the next
-        // check now, not in ≤30 s (see `set_role`).
-        if matches!(
-            resource,
-            Resource::Calendar(_) | Resource::AddressBook(_) | Resource::Playlist(_)
-        ) {
-            self.direct_grant_cache.invalidate_all();
-        }
-
+        self.flush_grant_caches(resource).await;
         Ok(())
     }
 }
@@ -3304,10 +3347,20 @@ mod owner_guard_integration_tests {
                     .unwrap()
                     .expect("adding an owner is always allowed");
             }
-            let (removed, demoted) = tokio::join!(
-                engine.clear_drive_role_keeping_owner(drive, a),
-                engine.set_drive_role_keeping_owner(granter, drive, b, Role::Editor, None),
-            );
+            // A demotion is written by either of the two.
+            let demotion = async {
+                if round % 2 == 0 {
+                    engine
+                        .set_drive_role_keeping_owner(granter, drive, b, Role::Editor, None)
+                        .await
+                } else {
+                    engine
+                        .lower_role(b, Role::Editor, Resource::Drive(drive), None)
+                        .await
+                }
+            };
+            let (removed, demoted) =
+                tokio::join!(engine.clear_drive_role_keeping_owner(drive, a), demotion);
             let applied = [removed.unwrap(), demoted.unwrap().is_some()];
             let owners: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM storage.role_grants \
@@ -3325,5 +3378,51 @@ mod owner_guard_integration_tests {
             assert_eq!(owners, 1, "round {round}: drive must keep one owner");
             assert_eq!(applied.iter().filter(|x| **x).count(), 1, "round {round}");
         }
+    }
+
+    /// A lowering that waits behind the removal of the same grant must not write
+    /// it again.
+    #[tokio::test]
+    async fn lowering_does_not_bring_a_removed_grant_back() {
+        let pool = Arc::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(4)
+                .connect(&test_db_url())
+                .await
+                .expect("connect to test DB"),
+        );
+        ensure_clean_test_db(&pool).await;
+        let mut engine = PgAclEngine::new_stub();
+        engine.pool = pool.clone();
+
+        let granter = Uuid::new_v4();
+        let (subject, folder) = (
+            Subject::User(Uuid::new_v4()),
+            Resource::Folder(Uuid::new_v4()),
+        );
+        engine
+            .set_role(granter, subject, Role::Editor, folder, None)
+            .await
+            .unwrap();
+
+        let mut removal = pool.begin().await.unwrap();
+        PgAclEngine::delete_role_row(&mut *removal, subject, folder)
+            .await
+            .unwrap();
+        let lowering = engine.lower_role(subject, Role::Viewer, folder, None);
+        let commit = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            removal.commit().await.unwrap();
+        };
+        let (lowered, ()) = tokio::join!(lowering, commit);
+
+        assert!(lowered.unwrap().is_none());
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM storage.role_grants WHERE resource_id = $1")
+                .bind(folder.id())
+                .fetch_one(pool.as_ref())
+                .await
+                .unwrap();
+        assert_eq!(left, 0);
     }
 }

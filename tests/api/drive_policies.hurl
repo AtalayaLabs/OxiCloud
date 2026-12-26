@@ -321,7 +321,7 @@ Content-Type: application/json
 {
   "subject":  { "type": "token", "id": "{{final_share_id}}" },
   "resource": { "type": "file",  "id": "{{file_id}}" },
-  "role":     "viewer"
+  "role":     "commenter"
 }
 
 HTTP 405
@@ -359,7 +359,7 @@ Content-Type: application/json
 {
   "subject":    { "type": "token", "id": "{{final_share_id}}" },
   "resource":   { "type": "file",  "id": "{{file_id}}" },
-  "role":       "viewer",
+  "role":       "commenter",
   "expires_at": "2099-01-01T00:00:00Z"
 }
 
@@ -389,7 +389,7 @@ Content-Type: application/json
 {
   "subject":    { "type": "token", "id": "{{final_share_id}}" },
   "resource":   { "type": "file",  "id": "{{file_id}}" },
-  "role":       "viewer",
+  "role":       "commenter",
   "expires_at": "2099-01-01T00:00:00Z"
 }
 
@@ -529,6 +529,18 @@ Content-Type: application/json
 
 HTTP 201
 
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user", "id": "{{bob_user_id}}" },
+  "resource": { "type": "folder", "id": "{{ext_folder_id}}" },
+  "role":     "editor"
+}
+
+HTTP 200
+
+
 # ─────────────────────────────────────────────────────────────
 # Step 10b — `forbid_sharing` on a personal drive: per-resource
 #            grants on resources inside the drive are refused;
@@ -580,13 +592,118 @@ Content-Type: application/json
 HTTP 405
 
 
+# Taking rights away needs no permission from a policy: fewer permissions or an
+# earlier end, never a mix with something new.
 PUT {{base_url}}/api/grants/role
 Authorization: Bearer {{owner_token}}
 Content-Type: application/json
 {
   "subject":  { "type": "user", "id": "{{bob_user_id}}" },
   "resource": { "type": "folder", "id": "{{ext_folder_id}}" },
-  "role":     "viewer"
+  "role":     "commenter"
+}
+
+HTTP 200
+[Captures]
+bob_folder_grant_id: jsonpath "$[0].id"
+[Asserts]
+jsonpath "$[0].role" == "commenter"
+
+
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user", "id": "{{bob_user_id}}" },
+  "resource": { "type": "folder", "id": "{{ext_folder_id}}" },
+  "role":     "commenter",
+  "expires_at": "2099-01-01T00:00:00Z"
+}
+
+HTTP 200
+
+
+# A later end, and none at all.
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user", "id": "{{bob_user_id}}" },
+  "resource": { "type": "folder", "id": "{{ext_folder_id}}" },
+  "role":     "commenter",
+  "expires_at": "2100-01-01T00:00:00Z"
+}
+
+HTTP 405
+
+
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user", "id": "{{bob_user_id}}" },
+  "resource": { "type": "folder", "id": "{{ext_folder_id}}" },
+  "role":     "commenter"
+}
+
+HTTP 405
+
+
+# Contributor can create files, commenter cannot.
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user", "id": "{{bob_user_id}}" },
+  "resource": { "type": "folder", "id": "{{ext_folder_id}}" },
+  "role":     "contributor",
+  "expires_at": "2099-01-01T00:00:00Z"
+}
+
+HTTP 405
+
+
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user", "id": "{{bob_user_id}}" },
+  "resource": { "type": "folder", "id": "{{ext_folder_id}}" },
+  "role":     "editor",
+  "expires_at": "2098-01-01T00:00:00Z"
+}
+
+HTTP 405
+
+
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user", "id": "{{bob_user_id}}" },
+  "resource": { "type": "folder", "id": "{{ext_folder_id}}" },
+  "role":     "viewer",
+  "expires_at": "2099-01-01T00:00:00Z"
+}
+
+HTTP 200
+
+
+# Nothing to lower: the grant is not created again.
+DELETE {{base_url}}/api/grants/{{bob_folder_grant_id}}
+Authorization: Bearer {{owner_token}}
+
+HTTP 204
+
+
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user", "id": "{{bob_user_id}}" },
+  "resource": { "type": "folder", "id": "{{ext_folder_id}}" },
+  "role":     "viewer",
+  "expires_at": "2099-01-01T00:00:00Z"
 }
 
 HTTP 405
@@ -770,6 +887,43 @@ Content-Type: application/json
 HTTP 201
 
 
+# The member route follows the same rule: down yes, up no.
+PATCH {{base_url}}/api/drives/{{shared_drive_id}}/members/user/{{bob_user_id}}
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{ "role": "editor" }
+
+HTTP 200
+
+PATCH {{base_url}}/api/drives/{{shared_drive_id}}/policies
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "forbid_external_sharing": true }
+
+HTTP 200
+
+PATCH {{base_url}}/api/drives/{{shared_drive_id}}/members/user/{{bob_user_id}}
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{ "role": "viewer" }
+
+HTTP 200
+
+PATCH {{base_url}}/api/drives/{{shared_drive_id}}/members/user/{{bob_user_id}}
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{ "role": "editor" }
+
+HTTP 405
+
+PATCH {{base_url}}/api/drives/{{shared_drive_id}}/policies
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "forbid_external_sharing": false }
+
+HTTP 200
+
+
 # Authz gate — non-Owner role on a SHARED drive still can't change
 # policies. Add `dp_intruder` as Editor (bundle includes Update on
 # resources in the drive but NOT Manage), then have them try to
@@ -826,15 +980,14 @@ HTTP 200
 jsonpath "$.forbid_sharing" == true
 
 # `dp_owner` is already Owner; bob is Viewer; dp_intruder is
-# Editor. Re-grant dp_intruder Editor — UPSERT through
-# `set_member_role` — under `forbid_sharing=true`. The carve-out
-# means this still works.
+# Editor. Bob gets more under `forbid_sharing=true` (taking rights
+# away would pass any policy). The carve-out means this still works.
 POST {{base_url}}/api/drives/{{shared_drive_id}}/members
 Authorization: Bearer {{owner_token}}
 Content-Type: application/json
 {
-  "subject": { "type": "user", "id": "{{intruder_user_id}}" },
-  "role":    "editor"
+  "subject": { "type": "user", "id": "{{bob_user_id}}" },
+  "role":    "commenter"
 }
 
 HTTP 201

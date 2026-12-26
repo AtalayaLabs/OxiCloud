@@ -231,11 +231,6 @@ impl DriveManagementService {
 
         self.refuse_if_personal(drive_id, "set_member_role").await?;
 
-        // Here rather than in the grant handlers, so the member routes
-        // are held to the same policies. See `docs/plan/drive.md` §8.
-        self.refuse_grant_by_policy(caller_id, resource, Some(subject), expires_at)
-            .await?;
-
         // D5: `forbid_owner_role_change` — locks the Owner roster
         // against non-admin callers. Fires when this write would add a
         // new Owner (role == Owner) OR demote a current Owner
@@ -250,14 +245,29 @@ impl DriveManagementService {
         )
         .await?;
 
+        // A policy limits what is given, so taking away needs no permission from
+        // it. Here rather than in the grant handlers, so the member routes are
+        // held to the same policies. See `docs/plan/drive.md` §8.
+        let lowered = self
+            .authz
+            .lower_role(subject, role, resource, expires_at)
+            .await?;
+        if lowered.is_none() {
+            self.refuse_grant_by_policy(caller_id, resource, Some(subject), expires_at)
+                .await?;
+        }
+
         // Last-owner protection, checked and written in one transaction. An
         // expiry on the last owner counts too: it orphans the drive later.
         // Applies to admin-bypass as well.
-        let grant = self
-            .authz
-            .set_drive_role_keeping_owner(caller_id, drive_id, subject, role, expires_at)
-            .await?
-            .ok_or_else(|| last_owner_refused(drive_id, subject, caller_id))?;
+        let grant = match lowered {
+            Some(grant) => grant,
+            None => self
+                .authz
+                .set_drive_role_keeping_owner(caller_id, drive_id, subject, role, expires_at)
+                .await?
+                .ok_or_else(|| last_owner_refused(drive_id, subject, caller_id))?,
+        };
 
         // Drop the entire drive-role cache for this drive so the new
         // grant is visible on the very next `check` — without this, a
@@ -663,8 +673,9 @@ impl DriveManagementService {
 
     /// Every drive policy that bears on a grant write, for create and update
     /// alike: `POST /api/grants`, `PUT /api/grants/role` and all drive-member
-    /// routes go through here. A policy tightened after a grant exists leaves
-    /// that grant working, but any later write to it is held to the policy.
+    /// routes ask here. A policy tightened after a grant exists leaves that
+    /// grant working, but a later write is held to the policy, unless it only
+    /// takes rights away (`PgAclEngine::lower_role`; not for `POST /api/grants`).
     ///
     /// `subject` is `None` for an email recipient not resolved yet, so the
     /// refusal comes before an external account is provisioned for it.

@@ -735,15 +735,6 @@ pub async fn set_role(
         return AppError::from(e).into_response();
     }
 
-    // This is an upsert, so it creates grants too: same policies as POST.
-    if let Err(e) = state
-        .drive_management_service
-        .refuse_grant_by_policy(caller_id, resource, Some(subject), expires_at)
-        .await
-    {
-        return AppError::from(e).into_response();
-    }
-
     // Atomic role refresh. UNIQUE on (subject, resource) + ON CONFLICT
     // UPDATE in `set_role` turns this into a single UPSERT — no diff,
     // no race window. Returns the resulting role row.
@@ -761,10 +752,23 @@ pub async fn set_role(
             Err(e) => return AppError::from(e).into_response(),
         }
     } else {
-        match authz
-            .set_role(caller_id, subject, role, resource, expires_at)
-            .await
-        {
+        let written = async {
+            if let Some(grant) = authz
+                .lower_role(subject, role, resource, expires_at)
+                .await?
+            {
+                return Ok(grant);
+            }
+            // This is an upsert, so it creates grants too: same policies as POST.
+            state
+                .drive_management_service
+                .refuse_grant_by_policy(caller_id, resource, Some(subject), expires_at)
+                .await?;
+            authz
+                .set_role(caller_id, subject, role, resource, expires_at)
+                .await
+        };
+        match written.await {
             Ok(g) => g,
             Err(e) => return AppError::from(e).into_response(),
         }
