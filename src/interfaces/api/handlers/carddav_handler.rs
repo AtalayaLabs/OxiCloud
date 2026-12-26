@@ -112,7 +112,7 @@ async fn handle_carddav_methods_inner(
     let path = match (extract_user(&req), get_addressbook_service(&state)) {
         (Ok(user), Ok(svc)) if method.as_str() != "MKCOL" => {
             let user_id = user.id;
-            super::dav_paths::resolve_named_collection(path, |dav_uri| async move {
+            super::dav_paths::resolve_named_collection(path, &user.username, |dav_uri| async move {
                 svc.resolve_dav_uri(&dav_uri, user_id).await
             })
             .await?
@@ -997,6 +997,9 @@ async fn handle_proppatch(
     path: &str,
 ) -> Result<Response<Body>, AppError> {
     let user = extract_user(&req)?;
+    // Answer with the URI the client sent, not `path`, which a named
+    // collection (`{username}/work`) has already had rewritten to its id.
+    let request_path = req.uri().path().to_owned();
     let addressbook_service = get_addressbook_service(&state)?;
 
     let body_bytes = body::to_bytes(req.into_body(), MAX_CARDDAV_BODY)
@@ -1052,11 +1055,7 @@ async fn handle_proppatch(
         }
     }
 
-    let href = format!(
-        "{}/carddav/{}",
-        crate::common::config::server_base_path(),
-        path
-    );
+    let href = super::dav_paths::collection_href("carddav", &request_path, address_book_id);
     let mut response_body = Vec::new();
     crate::application::adapters::webdav_adapter::WebDavAdapter::generate_proppatch_response(
         &mut response_body,

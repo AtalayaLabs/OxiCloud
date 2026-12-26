@@ -402,6 +402,13 @@ impl AddressBookUseCase for ContactService {
             .contact_storage
             .create_address_book(address_book)
             .await?;
+        // Extended MKCOL may name the UUID of a deleted address book, and
+        // `role_grants` has no FK to `carddav.address_books` (cross-schema),
+        // so a grant the delete failed to revoke would apply to this new
+        // book. Start from no grants at all before seeding the Owner.
+        self.authz
+            .revoke_all_for_resource(Resource::AddressBook(*created_address_book.id()))
+            .await?;
         // Seed the Owner role_grant so the engine's cache warms on
         // the caller's first read. `set_role` is idempotent on the
         // unique key — a re-run is a no-op.
@@ -477,14 +484,23 @@ impl AddressBookUseCase for ContactService {
             .await?;
 
         self.contact_storage.delete_address_book(&id).await?;
-        // Wipe every grant on this book so a re-used UUID doesn't
-        // inherit stale ACLs. Storage DELETE won't cascade to
+        // Wipe every grant on this book. Storage DELETE won't cascade to
         // `storage.role_grants` — the legacy `carddav.address_book_shares`
-        // had an FK, `role_grants` doesn't (cross-schema).
-        let _ = self
+        // had an FK, `role_grants` doesn't (cross-schema). The book is gone
+        // either way, so a failure is logged rather than returned;
+        // `create_address_book` clears the grants again before an
+        // extended MKCOL re-uses this UUID.
+        if let Err(e) = self
             .authz
             .revoke_all_for_resource(Resource::AddressBook(id))
-            .await;
+            .await
+        {
+            tracing::warn!(
+                address_book_id = %id,
+                error = %e,
+                "address book deleted, but revoking its grants failed",
+            );
+        }
         Ok(())
     }
 
