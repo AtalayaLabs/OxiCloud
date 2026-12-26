@@ -440,7 +440,7 @@ async fn handle_propfind(
     // addressbook-home-set so clients (DAVx5, Apple Contacts) can locate the
     // address books. Depth 0 → only the root entry; Depth 1+ → also the books.
     if path.is_empty() {
-        let address_books = if depth == "0" {
+        let mut address_books = if depth == "0" {
             vec![]
         } else {
             addressbook_service
@@ -448,6 +448,11 @@ async fn handle_propfind(
                 .await
                 .map_err(AppError::from)?
         };
+        if propfind_request.prop_find_type.wants_ctag() {
+            addressbook_service
+                .attach_address_book_ctags(&mut address_books)
+                .await;
+        }
 
         let mut response_body = Vec::new();
         CardDavAdapter::generate_root_propfind_response(
@@ -498,9 +503,11 @@ async fn handle_propfind(
             .list_user_address_books(user.id)
             .await
             .map_err(AppError::from)?;
-        addressbook_service
-            .attach_address_book_ctags(&mut address_books)
-            .await;
+        if propfind_request.prop_find_type.wants_ctag() {
+            addressbook_service
+                .attach_address_book_ctags(&mut address_books)
+                .await;
+        }
 
         let user_part = path.split('/').next().unwrap_or(path);
         let base_href = format!(
@@ -532,9 +539,11 @@ async fn handle_propfind(
                 .get_address_book(address_book_id, user.id)
                 .await
                 .map_err(|e| AppError::not_found(format!("Address book not found: {}", e)))?;
-            addressbook_service
-                .attach_address_book_ctags(std::slice::from_mut(&mut address_book))
-                .await;
+            if propfind_request.prop_find_type.wants_ctag() {
+                addressbook_service
+                    .attach_address_book_ctags(std::slice::from_mut(&mut address_book))
+                    .await;
+            }
 
             // Depth-1 streams the contact listing page by page; depth-0
             // has no contact section and keeps the tiny buffered path.
