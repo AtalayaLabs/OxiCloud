@@ -591,6 +591,7 @@ pub async fn move_folder(
     responses(
         (status = 204, description = "Folder deleted"),
         (status = 404, description = "Folder not found", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 405, description = "The root folder of a drive", body = crate::interfaces::errors::ApiErrorBody),
     ),
     tag = "folders"
 )]

@@ -25,6 +25,7 @@ use crate::application::services::mount_dto::{
 };
 use crate::application::services::mount_registry::MountConfig;
 use crate::common::errors::{DomainError, ErrorKind};
+use crate::domain::entities::folder::Folder;
 use crate::domain::repositories::folder_repository::FolderRepository;
 use crate::domain::services::authorization::{
     Grant, Permission, Resource, ResourceKind, Role, Subject,
@@ -323,6 +324,31 @@ impl FolderService {
 
         FolderServiceStub
     }
+}
+
+/// A drive is its root folder: deleting it takes the drive and everything in
+/// it from every member, so not even an Owner may. `DELETE /api/drives/{id}`
+/// is the way, and it refuses a drive that is not empty.
+pub(crate) fn refuse_drive_root_delete(
+    folder: &Folder,
+    caller_id: Uuid,
+) -> Result<(), DomainError> {
+    if folder.parent_id().is_some() {
+        return Ok(());
+    }
+    tracing::info!(
+        target: "audit",
+        event = "delete.rejected",
+        reason = "drive_root",
+        caller_id = %caller_id,
+        resource_type = "folder",
+        resource_id = %folder.id(),
+        "👮🏻‍♂️ folder delete refused: target is a drive root",
+    );
+    Err(DomainError::operation_not_supported(
+        "Folder",
+        "The root folder of a drive cannot be deleted.",
+    ))
 }
 
 impl FolderUseCase for FolderService {
@@ -1166,6 +1192,9 @@ impl FolderUseCase for FolderService {
             )
             .await?;
 
+        let target = self.folder_storage.get_folder(id).await?;
+        refuse_drive_root_delete(&target, caller_id)?;
+
         // Snapshot the file ids BEFORE the bulk DELETE — the rows are gone
         // afterward. Failure to enumerate is non-fatal (logged in the repo
         // method); the delete proceeds and only file-id-keyed cleanup is
@@ -1176,15 +1205,10 @@ impl FolderUseCase for FolderService {
             .await
             .unwrap_or_default();
 
-        // Pre-delete snapshot for the bus publish — post-DELETE the
-        // row is gone and we can't recover `parent_id`. Best-effort;
-        // failures fall through to a silent skip below.
-        let publish_snapshot: Option<(Uuid, Uuid)> =
-            self.folder_storage.get_folder(id).await.ok().and_then(|f| {
-                let folder_uuid = Uuid::parse_str(f.id()).ok()?;
-                let parent_uuid = Uuid::parse_str(f.parent_id()?).ok()?;
-                Some((folder_uuid, parent_uuid))
-            });
+        // For the bus publish below; the row is gone by then.
+        let publish_snapshot = Uuid::parse_str(id)
+            .ok()
+            .zip(target.parent_id().and_then(|p| Uuid::parse_str(p).ok()));
 
         self.folder_storage.delete_folder(id).await.map_err(|e| {
             DomainError::internal_error(
