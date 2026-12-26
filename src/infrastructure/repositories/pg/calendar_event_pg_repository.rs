@@ -80,7 +80,7 @@ impl CalendarEventPgRepository {
         .bind(event.recurrence_id().copied())
         .execute(executor)
         .await
-        .map_err(|e| DomainError::database_error(format!("Failed to create calendar event: {}", e)))
+        .map_err(|e| super::write_error("Failed to create calendar event", e))
         .map(|_| ())
     }
 
@@ -161,9 +161,7 @@ impl CalendarEventRepository for CalendarEventPgRepository {
         .bind(event.id())
         .execute(&*self.pool)
         .await
-        .map_err(|e| {
-            DomainError::database_error(format!("Failed to update calendar event: {}", e))
-        })?;
+        .map_err(|e| super::write_error("Failed to update calendar event", e))?;
 
         // In a full implementation, we would retrieve the updated event
         // For simplicity, we return the same event we received

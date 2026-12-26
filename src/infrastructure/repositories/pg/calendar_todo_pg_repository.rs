@@ -113,7 +113,7 @@ impl CalendarTodoPgRepository {
         .bind(todo.updated_at())
         .execute(executor)
         .await
-        .map_err(|e| DomainError::database_error(format!("Failed to create calendar todo: {}", e)))
+        .map_err(|e| super::write_error("Failed to create calendar todo", e))
         .map(|_| ())
     }
 }

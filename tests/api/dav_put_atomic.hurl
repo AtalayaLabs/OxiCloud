@@ -227,9 +227,9 @@ Authorization: Bearer {{token}}
 Content-Type: text/vcard
 base64,QkVHSU46VkNBUkQNClZFUlNJT046My4wDQpVSUQ6YXRvbWljLWNhcmQNCkZOOkNhcmQgVmVyc2lvbiAzDQpOOkF0b21pYztDYXJkOzs7DQpOT1RFOmEAYg0KRU5EOlZDQVJEDQo=;
 
-HTTP *
+HTTP 400
 [Asserts]
-status >= 400
+jsonpath "$.error_type" == "InvalidInput"
 
 
 GET {{base_url}}/carddav/{{book_id}}/atomic-card.vcf
@@ -351,9 +351,9 @@ END:VTODO
 END:VCALENDAR
 ```
 
-HTTP *
+HTTP 400
 [Asserts]
-status >= 400
+jsonpath "$.error_type" == "InvalidInput"
 
 
 GET {{base_url}}/caldav/{{cal_id}}/atomic-task.ics
@@ -402,9 +402,9 @@ Authorization: Bearer {{token}}
 Content-Type: text/calendar; charset=utf-8
 base64,QkVHSU46VkNBTEVOREFSDQpWRVJTSU9OOjIuMA0KUFJPRElEOi0vL0h1cmwvL0VODQpCRUdJTjpWRVZFTlQNClVJRDphdG9taWMtc2VyaWVzDQpEVFNUQU1QOjIwMjcwMTAxVDA4MDAwMFoNCkRUU1RBUlQ6MjAyNzAxMDFUMDkwMDAwWg0KRFRFTkQ6MjAyNzAxMDFUMTAwMDAwWg0KU1VNTUFSWTpTZXJpZXMgMg0KUlJVTEU6RlJFUT1EQUlMWTtDT1VOVD01DQpFTkQ6VkVWRU5UDQpCRUdJTjpWRVZFTlQNClVJRDphdG9taWMtc2VyaWVzDQpEVFNUQU1QOjIwMjcwMTAxVDA4MDAwMFoNCkRUU1RBUlQ6MjAyNzAxMDNUMDkwMDAwWg0KRFRFTkQ6MjAyNzAxMDNUMTAwMDAwWg0KU1VNTUFSWTpNb3ZlZCAyDQpSRUNVUlJFTkNFLUlEOjIwMjcwMTAzVDA5MDAwMFoNCkRFU0NSSVBUSU9OOmEAYg0KRU5EOlZFVkVOVA0KRU5EOlZDQUxFTkRBUg0K;
 
-HTTP *
+HTTP 400
 [Asserts]
-status >= 400
+jsonpath "$.error_type" == "InvalidInput"
 
 
 GET {{base_url}}/caldav/{{cal_id}}/atomic-series.ics
@@ -415,6 +415,19 @@ HTTP 200
 body contains "SUMMARY:Series 1"
 body contains "SUMMARY:Moved 1"
 body not contains "Series 2"
+
+
+REPORT {{base_url}}/caldav/{{cal_id}}/
+Authorization: Bearer {{token}}
+Content-Type: application/xml
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:sync-collection xmlns:D="DAV:"><D:sync-token></D:sync-token><D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop></D:sync-collection>
+```
+
+HTTP 207
+[Captures]
+cal_sync: xpath "string(//*[local-name()='sync-token'])"
 
 
 # Replacing works, and a component that is there twice counts once.
@@ -455,6 +468,21 @@ HTTP 200
 body contains "SUMMARY:Series 3\r\n"
 body contains "SUMMARY:Moved 1"
 body not contains "Series 3a"
+
+
+REPORT {{base_url}}/caldav/{{cal_id}}/
+Authorization: Bearer {{token}}
+Content-Type: application/xml
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:sync-collection xmlns:D="DAV:"><D:sync-token>{{cal_sync}}</D:sync-token><D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop></D:sync-collection>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='response'])" == 1
+xpath "string(//*[local-name()='response']/*[local-name()='href'])" endsWith "/atomic-series.ics"
+xpath "string(//*[local-name()='getetag'])" != ""
 
 
 # A master that is no series any more drops its exceptions.
@@ -504,9 +532,9 @@ Authorization: Bearer {{token}}
 Content-Type: application/json
 { "summary": "Rest 2", "description": "a\u0000b", "start_time": "2027-02-01T09:00:00Z", "end_time": "2027-02-01T10:00:00Z", "all_day": false, "rrule": null, "timezone": "Europe/Paris", "location": null }
 
-HTTP *
+HTTP 400
 [Asserts]
-status >= 400
+jsonpath "$.error_type" == "InvalidInput"
 
 
 GET {{base_url}}/caldav/{{cal_id}}/{{event_uid}}.ics
