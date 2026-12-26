@@ -686,7 +686,7 @@ LIMIT $6"
     }
 }
 
-#[cfg(feature = "integration_tests")]
+#[cfg(all(test, feature = "integration_tests"))]
 #[allow(dead_code)]
 mod integration_tests {
     use super::*;
