@@ -7033,7 +7033,8 @@ export type UpdateProfileDto = {
 
 export type UpdateShareDto = {
     /**
-     * See [`CreateShareDto::expires_at`] for the lenient wire contract.
+     * Absent leaves the expiry alone; `null` removes it; a date sets it.
+     * See [`CreateShareDto::expires_at`] for the accepted forms.
      */
     expires_at?: string | null;
     /**
@@ -13861,7 +13862,7 @@ export type SetRoleData = {
 
 export type SetRoleErrors = {
     /**
-     * Drive resource: shared-drive last-owner demotion refused
+     * Expiry in the past, or shared-drive last-owner demotion refused
      */
     400: ApiErrorBody;
     /**
@@ -15852,6 +15853,10 @@ export type UpdateSharedLinkData = {
 };
 
 export type UpdateSharedLinkErrors = {
+    /**
+     * Expiry in the past, or invalid download cap
+     */
+    400: ApiErrorBody;
     /**
      * Share not found
      */

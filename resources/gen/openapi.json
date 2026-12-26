@@ -12993,7 +12993,7 @@
             }
           },
           "400": {
-            "description": "Drive resource: shared-drive last-owner demotion refused",
+            "description": "Expiry in the past, or shared-drive last-owner demotion refused",
             "content": {
               "application/json": {
                 "schema": {
@@ -16836,6 +16836,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ShareDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Expiry in the past, or invalid download cap",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
                 }
               }
             }
@@ -27136,7 +27146,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "See [`CreateShareDto::expires_at`] for the lenient wire contract."
+            "description": "Absent leaves the expiry alone; `null` removes it; a date sets it.\nSee [`CreateShareDto::expires_at`] for the accepted forms."
           },
           "max_downloads": {
             "type": [
