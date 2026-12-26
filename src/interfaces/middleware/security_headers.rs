@@ -37,6 +37,11 @@ use axum::response::Response;
 /// other should not behave differently.
 ///
 /// Notes on the loose-looking entries:
+///   * `script-src 'wasm-unsafe-eval'` — a worker is governed by the CSP on
+///     its own script response, not by the page's. Without it the upload
+///     workers cannot start their WASM and every file goes out as one POST,
+///     which a proxy with a body limit refuses (#672). WebAssembly only:
+///     `eval()` stays blocked.
 ///   * `style-src 'unsafe-inline'` — the frontend sets inline styles at
 ///     runtime (`element.style.display`); hashes cannot cover those.
 ///   * `media-src 'blob:'` — `blob:` video/audio playback.
@@ -55,7 +60,7 @@ use axum::response::Response;
 /// origin from the discovery document's `urlsrc`, so nothing here needs
 /// a wildcard. A cross-origin editor belongs in that page's policy.
 const APP_CSP: &str = "default-src 'self'; \
-     script-src 'self'; \
+     script-src 'self' 'wasm-unsafe-eval'; \
      worker-src 'self' blob:; \
      style-src 'self' 'unsafe-inline'; \
      img-src 'self' data: blob: https:; \
@@ -340,6 +345,17 @@ mod tests {
         // An absent directive must fail the test, not quietly compare an
         // empty set and pass.
         sources("default-src 'none'", "form-action");
+    }
+
+    /// #672: `/workers/deltaWorker.js` is served with this policy, and a
+    /// worker obeys its own response's CSP. The source was in the SPA's meta
+    /// policy only, so chunked upload silently fell back to a single POST.
+    #[test]
+    fn upload_workers_may_compile_wasm_but_not_eval() {
+        assert_eq!(
+            sources(APP_CSP, "script-src"),
+            set(&["'self'", "'wasm-unsafe-eval'"])
+        );
     }
 
     #[test]
