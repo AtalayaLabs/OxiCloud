@@ -115,7 +115,7 @@ location-trusted: true
 
 HTTP 200
 [Asserts]
-url matches "^{{base_url}}/login\\?login_error=group_not_allowed$"
+url matches "^{{base_url}}/login\\?login_error=groups_claim_missing$"
 
 
 POST {{oidc_issuer}}/control/userinfo-groups
