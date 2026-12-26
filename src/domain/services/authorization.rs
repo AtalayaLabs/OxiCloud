@@ -340,6 +340,12 @@ impl Role {
         }
     }
 
+    /// Whether this role allows nothing that `other` does not. Not an order:
+    /// commenter and contributor do not contain each other.
+    pub fn is_within(self, other: Role) -> bool {
+        self.expand().iter().all(|p| other.expand().contains(p))
+    }
+
     /// Lowercase discriminator — matches the SQL `role` ENUM values in
     /// `storage.role_grants` (after the `::text` cast).
     pub fn as_str(self) -> &'static str {
@@ -560,6 +566,15 @@ impl PageCursor for GrantCursor {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_role_is_within_another_by_its_permissions() {
+        assert!(Role::Commenter.is_within(Role::Editor));
+        assert!(Role::Viewer.is_within(Role::Viewer));
+        assert!(!Role::Contributor.is_within(Role::Commenter));
+        assert!(!Role::Commenter.is_within(Role::Contributor));
+        assert!(!Role::Owner.is_within(Role::Editor));
+    }
 
     #[test]
     fn subject_roundtrip() {

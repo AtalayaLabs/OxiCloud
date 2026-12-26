@@ -12678,7 +12678,7 @@
             }
           },
           "405": {
-            "description": "Drive resource: personal drives have immutable membership",
+            "description": "Refused by a drive policy, or drive resource: personal drives have immutable membership",
             "content": {
               "application/json": {
                 "schema": {
@@ -13013,7 +13013,7 @@
             }
           },
           "405": {
-            "description": "Drive resource: personal drives have immutable membership",
+            "description": "Refused by a drive policy, or drive resource: personal drives have immutable membership",
             "content": {
               "application/json": {
                 "schema": {
@@ -13058,8 +13058,38 @@
           "204": {
             "description": "Grant revoked (or did not exist)"
           },
+          "400": {
+            "description": "Drive resource: last owner cannot be removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller can read the resource but may not revoke grants on it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Caller lacks Share permission on the underlying resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Drive resource: personal drives have immutable membership",
             "content": {
               "application/json": {
                 "schema": {
@@ -16842,6 +16872,16 @@
           },
           "404": {
             "description": "Share not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Refused by the drive's public-link policy",
             "content": {
               "application/json": {
                 "schema": {
