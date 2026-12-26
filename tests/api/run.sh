@@ -83,6 +83,18 @@ for arg in "$@"; do
   esac
 done
 
+# `base_path_gates` needs a server mounted under a prefix, while every other
+# scenario expects the root, so it only runs when selected on its own. Must stay
+# below SERVER_PORT: with the prefix appended the port would be `8087/oxi`.
+BASE_PATH_SCENARIO=0
+if [[ " ${SELECTORS[*]-} " == *" base_path_gates "* ]]; then
+  (( ${#SELECTORS[@]} == 1 )) \
+    || die "base_path_gates changes the server's mount point — run it by itself"
+  BASE_PATH_SCENARIO=1
+  export OXICLOUD_BASE_PATH=/oxi
+  base_url="${base_url}${OXICLOUD_BASE_PATH}"
+fi
+
 # Phases invoked outside the hurl file list — the helper binaries and the
 # shell-driven checks. Needed up here so `--list` and the selector validation
 # below know about names that are not backed by a `$API_DIR/...` file: `dpop`
@@ -775,6 +787,10 @@ HURL_FILES=( \
   `# the file header), and that WILL need to be last.` \
   "$API_DIR/backend_consistency_azure.hurl"
 )
+
+if (( BASE_PATH_SCENARIO )); then
+  HURL_FILES+=("$API_DIR/base_path_gates.hurl")
+fi
 
 # The shell-driven scenarios, in the order they must run. Listed here purely so
 # `--list` can show them and selectors can pick them; each is still invoked at

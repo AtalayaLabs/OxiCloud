@@ -758,6 +758,7 @@ test-api:
     set -x
     set -euo pipefail
     ./tests/api/run.sh
+    ./tests/api/run.sh base_path_gates
     ./tests/webdav/run.sh
     ./tests/webdav-drive-root/run.sh
     ./tests/oidc/run.sh

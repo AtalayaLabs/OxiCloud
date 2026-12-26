@@ -902,6 +902,12 @@ jobs:
         env:
           BUILD_TARGET: release
 
+      # Same harness on a server mounted under OXICLOUD_BASE_PATH.
+      - name: Run base path access tests
+        run: bash tests/api/run.sh base_path_gates
+        env:
+          BUILD_TARGET: release
+
       - name: Run WebDAV tests
         run: bash tests/webdav/run.sh
         env:
