@@ -142,7 +142,19 @@ impl ThumbnailCacheKey {
 
 /// Re-exported from `image_decode`, which is now the single home for the
 /// decode bound so the transcode and face-analysis paths share this policy.
-use crate::infrastructure::services::image_decode::MAX_DECODE_PIXELS;
+use crate::infrastructure::services::image_decode::{MAX_ALLOC_BYTES, MAX_DECODE_PIXELS};
+
+/// Path twin of `BlobHandler::read_image_bytes`: size first, then the read.
+fn read_image_file(path: &Path) -> Result<Vec<u8>, ThumbnailError> {
+    let image_error = |e: std::io::Error| ThumbnailError::ImageError(e.to_string());
+    let size = std::fs::metadata(path).map_err(image_error)?.len();
+    if size > MAX_ALLOC_BYTES {
+        return Err(ThumbnailError::ImageError(format!(
+            "image too large to decode: {size} bytes exceeds {MAX_ALLOC_BYTES}"
+        )));
+    }
+    std::fs::read(path).map_err(image_error)
+}
 
 /// JPEG quality for the fallback codec.
 const JPEG_QUALITY: u8 = 80;
@@ -622,7 +634,7 @@ impl ThumbnailService {
                     tracing::warn!("Decode semaphore closed, skipping {}", file_id_owned);
                     return Bytes::new();
                 };
-                let original_data = match dedup.read_blob_bytes(&blob_hash_owned).await {
+                let original_data = match dedup.read_image_bytes(&blob_hash_owned).await {
                     Ok(bytes) => bytes,
                     Err(e) => {
                         tracing::warn!(
@@ -1317,8 +1329,7 @@ impl ThumbnailService {
         // Run image processing in blocking thread pool with timeout
         let spawn_result =
             tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ThumbnailError> {
-                let data =
-                    std::fs::read(&path).map_err(|e| ThumbnailError::ImageError(e.to_string()))?;
+                let data = read_image_file(&path)?;
                 Self::render_thumbnail_from_data(&data, size, format)
             });
 
@@ -1411,8 +1422,7 @@ impl ThumbnailService {
             // the blob variant, so this path gets both optimisations and there
             // is no duplicated decode/resize logic.
             let results = tokio::task::spawn_blocking(move || {
-                let data =
-                    std::fs::read(&path).map_err(|e| ThumbnailError::ImageError(e.to_string()))?;
+                let data = read_image_file(&path)?;
                 Self::render_all_thumbnails_from_data(&data, ThumbnailFormat::Webp)
             })
             .await;
@@ -1523,7 +1533,7 @@ impl ThumbnailService {
 
             // Read the source only now that a permit bounds how many of
             // these full-image buffers can exist at once.
-            let original_data = match dedup.read_blob_bytes(&blob_hash).await {
+            let original_data = match dedup.read_image_bytes(&blob_hash).await {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     tracing::warn!(

@@ -2144,9 +2144,18 @@ impl BlobHandler {
         // hex ↔ digest is bijective, so membership is identical to the old
         // `HashSet<String>`.
         let mut seen: HashSet<[u8; 32]> = HashSet::new();
+        let mut stream_error = None;
 
         while let Some(frame) = frames.next().await {
-            let data = frame?;
+            let data = match frame {
+                Ok(data) => data,
+                // The chunks written so far still get their rows below:
+                // without one the GC could never reclaim them.
+                Err(e) => {
+                    stream_error = Some(e);
+                    break;
+                }
+            };
             if data.len() > CDC_MAX_CHUNK {
                 return Err(DomainError::validation_error(format!(
                     "Chunk frame of {} bytes exceeds the {CDC_MAX_CHUNK}-byte maximum",
@@ -2193,7 +2202,10 @@ impl BlobHandler {
             })?;
         }
 
-        Ok(received)
+        match stream_error {
+            Some(e) => Err(e),
+            None => Ok(received),
+        }
     }
 
     /// Verification read for the delta commit: stream the proposed chunk
@@ -3363,6 +3375,21 @@ impl BlobHandler {
         }
 
         Ok(Bytes::from(data))
+    }
+
+    /// [`Self::read_blob_bytes`] for content about to be decoded as an image.
+    ///
+    /// The type is the uploader's claim, so a multi-GB "PNG" must be refused
+    /// on its size, before it is in memory. The limit is the decoder's own.
+    pub async fn read_image_bytes(&self, hash: &str) -> Result<Bytes, DomainError> {
+        use crate::infrastructure::services::image_decode::MAX_ALLOC_BYTES;
+        let size = self.blob_size(hash).await?;
+        if size > MAX_ALLOC_BYTES {
+            return Err(DomainError::validation_error(format!(
+                "image too large to decode: {size} bytes exceeds {MAX_ALLOC_BYTES}"
+            )));
+        }
+        self.read_blob_bytes(hash).await
     }
 
     /// Stream a blob to a temp file for extractors that only accept a
@@ -4829,6 +4856,32 @@ mod tests {
             "ref_count is back in the reap predicate — the counter must not be \
              able to delete data on its own"
         );
+    }
+
+    /// Thumbnails and face indexing read any blob typed `image/*` into RAM
+    /// whole, so a handful of multi-GB "photos" ran the server out of memory.
+    #[tokio::test]
+    async fn an_oversized_image_is_refused_before_it_is_read() {
+        use crate::infrastructure::services::image_decode::MAX_ALLOC_BYTES;
+        let handler = BlobHandler::new_stub();
+        for (hash, total_size) in [("big", MAX_ALLOC_BYTES + 1), ("ok", 5)] {
+            let manifest = ChunkManifest {
+                chunk_hashes: vec!["f".repeat(64)],
+                chunk_sizes: vec![total_size as i64],
+                total_size: total_size as i64,
+            };
+            handler
+                .manifest_cache
+                .insert(hash.to_owned(), Arc::new(manifest))
+                .await;
+        }
+        let kind = |hash| {
+            let handler = &handler;
+            async move { handler.read_image_bytes(hash).await.unwrap_err().kind }
+        };
+        assert_eq!(kind("big").await, ErrorKind::InvalidInput);
+        // Within the limit it goes on to read the (here missing) chunk.
+        assert_ne!(kind("ok").await, ErrorKind::InvalidInput);
     }
 
     /// The reap predicate must never match a manifest that some source still

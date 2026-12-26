@@ -185,6 +185,7 @@ pub async fn delta_negotiate(
         (status = 200, description = "Server-computed identity of every received frame, in order", body = DeltaChunksResponse),
         (status = 400, description = "Malformed framing, oversized frame, or oversized request", body = crate::interfaces::errors::ApiErrorBody),
         (status = 429, description = "Rate limited", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 507, description = "Too many uploaded chunks are still waiting for a commit", body = crate::interfaces::errors::ApiErrorBody),
     ),
     tag = "delta-upload"
 )]
@@ -198,7 +199,7 @@ pub async fn delta_upload_chunks(
     let response = state
         .applications
         .delta_upload_service
-        .receive_chunks(frames)
+        .receive_chunks(auth_user.id, frames)
         .await
         .map_err(AppError::from)?;
     Ok(Json(response))

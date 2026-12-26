@@ -218,7 +218,7 @@ async fn index_file(
     // blobs, and inherits the backend wrapper stack (encryption, retry,
     // cache) transparently. Peak process-heap = image size, already
     // bounded by `index_semaphore` above.
-    let bytes = dedup.read_blob_bytes(blob_hash).await?;
+    let bytes = dedup.read_image_bytes(blob_hash).await?;
     let detected = analyzer.analyze(&bytes).await?;
 
     let faces: Vec<Face> = detected

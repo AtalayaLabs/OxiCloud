@@ -10845,6 +10845,16 @@
                 }
               }
             }
+          },
+          "507": {
+            "description": "Too many uploaded chunks are still waiting for a commit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
