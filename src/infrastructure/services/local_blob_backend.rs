@@ -156,35 +156,51 @@ fn hash_prefix_slot(hash: &str) -> Option<usize> {
     Some(hex_prefix_symbol(*bytes.first()?)? * 22 + hex_prefix_symbol(*bytes.get(1)?)?)
 }
 
+/// A name next to `blob_path` for bytes that are not complete yet. Leftovers of
+/// a crash are removed at start by [`reap_replace_tmpfiles_in`].
+fn tmp_path_for(blob_path: &Path) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    blob_path.with_extension(format!("replace.{}.{counter}.tmp", std::process::id()))
+}
+
 /// Create `blob_path` and write `data` into it.
+///
+/// The file gets its name only when it is complete: an existing blob counts as
+/// stored content, so a write that is cut off must not leave one (Enoiko #193).
 ///
 /// Returns the open file handle so the caller decides the durability tier
 /// (fsync now vs. deferred batch sync), or `None` when the blob already
 /// existed (idempotent skip — content-addressed, so identical by definition).
+///
+/// One blocking task for all steps: a task for each made uploads a third slower.
 async fn write_blob_bytes(blob_path: &Path, data: &Bytes) -> Result<Option<File>, DomainError> {
-    // One atomic O_CREAT|O_EXCL open replaces the old stat-then-create pair:
-    // `AlreadyExists` IS the idempotent skip (content-addressed names mean an
-    // existing file has identical content), saving a syscall + a blocking-pool
-    // dispatch on every new chunk of every upload.
-    let mut file = match fs::File::options()
-        .write(true)
-        .create_new(true)
-        .open(blob_path)
-        .await
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
-        Err(e) => {
-            return Err(DomainError::internal_error(
-                "Blob",
-                format!("Failed to create blob file: {}", e),
-            ));
+    let (blob_path, data) = (blob_path.to_path_buf(), data.clone());
+    let written = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        use std::io::Write;
+        if blob_path.try_exists()? {
+            return Ok(None);
         }
-    };
-    file.write_all(data).await.map_err(|e| {
-        DomainError::internal_error("Blob", format!("Failed to write blob from bytes: {}", e))
-    })?;
-    Ok(Some(file))
+        let tmp_path = tmp_path_for(&blob_path);
+        let mut file = std::fs::File::create_new(&tmp_path)?;
+        // A link and not a rename: it never replaces the file of a parallel
+        // upload, which may be on the disk for good already.
+        let stored = file.write_all(&data).and_then(|()| {
+            match std::fs::hard_link(&tmp_path, &blob_path) {
+                Ok(()) => Ok(Some(file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+                // exFAT and some network shares have no links.
+                Err(_) => std::fs::rename(&tmp_path, &blob_path).map(|()| Some(file)),
+            }
+        });
+        let _ = std::fs::remove_file(&tmp_path);
+        stored
+    })
+    .await
+    .map_err(|e| DomainError::internal_error("Blob", format!("Blob write task: {e}")))?;
+    written
+        .map(|file| file.map(File::from_std))
+        .map_err(|e| DomainError::internal_error("Blob", format!("Failed to write blob file: {e}")))
 }
 
 /// Delete every `*.replace.*.tmp` file in `dir` (best-effort).
@@ -215,7 +231,15 @@ async fn reap_replace_tmpfiles_in(dir: &Path) {
         // to avoid nuking anything a future feature might drop next
         // to blobs. Requires the `.replace.` marker AND the `.tmp`
         // suffix; a plain `<hash>.blob` never matches.
-        if name_str.contains(".replace.") && name_str.ends_with(".tmp") {
+        // A young one may belong to an upload that is running right now: the
+        // consistency jobs call `initialize()` too.
+        if name_str.contains(".replace.")
+            && name_str.ends_with(".tmp")
+            && entry.metadata().await.is_ok_and(|m| {
+                m.modified()
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 60 * 60))
+            })
+        {
             let _ = fs::remove_file(entry.path()).await;
         }
     }
@@ -459,14 +483,8 @@ impl BlobStorageBackend for LocalBlobBackend {
             let blob_path = self.blob_path(&hash);
             let size = data.len() as u64;
 
-            if let Some(mut file) = write_blob_bytes(&blob_path, &data).await? {
-                // flush surfaces write errors (e.g. ENOSPC) that tokio
-                // would otherwise swallow on drop. It does NOT fsync —
-                // durability comes from the caller's later `sync_blobs`.
-                file.flush().await.map_err(|e| {
-                    DomainError::internal_error("Blob", format!("Failed to flush blob file: {}", e))
-                })?;
-            }
+            // No fsync: durability comes from the caller's later `sync_blobs`.
+            write_blob_bytes(&blob_path, &data).await?;
 
             Ok(size)
         })
@@ -499,15 +517,7 @@ impl BlobStorageBackend for LocalBlobBackend {
             // uniqueness under parallel replaces (rare — rotate is
             // sequential per-blob today, but future concurrency won't
             // corrupt).
-            static REPLACE_COUNTER: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
-            let counter = REPLACE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let tmp_path = blob_path.with_file_name(format!(
-                "{}.replace.{}.{}.tmp",
-                hash,
-                std::process::id(),
-                counter
-            ));
+            let tmp_path = tmp_path_for(&blob_path);
 
             // Create + write + fsync the tempfile. `create_new(true)`
             // stays here to catch the astronomically-unlikely case of
@@ -983,6 +993,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"durable chunk");
+    }
+
+    #[tokio::test]
+    async fn initialize_leaves_the_files_of_running_writes_alone() {
+        let directory = TempDir::new().unwrap();
+        let backend = LocalBlobBackend::new(directory.path());
+        backend.initialize().await.unwrap();
+        let blob = backend.blob_path(&blake3::hash(b"x").to_hex());
+        let (young, old) = (tmp_path_for(&blob), tmp_path_for(&blob));
+        for path in [&young, &old] {
+            std::fs::write(path, b"part").unwrap();
+        }
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+        let file = std::fs::File::options().write(true).open(&old).unwrap();
+        file.set_modified(long_ago).unwrap();
+        backend.initialize().await.unwrap();
+        assert!(young.exists());
+        assert!(!old.exists());
+    }
+
+    /// Enoiko #193: an existing file counts as stored content, so an upload that is
+    /// cut off must not leave a part of one under the final name.
+    #[tokio::test]
+    async fn a_write_that_is_cut_off_leaves_no_blob() {
+        let directory = TempDir::new().unwrap();
+        let backend = LocalBlobBackend::new(directory.path());
+        backend.initialize().await.unwrap();
+        let data = Bytes::from(vec![7u8; 16 * 1024 * 1024]);
+        let mut cut_off = 0;
+        for i in 0..80u64 {
+            let hash = blake3::hash(&i.to_le_bytes()).to_hex().to_string();
+            let write = backend.put_blob_from_bytes_unsynced(&hash, data.clone());
+            let wait = std::time::Duration::from_micros(i * 150);
+            cut_off += tokio::time::timeout(wait, write).await.is_err() as usize;
+            if let Ok(meta) = std::fs::metadata(backend.blob_path(&hash)) {
+                assert_eq!(meta.len(), data.len() as u64, "cut off after {wait:?}");
+            }
+        }
+        assert!(cut_off > 0, "no write was cut off");
     }
 
     /// 64-char fake hash with the given 2-char prefix (selects the prefix dir).
