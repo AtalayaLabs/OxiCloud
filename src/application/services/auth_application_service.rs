@@ -470,9 +470,7 @@ mod classify_email_verification_tests {
     // These are the exact strings the handler switches on to pick the
     // `login_error=<key>` for the /login redirect. If either literal
     // changes here without updating the handler, the redirect silently
-    // falls to `callback_denied` and the SPA shows the misleading
-    // "sign-in link expired" copy — exactly the regression this whole
-    // refactor was meant to prevent.
+    // falls to `sso_refused` and the SPA loses the targeted copy.
     #[test]
     fn reject_reasons_are_the_wire_keys_the_handler_switches_on() {
         assert_eq!(
@@ -662,6 +660,7 @@ pub enum OidcCallbackResult {
     ///   `email_verified=false` AND `OXICLOUD_REQUIRE_VERIFIED_EMAIL=true`.
     /// - `claim_absent_and_required` — IdP omitted the `email_verified`
     ///   claim AND `OXICLOUD_REQUIRE_VERIFIED_EMAIL=true`.
+    /// - `invalid_or_expired_state` — unknown, consumed or expired `state`.
     ///
     /// See `project_oidc_callback_error_specific_reasons` memory.
     Rejected { reason: &'static str },
@@ -6104,11 +6103,9 @@ impl AuthApplicationService {
                     reason = "invalid_or_expired_state",
                     "👮🏻‍♂️ OIDC callback with invalid/expired state token",
                 );
-                return Err(DomainError::new(
-                    ErrorKind::AccessDenied,
-                    "OIDC",
-                    "Invalid or expired OIDC state — possible CSRF attack. Please try logging in again.",
-                ));
+                return Ok(OidcCallbackResult::Rejected {
+                    reason: "invalid_or_expired_state",
+                });
             }
         };
         let (pkce_verifier, nonce, nc_flow_token, intent, redirect_uri) = (
@@ -6142,12 +6139,14 @@ impl AuthApplicationService {
         // 1. Exchange authorization code for tokens (with PKCE verifier)
         let token_set = oidc
             .exchange_code(code, &pkce_verifier, &redirect_uri)
-            .await?;
+            .await
+            .inspect_err(|e| audit_oidc_callback_rejected("token_exchange_failed", e))?;
 
         // 2. Validate ID token and extract claims (with nonce verification)
         let claims = oidc
             .validate_id_token(&token_set.id_token, Some(&nonce))
-            .await?;
+            .await
+            .inspect_err(|e| audit_oidc_callback_rejected("id_token_invalid", e))?;
 
         // 3. Try to enrich claims from UserInfo endpoint if email is missing
         let claims = if claims.email.is_none() {
@@ -6241,17 +6240,16 @@ impl AuthApplicationService {
                 // Return `Ok(Rejected)` rather than `Err(AccessDenied)` so
                 // the handler can map this specific `reason` to a distinct
                 // `login_error=<key>` on the /login redirect — instead of
-                // being lumped into the generic `callback_denied` bucket
-                // (which shows a misleading "sign-in link expired" toast).
+                // being lumped into the generic `sso_refused` bucket.
                 // See `project_oidc_callback_error_specific_reasons` memory.
                 //
                 // `decision.reason` on a reject-branch is guaranteed Some
                 // by `classify_email_verification`'s match arms; the fallback
-                // to "callback_denied" defends against a future refactor
+                // to "sso_refused" defends against a future refactor
                 // adding a reject branch without a reason (currently
                 // unreachable).
                 return Ok(OidcCallbackResult::Rejected {
-                    reason: decision.reason.unwrap_or("callback_denied"),
+                    reason: decision.reason.unwrap_or("sso_refused"),
                 });
             }
         }
@@ -6381,6 +6379,8 @@ impl AuthApplicationService {
                     .await?;
                 existing_user
             }
+            // A failed lookup is not a missing user.
+            Err(e) if e.kind != ErrorKind::NotFound => return Err(e),
             Err(_) => {
                 // User doesn't exist by federation subject — try to
                 // match by email under the same normalization the
@@ -6397,8 +6397,7 @@ impl AuthApplicationService {
                 let candidates = self
                     .user_storage
                     .list_users_by_normalized_email(&normalized)
-                    .await
-                    .unwrap_or_default();
+                    .await?;
 
                 if candidates.len() > 1 {
                     tracing::warn!(
@@ -6506,11 +6505,13 @@ impl AuthApplicationService {
                 } else {
                     // No email match — JIT provision (existing behavior).
                     if !oidc_config.auto_provision {
-                        return Err(DomainError::new(
+                        let refusal = DomainError::new(
                             ErrorKind::AccessDenied,
                             "OIDC",
                             "Auto-provisioning is disabled. Contact admin to create your account.",
-                        ));
+                        );
+                        audit_oidc_callback_rejected("auto_provision_disabled", &refusal);
+                        return Err(refusal);
                     }
 
                     // Determine role from OIDC groups
@@ -6795,6 +6796,16 @@ impl AuthApplicationService {
     // UserLifecycleHook migration — home-folder provisioning is now
     // owned by `PersonalDriveLifecycleHook` in folder_service.rs and runs
     // via `dispatch_created` / `dispatch_login`.
+}
+
+fn audit_oidc_callback_rejected(reason: &'static str, error: &DomainError) {
+    tracing::info!(
+        target: "audit",
+        event = "oidc.callback_rejected",
+        reason = reason,
+        error = %error,
+        "👮🏻‍♂️ OIDC callback rejected",
+    );
 }
 
 fn oidc_login_role(

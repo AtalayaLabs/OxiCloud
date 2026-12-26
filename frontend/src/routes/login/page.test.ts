@@ -138,6 +138,17 @@ it('exchanges an oidc code on mount and redirects', async () => {
 	await waitFor(() => expect(goto).toHaveBeenCalled());
 });
 
+// #675: a failed exchange dropped the user on a bare login form, with no hint
+// that the SSO sign-in had failed.
+it('says so when the oidc code exchange fails', async () => {
+	pageState.url = new URL('http://localhost/login?oidc_code=used');
+	m(auth.exchangeOidcCode).mockResolvedValue(null);
+	render(LoginPage);
+	await waitFor(() => expect(auth.exchangeOidcCode).toHaveBeenCalledWith('used'));
+	await waitFor(() => expect(screen.queryByTestId('login-error-notice')).not.toBeNull());
+	expect(screen.getByTestId('login-error-notice').textContent).toContain("couldn't complete");
+});
+
 it('skips the form when already authenticated', async () => {
 	// The existing-session probe is gated on `hasSessionHint()` — no
 	// `oxicloud_csrf` cookie ⇒ probe is skipped and no `fetchMe` fires

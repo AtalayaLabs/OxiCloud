@@ -10674,15 +10674,19 @@ export type OidcBackchannelLogoutResponse = OidcBackchannelLogoutResponses[keyof
 export type OidcCallbackData = {
     body?: never;
     path?: never;
-    query: {
+    query?: {
         /**
          * Authorization code from the OIDC provider
          */
-        code: string;
+        code?: string;
         /**
          * CSRF state value echoed by the provider
          */
-        state: string;
+        state?: string;
+        /**
+         * Sent instead of `code` when the provider refused the sign-in
+         */
+        error?: string;
     };
     url: '/api/auth/oidc/callback';
 };
