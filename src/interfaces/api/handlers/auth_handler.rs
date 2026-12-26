@@ -374,31 +374,40 @@ pub async fn register(
                 );
             }
             // Password signup that will need a confirmed address:
-            // mail the verification link. Best-effort as above — the
-            // first login re-sends it once the cooldown has passed.
-            if verify_on_register && let Some(invite) = state.magic_link_invite_service.as_ref() {
-                let sent = match auth_service
-                    .auth_application_service
-                    .find_user_by_email(&email)
-                    .await
-                {
-                    Ok(created) => {
-                        invite
-                            .send_verification_link_authenticated(&created, &challenge)
-                            .await
+            // mail the verification link. Best-effort as above — a failed
+            // send leaves no pending token, so the first login re-sends it.
+            //
+            // Sent in the background: the account exists already, and
+            // awaiting SMTP here would hold the response for as long as
+            // the mail server takes — up to its timeout when it is down,
+            // long enough for a proxy to give up and show an error — and
+            // would make a fresh signup measurably slower than a
+            // collision, which answers the same `uniform_ok` at once.
+            if verify_on_register && let Some(invite) = state.magic_link_invite_service.clone() {
+                let auth_app = auth_service.auth_application_service.clone();
+                let email = email.clone();
+                let challenge = challenge.clone();
+                let user_id = user.id.clone();
+                tokio::spawn(async move {
+                    let sent = match auth_app.find_user_by_email(&email).await {
+                        Ok(created) => {
+                            invite
+                                .send_verification_link_authenticated(&created, &challenge)
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = sent {
+                        tracing::warn!(
+                            target: "audit",
+                            event = "auth.register_verification_mail_failed",
+                            user_id = %user_id,
+                            email = %email,
+                            error = %e,
+                            "register: verification link send failed (user created)",
+                        );
                     }
-                    Err(e) => Err(e),
-                };
-                if let Err(e) = sent {
-                    tracing::warn!(
-                        target: "audit",
-                        event = "auth.register_verification_mail_failed",
-                        user_id = %user.id,
-                        email = %email,
-                        error = %e,
-                        "register: verification link send failed (user created)",
-                    );
-                }
+                });
             }
             if smtp_enabled {
                 // Anti-enumeration mode: hide success-vs-collision behind

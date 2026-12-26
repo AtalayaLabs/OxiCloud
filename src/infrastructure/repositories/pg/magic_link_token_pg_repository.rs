@@ -133,6 +133,15 @@ impl MagicLinkTokenRepository for MagicLinkTokenPgRepository {
         Ok(result.rows_affected() == 1)
     }
 
+    async fn delete(&self, id: Uuid) -> Result<bool, DomainError> {
+        let result = sqlx::query("DELETE FROM auth.magic_link_tokens WHERE id = $1")
+            .bind(id)
+            .execute(self.pool.as_ref())
+            .await
+            .map_err(|e| DomainError::internal_error("MagicLinkToken", format!("delete: {}", e)))?;
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn latest_pending_login_issued_at(
         &self,
         user_id: Uuid,

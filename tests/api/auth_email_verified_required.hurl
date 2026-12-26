@@ -222,8 +222,13 @@ HTTP 200
 [Captures]
 reg_cookie: header "set-cookie" regex "oxicloud_magic_request=([^;]+)"
 
+# The register handler mails in the background (it must not hold the
+# response for the SMTP server), so the capture may land a moment later.
 GET {{base_url}}/api/admin/smtp/test/captured?to=verify-on-register@example.com
 Authorization: Bearer {{owner_token}}
+[Options]
+retry: 20
+retry-interval: 250
 
 HTTP 200
 [Captures]

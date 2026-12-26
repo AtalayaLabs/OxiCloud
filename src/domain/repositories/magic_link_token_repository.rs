@@ -47,6 +47,13 @@ pub trait MagicLinkTokenRepository: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<Option<DateTime<Utc>>, DomainError>;
 
+    /// Delete one token by id, whatever its status. Used when the mail
+    /// carrying a freshly minted token could not be sent: the token was
+    /// never delivered, and left pending it would count as "recently
+    /// sent" and suppress the resend that should follow. Returns whether
+    /// a row was removed.
+    async fn delete(&self, id: Uuid) -> Result<bool, DomainError>;
+
     /// Delete every token that has expired (status pending, expires_at
     /// in the past). Returns the number of rows removed; called from a
     /// background sweeper that runs on a slow cadence (≤ once per hour).
