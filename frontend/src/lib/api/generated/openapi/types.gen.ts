@@ -12758,6 +12758,10 @@ export type DeltaUploadChunksErrors = {
      * Rate limited
      */
     429: ApiErrorBody;
+    /**
+     * Too many uploaded chunks are still waiting for a commit
+     */
+    507: ApiErrorBody;
 };
 
 export type DeltaUploadChunksError = DeltaUploadChunksErrors[keyof DeltaUploadChunksErrors];
