@@ -11,7 +11,10 @@ import { allowConsole } from '$lib/testing/allowConsole';
 // backoff, breaker trips. See the console gate in `vitest-setup.ts`.
 allowConsole('warn', 'need-ticket timeouts, reconnect scheduling and breaker trips');
 
+import { MessageChannel as NodeMessageChannel } from 'node:worker_threads';
 import { WsBusTransport } from './ws-bus-transport';
+import { WorkerCore } from './worker-core';
+import type { PortWorkerToTabMessage } from './port-protocol';
 import type { ConnectionState } from './client-interface';
 
 // ============================================================
@@ -613,4 +616,116 @@ it('reports a refused replay as revoked', async () => {
 	const third = await connect({ result: { subscribed: 'folder:A' } });
 	expect(third.sent).toHaveLength(1);
 	expect(third.sent[0]).toContain('folder:A');
+});
+
+// With the real worker on top: it forgot the topic when the first connection
+// failed, so the tab looked connected and never got another event or notice.
+describe('WsBusTransport + WorkerCore — first connection fails', () => {
+	const closers: Array<() => void> = [];
+	afterEach(() => closers.splice(0).forEach((close) => close()));
+
+	function setup() {
+		const { t, needs } = makeTransport();
+		const core = new WorkerCore(t, 'test');
+		return {
+			t,
+			tab() {
+				const ch = new NodeMessageChannel();
+				const got: PortWorkerToTabMessage[] = [];
+				ch.port1.on('message', (m) => got.push(m as PortWorkerToTabMessage));
+				closers.push(() => ch.port1.close());
+				const port = ch.port2 as unknown as MessagePort;
+				core.registerPort(port);
+				return {
+					kinds: () => got.map((m) => m.kind),
+					nack: () => got.find((m) => m.kind === 'nack')?.error.message,
+					subscribe: () =>
+						void core.handlePortMessage(port, { kind: 'subscribe', reqId: 1, topic: 'folder:A' }),
+					unsubscribe: () =>
+						void core.handlePortMessage(port, { kind: 'unsubscribe', topic: 'folder:A' })
+				};
+			},
+			async socket() {
+				await flushN();
+				t.provideTicket('sp', needs.at(-1)!);
+				await flushN();
+				return FakeSocket.instances.at(-1)!;
+			},
+			async drop(ws: FakeSocket) {
+				const asked = needs.length;
+				ws.fireClose(1006);
+				await flushN();
+				// No further: the worker drops tabs that stay silent for minutes.
+				while (needs.length === asked) vi.advanceTimersByTime(100);
+			},
+			async answer(ws: FakeSocket, body: object) {
+				ws.fireOpen();
+				await flushN();
+				const { id } = JSON.parse(ws.sent[0] as string) as { id: number };
+				ws.fireMessage(JSON.stringify({ jsonrpc: '2.0', id, ...body }));
+				await flushN();
+			},
+			async notify(ws: FakeSocket) {
+				for (const [method, params] of [
+					['rt.event', { topic: 'folder:A', event: 'x' }],
+					['rt.revoked', { topic: 'folder:A', reason: 'grant_revoked' }]
+				])
+					ws.fireMessage(JSON.stringify({ jsonrpc: '2.0', method, params }));
+				await flushN();
+			}
+		};
+	}
+	const ACK = { result: { subscribed: 'folder:A' } };
+
+	it.each([
+		['before it opened', false, 1],
+		['before the answer', true, 1],
+		['several times in a row', false, 4]
+	])('events and notices reach every tab when it drops %s', async (_, opened, times) => {
+		const bus = setup();
+		const first = bus.tab();
+		const second = bus.tab();
+		first.subscribe();
+		for (let i = 0; i < times; i++) {
+			const ws = await bus.socket();
+			if (opened) ws.fireOpen();
+			await bus.drop(ws);
+		}
+		expect(first.nack()).toBe('ws_closed');
+		second.subscribe();
+		await flushN();
+		// Joined during the outage: told to wait, like the first one.
+		expect(second.nack()).toBe('ws_closed');
+
+		const ws = await bus.socket();
+		await bus.answer(ws, ACK);
+		await bus.notify(ws);
+		for (const tab of [first, second])
+			expect(tab.kinds()).toEqual(
+				expect.arrayContaining(['subscribe-refresh', 'event', 'revoked'])
+			);
+	});
+
+	it('both tabs hear a refusal', async () => {
+		const bus = setup();
+		const tabs = [bus.tab(), bus.tab()];
+		for (const tab of tabs) tab.subscribe();
+		const ws = await bus.socket();
+		await bus.answer(ws, { error: { code: -32001, message: 'no_read' } });
+		for (const tab of tabs) expect(tab.nack()).toBe('no_read');
+	});
+
+	it('a tab that left during the outage is not subscribed again', async () => {
+		const bus = setup();
+		const tab = bus.tab();
+		tab.subscribe();
+		await bus.drop(await bus.socket());
+		tab.unsubscribe();
+		void bus.t.subscribe('folder:B').catch(() => {});
+		const ws = await bus.socket();
+		ws.fireOpen();
+		await flushN();
+		expect(ws.sent.join()).toContain('folder:B');
+		expect(ws.sent.join()).not.toContain('folder:A');
+	});
 });
