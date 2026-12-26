@@ -312,3 +312,19 @@ it('deletes the selected contact only after the confirm click', async () => {
 	await waitFor(() => expect(screen.queryByTestId('contacts-form')).toBeNull());
 	expect(screen.queryByTestId('contacts-row-c1')).toBeNull();
 });
+
+// #971: `photo_url` was sent by the server and never shown.
+it('shows the picture of a contact, and initials when it does not load', async () => {
+	m(listContacts).mockResolvedValue([contact({ photo_url: 'https://e.org/ada.png' })]);
+	render(ContactsPage);
+	const row = await screen.findByTestId('contacts-row-c1');
+	const photos = () => document.querySelectorAll<HTMLImageElement>('.avatar__photo');
+	// The row and the detail header.
+	await waitFor(() => expect(photos()).toHaveLength(2));
+	expect(photos()[0].src).toBe('https://e.org/ada.png');
+	expect(photos()[0].getAttribute('referrerpolicy')).toBe('no-referrer');
+
+	await fireEvent.error(photos()[0]);
+	expect(photos()).toHaveLength(0);
+	expect(row.querySelector('.avatar')?.textContent?.trim()).toBe('AL');
+});

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import ConfirmButton from '$lib/components/ConfirmButton.svelte';
 	import Icon from '$lib/icons/Icon.svelte';
@@ -121,6 +122,9 @@
 			.map((w) => w[0]?.toUpperCase() ?? '')
 			.join('');
 	}
+
+	/** Pictures that did not load; their contacts show initials again. */
+	const brokenPhotos = new SvelteSet<string>();
 
 	async function loadBooks() {
 		loadingBooks = true;
@@ -456,6 +460,25 @@
 	});
 </script>
 
+{#snippet avatar(contact: Contact, large: boolean)}
+	{@const photo = contact.photo_url}
+	<span class="avatar" class:avatar--lg={large} aria-hidden="true">
+		{#if photo && !brokenPhotos.has(photo)}
+			<!-- No referrer: the host may not be ours. -->
+			<img
+				class="avatar__photo"
+				src={photo}
+				alt=""
+				loading="lazy"
+				referrerpolicy="no-referrer"
+				onerror={() => brokenPhotos.add(photo)}
+			/>
+		{:else}
+			{initials(contact)}
+		{/if}
+	</span>
+{/snippet}
+
 <svelte:head><title>{t('nav.contacts', 'Contacts')} · OxiCloud</title></svelte:head>
 
 <div class="contacts" class:contacts--detail={mobileDetail}>
@@ -636,7 +659,7 @@
 									aria-current={contact.id === selectedId ? 'true' : undefined}
 									data-testid={`contacts-row-${contact.id}`}
 								>
-									<span class="avatar" aria-hidden="true">{initials(contact)}</span>
+									{@render avatar(contact, false)}
 									<span class="contact-row__text">
 										<span class="contact-row__name">{displayName(contact)}</span>
 										{#if parts && parts !== displayName(contact)}
@@ -956,7 +979,7 @@
 							>
 								<Icon name="chevron-left" />
 							</button>
-							<span class="avatar avatar--lg" aria-hidden="true">{initials(selected)}</span>
+							{@render avatar(selected, true)}
 							<div>
 								<h2>{displayName(selected)}</h2>
 								{#if selected.organization || selected.title}
@@ -1279,6 +1302,7 @@
 		display: grid;
 		place-items: center;
 		flex: 0 0 auto;
+		overflow: hidden;
 		width: 2rem;
 		height: 2rem;
 		border-radius: var(--radius-full);
@@ -1286,6 +1310,12 @@
 		color: var(--color-accent-text);
 		font-weight: var(--weight-semibold);
 		font-size: var(--text-sm);
+	}
+
+	.avatar__photo {
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
 	}
 
 	.avatar--lg {
