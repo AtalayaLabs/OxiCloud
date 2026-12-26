@@ -522,6 +522,19 @@ it('sends cleared OIDC fields as empty strings and shows the reloaded values', a
 	expect(value('admin-groups')).toBe('');
 });
 
+// The failed reload was overwritten by "Settings saved.", so the old values in
+// the form passed for the ones in effect.
+it('says so when the OIDC settings were saved but not reloaded', async () => {
+	m(admin.saveOidc).mockClear().mockResolvedValue(undefined);
+	setTab('oidc');
+	render(AdminPage);
+	const form = await screen.findByTestId('admin-oidc-form');
+	m(admin.getOidcSettings).mockRejectedValue(new Error('offline'));
+	await fireEvent.submit(form);
+	expect(await screen.findByText(/loading them again failed/)).toBeTruthy();
+	expect(screen.queryByText('Settings saved.')).toBeNull();
+});
+
 // #251: the enable toggle stayed editable under OXICLOUD_OIDC_ENABLED, so a
 // save "succeeded" while the env value silently won.
 it('locks OIDC checkboxes pinned by an env var', async () => {
