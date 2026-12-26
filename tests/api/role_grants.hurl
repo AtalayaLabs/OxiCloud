@@ -316,6 +316,94 @@ HTTP 200
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 8b — #640: a past expiry is refused on both grant doors.
+#           It used to answer 201/200 and cut renee off at once.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/grants
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "subject": { "type": "user", "id": "{{renee_user_id}}" },
+  "resource": { "type": "folder", "id": "{{test_folder_id}}" },
+  "role": "editor",
+  "expires_at": "2020-01-01T00:00:00Z"
+}
+
+HTTP 400
+
+
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "subject": { "type": "user", "id": "{{renee_user_id}}" },
+  "resource": { "type": "folder", "id": "{{test_folder_id}}" },
+  "role": "editor",
+  "expires_at": "2020-01-01T00:00:00Z"
+}
+
+HTTP 400
+
+
+GET {{base_url}}/api/files/{{test_file_id}}
+Authorization: Bearer {{renee_token}}
+
+HTTP 200
+
+
+# A lapsed grant keeps the expiry it has when only its role changes; any
+# other past date is refused.
+POST {{base_url}}/api/grants
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "subject": { "type": "user", "id": "{{sam_user_id}}" },
+  "resource": { "type": "file", "id": "{{test_file_id}}" },
+  "role": "viewer",
+  "expires_at": "{{newDate}}"
+}
+
+HTTP 201
+[Captures]
+lapsed_expiry: jsonpath "$.grants[0].expires_at"
+
+
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "subject": { "type": "user", "id": "{{sam_user_id}}" },
+  "resource": { "type": "file", "id": "{{test_file_id}}" },
+  "role": "editor",
+  "expires_at": "{{lapsed_expiry}}"
+}
+
+HTTP 200
+
+
+# An email invitation is refused before the account is provisioned.
+POST {{base_url}}/api/grants
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "subject": { "type": "email", "email": "past-expiry@externalcompany.com" },
+  "resource": { "type": "folder", "id": "{{test_folder_id}}" },
+  "role": "viewer",
+  "expires_at": "2020-01-01T00:00:00Z"
+}
+
+HTTP 400
+
+
+GET {{base_url}}/api/admin/users?limit=500
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+body not contains "past-expiry@externalcompany.com"
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 9 — My Shares response shape: the outgoing-resources endpoint
 #          must emit role strings from the new roster ("viewer" /
 #          "editor" / "owner"), never the legacy "admin".

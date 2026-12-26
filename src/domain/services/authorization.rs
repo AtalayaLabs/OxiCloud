@@ -6,6 +6,7 @@
 //! maps them to / from `storage.role_grants` rows.
 
 use crate::application::dtos::cursor::PageCursor;
+use crate::domain::errors::DomainError;
 use std::fmt;
 use uuid::Uuid;
 
@@ -413,6 +414,24 @@ impl Grant {
     }
 }
 
+/// How far behind server time a requested expiry may sit: absorbs the clock
+/// drift of a client that means "now", nothing more.
+const EXPIRY_PAST_SLACK_SECS: i64 = 300;
+
+/// Refuse an expiry that has already passed: the grant or link would be
+/// reported as created and never work (#640).
+pub fn validate_expiry(
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), DomainError> {
+    match expires_at {
+        Some(ts) if (now - ts).num_seconds() > EXPIRY_PAST_SLACK_SECS => Err(
+            DomainError::validation_error("The expiry date must not be in the past."),
+        ),
+        _ => Ok(()),
+    }
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // ResourceKind — type-only discriminator (no id), used for filtering queries
 // ════════════════════════════════════════════════════════════════════════════
@@ -595,5 +614,19 @@ mod tests {
             assert_eq!(Permission::parse(p.as_str()), Some(p));
         }
         assert!(Permission::parse("administrate").is_none());
+    }
+
+    #[test]
+    fn expiry_in_the_past_is_refused() {
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let at = |secs| Some(now + chrono::Duration::seconds(secs));
+
+        for ok in [None, at(86_400), at(0), at(-EXPIRY_PAST_SLACK_SECS)] {
+            assert!(validate_expiry(ok, now).is_ok(), "{ok:?}");
+        }
+        for past in [at(-EXPIRY_PAST_SLACK_SECS - 1), at(-86_400)] {
+            let err = validate_expiry(past, now).unwrap_err();
+            assert_eq!(err.kind, crate::domain::errors::ErrorKind::InvalidInput);
+        }
     }
 }

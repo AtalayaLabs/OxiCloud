@@ -94,6 +94,37 @@ it('changes a grant role from the kebab menu', async () => {
 	);
 });
 
+// The role change used to resend the expiry cut to its day, moving the instant.
+it('keeps the exact expiry when only the role changes', async () => {
+	const item = grantItem();
+	const expires_at = '2099-05-06T15:30:00Z';
+	m(fetchMyShares).mockResolvedValue({
+		items: [{ ...item, grants: [{ ...item.grants[0], expires_at }] }],
+		next_cursor: null
+	});
+	m(updateGrantRole).mockResolvedValue(undefined);
+	render(SharedPage);
+	await fireEvent.click(await screen.findByTestId('shared-kebab-g1'));
+	await fireEvent.click(await screen.findByTestId('shared-role-editor-g1'));
+	await waitFor(() => expect(m(updateGrantRole).mock.calls[0]?.[3]).toBe(expires_at));
+});
+
+// #640: this menu had no past-date guard at all.
+it('does not send a past expiry', async () => {
+	m(fetchMyShares).mockResolvedValue({ items: [grantItem()], next_cursor: null });
+	m(updateGrantRole).mockResolvedValue(undefined);
+	render(SharedPage);
+	await fireEvent.click(await screen.findByTestId('shared-kebab-g1'));
+	const input = await screen.findByTestId('shared-expiry-g1-input');
+	await fireEvent.change(input, { target: { value: '2020-01-01' } });
+	expect(updateGrantRole).not.toHaveBeenCalled();
+	// Left on screen, it would look saved while access goes on.
+	await fireEvent.blur(input);
+	expect((input as HTMLInputElement).value).toBe('');
+	await fireEvent.change(input, { target: { value: '2099-01-01' } });
+	await waitFor(() => expect(updateGrantRole).toHaveBeenCalledTimes(1));
+});
+
 it('revokes access from the kebab menu', async () => {
 	m(fetchMyShares).mockResolvedValue({ items: [grantItem()], next_cursor: null });
 	m(revokeGrant).mockResolvedValue(undefined);

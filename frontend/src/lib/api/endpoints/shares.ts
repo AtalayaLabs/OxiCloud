@@ -2,6 +2,7 @@
 import { apiErrorFromResponse, apiFetch } from '$lib/api/client';
 import { getCsrfHeaders } from '$lib/api/csrf';
 import type { ItemType, ShareItem } from '$lib/api/types';
+import { expiryToIso } from '$lib/utils/dateInput';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
@@ -11,7 +12,7 @@ export interface CreateShareInput {
 	itemName?: string | null;
 	itemType: ItemType;
 	password?: string | null;
-	/** ISO date string or null; converted to epoch seconds for the wire. */
+	/** YYYY-MM-DD or null; the link lasts until that day ends locally. */
 	expiresAt?: string | null;
 	/** Optional cap on content downloads. Omit or null for unlimited. */
 	maxDownloads?: number | null;
@@ -23,10 +24,7 @@ export async function createShare(input: CreateShareInput): Promise<ShareItem> {
 		item_name: input.itemName ?? null,
 		item_type: input.itemType,
 		password: input.password || null,
-		// Server accepts RFC 3339 UTC (`DateTime<Utc>` on the wire).
-		// Normalise via `Date.toISOString()` so the server always sees the
-		// same canonical form regardless of what the caller passed in.
-		expires_at: input.expiresAt ? new Date(input.expiresAt).toISOString() : null,
+		expires_at: expiryToIso(input.expiresAt),
 		max_downloads: input.maxDownloads ?? null
 	};
 	const res = await apiFetch('/api/shares', {
@@ -59,7 +57,7 @@ export async function getShareById(shareId: string): Promise<ShareItem> {
 export interface UpdateShareInput {
 	/** `null` clears the password; omit to leave it unchanged. */
 	password?: string | null;
-	/** ISO date string clears/sets; converted to epoch seconds. `null` clears. */
+	/** YYYY-MM-DD sets, `null` clears; omit to leave it unchanged. */
 	expiresAt?: string | null;
 	/** Number sets the cap, `null` removes it; omit to leave it unchanged. */
 	maxDownloads?: number | null;
@@ -76,10 +74,7 @@ export async function updateShare(shareId: string, input: UpdateShareInput): Pro
 		max_downloads?: number | null;
 	} = {};
 	if (input.password !== undefined) body.password = input.password;
-	if (input.expiresAt !== undefined) {
-		// Server now accepts RFC 3339 UTC strings.
-		body.expires_at = input.expiresAt ? new Date(input.expiresAt).toISOString() : null;
-	}
+	if (input.expiresAt !== undefined) body.expires_at = expiryToIso(input.expiresAt);
 	if (input.maxDownloads !== undefined) body.max_downloads = input.maxDownloads;
 	const res = await apiFetch(`/api/shares/${encodeURIComponent(shareId)}`, {
 		method: 'PUT',

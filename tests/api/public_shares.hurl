@@ -94,6 +94,76 @@ jsonpath "$.token"        matches "^[A-Za-z0-9_-]+$"
 
 
 # ─────────────────────────────────────────────────────────────
+# 2b — #640: a past expiry was answered 201 with a dead link.
+#      Refused on create and update; "now" is still accepted.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/shares
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "item_id":    "{{share_folder_id}}",
+  "item_type":  "folder",
+  "item_name":  "past-expiry-link",
+  "expires_at": "2020-01-01T00:00:00Z"
+}
+
+HTTP 400
+[Asserts]
+jsonpath "$.error_type" == "InvalidInput"
+
+
+PUT {{base_url}}/api/shares/{{share_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "expires_at": "2020-01-01T00:00:00Z" }
+
+HTTP 400
+
+
+# Neither refusal left anything behind: no new link, no expiry.
+GET {{base_url}}/api/shares
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+body not contains "past-expiry-link"
+
+
+GET {{base_url}}/api/s/{{share_token}}
+
+HTTP 200
+
+
+POST {{base_url}}/api/shares
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "item_id":    "{{share_folder_id}}",
+  "item_type":  "folder",
+  "expires_at": "{{newDate}}"
+}
+
+HTTP 201
+[Captures]
+lapsed_share_id: jsonpath "$.id"
+
+
+# A lapsed link can still be edited without touching its expiry.
+PUT {{base_url}}/api/shares/{{lapsed_share_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "max_downloads": 5 }
+
+HTTP 200
+
+
+DELETE {{base_url}}/api/shares/{{lapsed_share_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 204
+
+
+# ─────────────────────────────────────────────────────────────
 # 3 — The share appears in the owner's listing
 # ─────────────────────────────────────────────────────────────
 GET {{base_url}}/api/shares

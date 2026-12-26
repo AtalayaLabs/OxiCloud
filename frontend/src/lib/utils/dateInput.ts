@@ -2,7 +2,8 @@
  * Generic date-input helpers for `<input type="date">` plumbing.
  *
  * `expiryToIso` converts the picker's YYYY-MM-DD value into the
- * ISO-8601 UTC midnight the server expects. `todayIso` returns
+ * instant that day ends for the user, `isoToDate` converts back.
+ * `todayIso` returns
  * today in YYYY-MM-DD form for the `min` attribute so the picker
  * won't let the user select a past date.
  *
@@ -12,9 +13,24 @@
  * with a `<input type="date">` can use them).
  */
 
-/** Convert a YYYY-MM-DD date (or null) to an ISO-8601 datetime at midnight UTC. */
+/**
+ * Convert a YYYY-MM-DD date (or null) to the end of that day in the local time
+ * zone. The start of the day would make "today" already expired (#640).
+ */
 export function expiryToIso(date: string | null | undefined): string | null {
-	return date ? new Date(`${date}T00:00:00Z`).toISOString() : null;
+	return date ? new Date(`${date}T23:59:59`).toISOString() : null;
+}
+
+/** Local calendar day of an ISO-8601 instant, for an input's `value`. */
+export function isoToDate(iso: string | null | undefined): string | null {
+	return iso ? localDate(new Date(iso)) : null;
+}
+
+function localDate(date: Date): string {
+	const y = date.getFullYear();
+	const m = String(date.getMonth() + 1).padStart(2, '0');
+	const d = String(date.getDate()).padStart(2, '0');
+	return `${y}-${m}-${d}`;
 }
 
 /**
@@ -25,9 +41,5 @@ export function expiryToIso(date: string | null | undefined): string | null {
  * (some browsers still let scripted / paste input bypass `min`).
  */
 export function todayIso(): string {
-	const now = new Date();
-	const y = now.getFullYear();
-	const m = String(now.getMonth() + 1).padStart(2, '0');
-	const d = String(now.getDate()).padStart(2, '0');
-	return `${y}-${m}-${d}`;
+	return localDate(new Date());
 }

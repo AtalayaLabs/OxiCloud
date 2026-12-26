@@ -86,12 +86,9 @@ permanent_folder_id: jsonpath "$.id"
 
 
 # ─────────────────────────────────────────────────────────────
-# Step 4 — Plant an expired grant. Set `expires_at` in 2020 so
-#          any grace window less than several years still
-#          catches it. The grant handler silently accepts past-
-#          dated `expires_at` — a separate PR would reject them
-#          on the create path, but here we exploit the
-#          permissive behaviour as a test fixture.
+# Step 4 — Plant an expired grant. A past `expires_at` is refused
+#          (#640), but "now" is accepted and has lapsed by the
+#          next request.
 # ─────────────────────────────────────────────────────────────
 POST {{base_url}}/api/grants
 Authorization: Bearer {{alice_token}}
@@ -100,7 +97,7 @@ Content-Type: application/json
   "subject":  { "type": "user",   "id": "{{mallory_user_id}}" },
   "resource": { "type": "folder", "id": "{{expired_folder_id}}" },
   "role": "viewer",
-  "expires_at": "2020-01-01T00:00:00Z"
+  "expires_at": "{{newDate}}"
 }
 
 HTTP 201

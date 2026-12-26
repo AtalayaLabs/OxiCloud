@@ -7,7 +7,9 @@ use uuid::Uuid;
 use crate::application::services::search_service::SearchService;
 use crate::domain::repositories::drive_repository::DriveRepository;
 use crate::domain::repositories::folder_repository::FolderRepository;
-use crate::domain::services::authorization::{Permission, Resource, Role, Subject};
+use crate::domain::services::authorization::{
+    Permission, Resource, Role, Subject, validate_expiry,
+};
 use crate::infrastructure::repositories::pg::DrivePgRepository;
 use crate::infrastructure::repositories::pg::SharePgRepository;
 use crate::infrastructure::repositories::pg::file_blob_read_repository::FileBlobReadRepository;
@@ -336,6 +338,8 @@ impl ShareUseCase for ShareService {
             )
             .into());
         }
+        // Before the share row is written, or a refusal would orphan it.
+        validate_expiry(dto.expires_at, chrono::Utc::now())?;
 
         let item_type = ShareItemType::try_from(dto.item_type.as_str())
             .map_err(|e| ShareServiceError::InvalidItemType(e.to_string()))?;
@@ -560,6 +564,7 @@ impl ShareUseCase for ShareService {
     ) -> Result<ShareDto, DomainError> {
         // SECURITY: ownership-verified lookup — prevents IDOR
         let mut share = self.fetch_owned_share(id, requester_id).await?;
+        validate_expiry(dto.expires_at, chrono::Utc::now())?;
 
         // Update password if provided (async, semaphore-bounded)
         if let Some(password) = dto.password {

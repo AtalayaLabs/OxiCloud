@@ -34,7 +34,7 @@ use crate::common::errors::DomainError;
 use crate::domain::repositories::drive_repository::DriveRepository;
 use crate::domain::services::authorization::{
     GrantCursor, IncomingGrantSummary, OutgoingResourceSummary, Permission, Resource, ResourceKind,
-    Role, Subject,
+    Role, Subject, validate_expiry,
 };
 use crate::interfaces::errors::AppError;
 use crate::interfaces::middleware::auth::AuthUser;
@@ -183,6 +183,12 @@ pub async fn create_grant(
             "This drive does not allow external sharing.",
         ))
         .into_response();
+    }
+
+    // The engine refuses this too, but only after an e-mail recipient's
+    // account has been created.
+    if let Err(e) = validate_expiry(expires_at, chrono::Utc::now()) {
+        return AppError::from(e).into_response();
     }
 
     // Resolve the subject. For the email variant this lazily provisions
@@ -826,7 +832,7 @@ pub async fn notify_grant_recipient(
     request_body = UpdateGrantRoleDto,
     responses(
         (status = 200, description = "Role applied; returns the new full grant set", body = Vec<GrantDto>),
-        (status = 400, description = "Drive resource: shared-drive last-owner demotion refused", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 400, description = "Expiry in the past, or shared-drive last-owner demotion refused", body = crate::interfaces::errors::ApiErrorBody),
         (status = 404, description = "Resource not found or caller lacks Share", body = crate::interfaces::errors::ApiErrorBody),
         (status = 405, description = "Drive resource: personal drives have immutable membership", body = crate::interfaces::errors::ApiErrorBody),
     ),

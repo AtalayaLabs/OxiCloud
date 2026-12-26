@@ -16,7 +16,7 @@
 		type ShareRole
 	} from '$lib/api/endpoints/grants';
 	import { displayRole } from '$lib/utils/grantFormat';
-	import { expiryToIso } from '$lib/utils/dateInput';
+	import { expiryToIso, isoToDate, todayIso } from '$lib/utils/dateInput';
 	import { copyShareLink, deleteShare, getShareById, updateShare } from '$lib/api/endpoints/shares';
 	import { ensureResolvers, resolveLabel } from '$lib/api/endpoints/recipients';
 	import { fileInlineUrl } from '$lib/api/endpoints/files';
@@ -167,9 +167,6 @@
 		// Same semantics as before (`''` for unparseable dates), now via the
 		// shared util so it reuses the cached Intl.DateTimeFormat.
 		return formatDate(iso);
-	}
-	function isoToDate(iso: string | null | undefined): string {
-		return iso ? String(iso).slice(0, 10) : '';
 	}
 
 	// ── Swimlane assembly ───────────────────────────────────────────────────
@@ -363,7 +360,7 @@
 				{ type: g.subject_type, id: g.subject_id },
 				{ type: item.resource_type, id: item.resource.id },
 				role,
-				expiryToIso(isoToDate(g.expires_at) || null)
+				g.expires_at
 			);
 			g.role = role;
 			raw = [...raw];
@@ -372,7 +369,14 @@
 		}
 	}
 
+	/** A typed past date is not saved, so it must not stay on screen as if it were. */
+	function resetPastDate(input: HTMLInputElement, g: OutgoingResourceGrant) {
+		if (input.value < todayIso()) input.value = isoToDate(g.expires_at) ?? '';
+	}
+
 	async function changeExpiry(g: OutgoingResourceGrant, item: OutgoingGrantItem, date: string) {
+		// Saves on every change, so a half-typed year must not be sent.
+		if (date && date < todayIso()) return;
 		try {
 			const iso = expiryToIso(date || null);
 			await updateGrantRole(
@@ -419,6 +423,7 @@
 	}
 
 	async function changeLinkExpiry(g: OutgoingResourceGrant, date: string) {
+		if (date && date < todayIso()) return;
 		try {
 			await updateShare(g.subject_id, { expiresAt: date || null });
 			g.expires_at = expiryToIso(date || null);
@@ -794,9 +799,11 @@
 													type="date"
 													class="ms-menu__date"
 													data-testid={`shared-expiry-${grant.grant_id}-input`}
-													value={isoToDate(grant.expires_at)}
+													min={todayIso()}
+													value={isoToDate(grant.expires_at) ?? ''}
 													onchange={(e) =>
 														changeExpiry(grant, item, (e.currentTarget as HTMLInputElement).value)}
+													onblur={(e) => resetPastDate(e.currentTarget, grant)}
 												/>
 											</div>
 											<div class="ms-menu__sep"></div>
@@ -826,9 +833,11 @@
 													type="date"
 													class="ms-menu__date"
 													data-testid={`shared-link-expiry-${grant.grant_id}-input`}
-													value={isoToDate(grant.expires_at)}
+													min={todayIso()}
+													value={isoToDate(grant.expires_at) ?? ''}
 													onchange={(e) =>
 														changeLinkExpiry(grant, (e.currentTarget as HTMLInputElement).value)}
+													onblur={(e) => resetPastDate(e.currentTarget, grant)}
 												/>
 											</div>
 											<button
