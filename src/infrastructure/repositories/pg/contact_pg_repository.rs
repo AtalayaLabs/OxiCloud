@@ -476,3 +476,189 @@ impl ContactRepository for ContactPgRepository {
         Ok(contacts)
     }
 }
+
+#[cfg(feature = "integration_tests")]
+// CI builds the lib as a dependency of the `tests/` binaries, where this looks unused.
+#[allow(dead_code)]
+mod integration_tests {
+    use super::*;
+    use crate::integration_test_support::test_db_url;
+
+    async fn pool() -> PgPool {
+        PgPool::connect(&test_db_url()).await.expect("connect")
+    }
+
+    // CardDAV served incomplete cards for contacts from the web interface. The
+    // migration must repair these and never touch what a client stored.
+    #[tokio::test]
+    async fn only_incomplete_cards_of_the_old_renderer_are_rebuilt() {
+        let mut tx = pool().await.begin().await.expect("begin"); // rolled back
+        let user: Uuid = sqlx::query_scalar(
+            "INSERT INTO auth.users (id, username, email, role)
+             VALUES (gen_random_uuid(), 'vcard-' || gen_random_uuid(), gen_random_uuid() || '@example.com', 'user')
+             RETURNING id",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .expect("user");
+        let book: Uuid = sqlx::query_scalar(
+            "INSERT INTO carddav.address_books (id, name, owner_id)
+             VALUES (gen_random_uuid(), 'vcard', $1) RETURNING id",
+        )
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("book");
+
+        let web = format!("{}@oxicloud", Uuid::new_v4());
+        let old = |uid: &str, body: &str| {
+            format!(
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\n{body}REV:20250101T000000Z\r\nEND:VCARD\r\n"
+            )
+        };
+        let (fn_n, n) = ("FN:Max M\r\nN:M;Max;;;\r\n", "N:M;Max;;;\r\n");
+        let photo = "https://example.org/a.jpg";
+        // uid, full name, nickname, photo, notes, card, rebuilt?
+        let rows = [
+            // Old web contacts that lack something.
+            (&*web, "Max M", "Maxi", "", "", old(&web, fn_n), true),
+            (&*web, "Max M", "", photo, "", old(&web, fn_n), true),
+            (
+                &*web,
+                "Max M",
+                "",
+                "",
+                "a\nb",
+                old(&web, &format!("{fn_n}NOTE:a\nb\r\n")),
+                true,
+            ),
+            (
+                &*web,
+                "",
+                "",
+                "",
+                "",
+                old(&web, &format!("{n}TEL;TYPE=CELL:+41\r\n")),
+                true,
+            ),
+            // Nothing is missing.
+            (
+                &*web,
+                "Max M",
+                "",
+                "",
+                "a",
+                old(&web, &format!("{fn_n}NOTE:a\r\n")),
+                false,
+            ),
+            (
+                &*web,
+                "Max M",
+                "Maxi",
+                photo,
+                "a\\nb",
+                old(
+                    &web,
+                    &format!(
+                        "{fn_n}item1.nickname:Maxi\r\nPHOTO;VALUE=URI:{photo}\r\nNOTE:a\\nb\r\n"
+                    ),
+                ),
+                false,
+            ),
+            // Made in the web interface, then a client dropped the nickname and
+            // added a property. Its PUT cleared the nickname field, too.
+            (
+                &*web,
+                "Max M",
+                "",
+                "",
+                "",
+                old(&web, &format!("{fn_n}X-NEW:kept\r\n")),
+                false,
+            ),
+            // Cards of clients, without FN and with unknown properties.
+            ("client-1", "", "", "", "", old("client-1", n), false),
+            (
+                &*web,
+                "",
+                "",
+                "",
+                "",
+                old(&web, &format!("{n}X-A:kept\r\n")),
+                false,
+            ),
+            (
+                &*web,
+                "",
+                "",
+                "",
+                "",
+                old(&web, &format!("PRODID:-//C//EN\r\n{n}")),
+                false,
+            ),
+            (
+                "client-2",
+                "Max M",
+                "",
+                "",
+                "a",
+                old(
+                    "client-2",
+                    &format!("{fn_n}NICKNAME:Maxi\r\nPHOTO;ENCODING=b:AAAA\r\nNOTE:a\r\n b\r\n"),
+                ),
+                false,
+            ),
+        ];
+        let mut ids = Vec::new();
+        for (uid, full, nick, photo, notes, card, _) in &rows {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO carddav.contacts
+                     (id, address_book_id, uid, full_name, nickname, photo_url, notes, vcard, etag)
+                 VALUES (gen_random_uuid(), $1, $2, nullif($3, ''), nullif($4, ''), nullif($5, ''),
+                         nullif($6, ''), $7, 'before') RETURNING id",
+            )
+            .bind(book)
+            .bind(uid)
+            .bind(full)
+            .bind(nick)
+            .bind(photo)
+            .bind(notes)
+            .bind(card)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("contact");
+            ids.push(id);
+        }
+
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261226150000_rebuild_incomplete_vcards.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .expect("migration");
+
+        for (i, (id, row)) in ids.iter().zip(&rows).enumerate() {
+            let (vcard, etag): (String, String) =
+                sqlx::query_as("SELECT vcard, etag FROM carddav.contacts WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .expect("row");
+            let logged: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM carddav.contact_sync_changes
+                  WHERE member_id = $1 AND change_kind = 'updated'",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("change log");
+            let rebuilt = row.6;
+            assert_eq!(vcard.is_empty(), rebuilt, "row {i}");
+            if !rebuilt {
+                assert_eq!(vcard, row.5, "row {i}");
+            }
+            assert_eq!(etag, "before", "row {i}: clients have the right card");
+            assert_eq!(logged, i64::from(rebuilt), "row {i}: clients are told");
+        }
+    }
+}

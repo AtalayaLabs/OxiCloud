@@ -2,7 +2,7 @@ use chrono::Utc;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::application::adapters::param_encoding::render_param_value;
+use crate::application::adapters::carddav_adapter::complete_vcard;
 use crate::application::dtos::address_book_dto::{
     AddressBookDto, CreateAddressBookDto, UpdateAddressBookDto,
 };
@@ -14,6 +14,7 @@ use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::application::ports::carddav_ports::{
     AddressBookUseCase, ContactStoragePort, ContactUseCase,
 };
+use crate::application::services::vcard_merge::merge_vcard;
 use crate::common::errors::DomainError;
 use crate::common::text::ascii_ci_contains;
 use crate::domain::entities::contact::{Address, AddressBook, Contact, ContactGroup, Email, Phone};
@@ -112,7 +113,7 @@ impl ContactService {
     // can call `ContactService::parse_vcard(&body)` directly
     // without instantiating a full service (which needs an
     // Arc<ContactStorageAdapter> and an Arc<PgAclEngine>).
-    fn parse_vcard(vcard_data: &str) -> Result<Contact, DomainError> {
+    pub(super) fn parse_vcard(vcard_data: &str) -> Result<Contact, DomainError> {
         // This is a simplified vCard parser - a real implementation would use a proper vCard library
         // For now, we'll create a basic contact with minimal data
 
@@ -269,107 +270,25 @@ impl ContactService {
         Ok(contact)
     }
 
-    fn generate_vcard(&self, contact: &Contact) -> String {
-        // `write!` formats straight into `vcard`; the old
-        // `push_str(&format!(…))` allocated a throwaway String per emitted
-        // line (benches/ROUND11.md §10: 766 → 357 ns, 21 → 5 allocs).
-        use std::fmt::Write as _;
-        let mut vcard = String::from("BEGIN:VCARD\r\nVERSION:3.0\r\n");
+    /// Render a vCard 3.0 from the structured fields, for contacts that have
+    /// no stored body yet.
+    pub(super) fn generate_vcard(contact: &Contact) -> String {
+        let blank = format!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{}\r\nN:;;;;\r\nREV:{}\r\nEND:VCARD\r\n",
+            contact.uid(),
+            contact.updated_at().format("%Y%m%dT%H%M%SZ")
+        );
+        merge_vcard(&blank, &Contact::default(), contact)
+    }
 
-        // UID
-        let _ = write!(vcard, "UID:{}\r\n", contact.uid());
-
-        // Name fields
-        if let Some(full_name) = contact.full_name() {
-            let _ = write!(vcard, "FN:{}\r\n", full_name);
+    /// The stored vCard with the difference between `before` and `after`
+    /// applied to it, so properties REST does not model survive.
+    pub(super) fn edited_vcard(before: &Contact, after: &Contact) -> String {
+        if complete_vcard(before.vcard()).is_some() {
+            merge_vcard(before.vcard(), before, after)
+        } else {
+            Self::generate_vcard(after)
         }
-
-        let last_name = contact.last_name().unwrap_or_default();
-        let first_name = contact.first_name().unwrap_or_default();
-        let _ = write!(vcard, "N:{};{};;;\r\n", last_name, first_name);
-
-        // Email addresses
-        for email in contact.email() {
-            let mut ty = String::new();
-            crate::common::fmt::push_upper(&mut ty, &email.r#type);
-            vcard.push_str("EMAIL;TYPE=");
-            vcard.push_str(&render_param_value(&ty));
-            vcard.push(':');
-            vcard.push_str(&email.email);
-            vcard.push_str("\r\n");
-        }
-
-        // Phone numbers
-        for phone in contact.phone() {
-            let tel_type = match phone.r#type.as_str() {
-                "mobile" => "CELL",
-                "home" => "HOME",
-                "work" => "WORK",
-                "fax" => "FAX",
-                _ => "OTHER",
-            };
-            let _ = write!(vcard, "TEL;TYPE={}:{}\r\n", tel_type, phone.number);
-        }
-
-        // Addresses
-        for addr in contact.address() {
-            let street = addr.street.as_deref().unwrap_or_default();
-            let city = addr.city.as_deref().unwrap_or_default();
-            let state = addr.state.as_deref().unwrap_or_default();
-            let postal_code = addr.postal_code.as_deref().unwrap_or_default();
-            let country = addr.country.as_deref().unwrap_or_default();
-
-            let mut ty = String::new();
-            crate::common::fmt::push_upper(&mut ty, &addr.r#type);
-            vcard.push_str("ADR;TYPE=");
-            vcard.push_str(&render_param_value(&ty));
-            let _ = write!(
-                vcard,
-                ":;;{};{};{};{};{}\r\n",
-                street, city, state, postal_code, country
-            );
-        }
-
-        // Organization
-        if let Some(org) = contact.organization() {
-            let _ = write!(vcard, "ORG:{}\r\n", org);
-        }
-
-        // Title
-        if let Some(title) = contact.title() {
-            let _ = write!(vcard, "TITLE:{}\r\n", title);
-        }
-
-        // Notes
-        if let Some(notes) = contact.notes() {
-            let _ = write!(vcard, "NOTE:{}\r\n", notes);
-        }
-
-        // Birthday
-        if let Some(birthday) = contact.birthday() {
-            let _ = write!(vcard, "BDAY:{}\r\n", birthday.format("%Y%m%d"));
-        }
-
-        // Revision (last update) — stack renderer, see benches/ROUND19.md §V2.
-        let mut rev_buf = [0u8; 16];
-        match crate::common::fmt::compact_ical_utc(&mut rev_buf, contact.updated_at().timestamp()) {
-            Some(rev) => {
-                vcard.push_str("REV:");
-                vcard.push_str(rev);
-                vcard.push_str("\r\n");
-            }
-            None => {
-                let _ = write!(
-                    vcard,
-                    "REV:{}\r\n",
-                    contact.updated_at().format("%Y%m%dT%H%M%SZ")
-                );
-            }
-        }
-
-        vcard.push_str("END:VCARD\r\n");
-
-        vcard
     }
 }
 
@@ -601,7 +520,7 @@ impl ContactUseCase for ContactService {
         );
 
         // Generate vCard data
-        let vcard = self.generate_vcard(&contact);
+        let vcard = Self::generate_vcard(&contact);
         contact.set_vcard(vcard);
         let contact_with_vcard = contact;
 
@@ -671,6 +590,7 @@ impl ContactUseCase for ContactService {
         .await?;
 
         // Destructure contact into owned parts for updates
+        let before = contact.clone();
         let parts = contact.into_parts();
 
         // Convert DTO fields to domain entities
@@ -735,14 +655,13 @@ impl ContactUseCase for ContactService {
             merge_text(update.photo_url, parts.photo_url),
             update.birthday.or(parts.birthday),
             update.anniversary.or(parts.anniversary),
-            parts.vcard,                // Will be regenerated
+            parts.vcard,                // Will be merged below
             Uuid::new_v4().to_string(), // Generate new ETag
             parts.created_at,
             Utc::now(),
         );
 
-        // Generate new vCard data
-        let vcard = self.generate_vcard(&updated_contact);
+        let vcard = Self::edited_vcard(&before, &updated_contact);
         updated_contact.set_vcard(vcard);
         let contact_with_vcard = updated_contact;
 
@@ -1510,5 +1429,25 @@ mod parse_vcard_tests {
             merge_text(Some("Grace".into()), Some("Ada".into())),
             Some("Grace".into())
         );
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+// Tests — CardDAV PUT → GET round-trip keeps the client's vCard
+// ─────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod lossless_roundtrip_tests {
+    use super::*;
+    use crate::application::adapters::carddav_adapter::contact_to_vcard;
+
+    #[test]
+    fn put_then_get_returns_the_original_vcard() {
+        let original = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:roundtrip-1\r\nFN:Max Beispiel\r\nN:Beispiel;Max;;;\r\nBDAY:19800229\r\nURL;TYPE=x-homepage;VALUE=URI:https://example.org\r\nNOTE;LANGUAGE=de:Mehrzeilige\\nNotiz\r\nPHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\n BBBB\r\nX-CUSTOM-FIELD:bleibt\r\nEND:VCARD\r\n";
+        // Same path as CardDAV PUT: parse → stored entity → DTO → emit.
+        let contact = ContactService::parse_vcard(original).expect("valid vcard");
+        let dto = ContactDto::from(contact);
+        assert_eq!(dto.uid, "roundtrip-1");
+        assert_eq!(contact_to_vcard(&dto), original);
     }
 }

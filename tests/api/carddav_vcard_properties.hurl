@@ -86,42 +86,265 @@ status < 300
 
 
 # ─────────────────────────────────────────────────────────────
-# Step 4 — GET the vCard back and assert the parser+emitter
-# preserved each property. The emitter regenerates the body
-# from DTO fields, so a value surfacing in the response body
-# is proof it made it through parser → DB → emitter intact.
-#
-# NOTE: emitter uses vCard 3.0 uppercase TYPE values
-# (`TEL;TYPE=MOBILE:`, `ADR;TYPE=HOME:`), so the response
-# body's casing is normalised regardless of what the client
-# sent.
+# Step 4 — Assert the parser extracted each property into the
+# structured fields. Read them through the REST API: CardDAV GET
+# serves the stored vCard verbatim (see step 4b), so the GET body
+# no longer goes through the field-based emitter and is not proof
+# of what the parser stored.
+# ─────────────────────────────────────────────────────────────
+GET {{base_url}}/api/address-books/{{default_book_id}}/contacts?search=Regression
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+# The bare number, with URI scheme stripped and unchanged
+# through the parser's first-colon split. Pre-fix the DB would
+# store `"tel"` instead.
+jsonpath "$[?(@.uid=='dav-err-vcard-props')].phone[0].number" contains "+15551234567"
+# Case-insensitive TYPE detection: lowercase `TYPE=cell` on
+# input → mapped to "mobile". Pre-fix (case-sensitive) this fell
+# through to "other".
+jsonpath "$[?(@.uid=='dav-err-vcard-props')].phone[0].type" contains "mobile"
+# Address components — proves the ADR parser branch runs.
+jsonpath "$[?(@.uid=='dav-err-vcard-props')].address[0].street" contains "42 Rue de Rivoli"
+jsonpath "$[?(@.uid=='dav-err-vcard-props')].address[0].city" contains "Paris"
+jsonpath "$[?(@.uid=='dav-err-vcard-props')].address[0].state" contains "Île-de-France"
+jsonpath "$[?(@.uid=='dav-err-vcard-props')].address[0].postal_code" contains "75001"
+jsonpath "$[?(@.uid=='dav-err-vcard-props')].address[0].country" contains "France"
+jsonpath "$[?(@.uid=='dav-err-vcard-props')].address[0].type" contains "home"
+# Sanity: pre-existing EMAIL path.
+jsonpath "$[?(@.uid=='dav-err-vcard-props')].email[0].email" contains "regression@example.com"
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 4b — CardDAV GET returns the client's vCard unchanged
+# (RFC 6352 §6.3.2.3), including the original TEL URI form and
+# the client's TYPE casing.
 # ─────────────────────────────────────────────────────────────
 GET {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-props.vcf
 Authorization: Bearer {{admin_token}}
 
 HTTP 200
 [Asserts]
-# The bare number, with URI scheme stripped and unchanged
-# through the parser's first-colon split. Pre-fix this would
-# have been `+15551234567` in the input but the DB would
-# store `"tel"` and the emitter would output that instead.
-body contains "+15551234567"
-# Case-insensitive TYPE detection: lowercase `TYPE=cell` on
-# input → mapped to "mobile" internally → emitter writes
-# uppercase `TYPE=MOBILE`. Pre-fix (case-sensitive) this fell
-# through to "other" and emitted `TYPE=OTHER`.
-body contains "TYPE=MOBILE"
-# Address components — proves the ADR parser branch runs.
-body contains "42 Rue de Rivoli"
-body contains "Paris"
-body contains "Île-de-France"
-body contains "75001"
-body contains "France"
-# TYPE=HOME preserved from the input (uppercase in both
-# directions).
-body contains "TYPE=HOME"
-# Sanity: pre-existing EMAIL path still round-trips.
-body contains "regression@example.com"
+body contains "TEL;TYPE=cell;VALUE=uri:tel:+15551234567"
+body contains "ADR;TYPE=HOME:;;42 Rue de Rivoli;Paris;Île-de-France;75001;France"
+body contains "EMAIL;TYPE=work:regression@example.com"
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 4c — Regression pin: editing the contact over REST
+# replaced the stored vCard with the few properties REST models,
+# so one phone edit in the web UI deleted the photo. Only the
+# edited line may change.
+# ─────────────────────────────────────────────────────────────
+PUT {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{admin_token}}
+Content-Type: text/vcard
+```
+BEGIN:VCARD
+VERSION:3.0
+UID:dav-err-vcard-merge
+FN:Mergepin VCard
+N:VCard;Mergepin;Middle;;
+BDAY;VALUE=date:1980-02-29
+CATEGORIES:Friends,Club
+TEL;TYPE=cell,pref;VALUE=uri:tel:+15551234567
+TEL;TYPE=Work:+15550000000
+item1.URL:https://example.org
+item1.X-ABLabel:Blog
+PHOTO;ENCODING=b;TYPE=JPEG:AAAA
+ BBBB
+X-CUSTOM:kept
+END:VCARD
+```
+
+HTTP *
+[Asserts]
+status >= 200
+status < 300
+
+
+GET {{base_url}}/api/address-books/{{default_book_id}}/contacts?search=Mergepin
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Captures]
+merge_contact_id: jsonpath "$[0].id"
+merge_etag: jsonpath "$[0].etag"
+[Asserts]
+jsonpath "$" count == 1
+
+
+PUT {{base_url}}/api/address-books/{{default_book_id}}/contacts/{{merge_contact_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "phone": [
+    { "number": "+15559999999", "type": "mobile", "is_primary": true },
+    { "number": "+15550000000", "type": "work", "is_primary": false }
+  ]
+}
+
+HTTP 200
+[Asserts]
+jsonpath "$.etag" != {{merge_etag}}
+
+
+GET {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+body contains "N:VCard;Mergepin;Middle;;"
+body contains "BDAY;VALUE=date:1980-02-29"
+body contains "CATEGORIES:Friends,Club"
+body contains "TEL;TYPE=cell,pref:+15559999999"
+body contains "TEL;TYPE=Work:+15550000000"
+body contains "item1.X-ABLabel:Blog"
+body matches "PHOTO;ENCODING=b;TYPE=JPEG:AAAA\\r?\\n BBBB"
+body contains "X-CUSTOM:kept"
+body not contains "+15551234567"
+
+
+# What a CardDAV client deletes stays deleted: a later edit of another field
+# must not write it again.
+PUT {{base_url}}/api/address-books/{{default_book_id}}/contacts/{{merge_contact_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "nickname": "Pin", "notes": "Old note" }
+
+HTTP 200
+
+
+GET {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+body contains "NICKNAME:Pin"
+body contains "NOTE:Old note"
+
+
+PUT {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{admin_token}}
+Content-Type: text/vcard
+```
+BEGIN:VCARD
+VERSION:3.0
+UID:dav-err-vcard-merge
+FN:Mergepin VCard
+N:VCard;Mergepin;;;
+X-NEW:kept
+END:VCARD
+```
+
+HTTP 204
+
+
+# The fields follow the client's card. The migration that rebuilds incomplete
+# cards relies on it: a nickname that is set but not in the card is never a
+# client's doing.
+GET {{base_url}}/api/address-books/{{default_book_id}}/contacts?search=Mergepin
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$" count == 1
+jsonpath "$[0].nickname" == null
+jsonpath "$[0].notes" == null
+
+
+GET {{base_url}}/api/address-books/{{default_book_id}}/contacts?search=Mergepin
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Captures]
+merge_contact_id: jsonpath "$[0].id"
+
+
+PUT {{base_url}}/api/address-books/{{default_book_id}}/contacts/{{merge_contact_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "title": "Boss" }
+
+HTTP 200
+
+
+GET {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+body contains "TITLE:Boss"
+body contains "X-NEW:kept"
+body not contains "NICKNAME"
+body not contains "NOTE"
+
+
+# Another user: a stranger sees nothing, a viewer reads the stored vCard, and
+# neither may edit.
+POST {{base_url}}/api/admin/users
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "username": "vcard_bob", "password": "AccessBob1!", "email": "vcard_bob@example.com", "role": "user" }
+
+HTTP 201
+[Captures]
+vcard_bob_id: jsonpath "$.user.id"
+
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "vcard_bob", "password": "AccessBob1!" }
+
+HTTP 200
+[Captures]
+vcard_bob_token: jsonpath "$.access_token"
+
+GET {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{vcard_bob_token}}
+
+HTTP 404
+
+PUT {{base_url}}/api/address-books/{{default_book_id}}/contacts/{{merge_contact_id}}
+Authorization: Bearer {{vcard_bob_token}}
+Content-Type: application/json
+{ "title": "Stranger" }
+
+HTTP 404
+
+POST {{base_url}}/api/grants
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "subject": { "type": "user", "id": "{{vcard_bob_id}}" }, "resource": { "type": "address_book", "id": "{{default_book_id}}" }, "role": "viewer" }
+
+HTTP 201
+
+GET {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{vcard_bob_token}}
+
+HTTP 200
+[Asserts]
+body contains "TITLE:Boss"
+
+PUT {{base_url}}/api/address-books/{{default_book_id}}/contacts/{{merge_contact_id}}
+Authorization: Bearer {{vcard_bob_token}}
+Content-Type: application/json
+{ "title": "Viewer" }
+
+HTTP 403
+
+GET {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+body contains "TITLE:Boss"
+
+
+DELETE {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{admin_token}}
+
+HTTP 204
 
 
 # ─────────────────────────────────────────────────────────────
