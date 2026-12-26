@@ -451,7 +451,7 @@ impl FileHandler {
                 // Chunking (FastCDC) + hashing (BLAKE3) + dedup checks +
                 // MIME sniffing all happen while the bytes arrive; chunks
                 // the store already has never touch the disk. Size is
-                // capped globally by DefaultBodyLimit.
+                // capped by the DefaultBodyLimit on the upload route.
                 let dedup = &state.core.blob_handler;
                 let source = upload_ingest::multipart_field_stream(field);
                 let ingested = match upload_ingest::ingest_stream_to_cas(

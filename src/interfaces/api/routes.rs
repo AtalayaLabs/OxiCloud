@@ -1,3 +1,4 @@
+use crate::application::dtos::upload_preflight_dto::{MAX_PREFLIGHT_PATH_LEN, MAX_PREFLIGHT_PATHS};
 use crate::application::ports::scope_ports::{Access, Condition, MinRole, Scope};
 use crate::application::services::batch_operations::BatchOperationService;
 use crate::application::services::scope_table::PolicyRegistry;
@@ -54,6 +55,27 @@ use axum::{
 use serde_json::json;
 use std::sync::Arc;
 use utoipa::OpenApi;
+
+/// Body cap for every route that does not state its own. Extractors buffer
+/// the whole body before the handler runs — on public routes before any
+/// credential is checked — so this bounds what one request can allocate.
+///
+/// Handlers that stream a raw `Body` (WebDAV, NextCloud, WOPI and chunk PUTs)
+/// are not covered by it and enforce their own limits.
+pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Multipart file uploads, which are streamed to storage and never buffered.
+#[cfg(target_pointer_width = "64")]
+const UPLOAD_BODY_LIMIT: usize = 10 * 1024 * 1024 * 1024;
+#[cfg(target_pointer_width = "32")]
+const UPLOAD_BODY_LIMIT: usize = 1024 * 1024 * 1024;
+
+/// Delta chunk lists: ~85 bytes per chunk, and a 10 GB file in minimum-size
+/// chunks at the service's 2x headroom is ~330k of them.
+const DELTA_LIST_BODY_LIMIT: usize = 32 * 1024 * 1024;
+
+/// The preflight's own maximum: every path at full length, plus JSON quoting.
+const PREFLIGHT_BODY_LIMIT: usize = MAX_PREFLIGHT_PATHS * (MAX_PREFLIGHT_PATH_LEN + 8);
 
 /// Liveness probe — returns 200 if the process is running, no DB check.
 async fn health() -> impl IntoResponse {
@@ -342,7 +364,10 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
         // on the /files client. Returns caller-visible parents (walk
         // stops at share/drive-membership boundary) + access_source.
         .route("/{id}/ancestors", get(get_folder_ancestors).policy(VISITOR))
-        .route("/{id}/upload-preflight", post(upload_preflight))
+        .route(
+            "/{id}/upload-preflight",
+            post(upload_preflight).layer(DefaultBodyLimit::max(PREFLIGHT_BODY_LIMIT)),
+        )
         .route("/{id}/rename", put(rename_folder))
         .route("/{id}/move", put(move_folder))
         .with_state(app_state.clone());
@@ -364,14 +389,29 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
     // Create file routes for basic operations and trash-enabled delete
     let basic_file_router = GatedRouter::new()
         .route("/", get(list_files_query))
-        .route("/upload", post(upload_file_with_thumbnails))
+        .route(
+            "/upload",
+            post(upload_file_with_thumbnails).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
+        )
         .route("/by-hash", post(create_file_by_hash))
-        .route("/delta/negotiate", post(delta_negotiate))
+        .route(
+            "/delta/negotiate",
+            post(delta_negotiate).layer(DefaultBodyLimit::max(DELTA_LIST_BODY_LIMIT)),
+        )
         .route("/delta/chunks", put(delta_upload_chunks))
-        .route("/delta/commit", post(delta_commit))
-        .route("/delta/download", post(delta_download_chunks))
+        .route(
+            "/delta/commit",
+            post(delta_commit).layer(DefaultBodyLimit::max(DELTA_LIST_BODY_LIMIT)),
+        )
+        .route(
+            "/delta/download",
+            post(delta_download_chunks).layer(DefaultBodyLimit::max(DELTA_LIST_BODY_LIMIT)),
+        )
         .route("/{id}/manifest", get(delta_file_manifest))
-        .route("/{id}/content", put(replace_file_content))
+        .route(
+            "/{id}/content",
+            put(replace_file_content).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
+        )
         // Visitor-reachable, GET only — the DELETE on this same path
         // must NOT be, which is why the declaration names the verb.
         .route("/{id}", get(download_file).policy(VISITOR))
@@ -382,14 +422,6 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
         .route("/{id}/thumbnail/{size}", get(get_thumbnail).policy(VISITOR))
         .route("/{id}/thumbnail/{size}", put(upload_thumbnail))
         .route("/{id}/metadata", get(get_file_metadata).policy(VISITOR))
-        .layer(DefaultBodyLimit::max({
-            // Use architecture-appropriate body limit: 10 GB on 64-bit, 1 GB on 32-bit
-            #[cfg(target_pointer_width = "64")]
-            const FILE_BODY_LIMIT: usize = 10 * 1024 * 1024 * 1024;
-            #[cfg(target_pointer_width = "32")]
-            const FILE_BODY_LIMIT: usize = 1024 * 1024 * 1024;
-            FILE_BODY_LIMIT
-        })) // for file uploads
         .with_state(app_state.clone());
 
     // File operations with trash support
@@ -941,7 +973,14 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
 
         let calendar_router = GatedRouter::new()
             .route("/", get(calendar_handler::list_calendars))
-            .route("/", post(calendar_handler::create_calendar))
+            // Internal-only, like the address-book create above; the CalDAV
+            // door to the same service method is gated by its area policy.
+            // Listing stays open: a calendar can be shared with a guest.
+            .route(
+                "/",
+                post(calendar_handler::create_calendar)
+                    .policy([Condition::role(MinRole::Internal)]),
+            )
             .route("/{calendar_id}", put(calendar_handler::update_calendar))
             .route("/{calendar_id}", delete(calendar_handler::delete_calendar))
             .route("/{calendar_id}/events", get(calendar_handler::list_events))
@@ -1214,4 +1253,233 @@ pub fn main_api_router(subs: ApiSubRouters) -> GatedRouter<Arc<AppState>> {
         .merge(subs.setup)
         .merge(subs.public)
         .merge(subs.protected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::dtos::user_dto::CurrentCaller;
+    use crate::application::ports::scope_ports::{Op, ScopeSet};
+    use crate::common::di::{AppServiceFactory, Bootstrap};
+    use crate::domain::entities::user::{CallerKind, UserRole};
+    use crate::interfaces::middleware::policy::{gate, policy_gate_layer};
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::StatusCode;
+    use axum::middleware::{Next, from_fn, from_fn_with_state};
+    use tower::ServiceExt;
+
+    /// The real service graph on a pool that cannot connect, as
+    /// `generate-openapi` builds it.
+    async fn app_state(base_path: &str) -> Arc<AppState> {
+        let mut config = crate::common::config::AppConfig {
+            base_path: base_path.to_string(),
+            storage_path: std::env::temp_dir().join("oxicloud-routes-test"),
+            ..Default::default()
+        };
+        config.features = crate::common::config::FeaturesConfig::all_enabled();
+        let lazy = || {
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(std::time::Duration::from_secs(2))
+                .connect_lazy("postgres://spec-only@127.0.0.1:1/oxicloud_spec_only")
+                .expect("a parseable connection string")
+        };
+        let pools = crate::infrastructure::db::DbPools {
+            primary: lazy(),
+            maintenance: lazy(),
+        };
+        let locales =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("frontend/static/locales");
+        AppServiceFactory::with_config(config.storage_path.clone(), locales, config)
+            .build_app_state(Some(pools), Bootstrap::SpecOnly)
+            .await
+            .expect("service graph builds without a database")
+            .into()
+    }
+
+    /// Signs every request in as `kind`, then mounts under `base` as
+    /// `main.rs` does.
+    fn mount(app: Router, base: &str, kind: CallerKind) -> Router {
+        let app = app.layer(from_fn(
+            move |mut request: Request, next: Next| async move {
+                request.extensions_mut().insert(Arc::new(CurrentCaller {
+                    scopes: ScopeSet::full(),
+                    id: uuid::Uuid::new_v4(),
+                    username: Arc::from("plain"),
+                    email: Arc::from("plain@example.com"),
+                    kind,
+                    dpop_jkt: None,
+                    token: Default::default(),
+                }));
+                next.run(request).await
+            },
+        ));
+        if base.is_empty() {
+            app
+        } else {
+            Router::new().nest(base, app)
+        }
+    }
+
+    /// `/api` with the gate `main.rs` puts on it.
+    async fn gated_api(base: &str, kind: CallerKind) -> Router {
+        let state = app_state(base).await;
+        let policies = Arc::new(app_policies(&state));
+        let gate_state = state.clone();
+        let mut subs = ApiSubRouters::new(&state);
+        subs.protected = subs.protected.route_layer(from_fn(
+            move |request: Request, next: Next| {
+                let (policies, state) = (policies.clone(), gate_state.clone());
+                async move { gate(&policies, &state.core.config.base_path, request, next).await }
+            },
+        ));
+        let api = main_api_router(subs).into_router().with_state(state);
+        mount(Router::new().nest("/api", api), base, kind)
+    }
+
+    async fn send(app: &Router, method: &str, uri: String, mime: &str, body: String) -> Response {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", mime)
+            .body(Body::from(body))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                9,
+            ))));
+        app.clone().oneshot(request).await.unwrap()
+    }
+
+    const USER: CallerKind = CallerKind::Internal(UserRole::User);
+
+    /// Declarations are written without the base path but were looked up
+    /// with it, so on `OXICLOUD_BASE_PATH=/oxi` none matched and any signed-in
+    /// user passed the admin gate.
+    #[tokio::test]
+    async fn the_admin_gate_holds_under_a_base_path() {
+        for base in ["", "/oxi"] {
+            let app = gated_api(base, USER).await;
+            for (method, path, expected) in [
+                ("GET", "/api/admin/dashboard", StatusCode::FORBIDDEN),
+                (
+                    "PUT",
+                    "/api/admin/settings/registration",
+                    StatusCode::FORBIDDEN,
+                ),
+                ("GET", "/api/status", StatusCode::OK),
+            ] {
+                let uri = format!("{base}{path}");
+                let response = send(&app, method, uri, "application/json", "{}".into()).await;
+                assert_eq!(response.status(), expected, "{method} {base}{path}");
+            }
+        }
+    }
+
+    /// Same hole on the surfaces mounted beside `/api`, through the layer
+    /// `main.rs` applies: a guest reached the DAV trees.
+    #[tokio::test]
+    async fn the_dav_gates_hold_under_a_base_path() {
+        for base in ["", "/oxi"] {
+            let state = app_state(base).await;
+            for (kind, expected) in [
+                (CallerKind::External, StatusCode::FORBIDDEN),
+                (USER, StatusCode::OK),
+            ] {
+                let stubs = Router::new()
+                    .route("/webdav/{*path}", axum::routing::any(|| async {}))
+                    .route(
+                        "/remote.php/dav/files/{user}",
+                        axum::routing::any(|| async {}),
+                    )
+                    .route_layer(from_fn_with_state(state.clone(), policy_gate_layer));
+                let app = mount(stubs, base, kind);
+                for path in ["/webdav/a.txt", "/remote.php/dav/files/plain"] {
+                    let uri = format!("{base}{path}");
+                    let response = send(&app, "GET", uri, "text/plain", String::new()).await;
+                    assert_eq!(response.status(), expected, "{kind:?} {base}{path}");
+                }
+            }
+        }
+    }
+
+    /// REST calendar create had no declaration, so a guest could own
+    /// calendars while MKCALENDAR refused them.
+    #[tokio::test]
+    async fn only_calendar_creation_is_internal_only() {
+        let policies = app_policies(&app_state("").await);
+        let role = |method| {
+            policies
+                .compile_one(Op::Rest(method, "/api/calendars"))
+                .expect("compiles")
+                .role
+        };
+        assert_eq!(role("POST"), Some(MinRole::Internal));
+        assert_eq!(role("GET"), None, "guests still list shared calendars");
+    }
+
+    async fn text(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Every route took 10 GB bodies, and `Json` buffers before the handler
+    /// runs, so an anonymous request could exhaust memory.
+    #[tokio::test]
+    async fn bodies_are_small_by_default_and_large_only_on_upload_routes() {
+        let app = gated_api("", USER)
+            .await
+            .layer(DefaultBodyLimit::max(DEFAULT_BODY_LIMIT));
+        let big = "x".repeat(3 * 1024 * 1024);
+        let id = uuid::Uuid::new_v4();
+        let json = "application/json";
+
+        for path in ["/api/auth/login", "/api/auth/device/authorize"] {
+            let body = format!(r#"{{"username":"{big}","password":"x"}}"#);
+            let response = send(&app, "POST", path.into(), json, body).await;
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
+
+        // The body is read in full: the answer is about its last field.
+        let form = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"junk\"\r\n\r\n{big}\r\n\
+             --b\r\nContent-Disposition: form-data; name=\"source_modified_at\"\r\n\r\nnope\r\n--b--\r\n"
+        );
+        for (method, path) in [
+            ("POST", "/api/files/upload".to_string()),
+            ("PUT", format!("/api/files/{id}/content")),
+        ] {
+            let mime = "multipart/form-data; boundary=b";
+            let response = send(&app, method, path.clone(), mime, form.clone()).await;
+            let status = response.status();
+            let body = text(response).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+            assert!(
+                body.contains("source_modified_at must be an integer"),
+                "{path}: {body}"
+            );
+        }
+
+        // Wrong shape on purpose, so the extractor answers 422 once it has
+        // read everything and no handler needs the database.
+        for path in [
+            "/api/files/delta/negotiate".to_string(),
+            "/api/files/delta/commit".to_string(),
+            "/api/files/delta/download".to_string(),
+            format!("/api/folders/{id}/upload-preflight"),
+        ] {
+            let body = format!(r#"{{"unknown":"{big}"}}"#);
+            let response = send(&app, "POST", path.clone(), json, body).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{path}"
+            );
+        }
+    }
 }

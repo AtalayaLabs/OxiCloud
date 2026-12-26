@@ -9196,6 +9196,7 @@
           "calendars"
         ],
         "summary": "Create a calendar owned by the caller.",
+        "description": "Requires an INTERNAL user. An external (grant-only) account is refused: it is a guest invited to specific resources, and this surface aggregates more than that invitation implied.",
         "operationId": "create_calendar",
         "requestBody": {
           "content": {
@@ -9220,6 +9221,16 @@
           },
           "400": {
             "description": "Invalid input"
+          },
+          "403": {
+            "description": "External users cannot own calendars",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -9229,7 +9240,7 @@
         ],
         "x-oxicloud-policy": {
           "principal": "user",
-          "role": null,
+          "role": "internal",
           "scope": [
             "calendar:rw"
           ]
