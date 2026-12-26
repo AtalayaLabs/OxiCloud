@@ -595,11 +595,21 @@ export async function logout(): Promise<LogoutResult> {
 		// without marking it optional — a backend-side annotation fix is
 		// tracked separately. Cast through `as never` so TypeScript accepts
 		// the correct empty-body call without introducing a bogus token.
-		body = (await sdkLogout({ body: {} as never, throwOnError: true })) as {
-			post_logout_url?: unknown;
-		};
+		const post = async () =>
+			(await sdkLogout({ body: {} as never, responseStyle: 'fields' })) as unknown as {
+				response?: Response;
+				data?: { post_logout_url?: unknown };
+			};
+		let result = await post();
+		// An idle tab signs out with an expired access token: the server then
+		// neither revokes the session nor clears the cookies, and the next page
+		// load refreshes straight back in (#241). A refresh also renews the CSRF
+		// cookie, which covers a 403 from a missing token.
+		const status = result.response?.status;
+		if ((status === 401 || status === 403) && (await tryRefresh())) result = await post();
+		if (result.response?.ok) body = result.data ?? {};
 	} catch {
-		// Server rejected logout (500, network down, aborted). The DPoP
+		// Logout never completed (network down, aborted). The DPoP
 		// teardown below still fires — leaving a stale keypair would
 		// confuse the next login's bind step. `{}` returned at the end.
 	}
