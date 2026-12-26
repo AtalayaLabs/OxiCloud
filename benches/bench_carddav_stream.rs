@@ -89,8 +89,8 @@ async fn seed(pool: &PgPool, n: usize) -> Seeded {
     .await
     .expect("seed user");
     let book_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO carddav.address_books (id, name, owner_id)
-         VALUES (gen_random_uuid(), 'Libreta grande', $1) RETURNING id",
+        "INSERT INTO carddav.address_books (id, dav_uri, name, owner_id)
+         SELECT g, g::text, 'Libreta grande', $1 FROM gen_random_uuid() AS g RETURNING id",
     )
     .bind(owner_id)
     .fetch_one(pool)
@@ -269,6 +269,7 @@ fn peak_mib() -> f64 {
 fn book_dto(seeded: &Seeded) -> AddressBookDto {
     AddressBookDto {
         id: seeded.book_id.to_string(),
+        dav_uri: seeded.book_id.to_string(),
         name: "Libreta grande".to_string(),
         owner_id: seeded.owner_id.to_string(),
         ..AddressBookDto::default()

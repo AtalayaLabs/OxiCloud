@@ -128,6 +128,16 @@ impl CalendarService {
 }
 
 impl CalendarUseCase for CalendarService {
+    async fn resolve_dav_uri(
+        &self,
+        dav_uri: &str,
+        user_id: Uuid,
+    ) -> Result<Option<Uuid>, DomainError> {
+        self.calendar_storage
+            .find_calendar_id_by_dav_uri(user_id, dav_uri)
+            .await
+    }
+
     async fn create_calendar(
         &self,
         calendar: CreateCalendarDto,
@@ -159,6 +169,13 @@ impl CalendarUseCase for CalendarService {
         let calendar_uuid = Uuid::parse_str(&created.id).map_err(|_| {
             DomainError::internal_error("Calendar", "storage returned invalid calendar id")
         })?;
+        // MKCALENDAR may name the UUID of a deleted calendar, and
+        // `role_grants` has no FK to `caldav.calendars` (cross-schema), so a
+        // grant the delete failed to revoke would apply to this new
+        // calendar. Start from no grants at all before seeding the Owner.
+        self.authz
+            .revoke_all_for_resource(Resource::Calendar(calendar_uuid))
+            .await?;
         // `set_role` is idempotent on the `(subject, resource)` unique
         // key — a re-run (rare — only if storage retried) is a no-op.
         // `granted_by = user_id` is the self-seeded creation event.
@@ -196,15 +213,23 @@ impl CalendarUseCase for CalendarService {
             .require_calendar_perm(calendar_id, user_id, Permission::Delete)
             .await?;
         self.calendar_storage.delete_calendar(calendar_id).await?;
-        // Wipe every grant on this calendar so a re-used UUID (impossible
-        // today but cheap to defend against) doesn't inherit stale ACLs.
-        // The storage DELETE won't cascade to `storage.role_grants` — the
-        // legacy `caldav.calendar_shares` had an FK, `role_grants`
-        // doesn't (it's cross-schema).
-        let _ = self
+        // Wipe every grant on this calendar. The storage DELETE won't
+        // cascade to `storage.role_grants` — the legacy
+        // `caldav.calendar_shares` had an FK, `role_grants` doesn't (it's
+        // cross-schema). The calendar is gone either way, so a failure is
+        // logged rather than returned; `create_calendar` clears the grants
+        // again before a MKCALENDAR re-uses this UUID.
+        if let Err(e) = self
             .authz
             .revoke_all_for_resource(Resource::Calendar(uuid))
-            .await;
+            .await
+        {
+            tracing::warn!(
+                calendar_id = %uuid,
+                error = %e,
+                "calendar deleted, but revoking its grants failed",
+            );
+        }
         Ok(())
     }
 
@@ -759,6 +784,7 @@ impl DefaultCalendarLifecycleHook {
         // read a cache hit, matching the pattern in
         // `CalendarService::create_calendar`.
         let dto = CreateCalendarDto {
+            dav_uri: None,
             name: self.default_name.clone(),
             description: None,
             color: None,

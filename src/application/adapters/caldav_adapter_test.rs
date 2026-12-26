@@ -17,6 +17,7 @@ mod tests {
     fn with_access(access: CalendarAccess) -> AccessibleCalendar {
         let calendar = CalendarDto {
             id: "cal-001".to_string(),
+            dav_uri: "cal-001".to_string(),
             name: "Personal".to_string(),
             owner_id: "user-001".to_string(),
             description: Some("My personal calendar".to_string()),
@@ -255,6 +256,7 @@ mod tests {
             &calendars,
             &request,
             "/caldav/",
+            "",
         );
 
         assert!(

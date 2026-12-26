@@ -1,3 +1,5 @@
+use uuid::Uuid;
+
 /// Percent-decode a DAV path segment by segment (#315).
 ///
 /// Decoding the whole path before splitting turned `a%2Fb` into the nested
@@ -19,6 +21,120 @@ pub(crate) fn decode_and_validate_path(encoded_path: &str) -> Result<String, &'s
         })
         .collect::<Result<Vec<_>, _>>()
         .map(|v| v.join("/"))
+}
+
+/// A DAV collection (calendar, address book) is created AT its Request-URI
+/// (RFC 4918 §9.3, RFC 4791 §5.3.1) and must answer there afterwards. Its last
+/// path segment is stored as `dav_uri` (owner-scoped, unique): a UUID-shaped
+/// segment (DAVx5, Apple) is also the collection's id, any other one (`work`,
+/// Evolution's uids) is looked up through `(owner_id, dav_uri)`.
+///
+/// `dav_uri` is kept percent-encoded, as it appears in a URI, so the owner's
+/// listing can emit it as the href verbatim. Handlers see decoded paths;
+/// this is the one encoding both the create and the lookup go through.
+pub(crate) fn dav_uri_of(segment: &str) -> String {
+    super::webdav_handler::encode_uri_path(segment)
+}
+
+/// A create whose collection exists answers 405, not the 409 `AlreadyExists`
+/// maps to elsewhere: RFC 4918 §9.3.1, and what a retried MKCALENDAR must
+/// see instead of a second collection.
+pub(crate) fn collection_create_error(
+    e: crate::domain::errors::DomainError,
+) -> crate::interfaces::errors::AppError {
+    use crate::interfaces::errors::AppError;
+    if e.kind == crate::domain::errors::ErrorKind::AlreadyExists {
+        AppError::method_not_allowed("A collection already exists at this URI")
+    } else {
+        AppError::from(e)
+    }
+}
+
+/// Split `{username}/{collection}[/{member}]` when `collection` is a name
+/// rather than a UUID, i.e. when it has to be looked up by `dav_uri`. Paths
+/// whose first segment is already a collection UUID, the bare home and
+/// `principals/...` yield `None`.
+fn split_named_collection(path: &str) -> Option<(&str, &str, Option<&str>)> {
+    let mut parts = path.splitn(3, '/');
+    let (first, collection) = (parts.next()?, parts.next()?);
+    let named = first != "principals"
+        && !collection.is_empty()
+        && Uuid::parse_str(first).is_err()
+        && Uuid::parse_str(collection).is_err();
+    named.then(|| (first, collection, parts.next()))
+}
+
+/// Rewrite a named collection segment to the id `lookup` finds for its
+/// `dav_uri`, so the handlers, which address collections by id, reach the
+/// collection the client created. One indexed query, and only for named
+/// paths; an unknown name is left as is for the handler to refuse.
+///
+/// Names are per owner and `lookup` searches the caller's own, so a named
+/// path under another user's home (`/caldav/alice/work/` sent by Bob) is
+/// refused with 404 rather than resolved: it would reach Bob's `work`, and a
+/// PUT or DELETE meant for Alice's calendar would land in his. 404, not 403,
+/// so the answer does not say whether Alice has such a collection. A shared
+/// collection is reached by its UUID, which needs no lookup.
+pub(crate) async fn resolve_named_collection<F, Fut>(
+    path: String,
+    username: &str,
+    lookup: F,
+) -> Result<String, crate::interfaces::errors::AppError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Uuid>, crate::domain::errors::DomainError>>,
+{
+    let Some((first, collection, member)) = split_named_collection(&path) else {
+        return Ok(path);
+    };
+    if first != username {
+        tracing::info!(
+            target: "audit",
+            event = "dav.collection_path_rejected",
+            reason = "foreign_home",
+            home = %first,
+            username = %username,
+            "named collection under another user's home refused",
+        );
+        return Err(crate::interfaces::errors::AppError::not_found(
+            "No such collection",
+        ));
+    }
+    let Some(id) = lookup(dav_uri_of(collection)).await? else {
+        return Ok(path);
+    };
+    Ok(match member {
+        Some(member) => format!("{first}/{id}/{member}"),
+        None => format!("{first}/{id}"),
+    })
+}
+
+/// The segment a collection create targets: `{collection}` or
+/// `{username}/{collection}`. The caller's own home (`""`, `{username}`)
+/// already exists → 405; collections do not nest → 409; another user's
+/// home → 403, since the collection would be created in the caller's home
+/// while the response claims the requested URI.
+///
+/// A bare `{collection}` targets the same collection as
+/// `{username}/{collection}`.
+pub(crate) fn collection_create_segment<'a>(
+    path: &'a str,
+    username: &str,
+) -> Result<&'a str, crate::interfaces::errors::AppError> {
+    use crate::interfaces::errors::AppError;
+    let exists = || AppError::method_not_allowed("The collection home already exists");
+    let segments: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    match segments.as_slice() {
+        [""] => Err(exists()),
+        [home] if *home == username => Err(exists()),
+        ["principals", ..] => Err(AppError::forbidden("Cannot create a collection here")),
+        [only] => Ok(only),
+        [home, collection] if !collection.is_empty() && *home == username => Ok(collection),
+        [_, collection] if !collection.is_empty() => Err(AppError::forbidden(
+            "Collections can only be created in your own home",
+        )),
+        _ => Err(AppError::conflict("Collections cannot be nested")),
+    }
 }
 
 /// Refuse a same-drive MOVE/COPY whose source and destination overlap
@@ -249,5 +365,119 @@ mod tests {
         // but the helper itself doesn't decode them specially
         assert_eq!(decode_and_validate_path("..").unwrap(), "..");
         assert_eq!(decode_and_validate_path(".").unwrap(), ".");
+    }
+}
+
+#[cfg(test)]
+mod collection_uri_tests {
+    //! MKCALENDAR / CardDAV MKCOL created the collection under a fresh server
+    //! UUID, so it was unreachable at its Request-URI: a PUT into a new address
+    //! book got 400 and a retried MKCALENDAR made a second calendar. These pin
+    //! the path handling that makes the create and every later request agree.
+    use super::*;
+
+    const ID: &str = "6f1c2e8a-2b4d-4c3e-9a1b-0d2e3f4a5b6c";
+
+    #[test]
+    fn named_collection_is_split_for_lookup() {
+        assert_eq!(
+            split_named_collection("alice/work/x.ics"),
+            Some(("alice", "work", Some("x.ics")))
+        );
+        assert_eq!(
+            split_named_collection("alice/work"),
+            Some(("alice", "work", None))
+        );
+    }
+
+    #[test]
+    fn uuid_paths_home_and_principals_need_no_lookup() {
+        for p in [
+            "",
+            "alice",
+            "alice/",
+            "principals/alice",
+            &format!("{ID}/x.ics"),
+            &format!("alice/{ID}/x.ics"),
+            &format!("alice/{}/x.ics", ID.to_uppercase()),
+        ] {
+            assert_eq!(split_named_collection(p), None, "{p}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resolved_name_is_rewritten_to_the_id() {
+        let id = Uuid::parse_str(ID).unwrap();
+        let got = resolve_named_collection("alice/work/x.ics".into(), "alice", |uri| async move {
+            assert_eq!(uri, "work");
+            Ok(Some(id))
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, format!("alice/{ID}/x.ics"));
+        // Unknown name: left for the handler to refuse.
+        let got = resolve_named_collection("alice/nope".into(), "alice", |_| async { Ok(None) })
+            .await
+            .unwrap();
+        assert_eq!(got, "alice/nope");
+    }
+
+    // Regression (review of #987): the username segment of a named path was
+    // ignored and the name looked up among the CALLER's collections, so Bob
+    // sending `PUT /caldav/alice/work/x.ics` wrote into his own `work`.
+    #[tokio::test]
+    async fn a_name_under_another_users_home_is_not_resolved() {
+        let err = resolve_named_collection("alice/work/x.ics".into(), "bob", |_| async {
+            panic!("must not look the name up among the caller's collections")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_code, axum::http::StatusCode::NOT_FOUND);
+        // A UUID path under another home needs no lookup: shared
+        // collections are reached that way, and authz decides.
+        let shared = format!("alice/{ID}/x.ics");
+        let got = resolve_named_collection(shared.clone(), "bob", |_| async {
+            panic!("no lookup for a UUID")
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, shared);
+    }
+
+    // The create stores and the lookup queries the same encoding, so a
+    // non-ASCII name resolves, and the listing can emit it as an href.
+    #[test]
+    fn dav_uri_is_the_percent_encoded_segment() {
+        assert_eq!(dav_uri_of("work"), "work");
+        assert_eq!(dav_uri_of("Büro Team"), "B%C3%BCro%20Team");
+        assert_eq!(dav_uri_of(&ID.to_uppercase()), ID.to_uppercase());
+    }
+
+    #[test]
+    fn create_segment_targets() {
+        let seg = |p| collection_create_segment(p, "alice").ok();
+        assert_eq!(seg("alice/work"), Some("work"));
+        assert_eq!(seg("alice/work/"), Some("work"));
+        assert_eq!(seg("work/"), Some("work"));
+        assert_eq!(seg(ID), Some(ID));
+        let status = |p| {
+            collection_create_segment(p, "alice")
+                .unwrap_err()
+                .status_code
+        };
+        assert_eq!(status(""), axum::http::StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(status("alice"), axum::http::StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(status("alice/a/b"), axum::http::StatusCode::CONFLICT);
+        assert_eq!(
+            status("principals/alice"),
+            axum::http::StatusCode::FORBIDDEN
+        );
+        // Regression (review of #987): `MKCALENDAR /caldav/bob/x/` sent by
+        // Alice answered 201 and created `x` in Alice's home.
+        assert_eq!(status("bob/x"), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(
+            status(&format!("bob/{ID}")),
+            axum::http::StatusCode::FORBIDDEN
+        );
     }
 }

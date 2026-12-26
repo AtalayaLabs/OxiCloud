@@ -68,8 +68,8 @@ async fn seed(pool: &PgPool, n: usize) -> Seeded {
     for i in 0..n {
         calendar_ids.push(
             sqlx::query_scalar(
-                "INSERT INTO caldav.calendars (id, name, owner_id, color)
-                 VALUES (gen_random_uuid(), $1, $2, '#3788d8') RETURNING id",
+                "INSERT INTO caldav.calendars (id, dav_uri, name, owner_id, color)
+                 SELECT g, g::text, $1, $2, '#3788d8' FROM gen_random_uuid() AS g RETURNING id",
             )
             .bind(format!("Calendario {i}"))
             .bind(user_id)
@@ -79,8 +79,8 @@ async fn seed(pool: &PgPool, n: usize) -> Seeded {
         );
         book_ids.push(
             sqlx::query_scalar(
-                "INSERT INTO carddav.address_books (id, name, owner_id)
-                 VALUES (gen_random_uuid(), $1, $2) RETURNING id",
+                "INSERT INTO carddav.address_books (id, dav_uri, name, owner_id)
+                 SELECT g, g::text, $1, $2 FROM gen_random_uuid() AS g RETURNING id",
             )
             .bind(format!("Libreta {i}"))
             .bind(user_id)

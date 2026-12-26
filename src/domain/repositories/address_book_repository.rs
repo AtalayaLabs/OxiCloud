@@ -36,6 +36,12 @@ pub trait AddressBookRepository: Send + Sync + 'static {
         &self,
         id: &Uuid,
     ) -> AddressBookRepositoryResult<Option<AddressBook>>;
+    /// Id of the address book `owner_id` owns at DAV URI segment `dav_uri`.
+    async fn find_address_book_id_by_dav_uri(
+        &self,
+        owner_id: Uuid,
+        dav_uri: &str,
+    ) -> AddressBookRepositoryResult<Option<Uuid>>;
     /// Direct owner enumeration — same semantics as the calendar
     /// counterpart. The service layer prefers
     /// `authz.list_incoming_grants`, but internal maintenance paths

@@ -59,12 +59,25 @@ impl CalendarStorageAdapter {
 impl CalendarStoragePort for CalendarStorageAdapter {
     // Calendar operations
 
+    async fn find_calendar_id_by_dav_uri(
+        &self,
+        owner_id: Uuid,
+        dav_uri: &str,
+    ) -> Result<Option<Uuid>, DomainError> {
+        self.calendar_repository
+            .find_calendar_id_by_dav_uri(owner_id, dav_uri)
+            .await
+    }
+
     async fn create_calendar(
         &self,
         dto: CreateCalendarDto,
         owner_id: Uuid,
     ) -> Result<CalendarDto, DomainError> {
-        let calendar = Calendar::new(dto.name, owner_id, dto.description, dto.color)?;
+        let mut calendar = Calendar::new(dto.name, owner_id, dto.description, dto.color)?;
+        if let Some(dav_uri) = dto.dav_uri {
+            calendar = calendar.at_dav_uri(dav_uri);
+        }
 
         let created = self.calendar_repository.create_calendar(calendar).await?;
         Ok(CalendarDto::from(created))
