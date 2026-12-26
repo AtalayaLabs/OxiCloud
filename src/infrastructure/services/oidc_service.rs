@@ -191,6 +191,16 @@ impl OidcService {
         }
     }
 
+    /// Groups at the configured claim path; an unparseable path (refused at
+    /// startup) yields `None` so an allow-list gate fails closed.
+    fn groups_from(
+        &self,
+        extra: serde_json::Map<String, serde_json::Value>,
+    ) -> Option<Vec<String>> {
+        let path = self.config.groups_claim_path().ok()?;
+        extract_groups(&serde_json::Value::Object(extra), &path)
+    }
+
     /// Authoritative issuer URL from the IdP's discovery document —
     /// **cache-only, non-async, non-blocking**. Returns `Some(issuer)`
     /// when discovery has been fetched successfully before AND is not
@@ -210,16 +220,6 @@ impl OidcService {
     /// discovery-fetching path. Callers that need a display hint
     /// (providers endpoint) MUST use this non-async path and fall back
     /// to a config value when it returns `None`.
-    /// Groups at the configured claim path; an unparseable path (refused at
-    /// startup) yields `None` so an allow-list gate fails closed.
-    fn groups_from(
-        &self,
-        extra: serde_json::Map<String, serde_json::Value>,
-    ) -> Option<Vec<String>> {
-        let path = self.config.groups_claim_path().ok()?;
-        extract_groups(&serde_json::Value::Object(extra), &path)
-    }
-
     pub fn cached_issuer(&self) -> Option<String> {
         // try_read is non-blocking; if the cache write lock is held
         // (extremely rare, only during a discovery refresh), we return
