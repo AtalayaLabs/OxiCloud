@@ -208,31 +208,33 @@ impl ShareService {
         Ok(share)
     }
 
-    /// Effective policies of the drive holding a link's target, with the
+    /// Effective policies of the drive holding what a link opens, with the
     /// context its gates log.
     async fn link_policies(
         &self,
         caller_id: Uuid,
-        item_type: &ShareItemType,
-        item_id: Uuid,
+        target: Resource,
     ) -> Result<(DrivePolicies, PublicLinkGateContext), DomainError> {
-        let (item_type, policies) = match item_type {
-            ShareItemType::File => (
-                "file",
-                self.drive_repository.get_policies_for_file(item_id).await,
-            ),
-            ShareItemType::Folder => (
-                "folder",
-                self.drive_repository.get_policies_for_folder(item_id).await,
-            ),
+        let policies = match target {
+            Resource::File(id) => self.drive_repository.get_policies_for_file(id).await,
+            Resource::Folder(id) => self.drive_repository.get_policies_for_folder(id).await,
+            Resource::Drive(id) => self
+                .drive_repository
+                .get_by_id(id)
+                .await
+                .map(|d| d.drive.typed_policies()),
+            // Outside any drive: no policy applies.
+            Resource::Calendar(_) | Resource::AddressBook(_) | Resource::Playlist(_) => {
+                Ok(DrivePolicies::default())
+            }
         };
         let policies = policies.map_err(|e| ShareServiceError::Repository(e.to_string()))?;
         Ok((
             policies,
             PublicLinkGateContext {
                 caller_id,
-                item_type,
-                item_id,
+                item_type: target.type_str(),
+                item_id: target.id(),
             },
         ))
     }
@@ -409,6 +411,13 @@ impl ShareService {
     }
 }
 
+fn link_target(item_type: &ShareItemType, item_id: Uuid) -> Resource {
+    match item_type {
+        ShareItemType::File => Resource::File(item_id),
+        ShareItemType::Folder => Resource::Folder(item_id),
+    }
+}
+
 /// The drive's link rules, applied to what an edit changes: a link older than
 /// a rule keeps working and stays editable, but cannot be loosened further.
 fn refuse_loosening_edit(
@@ -504,7 +513,9 @@ impl ShareUseCase for ShareService {
         // point (future NC OCS share, etc.) refuses with the same shape.
         let item_uuid = Uuid::parse_str(&dto.item_id)
             .map_err(|_| ShareServiceError::Validation("Invalid item UUID".to_string()))?;
-        let (policies, gate_ctx) = self.link_policies(user_id, &item_type, item_uuid).await?;
+        let (policies, gate_ctx) = self
+            .link_policies(user_id, link_target(&item_type, item_uuid))
+            .await?;
         policies.refuse_public_links(gate_ctx)?;
 
         // A link may exist (checked above) — now: may it be handed out
@@ -637,10 +648,22 @@ impl ShareUseCase for ShareService {
         if dto.password.is_some() || dto.expires_at.is_some() || dto.max_downloads.is_some() {
             let item_id = Uuid::parse_str(share.item_id())
                 .map_err(|_| ShareServiceError::Validation("Invalid item UUID".to_string()))?;
-            let (policies, gate_ctx) = self
-                .link_policies(requester_id, share.item_type(), item_id)
-                .await?;
-            refuse_loosening_edit(&policies, gate_ctx, &share, &dto)?;
+            // The token can hold grants on other items too, and password and end
+            // date hold for all of them.
+            let mut targets = vec![link_target(share.item_type(), item_id)];
+            for grant in self
+                .authorization
+                .list_incoming_grants(Subject::Token(share.id()))
+                .await?
+            {
+                if !targets.contains(&grant.resource) {
+                    targets.push(grant.resource);
+                }
+            }
+            for target in targets {
+                let (policies, gate_ctx) = self.link_policies(requester_id, target).await?;
+                refuse_loosening_edit(&policies, gate_ctx, &share, &dto)?;
+            }
         }
 
         // Update password if provided (async, semaphore-bounded)
@@ -1089,6 +1112,59 @@ mod link_edit_integration_tests {
             password: Some(p.into()),
             ..edit()
         }
+    }
+
+    /// A link can be granted on an item of another drive too. Password and end
+    /// date hold for all its grants, so the rules of both drives count.
+    #[tokio::test]
+    async fn an_edit_follows_the_rules_of_every_drive_the_link_opens() {
+        let pool = test_pool().await;
+        let link = seed(&pool, "{}").await;
+        let strict = seed(
+            &pool,
+            r#"{"require_public_link_password": true, "max_public_link_days": 7}"#,
+        )
+        .await;
+        let svc = service(&pool);
+        svc.update_shared_link(link.id, link.owner, password("LinkPass-1!"))
+            .await
+            .expect("setting a password");
+        sqlx::query(
+            "INSERT INTO storage.role_grants
+                 (subject_type, subject_id, resource_type, resource_id, role, granted_by)
+             SELECT 'token', $1, 'folder', root_folder_id, 'viewer', $2
+               FROM storage.drives WHERE id = $3",
+        )
+        .bind(link.id)
+        .bind(link.owner)
+        .bind(strict.drive)
+        .execute(pool.as_ref())
+        .await
+        .unwrap();
+
+        let expiry = |days| UpdateShareDto {
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::days(days)),
+            ..edit()
+        };
+        let cleared = svc
+            .update_shared_link(link.id, link.owner, password(""))
+            .await;
+        let too_long = svc
+            .update_shared_link(link.id, link.owner, expiry(365))
+            .await;
+        let allowed = svc.update_shared_link(link.id, link.owner, expiry(1)).await;
+        cleanup(&pool, &link).await;
+        cleanup(&pool, &strict).await;
+
+        let kinds = [cleared, too_long].map(|r| r.map(|_| ()).map_err(|e| e.kind));
+        assert_eq!(
+            kinds,
+            [
+                Err(ErrorKind::UnsupportedOperation),
+                Err(ErrorKind::UnsupportedOperation)
+            ]
+        );
+        allowed.expect("within the rules of both drives");
     }
 
     /// #912: the drive's link rules ran at creation only, so an edit could
