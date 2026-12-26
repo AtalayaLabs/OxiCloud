@@ -46,10 +46,17 @@ pub struct FileBlobWriteRepository {
 /// - `$6`: `category_order` (`i16`)
 /// - `$7`: caller id (`Uuid`)
 /// - `$8`: optional client-asserted `content_modified_at` epoch seconds (`Option<f64>`)
+///
+/// No row when the parent is missing or trashed (#908). The lock makes a
+/// concurrent trash visible here. It is `NO KEY UPDATE`, not `SHARE`, because
+/// `files_bump_folder_content_ins` updates the same parent row right after:
+/// two uploads upgrading from `SHARE` would deadlock.
 const INSERT_FILE_CTE_SQL: &str = concat!(
     r#"
     WITH parent AS (
-        SELECT id, drive_id, path FROM storage.folders WHERE id = $2::uuid
+        SELECT id, drive_id, path FROM storage.folders
+         WHERE id = $2::uuid AND NOT is_trashed
+           FOR NO KEY UPDATE
     ),
     new_file AS (
     INSERT INTO storage.files
@@ -924,23 +931,29 @@ impl FileWritePort for FileBlobWriteRepository {
         // has no claim to authorship of the file's content. D2 shared
         // drives surface this most starkly (Alice moves Bob's file
         // into Charlie's drive — `updated_by` must be Alice).
-        let row = sqlx::query_as::<
-            _,
-            (
-                String,
-                String,
-                Option<String>,
-                i64,
-                String,
-                i64,
-                i64,
-                Option<Uuid>,
-                Option<Uuid>,
-            ),
-        >(
-            r#"
+        //
+        // `dest` is locked and must be live (#908, see `INSERT_FILE_CTE_SQL`).
+        // Opposite moves between two folders can deadlock on it, hence the retry.
+        let row = retry_on_deadlock("files.move", || {
+            sqlx::query_as::<
+                _,
+                (
+                    String,
+                    String,
+                    Option<String>,
+                    i64,
+                    String,
+                    i64,
+                    i64,
+                    Option<Uuid>,
+                    Option<Uuid>,
+                ),
+            >(
+                r#"
             WITH dest AS (
-                SELECT drive_id FROM storage.folders WHERE id = $1::uuid
+                SELECT drive_id FROM storage.folders
+                 WHERE id = $1::uuid AND NOT is_trashed
+                   FOR NO KEY UPDATE
             )
             UPDATE storage.files f
                SET folder_id = $1::uuid,
@@ -948,16 +961,18 @@ impl FileWritePort for FileBlobWriteRepository {
                    updated_at = NOW(),
                    updated_by = $3
              WHERE f.id = $2::uuid AND NOT f.is_trashed
+               AND ($1::uuid IS NULL OR EXISTS (SELECT 1 FROM dest))
             RETURNING f.id::text, f.name, f.folder_id::text, f.size, f.mime_type,
                       EXTRACT(EPOCH FROM f.created_at)::bigint,
                       EXTRACT(EPOCH FROM f.content_modified_at)::bigint,
                       f.created_by, f.updated_by
             "#,
-        )
-        .bind(&target_folder_id)
-        .bind(file_id)
-        .bind(caller_id)
-        .fetch_optional(self.pool.as_ref())
+            )
+            .bind(&target_folder_id)
+            .bind(file_id)
+            .bind(caller_id)
+            .fetch_optional(self.pool.as_ref())
+        })
         .await
         .map_err(|e| {
             // Translate the PG unique-violation (23505 on the
@@ -1106,6 +1121,8 @@ impl FileWritePort for FileBlobWriteRepository {
                       FROM storage.folders
                      WHERE id = COALESCE($2::uuid,
                                          (SELECT folder_id FROM src))
+                       AND NOT is_trashed
+                       FOR NO KEY UPDATE
                 ),
                 new_file AS (
                     INSERT INTO storage.files
@@ -1402,7 +1419,9 @@ impl FileWritePort for FileBlobWriteRepository {
                 sqlx::query_as::<_, (String, String, i64, i64, Option<Uuid>, Option<Uuid>)>(
                     r#"
                     WITH parent AS (
-                        SELECT id, drive_id, path FROM storage.folders WHERE id = $2::uuid
+                        SELECT id, drive_id, path FROM storage.folders
+                         WHERE id = $2::uuid AND NOT is_trashed
+                           FOR NO KEY UPDATE
                     )
                     INSERT INTO storage.files
                         (name, folder_id, drive_id, blob_hash, size,
@@ -1428,7 +1447,7 @@ impl FileWritePort for FileBlobWriteRepository {
             })
             .await
             .map_err(|e| DomainError::internal_error("FileBlobWrite", format!("deferred: {e}")))?
-            // 0 rows ⇒ the parent folder doesn't exist — same not-found the
+            // 0 rows ⇒ the parent folder is missing or trashed — same not-found the
             // old `resolve_parent_drive` first query produced.
             .ok_or_else(|| DomainError::not_found("Folder", fid))?;
             ((row.0, row.2, row.3, row.4, row.5), Some(row.1))
@@ -1660,6 +1679,7 @@ impl FileWritePort for FileBlobWriteRepository {
 #[cfg(all(test, feature = "integration_tests"))]
 mod content_provenance_tests {
     use super::*;
+    use crate::common::errors::ErrorKind;
     use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
     use chrono::{DateTime, Duration, Utc};
     use sqlx::postgres::PgPoolOptions;
@@ -2189,5 +2209,154 @@ mod content_provenance_tests {
             .execute(pool.as_ref())
             .await
             .expect("cleanup folder clash");
+    }
+
+    /// A folder of this test's own, so trashing it cannot affect a sibling.
+    async fn folder(pool: &PgPool, scope: &str, name: &str, by: Uuid) -> (Uuid, Uuid) {
+        let (root, drive) = seeded_root(pool).await;
+        let id = sqlx::query_scalar(
+            "INSERT INTO storage.folders (name, parent_id, drive_id, created_by, updated_by)
+             VALUES ($1, $2, $3, $4, $4) RETURNING id",
+        )
+        .bind(format!("{scope}{name}"))
+        .bind(root)
+        .bind(drive)
+        .bind(by)
+        .fetch_one(pool)
+        .await
+        .expect("seed folder");
+        (id, drive)
+    }
+
+    const TRASH_FOLDER: &str = "UPDATE storage.folders SET is_trashed = TRUE WHERE id = $1";
+
+    async fn upload(
+        r: &FileBlobWriteRepository,
+        name: String,
+        folder: Uuid,
+        by: Uuid,
+        policy: ConflictPolicy,
+    ) -> Result<File, DomainError> {
+        r.save_file_with_blob_on_conflict(
+            name,
+            Some(folder.to_string()),
+            "text/plain".to_string(),
+            HASH_A,
+            3,
+            by,
+            None,
+            policy,
+        )
+        .await
+    }
+
+    /// #908: an upload into a trashed folder answered 201 and left a live file
+    /// nobody could see. Covers multipart, chunked, delta and by-hash, which
+    /// all end in this insert.
+    #[tokio::test]
+    async fn a_trashed_parent_refuses_an_upload() {
+        let (pool, scope) = test_pool("908-up").await;
+        let alice = user(&pool, &scope, "alice").await;
+        let (dir, _) = folder(&pool, &scope, "dir", alice).await;
+        let r = repo(pool.clone());
+
+        for policy in [ConflictPolicy::Fail, ConflictPolicy::Rename] {
+            upload(&r, format!("{scope}{policy:?}-live"), dir, alice, policy)
+                .await
+                .expect("a live folder accepts the upload");
+        }
+        sqlx::query(TRASH_FOLDER)
+            .bind(dir)
+            .execute(pool.as_ref())
+            .await
+            .expect("trash folder");
+        for policy in [ConflictPolicy::Fail, ConflictPolicy::Rename] {
+            let err = upload(&r, format!("{scope}{policy:?}-bin"), dir, alice, policy)
+                .await
+                .expect_err("a trashed folder must refuse the upload");
+            assert_eq!(err.kind, ErrorKind::NotFound);
+        }
+    }
+
+    /// #908: same hole on move and copy.
+    #[tokio::test]
+    async fn a_trashed_folder_refuses_a_file_move() {
+        let (pool, scope) = test_pool("908-mv").await;
+        let alice = user(&pool, &scope, "alice").await;
+        let (src, drive) = folder(&pool, &scope, "src", alice).await;
+        let (live, _) = folder(&pool, &scope, "live", alice).await;
+        let (bin, _) = folder(&pool, &scope, "bin", alice).await;
+        let file = file_authored_by(&pool, &scope, src, drive, alice, "f.txt")
+            .await
+            .to_string();
+        sqlx::query(TRASH_FOLDER)
+            .bind(bin)
+            .execute(pool.as_ref())
+            .await
+            .expect("trash folder");
+        let r = repo(pool.clone());
+
+        let err = r
+            .move_file(&file, Some(bin.to_string()), alice)
+            .await
+            .expect_err("a trashed folder must refuse the move");
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        r.move_file(&file, Some(live.to_string()), alice)
+            .await
+            .expect("a live folder accepts the move");
+    }
+
+    #[tokio::test]
+    async fn a_trashed_folder_refuses_a_file_copy() {
+        let (pool, scope) = test_pool("908-cp").await;
+        let alice = user(&pool, &scope, "alice").await;
+        let (src, drive) = folder(&pool, &scope, "src", alice).await;
+        let (live, _) = folder(&pool, &scope, "live", alice).await;
+        let (bin, _) = folder(&pool, &scope, "bin", alice).await;
+        let file = file_authored_by(&pool, &scope, src, drive, alice, "f.txt")
+            .await
+            .to_string();
+        sqlx::query(TRASH_FOLDER)
+            .bind(bin)
+            .execute(pool.as_ref())
+            .await
+            .expect("trash folder");
+        let r = repo(pool.clone());
+
+        let err = r
+            .copy_file(&file, Some(bin.to_string()), None, alice)
+            .await
+            .expect_err("a trashed folder must refuse the copy");
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        r.copy_file(&file, Some(live.to_string()), None, alice)
+            .await
+            .expect("a live folder accepts the copy");
+    }
+
+    /// The predicate alone is not enough: an upload that starts while the
+    /// trash is uncommitted still reads the folder as live. The row lock makes
+    /// it wait and re-check.
+    #[tokio::test]
+    async fn an_upload_racing_a_trash_is_refused() {
+        let (pool, scope) = test_pool("908-race").await;
+        let alice = user(&pool, &scope, "alice").await;
+        let (dir, _) = folder(&pool, &scope, "dir", alice).await;
+        let r = repo(pool.clone());
+
+        let mut trash = pool.begin().await.expect("begin trash");
+        sqlx::query(TRASH_FOLDER)
+            .bind(dir)
+            .execute(&mut *trash)
+            .await
+            .expect("trash folder");
+        let name = format!("{scope}late.txt");
+        let (res, ()) = tokio::join!(upload(&r, name, dir, alice, ConflictPolicy::Fail), async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            trash.commit().await.expect("commit trash");
+        });
+        assert_eq!(
+            res.expect_err("the upload must see the trash").kind,
+            ErrorKind::NotFound
+        );
     }
 }

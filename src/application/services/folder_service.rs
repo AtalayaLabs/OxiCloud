@@ -456,12 +456,8 @@ impl FolderUseCase for FolderService {
 
     /// Gets a folder by its ID
     async fn get_folder(&self, id: &str) -> Result<FolderDto, DomainError> {
-        let folder = self.folder_storage.get_folder(id).await.map_err(|e| {
-            DomainError::internal_error(
-                "FolderStorage",
-                format!("Failed to get folder with ID: {}: {}", id, e),
-            )
-        })?;
+        // Keeps the kind: a trashed folder is a 404, not a 500 (#908).
+        let folder = self.folder_storage.get_folder(id).await?;
 
         Ok(FolderDto::from(folder))
     }
