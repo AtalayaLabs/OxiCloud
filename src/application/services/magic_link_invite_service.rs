@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use askama::Template;
 
-use crate::application::ports::email_sender::{EmailMessage, EmailSender};
+use crate::application::ports::email_sender::{EmailMessage, EmailSendOutcome, EmailSender};
 use crate::application::services::i18n_application_service::I18nApplicationService;
 use crate::application::services::user_lifecycle_service::UserLifecycleService;
 use crate::common::config::MagicLinkConfig;
@@ -647,10 +647,15 @@ impl MagicLinkInviteService {
         Ok(())
     }
 
-    /// Mint + email a magic-link for **email verification**, called
-    /// only after another authentication factor has already proven the
-    /// caller's identity (currently: the login handler after a
-    /// successful password check).
+    /// Mint + email a magic-link for **email verification**. Two callers:
+    /// the login handler after a successful password check, and the
+    /// register handler right after creating a password account on a
+    /// `require_verified_email` deployment (the registrant just chose
+    /// the password, and the mail goes to the address being verified).
+    ///
+    /// Skipped while a login-via-email link issued less than
+    /// [`VERIFICATION_RESEND_COOLDOWN`] ago is still pending, so the
+    /// login that follows a registration does not mail a second link.
     ///
     /// Contract: the caller MUST have validated the user's identity via
     /// an independent factor before invoking this. The method does NOT
@@ -694,6 +699,30 @@ impl MagicLinkInviteService {
             return Ok(());
         }
 
+        // One mail per fresh link. Registration mails the link, and the
+        // login attempt that usually follows within seconds lands here
+        // again; a second mail would bury the first and its token would
+        // supersede nothing (both stay valid), so it is pure noise. Any
+        // pending login-via-email token counts — redeeming one stamps
+        // the address verified just the same.
+        let now = chrono::Utc::now();
+        let latest = self
+            .magic_link_repo
+            .latest_pending_login_issued_at(user.id(), now)
+            .await?;
+        if verification_resend_suppressed(latest, now) {
+            tracing::info!(
+                target: "audit",
+                event = "auth.magic_link_send",
+                reason = "recently_sent",
+                user_id = %user.id(),
+                username = %user.display_for_audit(),
+                "verify-link suppressed: a link was sent less than {} s ago",
+                VERIFICATION_RESEND_COOLDOWN.num_seconds(),
+            );
+            return Ok(());
+        }
+
         let token = MagicLinkToken::new(
             user.id(),
             chrono::Duration::minutes(self.magic_link_cfg.login_ttl_minutes as i64),
@@ -733,7 +762,14 @@ impl MagicLinkInviteService {
             html_body: None,
         };
 
-        match self.email_sender.send(message).await {
+        match send_or_discard(
+            self.magic_link_repo.as_ref(),
+            self.email_sender.as_ref(),
+            &token,
+            message,
+        )
+        .await
+        {
             Ok(outcome) => {
                 tracing::info!(
                     target: "audit",
@@ -755,9 +791,13 @@ impl MagicLinkInviteService {
                     user_id = %user.id(),
                     email = %user.email(),
                     error = %e.message,
-                    "🔗 verify-link SMTP send failed for '{}'",
+                    "verify-link SMTP send failed for '{}'",
                     user.email(),
                 );
+                return Err(DomainError::internal_error(
+                    "MagicLink",
+                    format!("verification mail not sent: {}", e.message),
+                ));
             }
         }
 
@@ -1237,9 +1277,166 @@ impl From<ResourceKind> for MagicLinkResourceKind {
     }
 }
 
+/// How long after a login-via-email link was mailed a verification
+/// send is skipped. Long enough to cover "register, then sign in
+/// straight away"; short enough that resubmitting the login form still
+/// works as the resend when a mail got lost. Capped by the token TTL in
+/// effect: an expired link is never counted (see the repository query).
+pub const VERIFICATION_RESEND_COOLDOWN: chrono::Duration = chrono::Duration::minutes(2);
+
+/// True when a pending link issued at `latest_issued` is recent enough
+/// that a new verification mail would only duplicate it.
+fn verification_resend_suppressed(
+    latest_issued: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    latest_issued.is_some_and(|issued| now - issued < VERIFICATION_RESEND_COOLDOWN)
+}
+
+/// Send the mail carrying `token`; when the send fails, delete the
+/// token before returning the error. The link never reached the inbox,
+/// and left pending the token would count as "recently sent" and
+/// suppress the resend the next login should trigger. A failed delete
+/// is logged, not returned: the send already failed, and the token
+/// still expires on its own after the login TTL.
+async fn send_or_discard(
+    repo: &dyn MagicLinkTokenRepository,
+    sender: &dyn EmailSender,
+    token: &MagicLinkToken,
+    message: EmailMessage,
+) -> Result<EmailSendOutcome, DomainError> {
+    let sent = sender.send(message).await;
+    if sent.is_err()
+        && let Err(e) = repo.delete(token.id()).await
+    {
+        tracing::warn!(
+            target: "oxicloud::magic_link",
+            user_id = %token.user_id(),
+            error = %e,
+            "could not discard an undelivered magic-link token; it suppresses verification resends until the cooldown passes",
+        );
+    }
+    sent
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Repository fake recording which tokens were deleted; nothing
+    /// else is reached by `send_or_discard`.
+    #[derive(Default)]
+    struct DeleteLog(std::sync::Mutex<Vec<uuid::Uuid>>);
+
+    #[async_trait::async_trait]
+    impl MagicLinkTokenRepository for DeleteLog {
+        async fn create(&self, _: &MagicLinkToken) -> Result<(), DomainError> {
+            unreachable!()
+        }
+        async fn find_by_token(&self, _: &str) -> Result<Option<MagicLinkToken>, DomainError> {
+            unreachable!()
+        }
+        async fn mark_used(&self, _: uuid::Uuid) -> Result<bool, DomainError> {
+            unreachable!()
+        }
+        async fn delete(&self, id: uuid::Uuid) -> Result<bool, DomainError> {
+            self.0.lock().unwrap().push(id);
+            Ok(true)
+        }
+        async fn latest_pending_login_issued_at(
+            &self,
+            _: uuid::Uuid,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Option<chrono::DateTime<chrono::Utc>>, DomainError> {
+            unreachable!()
+        }
+        async fn delete_expired(&self) -> Result<u64, DomainError> {
+            unreachable!()
+        }
+        async fn delete_all_for_user_tx(
+            &self,
+            _: uuid::Uuid,
+            _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        ) -> Result<u64, DomainError> {
+            unreachable!()
+        }
+    }
+
+    struct Smtp(bool);
+
+    #[async_trait::async_trait]
+    impl EmailSender for Smtp {
+        async fn send(&self, _: EmailMessage) -> Result<EmailSendOutcome, DomainError> {
+            if self.0 {
+                Ok(EmailSendOutcome {
+                    code: 250,
+                    message: "OK".into(),
+                })
+            } else {
+                Err(DomainError::internal_error("Smtp", "connection refused"))
+            }
+        }
+    }
+
+    fn mail() -> EmailMessage {
+        EmailMessage {
+            to: "a@example.com".into(),
+            subject: String::new(),
+            text_body: String::new(),
+            html_body: None,
+        }
+    }
+
+    // Regression pin (review of #985): a failed verification send left
+    // its token pending, so the resend cooldown counted a mail that
+    // never went out and the next login answered "we sent a link" while
+    // sending nothing. The failure must remove the token and surface
+    // the error; a delivered mail must keep it.
+    #[tokio::test]
+    async fn an_undelivered_verification_link_does_not_stay_pending() {
+        let token = MagicLinkToken::new(
+            uuid::Uuid::new_v4(),
+            chrono::Duration::minutes(15),
+            None,
+            None,
+        );
+
+        let repo = DeleteLog::default();
+        let sent = send_or_discard(&repo, &Smtp(false), &token, mail()).await;
+        assert!(sent.is_err(), "the SMTP failure reaches the caller");
+        assert_eq!(*repo.0.lock().unwrap(), vec![token.id()]);
+
+        let repo = DeleteLog::default();
+        let sent = send_or_discard(&repo, &Smtp(true), &token, mail()).await;
+        assert!(sent.is_ok());
+        assert!(
+            repo.0.lock().unwrap().is_empty(),
+            "a delivered link stays redeemable"
+        );
+    }
+
+    // Regression pin: registering a password account on a
+    // `require_verified_email` deployment mails a link, and the login
+    // attempt that follows used to mail a second one. These pin the
+    // window decision; the wire behaviour is pinned in
+    // `tests/api/auth_email_verified_required.hurl`.
+    #[test]
+    fn verification_resend_is_suppressed_only_inside_the_cooldown() {
+        let now = chrono::Utc::now();
+        assert!(!verification_resend_suppressed(None, now));
+        assert!(verification_resend_suppressed(
+            Some(now - chrono::Duration::seconds(5)),
+            now
+        ));
+        assert!(!verification_resend_suppressed(
+            Some(now - VERIFICATION_RESEND_COOLDOWN),
+            now
+        ));
+        assert!(!verification_resend_suppressed(
+            Some(now - VERIFICATION_RESEND_COOLDOWN - chrono::Duration::seconds(1)),
+            now
+        ));
+    }
     use crate::domain::entities::user::{User, UserRole};
 
     fn user(password: Option<&str>, oidc: Option<(&str, &str)>) -> User {

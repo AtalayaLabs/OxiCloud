@@ -344,6 +344,35 @@ pub async fn register(
 
     let was_passwordless = dto.password.is_none();
     let email = dto.email.clone();
+    // A password signup on a `require_verified_email` deployment is
+    // refused at its first login until the address is confirmed, so mail
+    // the confirmation link now instead of waiting for that refusal.
+    // Email-only signups need no extra mail: their welcome link IS the
+    // verification.
+    let verify_on_register = !was_passwordless
+        && smtp_enabled
+        && auth_service
+            .auth_application_service
+            .require_verified_email();
+    // Every mail sent from here is browser-bound to this challenge, so
+    // the registrant's own browser redeems it without the cross-browser
+    // prompt. The cookie goes on EVERY anti-enum response of a mailing
+    // signup — created or collided alike — so its presence says nothing
+    // about whether the address was free.
+    let challenge = cookie_auth::generate_magic_request_challenge();
+    let login_ttl_secs = (state.core.config.magic_link.login_ttl_minutes * 60) as i64;
+    let mails_link = was_passwordless || verify_on_register;
+    let uniform_ok_bound = || {
+        let mut resp = uniform_ok();
+        if mails_link {
+            cookie_auth::append_magic_request_cookie(
+                resp.headers_mut(),
+                &challenge,
+                login_ttl_secs,
+            );
+        }
+        resp
+    };
 
     let result = match auth_service.auth_application_service.register(dto).await {
         Ok(r) => r,
@@ -358,8 +387,6 @@ pub async fn register(
             // Email-only signup: dispatch the welcome magic-link with
             // a fresh browser-binding challenge (PR 22). Best-effort —
             // SMTP failures don't roll back the user.
-            let challenge = cookie_auth::generate_magic_request_challenge();
-            let login_ttl_secs = (state.core.config.magic_link.login_ttl_minutes * 60) as i64;
             if was_passwordless
                 && let Some(invite) = state.magic_link_invite_service.as_ref()
                 && let Err(e) = invite.send_login_link(&email, &challenge, None).await
@@ -373,21 +400,46 @@ pub async fn register(
                     "register: welcome magic-link send failed (user created)",
                 );
             }
+            // Password signup that will need a confirmed address:
+            // mail the verification link. Best-effort as above — a failed
+            // send leaves no pending token, so the first login re-sends it.
+            //
+            // Sent in the background: the account exists already, and
+            // awaiting SMTP here would hold the response for as long as
+            // the mail server takes — up to its timeout when it is down,
+            // long enough for a proxy to give up and show an error — and
+            // would make a fresh signup measurably slower than a
+            // collision, which answers the same `uniform_ok` at once.
+            if verify_on_register && let Some(invite) = state.magic_link_invite_service.clone() {
+                let auth_app = auth_service.auth_application_service.clone();
+                let email = email.clone();
+                let challenge = challenge.clone();
+                let user_id = user.id.clone();
+                tokio::spawn(async move {
+                    let sent = match auth_app.find_user_by_email(&email).await {
+                        Ok(created) => {
+                            invite
+                                .send_verification_link_authenticated(&created, &challenge)
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = sent {
+                        tracing::warn!(
+                            target: "audit",
+                            event = "auth.register_verification_mail_failed",
+                            user_id = %user_id,
+                            email = %email,
+                            error = %e,
+                            "register: verification link send failed (user created)",
+                        );
+                    }
+                });
+            }
             if smtp_enabled {
                 // Anti-enumeration mode: hide success-vs-collision behind
-                // the uniform "check your email" cover story. Attach the
-                // browser-binding challenge cookie on every email-only
-                // path — preserves the "did a mail go out" anti-enum
-                // property at the cookie level too.
-                let mut resp = uniform_ok();
-                if was_passwordless {
-                    cookie_auth::append_magic_request_cookie(
-                        resp.headers_mut(),
-                        &challenge,
-                        login_ttl_secs,
-                    );
-                }
-                Ok(resp)
+                // the uniform "check your email" cover story.
+                Ok(uniform_ok_bound())
             } else {
                 // Classic mode: clear 201 + PublicUserDto so the frontend can
                 // log the user in directly with the password they just
@@ -397,7 +449,7 @@ pub async fn register(
         }
         RegisterResult::UsernameTaken => {
             if smtp_enabled {
-                Ok(uniform_ok())
+                Ok(uniform_ok_bound())
             } else {
                 Err(AppError::new(
                     StatusCode::CONFLICT,
@@ -408,7 +460,7 @@ pub async fn register(
         }
         RegisterResult::EmailTaken => {
             if smtp_enabled {
-                Ok(uniform_ok())
+                Ok(uniform_ok_bound())
             } else {
                 Err(AppError::new(
                     StatusCode::CONFLICT,

@@ -81,11 +81,13 @@ Default `false`. When `true`, `POST /api/auth/login` returns 403 `EmailNotVerifi
 
 **Order matters:** the verified-email check runs **after** password validation. An attacker without the password sees only the generic `Invalid credentials` shape — they can't probe whether an account's email is verified.
 
-**Verification piggyback.** When the branch fires (password OK, email unverified), the server auto-sends a verification magic-link to the account's registered address using the same login request. The user sees `EmailNotVerified` in the response and a "check your inbox" hint on the login page; resubmitting the form re-sends the link. This is why there is no separate "resend verification" endpoint — offering an unauthenticated one would leak `has_password` state.
+**Verification piggyback.** When the branch fires (password OK, email unverified), the server auto-sends a verification magic-link to the account's registered address using the same login request. The user sees `EmailNotVerified` in the response and a "check your inbox" hint on the login page; resubmitting the form re-sends the link (at most once per 2 minutes, see below). This is why there is no separate "resend verification" endpoint — offering an unauthenticated one would leak `has_password` state.
 
 **Admin exemption.** Admin accounts (role `admin`) are exempt from this gate at login, regardless of `email_verified_at`. Rationale: an operator who flips the flag on an existing deployment must not lock the admin(s) out of their own instance. Fresh admin accounts created via `POST /api/setup` or `POST /api/admin/users` are stamped verified at creation; the exemption covers pre-existing accounts that predate the flag.
 
-**Auto-verified on creation:** OIDC-JIT users, admin-created users (`POST /api/admin/users`), and the first-run setup admin (`POST /api/setup`). Verification is only ever missing on regular users who signed up before the flag was turned on.
+**Mailed at registration.** A self-registered password account is NOT verified at creation, so with the flag on, `POST /api/auth/register` mails the verification link straight away (when SMTP is configured) and sets the `oxicloud_magic_request` cookie, so the registering browser redeems it without the cross-browser prompt. The cookie is set on every anti-enumeration response of such a signup, collision included, so it reveals nothing. A verification send is skipped while a login-via-email link mailed less than 2 minutes ago is still pending: the login attempt that usually follows a registration within seconds therefore gets `EmailNotVerified` without a second mail. After the 2 minutes, resubmitting the login form works as the resend.
+
+**Auto-verified on creation:** OIDC-JIT users, admin-created users (`POST /api/admin/users`), and the first-run setup admin (`POST /api/setup`). Every other account becomes verified by redeeming a magic link: the welcome link of an email-only signup, or the verification link above.
 
 ## Login identifier dispatch
 
