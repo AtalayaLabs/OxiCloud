@@ -77,8 +77,11 @@ impl CalendarTodoPgRepository {
     }
 }
 
-impl CalendarTodoRepository for CalendarTodoPgRepository {
-    async fn create_todo(&self, todo: CalendarTodo) -> CalendarTodoRepositoryResult<CalendarTodo> {
+impl CalendarTodoPgRepository {
+    pub(super) async fn insert(
+        executor: impl sqlx::PgExecutor<'_>,
+        todo: &CalendarTodo,
+    ) -> CalendarTodoRepositoryResult<()> {
         sqlx::query(
             r#"
             INSERT INTO caldav.calendar_todos (
@@ -108,12 +111,16 @@ impl CalendarTodoRepository for CalendarTodoPgRepository {
         .bind(todo.recurrence_id().copied())
         .bind(todo.created_at())
         .bind(todo.updated_at())
-        .execute(&*self.pool)
+        .execute(executor)
         .await
-        .map_err(|e| {
-            DomainError::database_error(format!("Failed to create calendar todo: {}", e))
-        })?;
+        .map_err(|e| super::write_error("Failed to create calendar todo", e))
+        .map(|_| ())
+    }
+}
 
+impl CalendarTodoRepository for CalendarTodoPgRepository {
+    async fn create_todo(&self, todo: CalendarTodo) -> CalendarTodoRepositoryResult<CalendarTodo> {
+        Self::insert(&*self.pool, &todo).await?;
         Ok(todo)
     }
 

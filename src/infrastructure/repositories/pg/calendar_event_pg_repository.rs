@@ -2,8 +2,11 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row, types::Uuid};
 use std::sync::Arc;
 
+use super::CalendarTodoPgRepository;
+
 use crate::common::errors::DomainError;
 use crate::domain::entities::calendar_event::CalendarEvent;
+use crate::domain::entities::calendar_todo::CalendarTodo;
 use crate::domain::repositories::calendar_event_repository::{
     CalendarEventRepository, CalendarEventRepositoryResult,
 };
@@ -43,15 +46,11 @@ impl CalendarEventPgRepository {
     }
 }
 
-impl CalendarEventRepository for CalendarEventPgRepository {
-    async fn create_event(
-        &self,
-        event: CalendarEvent,
-    ) -> CalendarEventRepositoryResult<CalendarEvent> {
-        // This method would need a full implementation that builds the CalendarEvent
-        // from the query result, using constructor methods
-        // For this demonstration, we return the same event
-
+impl CalendarEventPgRepository {
+    async fn insert(
+        executor: impl sqlx::PgExecutor<'_>,
+        event: &CalendarEvent,
+    ) -> CalendarEventRepositoryResult<()> {
         sqlx::query(
             r#"
             INSERT INTO caldav.calendar_events (
@@ -79,13 +78,51 @@ impl CalendarEventRepository for CalendarEventPgRepository {
         // `20260913000001_calendar_events_recurrence_id.sql` migration
         // and `docs/architecture/rebac-authorization.md` follow-up doc.
         .bind(event.recurrence_id().copied())
-        .execute(&*self.pool)
+        .execute(executor)
         .await
-        .map_err(|e| {
-            DomainError::database_error(format!("Failed to create calendar event: {}", e))
-        })?;
+        .map_err(|e| super::write_error("Failed to create calendar event", e))
+        .map(|_| ())
+    }
 
-        // We return the same event instead of a result
+    /// Replace calendar-object rows in one transaction. If a new row is refused
+    /// (a NUL byte in a text is enough), the old ones must still be there.
+    pub async fn replace_objects(
+        &self,
+        old_events: &[Uuid],
+        old_todos: &[Uuid],
+        events: &[CalendarEvent],
+        todos: &[CalendarTodo],
+    ) -> CalendarEventRepositoryResult<()> {
+        let failed = |e: sqlx::Error| {
+            DomainError::database_error(format!("Failed to replace calendar object: {e}"))
+        };
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        sqlx::query("DELETE FROM caldav.calendar_events WHERE id = ANY($1)")
+            .bind(old_events)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        sqlx::query("DELETE FROM caldav.calendar_todos WHERE id = ANY($1)")
+            .bind(old_todos)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        for event in events {
+            Self::insert(&mut *tx, event).await?;
+        }
+        for todo in todos {
+            CalendarTodoPgRepository::insert(&mut *tx, todo).await?;
+        }
+        tx.commit().await.map_err(failed)
+    }
+}
+
+impl CalendarEventRepository for CalendarEventPgRepository {
+    async fn create_event(
+        &self,
+        event: CalendarEvent,
+    ) -> CalendarEventRepositoryResult<CalendarEvent> {
+        Self::insert(&*self.pool, &event).await?;
         Ok(event)
     }
 
@@ -124,9 +161,7 @@ impl CalendarEventRepository for CalendarEventPgRepository {
         .bind(event.id())
         .execute(&*self.pool)
         .await
-        .map_err(|e| {
-            DomainError::database_error(format!("Failed to update calendar event: {}", e))
-        })?;
+        .map_err(|e| super::write_error("Failed to update calendar event", e))?;
 
         // In a full implementation, we would retrieve the updated event
         // For simplicity, we return the same event we received
