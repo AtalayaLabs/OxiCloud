@@ -243,6 +243,216 @@ HEAD {{base_url}}/remote.php/dav/files/{{username}}/hurl-dav-mount/hello.txt
 HTTP 200
 
 
+# ─────────────────────────────────────────────────────────────
+# sync-collection knows only database rows. On a mount it answered 207 with
+# a token and no members, which a client takes for an empty folder. Both
+# surfaces refuse it now, with and without a token from before.
+# ─────────────────────────────────────────────────────────────
+REPORT {{base_url}}/webdav/hurl-dav-mount/
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:sync-collection xmlns:D="DAV:">
+  <D:sync-token></D:sync-token>
+  <D:sync-level>1</D:sync-level>
+  <D:prop><D:getetag/></D:prop>
+</D:sync-collection>
+```
+
+HTTP 403
+[Asserts]
+xpath "count(/*[local-name()='error']/*[local-name()='supported-report'])" == 1
+
+
+REPORT {{base_url}}/webdav/hurl-dav-mount/
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:sync-collection xmlns:D="DAV:">
+  <D:sync-token>http://oxicloud.local/ns/sync/{{mount_id}}/0-1:1:</D:sync-token>
+  <D:sync-level>1</D:sync-level>
+  <D:prop><D:getetag/></D:prop>
+</D:sync-collection>
+```
+
+HTTP 403
+[Asserts]
+xpath "count(/*[local-name()='error']/*[local-name()='supported-report'])" == 1
+
+
+REPORT {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:sync-collection xmlns:D="DAV:">
+  <D:sync-token></D:sync-token>
+  <D:sync-level>1</D:sync-level>
+  <D:prop><D:getetag/></D:prop>
+</D:sync-collection>
+```
+
+HTTP 403
+[Asserts]
+xpath "count(/*[local-name()='error']/*[local-name()='supported-report'])" == 1
+
+
+REPORT {{base_url}}/webdav/hurl-dav-mount/no-such-dir/
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:sync-collection xmlns:D="DAV:">
+  <D:sync-token></D:sync-token>
+  <D:sync-level>1</D:sync-level>
+  <D:prop><D:getetag/></D:prop>
+</D:sync-collection>
+```
+
+HTTP 404
+
+
+# Control: a native folder still syncs.
+MKCOL {{base_url}}/webdav/hurl-sync-native/
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 201
+
+
+REPORT {{base_url}}/webdav/hurl-sync-native/
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:sync-collection xmlns:D="DAV:">
+  <D:sync-token></D:sync-token>
+  <D:sync-level>1</D:sync-level>
+  <D:prop><D:getetag/></D:prop>
+</D:sync-collection>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='sync-token'])" == 1
+
+
+DELETE {{base_url}}/webdav/hurl-sync-native/
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 204
+
+
+REPORT {{base_url}}/remote.php/dav/files/{{username}}/hurl-dav-mount/
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:sync-collection xmlns:D="DAV:">
+  <D:sync-token></D:sync-token>
+  <D:sync-level>1</D:sync-level>
+  <D:prop><D:getetag/></D:prop>
+</D:sync-collection>
+```
+
+HTTP 403
+[Asserts]
+xpath "count(/*[local-name()='error']/*[local-name()='supported-report'])" == 1
+
+
+REPORT {{base_url}}/remote.php/dav/files/{{username}}/hurl-dav-mount/
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:sync-collection xmlns:D="DAV:">
+  <D:sync-token>http://oxicloud.local/ns/sync/{{mount_id}}/0-1:1:</D:sync-token>
+  <D:sync-level>1</D:sync-level>
+  <D:prop><D:getetag/></D:prop>
+</D:sync-collection>
+```
+
+HTTP 403
+[Asserts]
+xpath "count(/*[local-name()='error']/*[local-name()='supported-report'])" == 1
+
+
+REPORT {{base_url}}/remote.php/dav/files/{{username}}/hurl-dav-mount/hurl-dav-sub/
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:sync-collection xmlns:D="DAV:">
+  <D:sync-token></D:sync-token>
+  <D:sync-level>1</D:sync-level>
+  <D:prop><D:getetag/></D:prop>
+</D:sync-collection>
+```
+
+HTTP 403
+[Asserts]
+xpath "count(/*[local-name()='error']/*[local-name()='supported-report'])" == 1
+
+
+REPORT {{base_url}}/remote.php/dav/files/{{username}}/hurl-dav-mount/no-such-dir/
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:sync-collection xmlns:D="DAV:">
+  <D:sync-token></D:sync-token>
+  <D:sync-level>1</D:sync-level>
+  <D:prop><D:getetag/></D:prop>
+</D:sync-collection>
+```
+
+HTTP 404
+
+
+MKCOL {{base_url}}/remote.php/dav/files/{{username}}/hurl-sync-native/
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 201
+
+
+REPORT {{base_url}}/remote.php/dav/files/{{username}}/hurl-sync-native/
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:sync-collection xmlns:D="DAV:">
+  <D:sync-token></D:sync-token>
+  <D:sync-level>1</D:sync-level>
+  <D:prop><D:getetag/></D:prop>
+</D:sync-collection>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='sync-token'])" == 1
+
+
+DELETE {{base_url}}/remote.php/dav/files/{{username}}/hurl-sync-native/
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 204
+
+
 # A path that does not exist below the mount is still a clean 404.
 PROPFIND {{base_url}}/webdav/hurl-dav-mount/does-not-exist/
 Depth: 0

@@ -132,6 +132,9 @@ pub struct OAuthErrorResponse {
 /// renders it as a DAV precondition body instead of JSON.
 pub const INVALID_SYNC_TOKEN: &str = "InvalidSyncToken";
 
+/// Same for [`AppError::unsupported_report`].
+pub const UNSUPPORTED_REPORT: &str = "UnsupportedReport";
+
 impl AppError {
     /// Create a new AppError with custom status code, message and error type.
     pub fn new(
@@ -234,6 +237,16 @@ impl AppError {
         )
     }
 
+    /// The resource does not support the requested REPORT: RFC 3253 §3.6's
+    /// `DAV:supported-report` precondition. 403, as a retry cannot succeed.
+    pub fn unsupported_report() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "This report is not supported here",
+            UNSUPPORTED_REPORT,
+        )
+    }
+
     /// Create a 503 Service Unavailable error.
     pub fn service_unavailable(message: impl Into<String>) -> Self {
         Self::new(
@@ -305,16 +318,22 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status_code;
 
-        if self.error_type == INVALID_SYNC_TOKEN {
+        let precondition = match self.error_type.as_ref() {
+            INVALID_SYNC_TOKEN => Some("valid-sync-token"),
+            UNSUPPORTED_REPORT => Some("supported-report"),
+            _ => None,
+        };
+        if let Some(name) = precondition {
             return (
                 status,
                 [(
                     axum::http::header::CONTENT_TYPE,
                     "application/xml; charset=utf-8",
                 )],
-                r#"<?xml version="1.0" encoding="utf-8"?>
-<D:error xmlns:D="DAV:"><D:valid-sync-token/></D:error>
-"#,
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+                     <D:error xmlns:D=\"DAV:\"><D:{name}/></D:error>\n"
+                ),
             )
                 .into_response();
         }

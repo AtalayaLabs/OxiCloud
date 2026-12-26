@@ -350,6 +350,22 @@ HTTP 200
 eve_token: jsonpath "$.access_token"
 
 
+# A refused sync-collection says nothing about the mount to a stranger.
+REPORT {{base_url}}/webdav/@drive/{{drive_id}}/hurl-rest-mount/
+Content-Type: application/xml; charset=utf-8
+Authorization: Bearer {{eve_token}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:sync-collection xmlns:D="DAV:">
+  <D:sync-token></D:sync-token>
+  <D:sync-level>1</D:sync-level>
+  <D:prop><D:getetag/></D:prop>
+</D:sync-collection>
+```
+
+HTTP 404
+
+
 GET {{base_url}}/api/folders/{{sub_id}}/resources
 Authorization: Bearer {{eve_token}}
 

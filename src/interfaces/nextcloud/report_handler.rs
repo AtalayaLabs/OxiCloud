@@ -483,6 +483,7 @@ async fn handle_sync_collection(
     let chroot = session.require_chroot()?;
 
     let internal_path = nc_to_internal_path(chroot, subpath)?;
+    sync_collection::refuse_on_mount(&state, chroot.drive_id, &internal_path, user.id).await?;
     let resolved = nc_resolve_or_fallback(&state, &internal_path, chroot.drive_id)
         .await
         .ok_or_else(|| AppError::not_found("Resource not found"))?;
