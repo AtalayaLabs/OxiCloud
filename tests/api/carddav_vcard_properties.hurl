@@ -234,10 +234,24 @@ VERSION:3.0
 UID:dav-err-vcard-merge
 FN:Mergepin VCard
 N:VCard;Mergepin;;;
+X-NEW:kept
 END:VCARD
 ```
 
 HTTP 204
+
+
+# The fields follow the client's card. The migration that rebuilds incomplete
+# cards relies on it: a nickname that is set but not in the card is never a
+# client's doing.
+GET {{base_url}}/api/address-books/{{default_book_id}}/contacts?search=Mergepin
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$" count == 1
+jsonpath "$[0].nickname" == null
+jsonpath "$[0].notes" == null
 
 
 GET {{base_url}}/api/address-books/{{default_book_id}}/contacts?search=Mergepin
@@ -262,6 +276,7 @@ Authorization: Bearer {{admin_token}}
 HTTP 200
 [Asserts]
 body contains "TITLE:Boss"
+body contains "X-NEW:kept"
 body not contains "NICKNAME"
 body not contains "NOTE"
 
