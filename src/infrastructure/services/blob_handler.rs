@@ -89,7 +89,7 @@ use tokio_util::io::StreamReader;
 
 use crate::application::ports::blob_lifecycle::BlobLifecycleHook;
 use crate::application::ports::blob_reference_ports::{BlobReferenceRegistry, RefLevel};
-use crate::application::ports::blob_storage_ports::BlobStorageBackend;
+use crate::application::ports::blob_storage_ports::{BlobStorageBackend, BlobStream};
 use crate::application::ports::dedup_ports::{
     BlobMetadataDto, DedupPort, DedupResultDto, DedupStatsDto,
 };
@@ -137,6 +137,7 @@ mod refcount_audit_table {
 mod refcount_audit_source {
     pub const STORE_FROM_STREAM_NEW_MANIFEST: &str = "store_from_stream.new_manifest";
     pub const BUMP_MANIFEST_IF_EXISTS: &str = "bump_manifest_if_exists";
+    pub const ADOPT_CHUNK_LIST: &str = "adopt_chunk_list";
     pub const ADD_REFERENCE_MANIFEST: &str = "add_reference.manifest";
     pub const ADD_REFERENCE_LEGACY: &str = "add_reference.legacy";
     pub const REMOVE_MANIFEST_REFERENCE_DECREMENT: &str = "remove_manifest_reference.decrement";
@@ -427,12 +428,79 @@ impl Drop for IngestGuard {
 /// and the PostgreSQL dedup index all live here.
 /// Immutable chunk map of one CDC blob (`storage.chunk_manifests` row,
 /// minus the mutable `ref_count`). Content-addressed: for a given
-/// `file_hash` the chunk list and total size never change, which is what
-/// makes [`BlobHandler::manifest_cached`] safe.
+/// `file_hash` every chunk list yields the same bytes, which is what makes
+/// [`BlobHandler::manifest_cached`] safe. The list changes only when its chunks
+/// are gone (`adopt_chunk_list`).
 pub struct ChunkManifest {
     pub chunk_hashes: Vec<String>,
     pub chunk_sizes: Vec<i64>,
     pub total_size: i64,
+}
+
+/// Chunks a REMOTE storage is known to hold, so that saving a large file again
+/// does not cost one request per unchanged chunk. Local disks are always asked.
+/// It outlives a storage migration, which copies everything before it switches.
+type KnownChunks = moka::sync::Cache<String, ()>;
+
+/// For a failed read: a chunk that turns out to be gone is no longer known.
+fn forget_if_gone(known: &KnownChunks, hash: &str, e: &DomainError) {
+    if e.kind == ErrorKind::NotFound {
+        known.invalidate(hash);
+    }
+}
+
+/// Cancel the queued deletions of chunks that are about to be written, and
+/// return them. Why this must come before the write: see `settle_batch`.
+async fn cancel_deletions(pool: &PgPool, hashes: &[&str]) -> Result<HashSet<String>, DomainError> {
+    sqlx::query_scalar::<_, String>(
+        "DELETE FROM storage.pending_actions
+          WHERE hash = ANY($1) AND action = 'deletion'
+          RETURNING hash",
+    )
+    .bind(hashes)
+    .fetch_all(pool)
+    .await
+    .map(|rows| rows.into_iter().collect())
+    .map_err(|e| {
+        DomainError::internal_error(
+            "Dedup",
+            format!("Failed to cancel queued deletions for incoming chunks: {e}"),
+        )
+    })
+}
+
+/// Which of `hashes` the ACTIVE storage does not hold. A `storage.blobs` row is
+/// no proof: the server may have been started on another storage (Enoiko #193). Asks
+/// past the read cache, and an error is an error, never "missing".
+async fn missing_from_storage(
+    backend: &Arc<dyn BlobStorageBackend>,
+    known: &KnownChunks,
+    hashes: Vec<String>,
+) -> Result<HashSet<String>, DomainError> {
+    const CONCURRENCY: usize = 16;
+    // Object stores prefetch 8 chunks, disks 2 unless tuned (`read_prefetch`).
+    let remote = backend.read_prefetch() >= 8;
+    let storage = backend.uncached().unwrap_or_else(|| backend.clone());
+    stream::iter(hashes)
+        .map(|hash| {
+            let storage = storage.clone();
+            async move {
+                if remote && known.contains_key(&hash) {
+                    return Ok(None);
+                }
+                if !storage.blob_exists(&hash).await? {
+                    return Ok(Some(hash));
+                }
+                if remote {
+                    known.insert(hash, ());
+                }
+                Ok(None)
+            }
+        })
+        .buffer_unordered(CONCURRENCY)
+        .try_filter_map(|missing| async move { Ok(missing) })
+        .try_collect()
+        .await
 }
 
 type IntegrityManifest = (String, Vec<String>, Vec<i64>, i64);
@@ -779,6 +847,8 @@ pub struct BlobHandler {
     /// seen immediately), weight-bounded (a manifest is ~72 B per chunk),
     /// short TTL so GC'd manifests age out fast (benches/MANIFEST-CACHE.md).
     manifest_cache: moka::future::Cache<String, Arc<ChunkManifest>>,
+    /// See [`KnownChunks`].
+    known_chunks: KnownChunks,
     /// Every table that holds blob references, so GC agrees with the
     /// consistency jobs on what "referenced" means. Defaults to the two
     /// built-in sources; DI replaces it once more tables exist. Never
@@ -813,6 +883,7 @@ impl BlobHandler {
             maintenance_pool,
             blob_lifecycle: None,
             manifest_cache: Self::build_manifest_cache(),
+            known_chunks: Self::build_known_chunks(),
             reference_registry: registry.clone(),
             manifest_reap_sql: manifest_reap_sql(&registry),
             blob_reap_sql: blob_reap_sql(&registry),
@@ -830,6 +901,15 @@ impl BlobHandler {
     /// "nothing references anything".
     fn default_reference_registry(pool: Arc<PgPool>) -> BlobReferenceRegistry {
         crate::infrastructure::repositories::pg::blob_reference_sources::built_in_registry(pool)
+    }
+
+    /// About 12 MiB when full. The hour bounds how long an object that was
+    /// deleted behind our back still counts as present.
+    fn build_known_chunks() -> KnownChunks {
+        moka::sync::Cache::builder()
+            .max_capacity(100_000)
+            .time_to_live(std::time::Duration::from_secs(60 * 60))
+            .build()
     }
 
     /// See the `manifest_cache` field docs. Weight ≈ real heap bytes of one
@@ -1486,6 +1566,7 @@ impl BlobHandler {
             maintenance_pool: pool.clone(),
             blob_lifecycle: None,
             manifest_cache: Self::build_manifest_cache(),
+            known_chunks: Self::build_known_chunks(),
             reference_registry: registry.clone(),
             manifest_reap_sql: manifest_reap_sql(&registry),
             blob_reap_sql: blob_reap_sql(&registry),
@@ -1507,6 +1588,7 @@ impl BlobHandler {
             maintenance_pool: stub_pool.clone(),
             blob_lifecycle: None,
             manifest_cache: Self::build_manifest_cache(),
+            known_chunks: Self::build_known_chunks(),
             reference_registry: stub_registry.clone(),
             manifest_reap_sql: manifest_reap_sql(&stub_registry),
             blob_reap_sql: blob_reap_sql(&stub_registry),
@@ -1789,26 +1871,55 @@ impl BlobHandler {
         content_type: Option<String>,
         distinct_held: &[String],
     ) -> Result<DedupResultDto, DomainError> {
+        // Asked before the manifest exists, because the answer can fail.
+        let lost_whole_blob = match self.lost_whole_blob(file_hash, chunk_hashes).await {
+            Ok(lost) => lost,
+            Err(e) => {
+                self.release_chunk_refs(self.pool.as_ref(), distinct_held)
+                    .await;
+                return Err(e);
+            }
+        };
+        let sizes: Vec<i64> = chunk_sizes.iter().map(|s| *s as i64).collect();
+        let db = |e: sqlx::Error| {
+            DomainError::internal_error("Dedup", format!("Failed to insert manifest: {e}"))
+        };
         // A bounded retry covers the rare interleaving where the manifest
         // that beat our INSERT is deleted again before our ref bump lands.
         for _ in 0..3 {
-            let inserted = sqlx::query(
-                "INSERT INTO storage.chunk_manifests
-                     (file_hash, chunk_hashes, chunk_sizes, total_size, chunk_count, content_type, ref_count)
-                 VALUES ($1, $2, $3, $4, $5, $6, 1)
-                 ON CONFLICT (file_hash) DO NOTHING",
-            )
-            .bind(file_hash)
-            .bind(chunk_hashes)
-            .bind(chunk_sizes.iter().map(|s| *s as i64).collect::<Vec<_>>())
-            .bind(total_size as i64)
-            .bind(chunk_hashes.len() as i32)
-            .bind(&content_type)
-            .execute(self.pool.as_ref())
-            .await
-            .map_err(|e| {
-                DomainError::internal_error("Dedup", format!("Failed to insert manifest: {}", e))
-            })?
+            let insert = |references: i32| {
+                sqlx::query(
+                    "INSERT INTO storage.chunk_manifests
+                         (file_hash, chunk_hashes, chunk_sizes, total_size, chunk_count, content_type, ref_count)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT (file_hash) DO NOTHING",
+                )
+                .bind(file_hash)
+                .bind(chunk_hashes)
+                .bind(&sizes)
+                .bind(total_size as i64)
+                .bind(chunk_hashes.len() as i32)
+                .bind(&content_type)
+                .bind(references)
+            };
+            let mut references = 1;
+            let inserted = if lost_whole_blob {
+                let mut tx = self.pool.begin().await.map_err(db)?;
+                references += Self::take_whole_blob_references(&mut tx, file_hash)
+                    .await
+                    .map_err(db)?;
+                let inserted = insert(references).execute(&mut *tx).await.map_err(db)?;
+                // Not ours: dropping the transaction gives the references back.
+                if inserted.rows_affected() > 0 {
+                    tx.commit().await.map_err(db)?;
+                }
+                inserted
+            } else {
+                insert(references)
+                    .execute(self.pool.as_ref())
+                    .await
+                    .map_err(db)?
+            }
             .rows_affected();
 
             if inserted > 0 {
@@ -1826,7 +1937,7 @@ impl BlobHandler {
                 audit_ref_count(
                     refcount_audit_table::CHUNK_MANIFESTS,
                     file_hash,
-                    1,
+                    references,
                     refcount_audit_source::STORE_FROM_STREAM_NEW_MANIFEST,
                 );
                 self.fire_blob_creation_hooks(file_hash, content_type.as_deref());
@@ -1839,6 +1950,16 @@ impl BlobHandler {
             // The manifest already exists — either this exact content was
             // stored before or an identical concurrent upload just won the
             // race. Bump ITS ref_count, then hand back the held references.
+            if self
+                .adopt_chunk_list(file_hash, chunk_hashes, chunk_sizes, distinct_held)
+                .await?
+            {
+                return Ok(DedupResultDto::ExistingBlob {
+                    hash: file_hash.to_string(),
+                    size: total_size,
+                    saved_bytes: 0,
+                });
+            }
             if let Some(existing_size) = self.bump_manifest_if_exists(file_hash).await? {
                 self.release_chunk_refs(self.pool.as_ref(), distinct_held)
                     .await;
@@ -1861,6 +1982,146 @@ impl BlobHandler {
             "Dedup",
             format!("Manifest insert/bump kept racing for {file_hash}"),
         ))
+    }
+
+    /// Files from before chunking point at a blob that holds the whole content.
+    /// Whether there is one that the storage lost: these files read through the
+    /// manifest as soon as it exists, so it has to start with their references.
+    /// `LEGACY-WHOLE-FILE-BLOB` — deletable once `backend_rechunk` reports zero.
+    async fn lost_whole_blob(
+        &self,
+        file_hash: &str,
+        chunk_hashes: &[String],
+    ) -> Result<bool, DomainError> {
+        if chunk_hashes.iter().any(|chunk| chunk == file_hash) {
+            return Ok(false);
+        }
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM storage.blobs WHERE hash = $1 AND ref_count > 0)",
+        )
+        .bind(file_hash)
+        .fetch_one(self.pool.as_ref())
+        .await
+        .map_err(|e| DomainError::internal_error("Dedup", format!("Whole blob lookup: {e}")))?;
+        Ok(known
+            && !self
+                .missing_chunks(&[file_hash.to_string()])
+                .await?
+                .is_empty())
+    }
+
+    /// Remove the row of a lost whole-file blob and return the references its
+    /// files held. Other manifests that list it as a chunk keep theirs.
+    async fn take_whole_blob_references(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        file_hash: &str,
+    ) -> Result<i32, sqlx::Error> {
+        let Some(held) = sqlx::query_scalar::<_, i32>(
+            "SELECT ref_count FROM storage.blobs WHERE hash = $1 FOR UPDATE",
+        )
+        .bind(file_hash)
+        .fetch_optional(&mut **tx)
+        .await?
+        else {
+            return Ok(0);
+        };
+        let as_chunk: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM storage.chunk_manifests WHERE chunk_hashes @> ARRAY[$1]::text[]",
+        )
+        .bind(file_hash)
+        .fetch_one(&mut **tx)
+        .await?;
+        let sql = if as_chunk == 0 {
+            "DELETE FROM storage.blobs WHERE hash = $1 AND $2 = 0"
+        } else {
+            "UPDATE storage.blobs SET ref_count = $2 WHERE hash = $1"
+        };
+        let as_chunk = as_chunk as i32;
+        sqlx::query(sql)
+            .bind(file_hash)
+            .bind(as_chunk)
+            .execute(&mut **tx)
+            .await?;
+        Ok((held - as_chunk).max(0))
+    }
+
+    /// The existing manifest may be cut differently (delta clients choose their
+    /// own boundaries), so the caller's chunks say nothing about its chunks.
+    /// If the storage lacks one of those, point the manifest at the caller's
+    /// list, which is complete. True when it did: the held references then
+    /// belong to the manifest, which also got its new reference.
+    async fn adopt_chunk_list(
+        &self,
+        file_hash: &str,
+        chunk_hashes: &[String],
+        chunk_sizes: &[u64],
+        distinct_held: &[String],
+    ) -> Result<bool, DomainError> {
+        let db = |e: sqlx::Error| {
+            DomainError::internal_error("Dedup", format!("Failed to repair manifest: {e}"))
+        };
+        let old: Option<Vec<String>> = sqlx::query_scalar(
+            "SELECT chunk_hashes FROM storage.chunk_manifests
+              WHERE file_hash = $1 AND chunk_hashes <> $2",
+        )
+        .bind(file_hash)
+        .bind(chunk_hashes)
+        .fetch_optional(self.pool.as_ref())
+        .await
+        .map_err(db)?;
+        let Some(old) = old else {
+            return Ok(false);
+        };
+        match self.missing_chunks(&old).await {
+            Ok(missing) if missing.is_empty() => return Ok(false),
+            Ok(_) => {}
+            Err(e) => {
+                self.release_chunk_refs(self.pool.as_ref(), distinct_held)
+                    .await;
+                return Err(e);
+            }
+        }
+
+        let swapped = sqlx::query(
+            "UPDATE storage.chunk_manifests
+                SET chunk_hashes = $2, chunk_sizes = $3, chunk_count = $4,
+                    ref_count = ref_count + 1
+              WHERE file_hash = $1 AND chunk_hashes = $5",
+        )
+        .bind(file_hash)
+        .bind(chunk_hashes)
+        .bind(chunk_sizes.iter().map(|s| *s as i64).collect::<Vec<_>>())
+        .bind(chunk_hashes.len() as i32)
+        .bind(&old)
+        .execute(self.pool.as_ref())
+        .await
+        .map_err(db)?
+        .rows_affected();
+        if swapped == 0 {
+            return Ok(false);
+        }
+        // Not in one transaction with the swap, which would hold the manifest
+        // while it waits for chunks. A crash in between leaks references.
+        self.release_chunk_refs(self.pool.as_ref(), &old).await;
+        self.manifest_cache.invalidate(file_hash).await;
+        audit_ref_count(
+            refcount_audit_table::CHUNK_MANIFESTS,
+            file_hash,
+            1,
+            refcount_audit_source::ADOPT_CHUNK_LIST,
+        );
+        Ok(true)
+    }
+
+    /// The distinct `hashes` the active storage does not hold.
+    pub async fn missing_chunks(&self, hashes: &[String]) -> Result<HashSet<String>, DomainError> {
+        let distinct: HashSet<String> = hashes.iter().cloned().collect();
+        missing_from_storage(
+            &self.backend,
+            &self.known_chunks,
+            distinct.into_iter().collect(),
+        )
+        .await
     }
 
     // ── Delta-upload primitives ──────────────────────────────────
@@ -1955,7 +2216,14 @@ impl BlobHandler {
         hash: &str,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>, DomainError>
     {
-        self.backend.get_blob_stream(hash).await
+        self.open_blob(hash).await
+    }
+
+    async fn open_blob(&self, hash: &str) -> Result<BlobStream, DomainError> {
+        self.backend
+            .get_blob_stream(hash)
+            .await
+            .inspect_err(|e| forget_if_gone(&self.known_chunks, hash, e))
     }
 
     /// Of `hashes` (distinct), the subset `caller_id` may claim without
@@ -2157,9 +2425,19 @@ impl BlobHandler {
             let hash = digest.to_hex().to_string();
             let len = data.len();
             if seen.insert(*digest.as_bytes()) {
-                self.backend
-                    .put_blob_from_bytes_unsynced(&hash, data)
-                    .await?;
+                // `rewrite`: see `settle_batch`.
+                let rewrite = !cancel_deletions(self.pool.as_ref(), &[&hash])
+                    .await?
+                    .is_empty();
+                if rewrite {
+                    self.backend
+                        .put_blob_from_bytes_replace(&hash, data)
+                        .await?;
+                } else {
+                    self.backend
+                        .put_blob_from_bytes_unsynced(&hash, data)
+                        .await?;
+                }
                 // First occurrence: `received` needs a copy, `new_rows` moves it.
                 received.push((hash.clone(), len as u64));
                 new_rows.push((hash, len as i64));
@@ -2217,13 +2495,16 @@ impl BlobHandler {
         // strictly in manifest order: `buffered` yields in input order.
         let prefetch = self.backend.read_prefetch().max(1);
         let backend = self.backend.clone();
+        let known = self.known_chunks.clone();
         let mut opened = futures::stream::iter(chunks)
             .map(move |(hash, declared_size)| {
                 let backend = backend.clone();
+                let known = known.clone();
                 async move {
                     backend
                         .get_blob_stream(&hash)
                         .await
+                        .inspect_err(|e| forget_if_gone(&known, &hash, e))
                         .map(|s| (hash, declared_size, s))
                 }
             })
@@ -2409,6 +2690,7 @@ impl BlobHandler {
                     let handle = tokio::spawn(Self::settle_batch(
                         self.pool.clone(),
                         self.backend.clone(),
+                        self.known_chunks.clone(),
                         guard.state.clone(),
                         batch,
                     ));
@@ -2440,6 +2722,7 @@ impl BlobHandler {
         if let Err(e) = Self::settle_batch(
             self.pool.clone(),
             self.backend.clone(),
+            self.known_chunks.clone(),
             guard.state.clone(),
             std::mem::take(&mut pending),
         )
@@ -2511,6 +2794,7 @@ impl BlobHandler {
     async fn settle_batch(
         pool: Arc<PgPool>,
         backend: Arc<dyn BlobStorageBackend>,
+        known_chunks: KnownChunks,
         state: Arc<tokio::sync::Mutex<IngestState>>,
         batch: Vec<(String, Bytes)>,
     ) -> Result<(), DomainError> {
@@ -2543,13 +2827,41 @@ impl BlobHandler {
             .collect()
         };
 
-        let mut to_write: Vec<(String, Bytes)> = Vec::with_capacity(batch.len());
-        for (hash, data) in batch {
-            if pinned.contains(&hash) {
-                guard.pinned.push(hash);
-            } else {
-                to_write.push((hash, data));
-            }
+        // The pins are recorded before anything below can fail.
+        guard.pinned.extend(pinned.iter().cloned());
+        let (known, to_write): (Vec<_>, Vec<_>) = batch
+            .into_iter()
+            .partition(|(hash, _)| pinned.contains(hash));
+
+        // ── A row is no proof that the storage has the bytes (Enoiko #193) ──
+        // We hold them right now, so store what is gone instead of dropping
+        // it. `replace` is durable on return and atomic for a reader.
+        let hashes = known.iter().map(|(hash, _)| hash.clone()).collect();
+        let missing = missing_from_storage(&backend, &known_chunks, hashes).await?;
+        if !missing.is_empty() {
+            let storage = backend.uncached().unwrap_or_else(|| backend.clone());
+            let restored: Vec<String> = stream::iter(known)
+                .filter(|(hash, _)| std::future::ready(missing.contains(hash)))
+                .map(|(hash, data)| {
+                    let storage = storage.clone();
+                    async move {
+                        storage.put_blob_from_bytes_replace(&hash, data).await?;
+                        Ok::<_, DomainError>(hash)
+                    }
+                })
+                .buffer_unordered(Self::CHUNK_UPLOAD_CONCURRENCY)
+                .try_collect()
+                .await?;
+            tracing::warn!(
+                target: "audit",
+                event = "storage.chunks_restored",
+                reason = "missing_from_active_storage",
+                count = restored.len(),
+                sample = %restored[0],
+                "👮🏻‍♂️ known content was missing in the active storage and has been \
+                 stored again from an upload. Run backend_consistency to see what \
+                 else is missing",
+            );
         }
         if to_write.is_empty() {
             return Ok(());
@@ -2585,22 +2897,7 @@ impl BlobHandler {
         // upload landing inside it would adopt bytes about to be deleted.
         let contested: HashSet<String> = {
             let hashes: Vec<&str> = to_write.iter().map(|(h, _)| h.as_str()).collect();
-            sqlx::query_scalar::<_, String>(
-                "DELETE FROM storage.pending_actions
-                  WHERE hash = ANY($1) AND action = 'deletion'
-                  RETURNING hash",
-            )
-            .bind(&hashes)
-            .fetch_all(pool.as_ref())
-            .await
-            .map_err(|e| {
-                DomainError::internal_error(
-                    "Dedup",
-                    format!("Failed to cancel queued deletions for incoming chunks: {e}"),
-                )
-            })?
-            .into_iter()
-            .collect()
+            cancel_deletions(pool.as_ref(), &hashes).await?
         };
 
         // Unsynced writes — durability comes from the single end-of-stream
@@ -2884,6 +3181,20 @@ impl BlobHandler {
         Ok(())
     }
 
+    /// [`Self::add_reference`] for an upload that sends no bytes: `NotFound`
+    /// when the storage does not hold all of the content, so that the client
+    /// sends it (Enoiko #193).
+    pub async fn add_reference_if_stored(&self, hash: &str) -> Result<(), DomainError> {
+        let chunks = match self.manifest_cached(hash).await? {
+            Some(manifest) => manifest.chunk_hashes.clone(),
+            None => vec![hash.to_string()],
+        };
+        if !self.missing_chunks(&chunks).await?.is_empty() {
+            return Err(DomainError::not_found("Blob", hash));
+        }
+        self.add_reference(hash).await
+    }
+
     /// Hand back one reference that will not be committed (rejected upload).
     /// A failure leaves a surplus reference — a leak, never a loss — so it is
     /// logged rather than returned: the caller is already on an error path.
@@ -2910,18 +3221,16 @@ impl BlobHandler {
     /// CDC now), so its file is unlinked eagerly — there is no writer to race.
     pub async fn remove_reference(&self, hash: &str) -> Result<bool, DomainError> {
         // ── CDC manifest path ────────────────────────────────────
-        let manifest = sqlx::query_as::<_, (i32, Vec<String>)>(
-            "SELECT ref_count, chunk_hashes FROM storage.chunk_manifests WHERE file_hash = $1",
+        let has_manifest: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM storage.chunk_manifests WHERE file_hash = $1)",
         )
         .bind(hash)
-        .fetch_optional(self.pool.as_ref())
+        .fetch_one(self.pool.as_ref())
         .await
         .map_err(|e| DomainError::internal_error("Dedup", format!("Manifest lookup: {}", e)))?;
 
-        if let Some((ref_count, chunk_hashes)) = manifest {
-            return self
-                .remove_manifest_reference(hash, ref_count, &chunk_hashes)
-                .await;
+        if has_manifest {
+            return self.remove_manifest_reference(hash).await;
         }
 
         // ── Legacy whole-file blob path ──────────────────────────
@@ -2934,26 +3243,23 @@ impl BlobHandler {
     /// unlinking right after the commit would race that re-reference (the same
     /// TOCTOU the GC grace window guards). Newly-orphaned chunks are stamped and
     /// reclaimed by [`garbage_collect`](Self::garbage_collect).
-    async fn remove_manifest_reference(
-        &self,
-        file_hash: &str,
-        _initial_ref_count: i32,
-        chunk_hashes: &[String],
-    ) -> Result<bool, DomainError> {
+    async fn remove_manifest_reference(&self, file_hash: &str) -> Result<bool, DomainError> {
         let mut tx = self.pool.begin().await.map_err(|e| {
             DomainError::internal_error("Dedup", format!("Failed to begin TX: {}", e))
         })?;
 
-        // Lock manifest row
-        let current_rc = sqlx::query_scalar::<_, i32>(
-            "SELECT ref_count FROM storage.chunk_manifests WHERE file_hash = $1 FOR UPDATE",
+        // Lock manifest row. Its chunk list counts only under the lock: an
+        // upload may just have replaced it (`adopt_chunk_list`).
+        let current = sqlx::query_as::<_, (i32, Vec<String>)>(
+            "SELECT ref_count, chunk_hashes
+               FROM storage.chunk_manifests WHERE file_hash = $1 FOR UPDATE",
         )
         .bind(file_hash)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| DomainError::internal_error("Dedup", format!("Lock manifest: {}", e)))?;
 
-        let Some(current_rc) = current_rc else {
+        let Some((current_rc, chunk_hashes)) = current else {
             tx.rollback().await.ok();
             return Ok(false);
         };
@@ -2982,7 +3288,7 @@ impl BlobHandler {
                         orphaned_at = CASE WHEN GREATEST(ref_count - 1, 0) = 0 THEN now() ELSE orphaned_at END
                   WHERE hash = ANY($1)",
             )
-            .bind(chunk_hashes)
+            .bind(&chunk_hashes)
             .execute(&mut *tx)
             .await
             .map_err(|e| DomainError::internal_error("Dedup", format!("Decrement chunks: {}", e)))?;
@@ -3240,14 +3546,17 @@ impl BlobHandler {
     ) -> Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> {
         let prefetch = self.backend.read_prefetch().max(1);
         let backend = self.backend.clone();
+        let known = self.known_chunks.clone();
         let chunk_stream = stream::iter(0..manifest.chunk_hashes.len())
             .map(move |i| {
                 let backend = backend.clone();
+                let known = known.clone();
                 let manifest = manifest.clone();
                 async move {
                     backend
                         .get_blob_stream(&manifest.chunk_hashes[i])
                         .await
+                        .inspect_err(|e| forget_if_gone(&known, &manifest.chunk_hashes[i], e))
                         .map_err(|e| std::io::Error::other(e.to_string()))
                 }
             })
@@ -3326,7 +3635,7 @@ impl BlobHandler {
         match self.manifest_cached(hash).await? {
             Some(m) => Ok(self.stream_chunks(m)),
             // Legacy whole-file blob
-            None => self.backend.get_blob_stream(hash).await,
+            None => self.open_blob(hash).await,
         }
     }
 
@@ -3350,7 +3659,7 @@ impl BlobHandler {
             None => {
                 // Legacy whole-file blob: size + stream straight from the backend.
                 let size = self.backend.blob_size(hash).await? as usize;
-                (self.backend.get_blob_stream(hash).await?, size)
+                (self.open_blob(hash).await?, size)
             }
         };
 
@@ -3461,9 +3770,11 @@ impl BlobHandler {
             // backend hint (local=1; remote overlaps fetches — see read_blob_stream).
             let prefetch = self.backend.read_prefetch().max(1);
             let backend = self.backend.clone();
+            let known = self.known_chunks.clone();
             let chunk_stream = stream::iter(selected)
                 .map(move |(i, range_start, range_end)| {
                     let backend = backend.clone();
+                    let known = known.clone();
                     let manifest = m.clone();
                     async move {
                         backend
@@ -3473,6 +3784,7 @@ impl BlobHandler {
                                 range_end,
                             )
                             .await
+                            .inspect_err(|e| forget_if_gone(&known, &manifest.chunk_hashes[i], e))
                             .map_err(|e| std::io::Error::other(e.to_string()))
                     }
                 })
@@ -3482,7 +3794,10 @@ impl BlobHandler {
             Ok(Box::pin(chunk_stream))
         } else {
             // Legacy whole-file blob
-            self.backend.get_blob_range_stream(hash, start, end).await
+            self.backend
+                .get_blob_range_stream(hash, start, end)
+                .await
+                .inspect_err(|e| forget_if_gone(&self.known_chunks, hash, e))
         }
     }
 
@@ -6896,5 +7211,327 @@ mod gc_reference_authority_integration_tests {
             "manifest survived but its content is unreadable — chunk-level \
              reclamation followed the same zero counter"
         );
+    }
+}
+
+/// Enoiko #193: a row in `storage.blobs` was taken as proof that the active storage
+/// has the bytes, so an upload after a switch of the storage was dropped.
+#[cfg(all(test, feature = "integration_tests"))]
+#[allow(dead_code)]
+mod missing_content_integration_tests {
+    use super::*;
+    use crate::application::ports::blob_storage_ports::StorageHealthStatus;
+    use crate::infrastructure::services::local_blob_backend::LocalBlobBackend;
+    use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
+    use futures::future::BoxFuture;
+    use sqlx::postgres::PgPoolOptions;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use tempfile::TempDir;
+    use uuid::Uuid;
+
+    /// A local directory that calls itself remote, counts the existence checks
+    /// and can refuse to answer them.
+    struct Probe {
+        inner: LocalBlobBackend,
+        prefetch: usize,
+        asked: AtomicUsize,
+        broken: AtomicBool,
+    }
+
+    type Fut<'a, T> = BoxFuture<'a, Result<T, DomainError>>;
+
+    impl BlobStorageBackend for Probe {
+        fn initialize(&self) -> Fut<'_, ()> {
+            self.inner.initialize()
+        }
+        fn put_blob(&self, hash: &str, path: &Path) -> Fut<'_, u64> {
+            self.inner.put_blob(hash, path)
+        }
+        fn put_blob_from_bytes(&self, hash: &str, data: Bytes) -> Fut<'_, u64> {
+            self.inner.put_blob_from_bytes(hash, data)
+        }
+        fn get_blob_stream(&self, hash: &str) -> Fut<'_, BlobStream> {
+            self.inner.get_blob_stream(hash)
+        }
+        fn get_blob_range_stream(
+            &self,
+            hash: &str,
+            start: u64,
+            end: Option<u64>,
+        ) -> Fut<'_, BlobStream> {
+            self.inner.get_blob_range_stream(hash, start, end)
+        }
+        fn delete_blob(&self, hash: &str) -> Fut<'_, ()> {
+            self.inner.delete_blob(hash)
+        }
+        fn blob_exists(&self, hash: &str) -> Fut<'_, bool> {
+            self.asked.fetch_add(1, SeqCst);
+            if self.broken.load(SeqCst) {
+                return Box::pin(async {
+                    Err(DomainError::internal_error(
+                        "Blob",
+                        "storage does not answer",
+                    ))
+                });
+            }
+            self.inner.blob_exists(hash)
+        }
+        fn blob_size(&self, hash: &str) -> Fut<'_, u64> {
+            self.inner.blob_size(hash)
+        }
+        fn health_check(&self) -> Fut<'_, StorageHealthStatus> {
+            self.inner.health_check()
+        }
+        fn backend_type(&self) -> &'static str {
+            "probe"
+        }
+        fn read_prefetch(&self) -> usize {
+            self.prefetch
+        }
+        fn local_blob_path(&self, hash: &str) -> Option<PathBuf> {
+            self.inner.local_blob_path(hash)
+        }
+    }
+
+    struct Fixture {
+        pool: Arc<PgPool>,
+        probe: Arc<Probe>,
+        svc: BlobHandler,
+        data: Vec<u8>,
+        _dir: TempDir,
+    }
+
+    async fn fixture(prefetch: usize) -> Fixture {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&test_db_url())
+            .await
+            .expect("connect to test DB");
+        ensure_clean_test_db(&pool).await;
+        let pool = Arc::new(pool);
+        let dir = TempDir::new().unwrap();
+        let probe = Arc::new(Probe {
+            inner: LocalBlobBackend::new(&dir.path().join("blobs")),
+            prefetch,
+            asked: AtomicUsize::new(0),
+            broken: AtomicBool::new(false),
+        });
+        probe.initialize().await.expect("init backend");
+        // Several chunks, different in every run.
+        let mut seed = blake3::Hasher::new();
+        seed.update(Uuid::new_v4().as_bytes());
+        let mut data = vec![0u8; 3 * CDC_MAX_CHUNK];
+        seed.finalize_xof().fill(&mut data);
+        Fixture {
+            svc: BlobHandler::new(probe.clone(), pool.clone(), pool.clone()),
+            pool,
+            probe,
+            data,
+            _dir: dir,
+        }
+    }
+
+    impl Fixture {
+        async fn store(&self) -> Result<String, DomainError> {
+            let data = Bytes::from(self.data.clone());
+            self.svc
+                .store_from_stream(stream::once(async move { Ok(data) }), None)
+                .await
+                .map(|stored| stored.hash().to_string())
+        }
+
+        async fn chunks(&self, file_hash: &str) -> Vec<String> {
+            let (chunks, _) = self
+                .svc
+                .manifest_chunk_list(file_hash)
+                .await
+                .expect("lookup")
+                .expect("manifest");
+            chunks.into_iter().map(|(hash, _)| hash).collect()
+        }
+
+        async fn lose(&self, chunks: &[String]) {
+            for chunk in chunks {
+                self.probe.delete_blob(chunk).await.expect("delete object");
+            }
+        }
+
+        async fn refs(&self, file_hash: &str, chunks: &[String]) -> (i32, Vec<i32>) {
+            let manifest = sqlx::query_scalar(
+                "SELECT ref_count FROM storage.chunk_manifests WHERE file_hash = $1",
+            )
+            .bind(file_hash)
+            .fetch_one(self.pool.as_ref())
+            .await
+            .expect("manifest row");
+            let blobs = sqlx::query_scalar(
+                "SELECT ref_count FROM storage.blobs WHERE hash = ANY($1) ORDER BY hash",
+            )
+            .bind(chunks)
+            .fetch_all(self.pool.as_ref())
+            .await
+            .expect("blob rows");
+            (manifest, blobs)
+        }
+
+        async fn cleanup(&self, file_hash: &str, chunks: &[String]) {
+            let _ = sqlx::query("DELETE FROM storage.chunk_manifests WHERE file_hash = $1")
+                .bind(file_hash)
+                .execute(self.pool.as_ref())
+                .await;
+            let _ = sqlx::query("DELETE FROM storage.blobs WHERE hash = ANY($1)")
+                .bind(chunks)
+                .execute(self.pool.as_ref())
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upload_stores_known_content_the_storage_lost() {
+        let f = fixture(2).await;
+        let hash = f.store().await.expect("first upload");
+        let chunks = f.chunks(&hash).await;
+        assert!(chunks.len() > 1, "wants several chunks");
+        // One chunk survives: only the missing ones may be written.
+        f.lose(&chunks[1..]).await;
+        assert!(f.svc.read_blob_bytes(&hash).await.is_err());
+
+        assert_eq!(f.store().await.expect("second upload"), hash);
+
+        assert_eq!(f.svc.read_blob_bytes(&hash).await.expect("read"), f.data);
+        assert_eq!(f.refs(&hash, &chunks).await, (2, vec![1; chunks.len()]));
+        f.cleanup(&hash, &chunks).await;
+    }
+
+    /// A storage that does not answer proves nothing: no success, and the
+    /// references are as before.
+    #[tokio::test]
+    async fn an_upload_fails_when_the_storage_does_not_answer() {
+        let f = fixture(2).await;
+        let hash = f.store().await.expect("first upload");
+        let chunks = f.chunks(&hash).await;
+
+        f.probe.broken.store(true, SeqCst);
+        assert!(f.store().await.is_err());
+        let claimed = f.svc.add_reference_if_stored(&hash).await.unwrap_err();
+        assert_ne!(
+            claimed.kind,
+            ErrorKind::NotFound,
+            "an outage is not absence"
+        );
+
+        assert_eq!(f.refs(&hash, &chunks).await, (1, vec![1; chunks.len()]));
+        f.cleanup(&hash, &chunks).await;
+    }
+
+    #[tokio::test]
+    async fn a_claim_without_bytes_needs_the_stored_content() {
+        let f = fixture(2).await;
+        let hash = f.store().await.expect("upload");
+        let chunks = f.chunks(&hash).await;
+        f.svc.add_reference_if_stored(&hash).await.expect("stored");
+
+        f.lose(&chunks[..1]).await;
+        let refused = f.svc.add_reference_if_stored(&hash).await.unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::NotFound);
+        assert_eq!(f.refs(&hash, &chunks).await.0, 2, "only the first claim");
+        f.cleanup(&hash, &chunks).await;
+    }
+
+    /// The first upload came from a client that cuts chunks its own way, so
+    /// none of its lost chunks is among those of the second upload.
+    #[tokio::test]
+    async fn a_manifest_that_is_cut_differently_gets_the_stored_chunks() {
+        let f = fixture(2).await;
+        let frames: Vec<_> = f
+            .data
+            .chunks(700_000)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+        let (old, sizes): (Vec<String>, Vec<u64>) = f
+            .svc
+            .store_loose_chunks(stream::iter(frames))
+            .await
+            .expect("loose chunks")
+            .into_iter()
+            .unzip();
+        sqlx::query(
+            "UPDATE storage.blobs SET ref_count = 1, orphaned_at = NULL WHERE hash = ANY($1)",
+        )
+        .bind(&old)
+        .execute(f.pool.as_ref())
+        .await
+        .expect("hold the chunks");
+        let hash = blake3::hash(&f.data).to_hex().to_string();
+        f.svc
+            .attach_manifest(&hash, &old, &sizes, f.data.len() as u64, None, &old)
+            .await
+            .expect("attach");
+
+        // Complete: the second upload keeps the list and hands its chunks back.
+        assert_eq!(f.store().await.expect("second upload"), hash);
+        assert_eq!(f.chunks(&hash).await, old);
+        assert_eq!(f.refs(&hash, &old).await, (2, vec![1; old.len()]));
+
+        f.lose(&old).await;
+        assert_eq!(f.store().await.expect("third upload"), hash);
+        let new = f.chunks(&hash).await;
+        assert_ne!(new, old);
+        assert_eq!(f.svc.read_blob_bytes(&hash).await.expect("read"), f.data);
+        assert_eq!(f.refs(&hash, &new).await, (3, vec![1; new.len()]));
+        assert_eq!(f.refs(&hash, &old).await.1, vec![0; old.len()]);
+        f.cleanup(&hash, &[old, new].concat()).await;
+    }
+
+    /// Files from before chunking point at one blob with the whole content. If
+    /// that is lost, the new manifest serves all of them and must outlive each.
+    #[tokio::test]
+    async fn a_lost_whole_file_blob_hands_its_references_over() {
+        let f = fixture(2).await;
+        let hash = blake3::hash(&f.data).to_hex().to_string();
+        sqlx::query("INSERT INTO storage.blobs (hash, size, ref_count) VALUES ($1, $2, 3)")
+            .bind(&hash)
+            .bind(f.data.len() as i64)
+            .execute(f.pool.as_ref())
+            .await
+            .expect("three old files");
+
+        // A failed check must not leave a manifest that counts too little.
+        f.probe.broken.store(true, SeqCst);
+        assert!(f.store().await.is_err());
+        f.probe.broken.store(false, SeqCst);
+
+        assert_eq!(f.store().await.expect("upload"), hash);
+        let chunks = f.chunks(&hash).await;
+        assert_eq!(f.refs(&hash, &chunks).await, (4, vec![1; chunks.len()]));
+        assert_eq!(
+            f.refs(&hash, std::slice::from_ref(&hash)).await.1,
+            Vec::<i32>::new()
+        );
+
+        assert!(!f.svc.remove_reference(&hash).await.expect("one file goes"));
+        assert_eq!(f.svc.read_blob_bytes(&hash).await.expect("read"), f.data);
+        f.cleanup(&hash, &[chunks, vec![hash.clone()]].concat())
+            .await;
+    }
+
+    /// The price on S3: one request per known chunk, once an hour.
+    #[tokio::test]
+    async fn a_remote_storage_is_asked_once_per_chunk() {
+        let f = fixture(8).await;
+        let hash = f.store().await.expect("first upload");
+        let chunks = f.chunks(&hash).await;
+        assert_eq!(f.probe.asked.load(SeqCst), 0, "new chunks are just written");
+        f.store().await.expect("second upload");
+        assert_eq!(f.probe.asked.load(SeqCst), chunks.len());
+        f.store().await.expect("third upload");
+        assert_eq!(f.probe.asked.load(SeqCst), chunks.len());
+
+        // Gone behind our back: the failed download is what tells us.
+        f.lose(&chunks).await;
+        assert!(f.svc.read_blob_bytes(&hash).await.is_err());
+        f.store().await.expect("fourth upload");
+        assert!(f.probe.blob_exists(&chunks[0]).await.unwrap());
+        f.cleanup(&hash, &chunks).await;
     }
 }
