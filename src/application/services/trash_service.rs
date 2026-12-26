@@ -16,6 +16,7 @@ use crate::application::ports::message_bus_ports::{MessageBus, MessageBusEvent, 
 use crate::application::ports::storage_ports::FileWritePort;
 use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::application::ports::trash_ports::TrashUseCase;
+use crate::application::services::folder_service::refuse_if_contains_mount;
 use crate::application::services::storage_usage_service::StorageUsageService;
 use crate::common::errors::{DomainError, ErrorKind, Result};
 use crate::domain::entities::file::File;
@@ -265,6 +266,9 @@ impl TrashUseCase for TrashService {
                         Permission::Delete,
                         Resource::Folder(folder_id),
                     )
+                    .await?;
+
+                refuse_if_contains_mount(self.folder_storage_port.live_mounts_in_subtree(item_id))
                     .await?;
 
                 // Snapshot the parent BEFORE the trash UPDATE — the row

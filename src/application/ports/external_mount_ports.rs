@@ -185,6 +185,14 @@ pub struct NewExternalMount {
     pub read_only: bool,
 }
 
+/// Where a live mount root currently sits in the folder tree.
+#[derive(Debug, Clone)]
+pub struct MountLocation {
+    pub mount_folder_id: Uuid,
+    pub drive_id: Uuid,
+    pub mount_path: String,
+}
+
 /// Persistence port for external mount configuration.
 #[async_trait]
 pub trait ExternalMountRepositoryPort: Send + Sync {
