@@ -1604,6 +1604,15 @@ pub async fn get_dashboard_stats(
     // cheap aggregate over `storage.blobs`.
     let dedup_stats = state.core.blob_handler.get_stats().await;
 
+    // `None` when the active backend is remote (S3 / Azure).
+    let active_backend = state.core.active_backend_name.read().unwrap().clone();
+    let local_root = state.core.config.active_local_storage_root(&active_backend);
+    let backend_is_remote = local_root.is_none();
+    let disk_space = match local_root {
+        Some(root) => crate::common::disk_space::probe_disk_space(root).await,
+        None => None,
+    };
+
     let stats = DashboardStatsDto {
         server_version: env!("OXICLOUD_VERSION").to_string(),
         oidc_configured: auth_app.oidc_enabled(),
@@ -1624,6 +1633,10 @@ pub async fn get_dashboard_stats(
         users_over_quota: stats_row.get("users_over_quota"),
         total_bytes_stored: Some(dedup_stats.total_bytes_stored as i64),
         dedup_ratio: Some(dedup_stats.dedup_ratio),
+        disk_space: disk_space.map(|d| crate::application::dtos::settings_dto::DiskSpaceDto {
+            total_bytes: d.total_bytes,
+            available_bytes: d.available_bytes,
+        }),
         registration_enabled: {
             if let Some(svc) = state.admin_settings_service.as_ref() {
                 svc.get_registration_enabled().await
@@ -1644,35 +1657,8 @@ pub async fn get_dashboard_stats(
         // RTT per blob read on purpose; here is what it costs" rather
         // than as onboarding.
         //
-        // Looking up the active entry explicitly instead of reading
-        // `config.storage.backend`: in a multi-entry deployment (the
-        // common shape for OxiCloud post-storage-multi-entry) the
-        // top-level legacy `backend` field stays at its
-        // `StorageBackendType::Local` default while the real backend
-        // is one of the `storage_entries` selected via
-        // `active_backend_name` in `admin_settings`. The old check
-        // therefore reported "local" on every multi-entry S3
-        // deployment and the admin UI silently claimed "no cache
-        // needed" — exactly backwards. See
-        // `docs/architecture/caching.md` → "On-disk blob cache".
-        storage_cache_recommended: {
-            use crate::common::config::StorageBackendType;
-            let active = state.core.active_backend_name.read().unwrap().clone();
-            // Find the live entry; fall back to the legacy field
-            // ONLY if no entries were parsed (truly legacy
-            // single-backend deployments, no `OXICLOUD_STORAGE_ENTRIES`).
-            let remote = state
-                .core
-                .config
-                .storage_entries
-                .iter()
-                .find(|e| e.name == active)
-                .map(|e| !matches!(e.backend, StorageBackendType::Local))
-                .unwrap_or_else(|| {
-                    !matches!(state.core.config.storage.backend, StorageBackendType::Local)
-                });
-            remote && !state.core.config.storage.cache.enabled
-        },
+        // See `docs/architecture/caching.md` → "On-disk blob cache".
+        storage_cache_recommended: backend_is_remote && !state.core.config.storage.cache.enabled,
         // OPAQUE still off while passwords are in use. Fires only when
         // BOTH:
         //   - password login is allowed (`OXICLOUD_AUTH_METHODS`), so

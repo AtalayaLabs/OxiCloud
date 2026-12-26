@@ -20518,6 +20518,10 @@
             ],
             "format": "double"
           },
+          "disk_space": {
+            "$ref": "#/components/schemas/DiskSpaceDto",
+            "description": "Filesystem holding the active local storage directory. Absent on\nS3 / Azure, and when the filesystem cannot be read."
+          },
           "drive_usage": {
             "type": "array",
             "items": {
@@ -21077,6 +21081,27 @@
           "user_code": {
             "type": "string",
             "description": "The user_code displayed on the client device"
+          }
+        }
+      },
+      "DiskSpaceDto": {
+        "type": "object",
+        "description": "Physical size of a filesystem (see [`DashboardStatsDto::disk_space`]).",
+        "required": [
+          "total_bytes",
+          "available_bytes"
+        ],
+        "properties": {
+          "available_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Space the server can still write, without root-reserved blocks.",
+            "minimum": 0
+          },
+          "total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },

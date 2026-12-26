@@ -21,7 +21,7 @@
 //! whose choice is tied to the entry itself. The caller stacks any
 //! remaining decorators.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use sqlx::PgPool;
@@ -371,11 +371,7 @@ fn build_base_backend(
 ) -> Arc<dyn BlobStorageBackend> {
     match entry.backend {
         StorageBackendType::Local => {
-            let path = entry
-                .root_dir
-                .as_ref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| local_storage_path_fallback.to_path_buf());
+            let path = entry.local_root(local_storage_path_fallback);
             Arc::new(
                 crate::infrastructure::services::local_blob_backend::LocalBlobBackend::new(&path),
             )

@@ -1662,6 +1662,11 @@ export type DashboardStatsDto = {
      */
     content_cache: ContentCacheInfoDto;
     dedup_ratio?: number | null;
+    /**
+     * Filesystem holding the active local storage directory. Absent on
+     * S3 / Azure, and when the filesystem cannot be read.
+     */
+    disk_space?: DiskSpaceDto;
     drive_usage: Array<DriveKindUsageDto>;
     /**
      * Grant-only accounts (magic-link / OIDC-only / OCM recipients).
@@ -2140,6 +2145,17 @@ export type DeviceVerifyRequestDto = {
      * The user_code displayed on the client device
      */
     user_code: string;
+};
+
+/**
+ * Physical size of a filesystem (see [`DashboardStatsDto::disk_space`]).
+ */
+export type DiskSpaceDto = {
+    /**
+     * Space the server can still write, without root-reserved blocks.
+     */
+    available_bytes: number;
+    total_bytes: number;
 };
 
 /**

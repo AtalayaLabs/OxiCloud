@@ -1,6 +1,7 @@
 pub mod config;
 pub mod config_file;
 pub mod di;
+pub mod disk_space;
 pub mod errors;
 pub mod fmt;
 pub mod locale;

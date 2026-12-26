@@ -203,6 +203,31 @@ it('loads the dashboard on mount', async () => {
 	await waitFor(() => expect(admin.getDashboard).toHaveBeenCalled());
 });
 
+it('shows the physical disk space of a local backend, also when full', async () => {
+	m(admin.getDashboard).mockResolvedValue({
+		...dashboard,
+		total_bytes_stored: 1024,
+		dedup_ratio: 1,
+		disk_space: { total_bytes: 100 * 1024 ** 3, available_bytes: 0 }
+	});
+	render(AdminPage);
+	const text = (await screen.findByTestId('admin-dashboard-disk-space')).textContent;
+	expect(text).toMatch(/^\s*0 \S+ of 100(\.0+)? GB\s*$/);
+});
+
+// S3/Azure or an unreadable filesystem: no figure, not a zero (#752).
+it('shows no disk space figure when the server reports none', async () => {
+	m(admin.getDashboard).mockResolvedValue({
+		...dashboard,
+		total_bytes_stored: 1024,
+		dedup_ratio: 1
+	});
+	render(AdminPage);
+	await screen.findByText('Dedup ratio');
+	expect(screen.queryByTestId('admin-dashboard-disk-space')).toBeNull();
+	expect(screen.queryByText('Free disk space')).toBeNull();
+});
+
 it('toggles registration from the dashboard', async () => {
 	m(admin.setRegistrationEnabled).mockResolvedValue(undefined);
 	render(AdminPage);

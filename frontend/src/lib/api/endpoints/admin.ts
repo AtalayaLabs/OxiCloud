@@ -389,6 +389,9 @@ export interface AdminDashboard {
 	// is unavailable. Renders as "—" in that case.
 	total_bytes_stored?: number;
 	dedup_ratio?: number;
+	/** Filesystem holding the active local storage directory. Absent on
+	 *  S3 / Azure and when it cannot be read. */
+	disk_space?: { total_bytes: number; available_bytes: number };
 	/** `true` when the active storage backend is remote (S3 / Azure)
 	 *  and the local-disk blob cache is NOT enabled — every blob read
 	 *  pays a round-trip to the remote. The dashboard renders a banner
