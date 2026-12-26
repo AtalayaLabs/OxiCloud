@@ -905,6 +905,22 @@ async fn handle_session(
                                     break;
                                 }
                             }
+                            Err(crate::application::services::collab_session_service::CollabError::OtherDocument) => {
+                                let topic = Topic::Collab(reply_file_id).to_wire_key();
+                                subs.remove(&topic);
+                                // It may hold text typed while it was away.
+                                let reason = if may_write_with(scopes)
+                                    && collab.may_keep_unsaved_text(caller_id, reply_file_id).await
+                                {
+                                    crate::application::services::collab_session_service::CONFLICT_REASON
+                                } else {
+                                    "external_write"
+                                };
+                                let frame = revoked_notification(&topic, reason);
+                                if socket.send(Message::Text(frame.into())).await.is_err() {
+                                    break;
+                                }
+                            }
                             Err(crate::application::services::collab_session_service::CollabError::AuthzDenied {
                                 permission,
                                 file_id,

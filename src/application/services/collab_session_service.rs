@@ -195,6 +195,10 @@ pub enum CollabError {
     /// introduced in the graceful-write-denied slice.
     #[error("doc size cap ({limit_bytes} B) exceeded on file {file_id}")]
     DocTooLarge { file_id: Uuid, limit_bytes: usize },
+    /// The client still holds the document from before the file was replaced.
+    /// Syncing would show both texts in one editor.
+    #[error("client holds a document from before the file was replaced")]
+    OtherDocument,
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -829,7 +833,15 @@ impl ActorState {
     fn sync_step_1(&self, client_sv_bytes: &[u8]) -> Result<Vec<u8>, CollabError> {
         let sv = StateVector::decode_v1(client_sv_bytes)
             .map_err(|e| CollabError::BadUpdate(format!("state-vector decode: {e}")))?;
-        Ok(self.doc.transact().encode_state_as_update_v1(&sv))
+        let txn = self.doc.transact();
+        let ours = txn.state_vector();
+        // Clients of the same document share at least the author of its seed.
+        // A file that started empty has none: then this can be wrong, and
+        // costs the client a copy, not its text.
+        if !sv.is_empty() && !sv.iter().any(|(c, _)| ours.contains_client(c)) {
+            return Err(CollabError::OtherDocument);
+        }
+        Ok(txn.encode_state_as_update_v1(&sv))
     }
 
     /// Return `true` when the debouncer's tick branch should fire a
@@ -3574,6 +3586,33 @@ mod tests {
         w.open(&svc).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(w.file.text(), text);
+    }
+
+    /// A client that slept through an external write came back with the old
+    /// document: both texts appeared in one editor.
+    #[tokio::test]
+    async fn a_client_of_the_replaced_document_is_not_merged() {
+        let w = World::new("old");
+        let svc = w.boot();
+        let sv_of = |state: Vec<u8>| {
+            let doc = doc_from_state(&state).unwrap();
+            let sv = doc.transact().state_vector();
+            sv.encode_v1()
+        };
+        let empty = StateVector::default().encode_v1();
+        let session = w.open(&svc).await;
+        let old = sv_of(session.sync_step_1(empty.clone()).await.unwrap());
+        assert!(session.sync_step_1(old.clone()).await.is_ok());
+        for replaced_by in ["new", ""] {
+            svc.shutdown(w.id).await;
+            w.file.put(replaced_by);
+            let session = w.open(&svc).await;
+            assert!(matches!(
+                session.sync_step_1(old.clone()).await,
+                Err(CollabError::OtherDocument)
+            ));
+            assert!(session.sync_step_1(empty.clone()).await.is_ok());
+        }
     }
 
     /// The sweep ended the session under an open editor. The next one did not

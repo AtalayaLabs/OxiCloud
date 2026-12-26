@@ -612,11 +612,11 @@
 			onSyncStateChange: (s) => {
 				syncState = s;
 			},
-			onExternalWriteConflict: () => {
+			onExternalWriteConflict: (unsent) => {
 				// Capture the buffer synchronously, before any await:
 				// the doc is about to stop receiving updates and the
 				// component may unmount underneath us.
-				const rescued = collab?.yText().toString() ?? '';
+				const rescued = unsent ? (collab?.yText().toString() ?? '') : '';
 				void (async () => {
 					const saved =
 						rescued !== '' && (await saveConflictCopy(currentFileId, currentFilename, rescued));
