@@ -87,5 +87,5 @@ tls = "starttls"
 
 [integrations.wopi]
 enabled = true
-discovery_url = "http://collabora:9980/hosting/discovery"
+discovery_url = "https://office.example.org/hosting/discovery"
 public_base_url = "https://cloud.example.org"
