@@ -80,7 +80,7 @@ use bytes::Bytes;
 use futures::stream::{self, StreamExt};
 use futures::{Stream, TryStreamExt};
 
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -142,6 +142,7 @@ mod refcount_audit_source {
     pub const REMOVE_MANIFEST_REFERENCE_DECREMENT: &str = "remove_manifest_reference.decrement";
     pub const REMOVE_MANIFEST_REFERENCE_DELETE: &str = "remove_manifest_reference.delete";
     pub const REMOVE_LEGACY_REFERENCE: &str = "remove_legacy_reference";
+    pub const PURGE_DERIVED_BLOBS: &str = "purge_derived_blobs";
     pub const STORE_ATTACHED_BLOB_SAME_CONTENT_BALANCE: &str =
         "store_attached_blob.same_content_balance";
     pub const STORE_ATTACHED_BLOB_REPLACE_RELEASE: &str = "store_attached_blob.replace_release";
@@ -1145,7 +1146,8 @@ impl BlobHandler {
             //
             // Checking both tables because `source_hash` names a Blob:
             // a manifest for CDC content, a bare blob row for legacy
-            // whole-file content.
+            // whole-file content. The lock waits for a reap in flight, whose
+            // purge would not see this row (#978).
             //
             // Zero rows here is indistinguishable from the ON CONFLICT case,
             // and both want the same handling — release the reference the
@@ -1153,8 +1155,10 @@ impl BlobHandler {
             "INSERT INTO storage.content_derived_blobs
                  (source_hash, kind, variant, blob_hash, content_type)
              SELECT $1, $2, $3, $4, $5
-              WHERE EXISTS (SELECT 1 FROM storage.chunk_manifests WHERE file_hash = $1)
-                 OR EXISTS (SELECT 1 FROM storage.blobs           WHERE hash      = $1)
+              WHERE EXISTS (SELECT 1 FROM storage.chunk_manifests
+                             WHERE file_hash = $1 FOR KEY SHARE)
+                 OR EXISTS (SELECT 1 FROM storage.blobs
+                             WHERE hash = $1 FOR KEY SHARE)
              ON CONFLICT (source_hash, kind, variant) DO NOTHING",
         )
         .bind(source_hash)
@@ -1273,8 +1277,10 @@ impl BlobHandler {
             "INSERT INTO storage.content_derived_blobs
                  (source_hash, kind, variant, blob_hash, content_type)
              SELECT $1, $2, $3, NULL, NULL
-              WHERE EXISTS (SELECT 1 FROM storage.chunk_manifests WHERE file_hash = $1)
-                 OR EXISTS (SELECT 1 FROM storage.blobs           WHERE hash      = $1)
+              WHERE EXISTS (SELECT 1 FROM storage.chunk_manifests
+                             WHERE file_hash = $1 FOR KEY SHARE)
+                 OR EXISTS (SELECT 1 FROM storage.blobs
+                             WHERE hash = $1 FOR KEY SHARE)
              ON CONFLICT (source_hash, kind, variant) DO NOTHING",
         )
         .bind(source_hash)
@@ -1310,150 +1316,86 @@ impl BlobHandler {
         }
     }
 
-    /// Everything that must happen when a blob is permanently reaped:
-    /// drop the artifacts derived FROM it, then notify the lifecycle hooks.
+    /// Delete every artifact mapping derived from the dying `source_hashes`
+    /// and release the manifest references those rows held.
     ///
-    /// Boxed because it is mutually recursive with `remove_reference`:
-    /// releasing a thumbnail's reference can reap the thumbnail's own blob,
-    /// which comes back through here. It terminates after one level —
-    /// nothing is derived from a thumbnail, so the inner purge finds no rows.
-    fn reap_blob<'a>(
-        &'a self,
-        hash: &'a str,
-    ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        Box::pin(async move {
-            self.purge_derived_blobs(hash).await;
-            self.fire_blob_hooks(hash);
-        })
-    }
-
-    /// Delete every artifact derived from `source_hash` and release the
-    /// manifest references those rows held.
+    /// Runs in the transaction that deletes the sources: once a source is
+    /// gone nothing reaps it a second time, so a mapping left behind by an
+    /// interrupted caller would pin its artifact forever (#978). Run it as
+    /// late as possible there, so a mapping written meanwhile is seen.
     ///
-    /// The delete counterpart of [`Self::store_derived_blob`]. Without it a
-    /// thumbnail pins its own blob forever: the mapping row keeps
-    /// `chunk_manifests.ref_count` at 1 with no file behind it, so GC never
-    /// reclaims the bytes and a full delete leaves orphans on disk.
-    async fn purge_derived_blobs(&self, source_hash: &str) {
-        let derived: Vec<(String,)> = match sqlx::query_as(
-            "DELETE FROM storage.content_derived_blobs
-              WHERE source_hash = $1
-              RETURNING blob_hash",
+    /// Only the counters move; the artifact manifests themselves are reaped
+    /// by GC phase 1. A row with a NULL `blob_hash` holds no reference.
+    ///
+    /// Returns `(artifact hash, references released)` for [`Self::after_reap`].
+    async fn purge_derived_blobs(
+        tx: &mut PgConnection,
+        source_hashes: &[String],
+    ) -> Result<Vec<(String, i32)>, DomainError> {
+        let released = sqlx::query_as(
+            "WITH purged AS (
+                 DELETE FROM storage.content_derived_blobs
+                  WHERE source_hash = ANY($1)
+                  RETURNING blob_hash
+             ), held AS (
+                 SELECT blob_hash, COUNT(*)::int AS refs
+                   FROM purged
+                  WHERE blob_hash IS NOT NULL
+                  GROUP BY blob_hash
+             )
+             UPDATE storage.chunk_manifests m
+                SET ref_count = GREATEST(m.ref_count - held.refs, 0)
+               FROM held
+              WHERE m.file_hash = held.blob_hash
+              RETURNING m.file_hash, held.refs",
         )
-        .bind(source_hash)
-        .fetch_all(self.pool.as_ref())
+        .bind(source_hashes)
+        .fetch_all(&mut *tx)
         .await
-        {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::warn!(
-                    target: "oxicloud::dedup",
-                    error = %e,
-                    "failed to purge derived blobs for {}",
-                    &source_hash[..source_hash.len().min(12)],
-                );
-                return;
-            }
-        };
+        .map_err(|e| DomainError::internal_error("Dedup", format!("Purge derived blobs: {e}")))?;
 
-        // Silent on success until now, which made three distinct outcomes
-        // indistinguishable from the outside: never called, called and found
-        // nothing, or found rows whose release then failed. Chasing an
-        // orphaned-derived-row leak cost several full suite runs for exactly
-        // that reason, so the call announces itself.
-        //
-        // `info` when it actually deleted something — that is rare (only when
-        // a source Blob dies) and it is the line that proves the reap path
-        // reached here. `debug` for the common no-op.
-        if derived.is_empty() {
-            tracing::debug!(
-                target: "oxicloud::dedup",
-                "purge_derived_blobs: no rows for {}",
-                &source_hash[..source_hash.len().min(12)],
-            );
-        } else {
-            tracing::info!(
-                target: "oxicloud::dedup",
-                rows = derived.len(),
-                "purge_derived_blobs: releasing {} derived row(s) for {}",
-                derived.len(),
-                &source_hash[..source_hash.len().min(12)],
-            );
-        }
-
-        for (blob_hash,) in derived {
-            if let Err(e) = self.remove_reference(&blob_hash).await {
-                tracing::warn!(
-                    target: "oxicloud::dedup",
-                    error = %e,
-                    "failed to release derived blob {}",
-                    &blob_hash[..blob_hash.len().min(12)],
-                );
-            }
-        }
-
-        self.purge_content_facts(source_hash).await;
+        Self::purge_content_facts(tx, source_hashes).await?;
+        Ok(released)
     }
 
-    /// Delete the content-keyed satellite ROWS for a dying Blob.
+    /// Delete the content-keyed satellite ROWS of dying Blobs.
     ///
-    /// Distinct from the loop above, and the distinction is the whole
-    /// point. `content_derived_blobs` rows point at a derived *artifact*
-    /// and therefore hold a reference that must be released; these tables
-    /// are columns — facts parsed out of the bytes — so there is nothing to
-    /// release and the row simply goes.
-    ///
-    /// They are dependent references holding no `ref_count`
-    /// (`20261104000000_audio_metadata_content_keyed.sql`), so nothing else
-    /// will ever collect them: no FK, no cascade. Called from here rather
-    /// than from each reap site so there is exactly one place that can be
-    /// forgotten when the next content-keyed table is added.
-    ///
-    /// Best-effort by design, matching the loop above: a failure here
-    /// leaves a recoverable orphan that `satellites_consistency` reports,
-    /// whereas propagating would abort a reap that has already deleted
-    /// bytes. Loud, not fatal.
-    async fn purge_content_facts(&self, source_hash: &str) {
-        // One list, so adding the next content-keyed table is one line
-        // rather than another copy of this match.
-        for (table, sql) in [
-            (
-                "audio metadata",
-                "DELETE FROM audio.content_metadata WHERE source_hash = $1",
-            ),
-            (
-                "capture metadata",
-                "DELETE FROM storage.content_metadata WHERE source_hash = $1",
-            ),
+    /// These are facts parsed out of the bytes, so there is no reference to
+    /// release — but no FK or cascade collects them either
+    /// (`20261104000000_audio_metadata_content_keyed.sql`). One list, so the
+    /// next content-keyed table is one line here.
+    async fn purge_content_facts(
+        tx: &mut PgConnection,
+        source_hashes: &[String],
+    ) -> Result<(), DomainError> {
+        for sql in [
+            "DELETE FROM audio.content_metadata WHERE source_hash = ANY($1)",
+            "DELETE FROM storage.content_metadata WHERE source_hash = ANY($1)",
         ] {
-            match sqlx::query(sql)
-                .bind(source_hash)
-                .execute(self.pool.as_ref())
+            sqlx::query(sql)
+                .bind(source_hashes)
+                .execute(&mut *tx)
                 .await
-            {
-                Ok(r) if r.rows_affected() > 0 => {
-                    tracing::info!(
-                        target: "oxicloud::dedup",
-                        rows = r.rows_affected(),
-                        "purge_content_facts: dropped {} for {}",
-                        table,
-                        &source_hash[..source_hash.len().min(12)],
-                    );
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    // Keep going: one failing table must not strand the
-                    // other, and neither should abort a reap that has
-                    // already deleted bytes.
-                    tracing::warn!(
-                        target: "oxicloud::dedup",
-                        error = %e,
-                        "failed to purge {} for {}",
-                        table,
-                        &source_hash[..source_hash.len().min(12)],
-                    );
-                }
-            }
+                .map_err(|e| {
+                    DomainError::internal_error("Dedup", format!("Purge content facts: {e}"))
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Everything outside the database that follows a committed reap. Never
+    /// call it before the commit: hooks delete files and cannot roll back.
+    fn after_reap(&self, hashes: &[String], released: &[(String, i32)]) {
+        for (hash, refs) in released {
+            audit_ref_count(
+                refcount_audit_table::CHUNK_MANIFESTS,
+                hash,
+                -refs,
+                refcount_audit_source::PURGE_DERIVED_BLOBS,
+            );
+        }
+        for hash in hashes {
+            self.fire_blob_hooks(hash);
         }
     }
 
@@ -2987,6 +2929,9 @@ impl BlobHandler {
             .await
             .map_err(|e| DomainError::internal_error("Dedup", format!("Decrement chunks: {}", e)))?;
 
+            let reaped = [file_hash.to_string()];
+            let released = Self::purge_derived_blobs(&mut tx, &reaped).await?;
+
             tx.commit()
                 .await
                 .map_err(|e| DomainError::internal_error("Dedup", format!("Commit: {}", e)))?;
@@ -2996,7 +2941,7 @@ impl BlobHandler {
             self.manifest_cache.invalidate(file_hash).await;
 
             // File content is gone — drop its blob-keyed thumbnails now.
-            self.reap_blob(file_hash).await;
+            self.after_reap(&reaped, &released);
 
             tracing::info!(
                 "MANIFEST DELETED: {} ({} chunks dereferenced; orphans reclaimed by GC)",
@@ -3079,9 +3024,7 @@ impl BlobHandler {
             // blobs via `dedup_gc`: once the row is gone nothing DB-driven can
             // ever look at the hash again, so a failed unlink was unrecoverable
             // and invisible. It reaches here too — and note this path also serves
-            // DERIVED and ATTACHED artifacts, which have no unlink path of their
-            // own: `purge_derived_blobs` drops the mapping rows and calls
-            // `remove_reference` on each, so they land in exactly this code.
+            // ATTACHED artifacts, which have no unlink path of their own.
             sqlx::query(
                 "WITH reaped AS (
                      DELETE FROM storage.blobs WHERE hash = $1
@@ -3098,6 +3041,9 @@ impl BlobHandler {
                 DomainError::internal_error("Dedup", format!("Failed to delete blob row: {}", e))
             })?;
 
+            let reaped = [hash.to_string()];
+            let released = Self::purge_derived_blobs(&mut tx, &reaped).await?;
+
             tx.commit().await.map_err(|e| {
                 DomainError::internal_error("Dedup", format!("Failed to commit: {}", e))
             })?;
@@ -3106,7 +3052,7 @@ impl BlobHandler {
             // a best-effort call in this position could never have.
 
             // Bug 3 fix: notify hooks — e.g. thumbnail cleanup keyed by hash
-            self.reap_blob(hash).await;
+            self.after_reap(&reaped, &released);
 
             tracing::info!("BLOB DELETED: {} (no more references)", &hash[..12]);
             audit_ref_count(
@@ -3190,11 +3136,29 @@ impl BlobHandler {
         // Callers can keep invoking `cleanup_if_orphaned` unconditionally
         // — for CDC paths it's a cheap no-op (manifest still exists OR
         // the hash never had a blob row), for legacy paths it reaps.
+        match self.reap_orphaned_legacy_blob(hash).await {
+            Ok(true) => {
+                // No unlink here either — `backend_reclaim` owns it.
+                tracing::info!(
+                    "cleanup_if_orphaned: queued orphaned legacy blob {short} for reclaim"
+                );
+            }
+            Ok(false) => {}
+            // The row is still there at ref_count 0, so the next GC takes it.
+            Err(e) => tracing::warn!("cleanup_if_orphaned: {short} left to GC: {e}"),
+        }
+    }
+
+    /// Transactional body of [`Self::cleanup_if_orphaned`]. Returns whether
+    /// the blob row was reaped.
+    async fn reap_orphaned_legacy_blob(&self, hash: &str) -> Result<bool, DomainError> {
+        let internal = |e: sqlx::Error| DomainError::internal_error("Dedup", e.to_string());
+        let mut tx = self.pool.begin().await.map_err(internal)?;
         // Row delete and deletion intent in ONE statement — same reasoning as
         // `remove_legacy_reference` above and `blob_reap_sql`: the moment this row
         // is gone, nothing DB-driven can find the hash again, so a best-effort
         // unlink after the fact is unrecoverable if it fails.
-        let deleted_blob = sqlx::query_scalar::<_, String>(
+        let reaped = sqlx::query_scalar::<_, String>(
             "WITH reaped AS ( \
                  DELETE FROM storage.blobs \
                      WHERE hash = $1 \
@@ -3210,15 +3174,17 @@ impl BlobHandler {
              SELECT hash FROM reaped",
         )
         .bind(hash)
-        .fetch_optional(self.pool.as_ref())
+        .fetch_all(&mut *tx)
         .await
-        .unwrap_or(None);
-
-        if deleted_blob.is_some() {
-            // No unlink here either — `backend_reclaim` owns it.
-            self.reap_blob(hash).await;
-            tracing::info!("cleanup_if_orphaned: queued orphaned legacy blob {short} for reclaim");
+        .map_err(internal)?;
+        if reaped.is_empty() {
+            return Ok(false);
         }
+
+        let released = Self::purge_derived_blobs(&mut tx, &reaped).await?;
+        tx.commit().await.map_err(internal)?;
+        self.after_reap(&reaped, &released);
+        Ok(true)
     }
 
     // ── Read operations ──────────────────────────────────────────
@@ -3917,46 +3883,25 @@ impl BlobHandler {
             // Assembled once at construction (see `manifest_reap_sql`), not
             // per sweep: no string work in the hot path, a stable statement for
             // prepared-statement caching, and a byte-for-byte golden test.
+            //
+            // One transaction per batch. The manifest is the only record of
+            // which chunks it held, so a sweep stopped between deleting it and
+            // releasing them (dropped request, crash, SQL error) would leak
+            // those references for good (#978).
+            let mut tx = self
+                .maintenance_pool
+                .begin()
+                .await
+                .map_err(|e| DomainError::internal_error("Dedup", format!("GC begin: {e}")))?;
             let batch: Vec<(String, Vec<String>, i64)> = sqlx::query_as(&self.manifest_reap_sql)
                 .bind(BATCH_SIZE)
                 .bind(grace_secs as i32)
-                .fetch_all(self.maintenance_pool.as_ref())
+                .fetch_all(&mut *tx)
                 .await
                 .map_err(|e| DomainError::internal_error("Dedup", format!("GC manifests: {e}")))?;
 
             if batch.is_empty() {
                 break;
-            }
-
-            // The DELETE above commits independently of the refcount UPDATE.
-            // Invalidate every row it returned before the next fallible SQL
-            // operation so an UPDATE error cannot leave a deleted manifest
-            // reachable through the process cache. Do this exactly once; hooks
-            // and accounting remain below and run only after refcounts succeed.
-            for (file_hash, _, _) in &batch {
-                self.manifest_cache.invalidate(file_hash).await;
-
-                // Drop everything derived FROM this Blob, exactly as
-                // `reap_blob` does for the single-blob path.
-                //
-                // Without this, bulk manifest reaping orphans the rows: the
-                // reap predicate protects a manifest that IS a derived
-                // artifact (`content_derived_blobs.blob_hash`), but
-                // deliberately not one that is the SOURCE of them — counting
-                // `source_hash` as a reference would pin every original for
-                // as long as a thumbnail existed. So the source is reaped
-                // correctly, and the purge has to follow it.
-                //
-                // It did not, and the leak is permanent rather than cosmetic:
-                // the orphaned row holds `chunk_manifests.ref_count` at 1 on
-                // the thumbnail's own blob, so GC is thereafter *correct* to
-                // refuse it and those bytes are never reclaimed. Every
-                // deleted image left three of them behind — one per size.
-                //
-                // Found by storage_cleanup_check.sh: three leftover blobs,
-                // all `derived=1`, all naming one `src` whose manifest, blob
-                // row and files were already gone.
-                self.purge_derived_blobs(file_hash).await;
             }
 
             if batch.len() == 1 {
@@ -3970,7 +3915,7 @@ impl BlobHandler {
                       WHERE hash = ANY($1)",
                 )
                 .bind(&batch[0].1)
-                .execute(self.maintenance_pool.as_ref())
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| DomainError::internal_error("Dedup", format!("GC chunk refs: {e}")))?;
             } else {
@@ -4002,21 +3947,26 @@ impl BlobHandler {
                 )
                 .bind(&hashes)
                 .bind(&decrement_by)
-                .execute(self.maintenance_pool.as_ref())
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| DomainError::internal_error("Dedup", format!("GC chunk refs: {e}")))?;
             }
 
+            let reaped: Vec<String> = batch.iter().map(|(hash, _, _)| hash.clone()).collect();
+            let released = Self::purge_derived_blobs(&mut tx, &reaped).await?;
+            tx.commit()
+                .await
+                .map_err(|e| DomainError::internal_error("Dedup", format!("GC commit: {e}")))?;
+
+            // Hooks take the **manifest's file_hash** — that's the key
+            // thumbnails are stored under (whole-file BLAKE3, not chunk
+            // hashes), which Phase 2 below never sees.
+            self.after_reap(&reaped, &released);
+
             for (file_hash, chunk_hashes, size) in &batch {
-                // Fire the blob hooks against the **manifest's file_hash** —
-                // that's the key thumbnails are stored under (whole-file
-                // BLAKE3, not chunk hashes). Phase 2 below fires hooks for
-                // individual chunk hashes only; without this call, a
-                // CDC-chunked file's thumbnails leak on disk because the
-                // chunk-keyed hook never finds them. Symptom: orphan webp
-                // under `.thumbnails/{icon,preview,large}/<file_hash>.webp`
-                // after a user-cascade-delete of a video upload.
-                self.reap_blob(file_hash).await;
+                // Post-commit so a concurrent read can't re-cache the manifest
+                // between invalidation and the delete becoming visible.
+                self.manifest_cache.invalidate(file_hash).await;
 
                 total_bytes += *size as u64;
                 tracing::debug!(
@@ -4054,10 +4004,15 @@ impl BlobHandler {
         // the DELETE (the pin rewrites the row's ctid, so it drops out of the
         // set); grace covers the remaining post-commit unlink window.
         loop {
+            let mut tx = self
+                .maintenance_pool
+                .begin()
+                .await
+                .map_err(|e| DomainError::internal_error("Dedup", format!("GC begin: {e}")))?;
             let batch: Vec<(String, i64)> = sqlx::query_as(&self.blob_reap_sql)
                 .bind(BATCH_SIZE)
                 .bind(grace_secs as i32)
-                .fetch_all(self.maintenance_pool.as_ref())
+                .fetch_all(&mut *tx)
                 .await
                 .map_err(|e| DomainError::internal_error("Dedup", format!("GC blobs: {e}")))?;
 
@@ -4082,10 +4037,13 @@ impl BlobHandler {
             // `backend_reclaim` acts on the intent and clears it. Neither does
             // the other's work, and `dedup_gc` no longer touches the backend at
             // all — so its runtime stops depending on backend latency.
-            for (hash, size) in &batch {
-                self.reap_blob(hash).await;
-                total_bytes += *size as u64;
-            }
+            total_bytes += batch.iter().map(|(_, size)| *size as u64).sum::<u64>();
+            let reaped: Vec<String> = batch.into_iter().map(|(hash, _)| hash).collect();
+            let released = Self::purge_derived_blobs(&mut tx, &reaped).await?;
+            tx.commit()
+                .await
+                .map_err(|e| DomainError::internal_error("Dedup", format!("GC commit: {e}")))?;
+            self.after_reap(&reaped, &released);
             total_deleted += n as u64;
 
             tokio::task::yield_now().await;
@@ -6896,5 +6854,206 @@ mod gc_reference_authority_integration_tests {
             "manifest survived but its content is unreadable — chunk-level \
              reclamation followed the same zero counter"
         );
+    }
+
+    // ── Interrupted sweep (#978) ─────────────────────────────────
+
+    /// Random content. `content()` shares its leading chunks with every other
+    /// test here, and this one asserts on exact chunk counts.
+    fn random_bytes(len: usize) -> Vec<u8> {
+        let mut data = vec![0u8; len];
+        blake3::Hasher::new()
+            .update(Uuid::new_v4().as_bytes())
+            .finalize_xof()
+            .fill(&mut data);
+        data
+    }
+
+    /// `(hash, ref_count, manifests listing it)` per surviving chunk row.
+    async fn chunk_accounting(pool: &PgPool, chunks: &[String]) -> Vec<(String, i64, i64)> {
+        sqlx::query_as(
+            "SELECT b.hash::text, b.ref_count::bigint,
+                    (SELECT COUNT(*) FROM storage.chunk_manifests m
+                      WHERE m.chunk_hashes @> ARRAY[b.hash::text])
+               FROM storage.blobs b WHERE b.hash = ANY($1)",
+        )
+        .bind(chunks)
+        .fetch_all(pool)
+        .await
+        .expect("chunk accounting")
+    }
+
+    async fn manifest_ref(pool: &PgPool, file_hash: &str) -> Option<i32> {
+        sqlx::query_scalar("SELECT ref_count FROM storage.chunk_manifests WHERE file_hash = $1")
+            .bind(file_hash)
+            .fetch_optional(pool)
+            .await
+            .expect("manifest ref_count")
+    }
+
+    /// #978: the browser hung up during "empty trash", the request future was
+    /// dropped inside `garbage_collect`, and the manifests were gone while
+    /// their chunks kept a reference nothing owned: 6.5 GB no later sweep
+    /// could reclaim.
+    ///
+    /// `doomed` is purged. `live` shares its leading chunks and is held by two
+    /// files, one of them purged too. Both have the same thumbnail.
+    #[tokio::test]
+    async fn interrupted_gc_leaves_no_chunk_reference_without_an_owner() {
+        let _gc_test_guard = GC_TEST_SERIALIZER.lock().await;
+        let pool = test_pool().await;
+        let drive_id = seed_user(&pool).await;
+        let dir = TempDir::new().expect("tempdir");
+        let svc = local_svc(&pool, &dir).await;
+
+        let doomed_data = random_bytes(4 * 1024 * 1024);
+        let mut live_data = doomed_data[..3 * 1024 * 1024].to_vec();
+        live_data.extend(random_bytes(1024 * 1024));
+        let (doomed, doomed_chunks, doomed_file) =
+            seed_referenced_cdc_blob(&svc, &pool, drive_id, &doomed_data, "cut-doomed").await;
+        let (live, live_chunks, live_file) =
+            seed_referenced_cdc_blob(&svc, &pool, drive_id, &live_data, "cut-live").await;
+        let (_, _, live_copy) =
+            seed_referenced_cdc_blob(&svc, &pool, drive_id, &live_data, "cut-copy").await;
+        assert!(
+            live_chunks.iter().any(|c| doomed_chunks.contains(c))
+                && doomed_chunks.iter().any(|c| !live_chunks.contains(c)),
+            "fixture needs both shared and unshared chunks"
+        );
+        let thumb_bytes = Bytes::from(random_bytes(1024));
+        let mut thumb = String::new();
+        for source in [&doomed, &live] {
+            thumb = svc
+                .store_derived_blob(
+                    source,
+                    "thumbnail",
+                    "icon.webp",
+                    "image/webp",
+                    thumb_bytes.clone(),
+                )
+                .await
+                .expect("store thumbnail");
+        }
+        assert_eq!(manifest_ref(&pool, &thumb).await, Some(2));
+
+        sqlx::query("DELETE FROM storage.files WHERE id = ANY($1)")
+            .bind(vec![doomed_file, live_copy])
+            .execute(pool.as_ref())
+            .await
+            .expect("purge the file rows");
+        age_manifest(&pool, &doomed).await;
+        age_manifest(&pool, &live).await;
+
+        // Hold the sweep after the manifest delete by locking the thumbnail
+        // mapping it has to purge, then drop it there like a closed connection.
+        let mut blocker = pool.begin().await.expect("begin");
+        let blocker_pid: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM storage.content_derived_blobs
+              WHERE source_hash = $1 FOR UPDATE",
+        )
+        .bind(&doomed)
+        .fetch_one(&mut *blocker)
+        .await
+        .expect("lock the thumbnail mapping");
+        let sweep_is_blocked = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker_pid)
+            .fetch_one(pool.as_ref())
+            .await
+            .expect("blocked sessions")
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            done = svc.garbage_collect() => panic!("sweep was not interrupted: {done:?}"),
+            blocked = tokio::time::timeout(std::time::Duration::from_secs(30), sweep_is_blocked) =>
+                blocked.expect("sweep never reached the thumbnail mapping"),
+        }
+        blocker.rollback().await.expect("release the lock");
+
+        let cut = chunk_accounting(&pool, &doomed_chunks).await;
+        let distinct: HashSet<&String> = doomed_chunks.iter().collect();
+        assert_eq!(cut.len(), distinct.len(), "chunk rows vanished");
+        for (hash, ref_count, owners) in cut {
+            assert_eq!(
+                ref_count, owners,
+                "chunk {hash}: ref_count {ref_count}, but {owners} manifest(s) own it"
+            );
+        }
+
+        // The next sweep finishes the job, and releases nothing twice.
+        svc.garbage_collect().await.expect("second sweep");
+        assert_eq!(manifest_ref(&pool, &doomed).await, None);
+        assert_eq!(manifest_ref(&pool, &live).await, Some(1));
+        assert_eq!(
+            manifest_ref(&pool, &thumb).await,
+            Some(1),
+            "the live file's thumbnail lost its reference, or the purged one's was kept"
+        );
+        for (hash, ref_count, owners) in chunk_accounting(&pool, &doomed_chunks).await {
+            let expected = i64::from(live_chunks.contains(&hash));
+            assert_eq!((ref_count, owners), (expected, expected), "chunk {hash}");
+        }
+        assert_eq!(
+            svc.read_blob_bytes(&live).await.expect("live content"),
+            live_data,
+            "content still referenced by a file must survive intact"
+        );
+
+        let _ = sqlx::query("DELETE FROM storage.content_derived_blobs WHERE blob_hash = $1")
+            .bind(&thumb)
+            .execute(pool.as_ref())
+            .await;
+        cleanup(&pool, &thumb, Uuid::nil(), std::slice::from_ref(&thumb)).await;
+        cleanup(&pool, &live, live_file, &live_chunks).await;
+        cleanup(&pool, &doomed, doomed_file, &doomed_chunks).await;
+    }
+
+    /// A thumbnail finished while its source is being reaped must not leave a
+    /// mapping behind: the purge has run, and nothing reaps the source again.
+    #[tokio::test]
+    async fn a_mapping_racing_the_reap_of_its_source_is_refused() {
+        let pool = test_pool().await;
+        let dir = TempDir::new().expect("tempdir");
+        let svc = local_svc(&pool, &dir).await;
+        let source = blake3::hash(Uuid::new_v4().as_bytes()).to_hex().to_string();
+        sqlx::query(
+            "INSERT INTO storage.chunk_manifests
+                 (file_hash, chunk_hashes, chunk_sizes, total_size, chunk_count, ref_count)
+             VALUES ($1, '{}', '{}', 0, 0, 1)",
+        )
+        .bind(&source)
+        .execute(pool.as_ref())
+        .await
+        .expect("seed manifest");
+
+        let mut reap = pool.begin().await.expect("begin reap");
+        sqlx::query("DELETE FROM storage.chunk_manifests WHERE file_hash = $1")
+            .bind(&source)
+            .execute(&mut *reap)
+            .await
+            .expect("reap source");
+        let (stored, ()) = tokio::join!(
+            svc.store_derived_negative(&source, "thumbnail", "icon.webp"),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                reap.commit().await.expect("commit reap");
+            }
+        );
+        stored.expect("a refused mapping is not an error");
+        let left: i64 = sqlx::query_scalar(
+            "WITH gone AS (
+                 DELETE FROM storage.content_derived_blobs WHERE source_hash = $1 RETURNING 1)
+             SELECT COUNT(*) FROM gone",
+        )
+        .bind(&source)
+        .fetch_one(pool.as_ref())
+        .await
+        .expect("count mappings");
+        assert_eq!(left, 0, "mapping of a reaped source");
     }
 }
