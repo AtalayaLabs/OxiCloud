@@ -1172,7 +1172,7 @@ mod tests {
     #[tokio::test]
     async fn only_an_outage_of_user_info_is_transient() {
         async fn transient(endpoint: Option<String>) -> bool {
-            let svc = OidcService::new(issuer_config("http://unused.example".into()));
+            let svc = OidcService::new(issuer_config("http://unused.example".to_string()));
             *svc.discovery.write().await = Some(Cached::new(OidcDiscovery {
                 issuer: "https://idp.example".into(),
                 authorization_endpoint: String::new(),
