@@ -424,9 +424,10 @@ impl ContentIndexWorker {
                 self.forget_extraction(blob_hash).await;
                 None
             }
-            // Going on would index the file without its text and drop its queue row.
+            // Going on would index the file without its text and drop its queue
+            // row. The attempt stays recorded: a signal sent to the extractor
+            // alone would otherwise repeat for ever and block the queue.
             ExtractedText::Stopped => {
-                self.forget_extraction(blob_hash).await;
                 return Err(format!("extraction of blob {blob_hash} was stopped").into());
             }
         })
@@ -587,11 +588,14 @@ mod integration_tests {
         let worker = worker(pool, dir.path());
         let hash = format!("{:064x}", Uuid::new_v4().as_u128());
 
-        worker.begin_extraction(&hash).await.unwrap();
-        // `drain_once` passes the error on before it deletes any queue row.
-        let stopped = worker.record_outcome(&hash, ExtractedText::Stopped).await;
-        assert!(stopped.is_err());
-        assert_eq!(status(&worker, &hash).await, None, "must be tried again");
+        // 'started' is tried again, 'failed' is final and lets the queue go on.
+        for want in ["started", "failed"] {
+            worker.begin_extraction(&hash).await.unwrap();
+            // `drain_once` passes the error on before it deletes any queue row.
+            let stopped = worker.record_outcome(&hash, ExtractedText::Stopped).await;
+            assert!(stopped.is_err());
+            assert_eq!(status(&worker, &hash).await.as_deref(), Some(want));
+        }
     }
 
     /// A document that killed the server was drained again after every
