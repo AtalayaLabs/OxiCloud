@@ -1488,7 +1488,8 @@ impl PgAclEngine {
     }
 
     /// Opens a transaction holding the drive's live Owner grants, or `None`
-    /// when `subject` is the only one. The row locks make two concurrent
+    /// when the drive needs `subject` as its owner: another one whose grant ends
+    /// does not replace one without an end. The row locks make two concurrent
     /// removals of the last two owners queue instead of both passing.
     async fn begin_unless_sole_owner(
         &self,
@@ -1498,8 +1499,8 @@ impl PgAclEngine {
         let err =
             |e: sqlx::Error| DomainError::internal_error("PgAcl", format!("owner guard: {e}"));
         let mut tx = self.pool.begin().await.map_err(err)?;
-        let owners: Vec<(String, Uuid)> = sqlx::query_as(
-            "SELECT subject_type, subject_id FROM storage.role_grants \
+        let owners: Vec<(String, Uuid, bool)> = sqlx::query_as(
+            "SELECT subject_type, subject_id, expires_at IS NULL FROM storage.role_grants \
               WHERE resource_type = 'drive' AND resource_id = $1 AND role = 'owner' \
                 AND (expires_at IS NULL OR expires_at > now()) \
               ORDER BY id FOR UPDATE",
@@ -1508,9 +1509,13 @@ impl PgAclEngine {
         .fetch_all(&mut *tx)
         .await
         .map_err(err)?;
-        let sole =
-            matches!(&owners[..], [(t, id)] if t == subject.type_str() && *id == subject.id());
-        Ok((!sole).then_some(tx))
+        let (own, others): (Vec<_>, Vec<_>) = owners
+            .iter()
+            .partition(|(kind, id, _)| kind == subject.type_str() && *id == subject.id());
+        let needed = own.first().is_some_and(|(_, _, permanent)| {
+            others.is_empty() || (*permanent && !others.iter().any(|(_, _, p)| *p))
+        });
+        Ok((!needed).then_some(tx))
     }
 
     /// `clear_role` for a drive member; `false` = refused, last owner.
@@ -3325,5 +3330,55 @@ mod owner_guard_integration_tests {
             assert_eq!(owners, 1, "round {round}: drive must keep one owner");
             assert_eq!(applied.iter().filter(|x| **x).count(), 1, "round {round}");
         }
+    }
+
+    /// An owner whose grant ends does not keep the drive: once it has ended
+    /// nobody could manage the drive any more.
+    #[tokio::test]
+    async fn a_temporary_owner_does_not_count_as_the_remaining_one() {
+        let pool = Arc::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(4)
+                .connect(&test_db_url())
+                .await
+                .expect("connect to test DB"),
+        );
+        ensure_clean_test_db(&pool).await;
+        let mut engine = PgAclEngine::new_stub();
+        engine.pool = pool.clone();
+
+        let (drive, granter) = (Uuid::new_v4(), Uuid::new_v4());
+        let permanent = Subject::User(Uuid::new_v4());
+        let temporary = Subject::User(Uuid::new_v4());
+        let end = Some(chrono::Utc::now() + chrono::Duration::days(1));
+        let set = async |subject, role, end| {
+            engine
+                .set_drive_role_keeping_owner(granter, drive, subject, role, end)
+                .await
+                .unwrap()
+                .is_some()
+        };
+        assert!(set(permanent, Role::Owner, None).await);
+        assert!(set(temporary, Role::Owner, end).await);
+
+        let removed = engine
+            .clear_drive_role_keeping_owner(drive, permanent)
+            .await
+            .unwrap();
+        let demoted = set(permanent, Role::Editor, None).await;
+        let limited = set(permanent, Role::Owner, end).await;
+        let other_member = set(Subject::User(Uuid::new_v4()), Role::Viewer, None).await;
+        let temporary_removed = engine
+            .clear_drive_role_keeping_owner(drive, temporary)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM storage.role_grants WHERE resource_id = $1")
+            .bind(drive)
+            .execute(pool.as_ref())
+            .await
+            .unwrap();
+
+        assert_eq!((removed, demoted, limited), (false, false, false));
+        assert_eq!((other_member, temporary_removed), (true, true));
     }
 }
