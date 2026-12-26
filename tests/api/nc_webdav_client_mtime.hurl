@@ -4,14 +4,15 @@
 # =============================================================
 # Covers plan §1's trust bounds and §2's repoint
 # (`docs/plan/normalize-file-dates.md`). `X-OC-Mtime` is a client
-# asserting the source file's POSIX mtime. It is accepted ONLY on the
-# two NextCloud surfaces:
+# asserting the source file's POSIX mtime. This file covers the two
+# NextCloud surfaces that accept it:
 #
 #   nextcloud/webdav_handler.rs::handle_put   — plain PUT
 #   nextcloud/uploads_handler.rs::handle_assemble — chunked assemble
 #
-# Neither the REST upload endpoint nor the native `/webdav/` surface
-# accepts it, so this file stays on `/remote.php/dav/`.
+# The native `/webdav/` PUT accepts it too, pinned in
+# `photos_sort_date_content_clock.hurl`. The REST upload endpoints take
+# `source_modified_at` instead (`rest_upload_source_mtime.hurl`).
 #
 # What is actually being pinned here, and why it is not covered
 # elsewhere: the existing DAV date tests

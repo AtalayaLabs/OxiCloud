@@ -16,9 +16,9 @@
 #
 # ── How the assertion distinguishes the two implementations ───────────
 # The file is uploaded through the NextCloud surface with
-# `X-OC-Mtime: 1700086400` (2023-11-15T22:13:20Z), which is the only
-# way to set a content clock to a known PAST instant — the REST upload
-# path has no mtime slot yet (plan §9).
+# `X-OC-Mtime: 1700086400` (2023-11-15T22:13:20Z), which sets the
+# content clock to a known PAST instant. The native `/webdav/` PUT is
+# covered further down (#722).
 #
 #   after §3  → sort_date == "2023-11-15T22:13:20Z"  (the content clock)
 #   before §3 → sort_date ≈ now, i.e. 2026          (created_at, the upload)
@@ -45,7 +45,7 @@
 
 
 # ─────────────────────────────────────────────────────────────
-# Setup — JWT, plus an NC app password (X-OC-Mtime is NC-only).
+# Setup — JWT, plus an NC app password (NC DAV uses Basic Auth).
 # ─────────────────────────────────────────────────────────────
 POST {{base_url}}/api/auth/login
 Content-Type: application/json
@@ -140,9 +140,80 @@ jsonpath "$.items[0].resource.name" == "hurl-mediaclock-renamed.png"
 jsonpath "$.items[0].sort_date" == "2023-11-15T22:13:20Z"
 
 
+# ─────────────────────────────────────────────────────────────
+# Regression #722: the native /webdav/ PUT ignored X-OC-Mtime, so an
+# EXIF-less photo sorted by upload time through that door only.
+# Create, then overwrite: they are separate SQL writes.
+# ─────────────────────────────────────────────────────────────
+PUT {{base_url}}/webdav/hurl-mediaclock-native.png
+Authorization: Bearer {{jwt}}
+Content-Type: image/png
+X-OC-Mtime: 1600000000
+```
+hurl-mediaclock-native create body 722
+```
+
+HTTP 201
+
+
+GET {{base_url}}/api/photos/resources?limit=50&order_by=captured_at&reverse=true
+Authorization: Bearer {{jwt}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.items[0].resource.name" == "hurl-mediaclock-native.png"
+jsonpath "$.items[0].sort_date" == "2020-09-13T12:26:40Z"
+jsonpath "$.items[0].captured_at" not exists
+
+
+PUT {{base_url}}/webdav/hurl-mediaclock-native.png
+Authorization: Bearer {{jwt}}
+Content-Type: image/png
+X-OC-Mtime: 1500000000
+```
+hurl-mediaclock-native overwrite body 722
+```
+
+HTTP 204
+
+
+GET {{base_url}}/api/photos/resources?limit=50&order_by=captured_at&reverse=true
+Authorization: Bearer {{jwt}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.items[0].resource.name" == "hurl-mediaclock-native.png"
+jsonpath "$.items[0].sort_date" == "2017-07-14T02:40:00Z"
+
+
+# Same trust bound as the NextCloud PUT: 946684799 is one second below
+# the 2000-01-01 floor. Refused before the write, so no file is left.
+PUT {{base_url}}/webdav/hurl-mediaclock-too-old.png
+Authorization: Bearer {{jwt}}
+Content-Type: image/png
+X-OC-Mtime: 946684799
+```
+should be refused
+```
+
+HTTP 400
+
+
+GET {{base_url}}/webdav/hurl-mediaclock-too-old.png
+Authorization: Bearer {{jwt}}
+
+HTTP 404
+
+
 # ═════════════════════════════════════════════════════════════
 # Teardown
 # ═════════════════════════════════════════════════════════════
+DELETE {{base_url}}/webdav/hurl-mediaclock-native.png
+Authorization: Bearer {{jwt}}
+
+HTTP 204
+
+
 DELETE {{base_url}}/remote.php/dav/files/{{username}}/hurl-mediaclock-renamed.png
 [BasicAuth]
 {{nc_username}}: {{nc_password}}
