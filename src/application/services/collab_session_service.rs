@@ -205,6 +205,10 @@ pub enum CollabError {
 /// the owned `yrs::Doc` flows through here; the actor's `run` loop is
 /// the only writer.
 enum SessionMsg {
+    /// See [`CollabSession::end_if_unwatched`].
+    EndIfUnwatched {
+        reply: oneshot::Sender<bool>,
+    },
     AttachSocket {
         socket_id: SocketId,
         reply: oneshot::Sender<()>,
@@ -371,6 +375,19 @@ impl CollabSession {
             .await
             .map_err(|_| CollabError::SessionGone)?;
         rx.await.map_err(|_| CollabError::SessionGone)
+    }
+
+    /// End the session unless a client has the document open or it holds text
+    /// not flushed yet. Decided by the actor, so nobody can subscribe in
+    /// between. `true` = it has ended.
+    async fn end_if_unwatched(&self) -> bool {
+        let (tx, rx) = oneshot::channel();
+        let sent = self.inbox.send(SessionMsg::EndIfUnwatched { reply: tx });
+        if sent.await.is_ok() && rx.await == Ok(false) {
+            return false;
+        }
+        self.inbox.closed().await;
+        true
     }
 
     pub async fn force_snapshot(&self) -> Result<(), CollabError> {
@@ -1049,6 +1066,15 @@ async fn run_actor(mut state: ActorState, mut inbox: mpsc::Receiver<SessionMsg>)
                     SessionMsg::GetText { reply } => {
                         let _ = reply.send(state.text());
                     }
+                    SessionMsg::EndIfUnwatched { reply } => {
+                        // Dirty = an update came in after the sweep's flush.
+                        let end = state.outbox.receiver_count() == 0
+                            && state.first_dirty_at.is_none();
+                        let _ = reply.send(end);
+                        if end {
+                            break;
+                        }
+                    }
                     SessionMsg::Snapshot { reply } => {
                         let _ = reply.send(state.snapshot().await);
                     }
@@ -1285,7 +1311,7 @@ impl CollabSessionService {
         Ok(session)
     }
 
-    /// Held while a session starts.
+    /// Held while a session starts and while the sweep drops its row.
     async fn lock_file(&self, file_id: Uuid) -> tokio::sync::MutexGuard<'_, ()> {
         self.attach_locks[file_id.as_bytes()[15] as usize % ATTACH_LOCKS]
             .lock()
@@ -1457,44 +1483,57 @@ impl CollabSessionService {
     /// `collab_idle_gc` job (see `docs/plan/markdown-collab.md
     /// § Backend step 5`). Returns the number of rows swept.
     ///
-    /// For each stale file_id, the sequence is:
-    ///
-    ///   1. If a live actor exists in the registry, ask it to
-    ///      `flush_to_blob` — belt-and-braces vs the periodic flush,
-    ///      so nothing dirty escapes the GC. Idempotent (short-circuits
-    ///      on unchanged content hash).
-    ///   2. Ask the actor to `shutdown` — the run loop breaks after
-    ///      any in-flight message finishes.
-    ///   3. Remove the row from `collab.doc_sessions` so a subsequent
-    ///      attach re-seeds fresh from the (now flushed) blob.
-    ///
-    /// A failure at any step logs and moves on to the next row — the
-    /// sweep is best-effort. The next tick retries whatever this
-    /// tick missed.
+    /// A live actor flushes once more and ends, unless somebody has the
+    /// document open. The row goes only when its text is in the file, so the
+    /// next attach can seed from there. Whatever fails is retried on the next
+    /// tick.
     pub async fn gc_stale(
         &self,
         older_than: chrono::DateTime<chrono::Utc>,
         limit: i64,
     ) -> Result<usize, CollabError> {
         let stale = self.repo.list_stale(older_than, limit).await?;
-        let count = stale.len();
+        let mut count = 0;
         for file_id in stale {
+            let _loading = self.lock_file(file_id).await;
             // Step 1: final flush if we have a live actor.
-            if let Some(session_entry) = self.sessions.get(&file_id) {
-                let session = session_entry.clone();
-                drop(session_entry); // release DashMap read guard before await
-                if let Err(e) = session.flush_to_blob().await {
+            let live = self.sessions.get(&file_id).map(|s| s.clone());
+            if let Some(session) = live.filter(|s| !s.inbox.is_closed()) {
+                let flushed = session.flush_to_blob().await;
+                if let Err(e) = &flushed {
                     tracing::warn!(
                         target: "oxicloud::collab",
                         file_id = %file_id,
                         error = %e,
-                        "🧹 idle-GC: final flush failed; deleting anyway",
+                        "🧹 idle-GC: final flush failed; keeping the session",
                     );
                 }
+                // Idle, but open: a new session would not know the document
+                // these clients edit, and what they type next would be lost.
+                if flushed.is_err() || !session.end_if_unwatched().await {
+                    self.repo.touch_after_update(file_id).await?;
+                    continue;
+                }
+                self.sessions
+                    .remove_if(&file_id, |_, s| s.inbox.same_channel(&session.inbox));
             }
-            // Step 2: drop the actor (best-effort).
-            self.shutdown(file_id).await;
-            // Step 3: remove the DB row so the next attach re-seeds
+            // The row can be the only place unsaved text exists. An unreadable
+            // one stays too, and must not stop the sweep.
+            if let Some(row) = self.repo.load(file_id).await? {
+                let in_file = doc_from_state(&row.state)
+                    .map(|doc| is_flushed(&row, &doc_text(&doc)))
+                    .unwrap_or(false);
+                if !in_file {
+                    tracing::warn!(
+                        target: "oxicloud::collab",
+                        file_id = %file_id,
+                        "🧹 idle-GC: session holds text that is not known to be in the file; keeping it",
+                    );
+                    self.repo.touch_after_update(file_id).await?;
+                    continue;
+                }
+            }
+            // Step 2: remove the DB row so the next attach re-seeds
             //         fresh from the blob (which now carries the CRDT text).
             if let Err(e) = self.repo.delete(file_id).await {
                 tracing::warn!(
@@ -1504,6 +1543,7 @@ impl CollabSessionService {
                     "🧹 idle-GC: delete failed; will retry on next tick",
                 );
             }
+            count += 1;
         }
         Ok(count)
     }
@@ -3487,6 +3527,43 @@ mod tests {
         }
     }
 
+    /// The sweep dropped saved text that had never reached the file.
+    #[tokio::test]
+    async fn idle_gc_keeps_text_that_is_not_in_the_file() {
+        let w = World::new("old");
+        let text = w.crash_with_unsaved_text().await;
+        let svc = w.boot();
+        let cutoff = Utc::now() + chrono::Duration::hours(1);
+        assert_eq!(svc.gc_stale(cutoff, 10).await.unwrap(), 0);
+
+        let session = w.open(&svc).await;
+        assert_eq!(session.get_text().await.unwrap(), text);
+        assert_eq!(svc.gc_stale(cutoff, 10).await.unwrap(), 1);
+        assert_eq!(w.file.text(), text);
+    }
+
+    /// Never flushed before the upgrade, or not readable: not known to be in
+    /// the file. One such row must not stop the sweep for the others either.
+    #[tokio::test]
+    async fn idle_gc_keeps_rows_it_cannot_judge() {
+        for broken in [false, true] {
+            let w = World::new("old");
+            w.crash_with_unsaved_text().await;
+            {
+                let mut rows = w.repo.rows.write().await;
+                let row = rows.get_mut(&w.id).unwrap();
+                row.last_flushed_content_hash = None;
+                if broken {
+                    row.state = vec![0xff; 3];
+                }
+            }
+            let svc = w.boot();
+            let cutoff = Utc::now() + chrono::Duration::hours(1);
+            assert_eq!(svc.gc_stale(cutoff, 10).await.unwrap(), 0);
+            assert!(w.repo.load(w.id).await.unwrap().is_some());
+        }
+    }
+
     /// The server died before the flush. The editor showed the text as saved
     /// while the file kept the old one until somebody typed.
     #[tokio::test]
@@ -3497,5 +3574,20 @@ mod tests {
         w.open(&svc).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(w.file.text(), text);
+    }
+
+    /// The sweep ended the session under an open editor. The next one did not
+    /// know the document, so everything typed after a pause was lost.
+    #[tokio::test]
+    async fn idle_gc_leaves_an_open_document_alone() {
+        let w = World::new("base");
+        let svc = w.boot();
+        let session = w.open(&svc).await;
+        let rx = session.subscribe_updates().await.unwrap();
+        let cutoff = Utc::now() + chrono::Duration::hours(1);
+        assert_eq!(svc.gc_stale(cutoff, 10).await.unwrap(), 0);
+        assert!(!session.inbox.is_closed());
+        drop(rx);
+        assert_eq!(svc.gc_stale(cutoff, 10).await.unwrap(), 1);
     }
 }
