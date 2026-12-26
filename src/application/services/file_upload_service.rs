@@ -288,7 +288,7 @@ impl FileUploadService {
         // it again on any failure). A concurrent GC between the ownership
         // check and this bump surfaces as NotFound — the client falls back
         // to a normal byte upload.
-        dedup.add_reference(hash).await?;
+        dedup.add_reference_if_stored(hash).await?;
 
         let dto = self
             .upload_file_streaming_on_conflict(
@@ -367,7 +367,7 @@ impl FileUploadService {
             return Err(DomainError::not_found("Blob", hash));
         };
 
-        dedup.add_reference(hash).await?;
+        dedup.add_reference_if_stored(hash).await?;
 
         let dto = self
             .update_file_content_by_id_with_perms(

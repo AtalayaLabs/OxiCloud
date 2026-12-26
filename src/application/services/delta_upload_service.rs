@@ -39,7 +39,7 @@ use crate::application::ports::file_ports::{FileUploadUseCase, StoredBlob};
 use crate::application::ports::storage_ports::{FileReadPort, StorageUsagePort};
 use crate::application::services::file_upload_service::FileUploadService;
 use crate::application::services::storage_usage_service::StorageUsageService;
-use crate::common::errors::DomainError;
+use crate::common::errors::{DomainError, ErrorKind};
 use crate::common::mime_detect::{MAGIC_BYTES_LEN, refine_content_type};
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::name_conflict::ConflictPolicy;
@@ -411,8 +411,8 @@ impl DeltaUploadService {
             .user_owns_blob_reference(&request.file_hash, &caller_id.to_string())
             .await
             && let Some(metadata) = self.dedup.get_blob_metadata(&request.file_hash).await
+            && self.claim_whole_file(&request.file_hash).await?
         {
-            self.dedup.add_reference(&request.file_hash).await?;
             let blob = StoredBlob {
                 hash: request.file_hash.clone(),
                 size: metadata.size,
@@ -455,6 +455,22 @@ impl DeltaUploadService {
                 distinct.len()
             );
             return Ok(DeltaCommitOutcome::StillMissing(still_missing));
+        }
+
+        // ── Known, but not in the active storage: the client sends it (Enoiko #193) ──
+        // Asked for all chunks at once, because a client retries only twice.
+        let absent = match self.dedup.missing_chunks(&distinct).await {
+            Ok(absent) => absent,
+            Err(e) => {
+                self.dedup.release_pinned_chunks(&distinct).await;
+                return Err(e);
+            }
+        };
+        if !absent.is_empty() {
+            self.dedup.release_pinned_chunks(&distinct).await;
+            return Ok(DeltaCommitOutcome::StillMissing(
+                absent.into_iter().collect(),
+            ));
         }
 
         // ── Verify: the declared file_hash is recomputed from the pinned
@@ -548,6 +564,16 @@ impl DeltaUploadService {
             file,
             created: matches!(mode, CommitMode::Create { .. }),
         })
+    }
+
+    /// Take a reference on content the caller already owns; `false` when it is
+    /// gone or not in the active storage, so its chunks are looked at.
+    async fn claim_whole_file(&self, file_hash: &str) -> Result<bool, DomainError> {
+        match self.dedup.add_reference_if_stored(file_hash).await {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     // ── Delta download ("download only what changed") ────────────
