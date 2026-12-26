@@ -1,4 +1,5 @@
-//! Tier-1 posture pin for the native-only TLS strategy.
+//! Outbound TLS posture: the process-wide crypto provider, and a Tier-1 pin
+//! for the native-only trust store.
 //!
 //! Every outbound TLS surface in OxiCloud (sqlx → PG, reqwest → OIDC /
 //! webhooks / Azure / WOPI, aws-sdk-s3, lettre → SMTP, extism plugin
@@ -20,8 +21,81 @@
 //! (per the "every regression gets its own coverage" rule in
 //! `AGENTS.md`).
 
+/// Make `aws-lc-rs` the rustls provider for every client that asks for the
+/// process default: reqwest (OIDC, WOPI, webhooks, Azure, GeoIP), lettre (SMTP)
+/// and ureq (plugin HTTP).
+///
+/// Without this they fall back to `ring`, which has no post-quantum key
+/// exchange, so an endpoint that requires X25519MLKEM768 refuses the handshake.
+/// Servers without it still negotiate X25519 or P-256.
+///
+/// Trust roots are unaffected: each client keeps loading the OS native store.
+pub fn install_crypto_provider() {
+    // `Err` only means a provider is already installed.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[cfg(test)]
 mod tests {
+    use super::install_crypto_provider;
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+
+    /// An OIDC provider behind a proxy that accepts only X25519MLKEM768 could
+    /// not be reached: reqwest fell back to `ring` and offered classical groups
+    /// only. Read the ClientHello off the wire, so this fails whichever way the
+    /// post-quantum key share goes missing (provider, feature flag or reqwest).
+    #[tokio::test]
+    async fn outbound_https_offers_a_post_quantum_key_share() {
+        // key_share entry: group X25519MLKEM768 (0x11ec), then its 1216-byte length.
+        const X25519MLKEM768_KEY_SHARE: [u8; 4] = [0x11, 0xec, 0x04, 0xc0];
+
+        install_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let request = tokio::spawn(client.get(url).send());
+
+        let client_hello = tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 5];
+            socket.read_exact(&mut header).await.unwrap();
+            let mut record = vec![0u8; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+            socket.read_exact(&mut record).await.unwrap();
+            record
+        })
+        .await
+        .expect("client sends a ClientHello");
+        request.abort();
+
+        assert!(
+            client_hello
+                .windows(X25519MLKEM768_KEY_SHARE.len())
+                .any(|w| w == X25519MLKEM768_KEY_SHARE),
+            "ClientHello carries no X25519MLKEM768 key share"
+        );
+    }
+
+    /// The test above installs the provider itself, so it cannot see `main`
+    /// losing the call. That would bring the `ring` fallback back silently.
+    #[test]
+    fn main_installs_the_crypto_provider_first() {
+        let main = include_str!("../main.rs");
+        let body = main.split_once("\nfn main()").expect("main exists").1;
+        let first = body
+            .lines()
+            .skip(1)
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with("//"));
+        assert_eq!(
+            first,
+            Some("common::tls_posture::install_crypto_provider();")
+        );
+    }
+
     /// The feature-string substrings that would silently reintroduce
     /// `webpki-roots` as a trust source if they appeared in
     /// `Cargo.toml`. Keep this list in sync with the per-crate rules

@@ -427,6 +427,10 @@ OxiCloud does not ship a bundled Mozilla root list. There is no OxiCloud-side CA
 - **CA distrust propagates automatically.** When a root CA gets compromised and the OS vendor ships a `ca-certificates` package update marking it distrusted, OxiCloud picks that up on the next process restart. No OxiCloud release required.
 - **One trust story across the whole stack.** The CAs trusted by your PG client, your `curl` test, and OxiCloud are the same set — fewer "it works in one place but not the other" mysteries.
 
+### Post-quantum key exchange
+
+HTTPS clients (OIDC, webhooks, WOPI discovery, Azure, S3, plugin HTTP) and SMTP offer the hybrid group `X25519MLKEM768` first, so OxiCloud can reach an identity provider or proxy that requires it. Servers without it still negotiate X25519 or P-256; there is nothing to configure. PostgreSQL connections use classical key exchange only.
+
 ### Adding an internal CA — by deployment shape
 
 The CA file must be **PEM-encoded** (base64 between `-----BEGIN CERTIFICATE-----` and `-----END CERTIFICATE-----`). If your CA is in DER (binary), convert it first:

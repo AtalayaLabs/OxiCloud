@@ -218,6 +218,9 @@ fn make_socket(addr: &SocketAddr, reuse_port: bool) -> std::io::Result<Socket> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Before anything can build a TLS client, including the subcommands and the PDF child below.
+    common::tls_posture::install_crypto_provider();
+
     // The PDF extractor child: before anything reads `.env` or the config.
     use oxicloud::infrastructure::services::search_index::pdf_child;
     if std::env::args_os().nth(1).as_deref() == Some(pdf_child::CHILD_ARG.as_ref()) {
