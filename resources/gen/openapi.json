@@ -3633,6 +3633,16 @@
               }
             }
           },
+          "400": {
+            "description": "OIDC callback and frontend URL are on different hosts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized",
             "content": {
@@ -6774,7 +6784,7 @@
           "auth"
         ],
         "summary": "Exchange a one-time OIDC code for access + refresh tokens.",
-        "description": "The frontend calls this after being redirected back with `?oidc_code=…`.\nThe exchange code is valid for a single use and expires in 60 s.\n\nReachable with NO credential at all.",
+        "description": "The frontend calls this after being redirected back with `?oidc_code=…`.\nThe exchange code is valid for a single use, only in the browser that\nstarted the login, and expires in 60 s.\n\nReachable with NO credential at all.",
         "operationId": "oidc_exchange",
         "requestBody": {
           "content": {

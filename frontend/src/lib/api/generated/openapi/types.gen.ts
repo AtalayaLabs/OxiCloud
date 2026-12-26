@@ -9110,6 +9110,10 @@ export type SaveOidcSettingsData = {
 
 export type SaveOidcSettingsErrors = {
     /**
+     * OIDC callback and frontend URL are on different hosts
+     */
+    400: ApiErrorBody;
+    /**
      * Unauthorized
      */
     401: ApiErrorBody;
