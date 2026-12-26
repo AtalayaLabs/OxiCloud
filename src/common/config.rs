@@ -1049,6 +1049,12 @@ pub const LEGACY_STORAGE_BACKEND_VARS: &[&str] = &[
     "OXICLOUD_AZURE_ENDPOINT_URL",
     "OXICLOUD_STORAGE_ENCRYPTION_ENABLED",
     "OXICLOUD_STORAGE_ENCRYPTION_KEY",
+    // Secret twins: a key given only as a file must not look like "no config".
+    "OXICLOUD_S3_ACCESS_KEY_FILE",
+    "OXICLOUD_S3_SECRET_KEY_FILE",
+    "OXICLOUD_AZURE_ACCOUNT_KEY_FILE",
+    "OXICLOUD_AZURE_SAS_TOKEN_FILE",
+    "OXICLOUD_STORAGE_ENCRYPTION_KEY_FILE",
 ];
 
 /// Parse the multi-entry storage config from env vars.
@@ -5943,9 +5949,8 @@ mod tests {
     // any post-test cleanup — safer against a panic mid-test.
     mod storage_entry_parser {
         use super::*;
-        use std::sync::Mutex;
-
-        static ENV_GUARD: Mutex<()> = Mutex::new(());
+        // Shared: other modules' tests set storage `_FILE` vars this parser reads.
+        use crate::common::config::ENV_TEST_LOCK as ENV_GUARD;
 
         /// Every env var the parser reads. Wiped before each test so
         /// leftover state from another test (or from the developer's
@@ -5987,7 +5992,7 @@ mod tests {
         ];
 
         fn wipe_env() {
-            for k in ALL_PARSER_VARS {
+            for k in ALL_PARSER_VARS.iter().chain(LEGACY_STORAGE_BACKEND_VARS) {
                 // SAFETY: the ENV_GUARD mutex serialises all env
                 // mutation inside this module; the outer test harness
                 // makes no other calls to `set_var`/`remove_var` from
@@ -6060,6 +6065,46 @@ mod tests {
             assert_eq!(pairs.len(), 1);
             assert_eq!(pairs[0].cipher, CipherKind::AesGcm256);
             assert_eq!(pairs[0].key_material, Some([0u8; 32]));
+        }
+
+        // With only the `_FILE` form set no entry was built, and blobs were
+        // stored unencrypted although the operator had configured a key.
+        #[test]
+        fn legacy_key_file_alone_turns_encryption_on() {
+            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            wipe_env();
+            let dir = tempfile::tempdir().unwrap();
+            let key_file = dir.path().join("key");
+            std::fs::write(&key_file, format!("{VALID_KEY_B64}\n")).unwrap();
+            let var = "OXICLOUD_STORAGE_ENCRYPTION_KEY_FILE";
+            set(var, key_file.to_str().unwrap());
+            let entries = parse_storage_entries();
+            unsafe { env::remove_var(var) };
+            let entries = entries.unwrap();
+            assert_eq!(entries.len(), 1, "key file was ignored");
+            assert!(entries[0].encryption.is_some());
+        }
+
+        // The `_FILE` form of a legacy secret slipped past this conflict check.
+        #[test]
+        fn entries_plus_legacy_file_var_fails_and_names_it() {
+            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            for var in [
+                "OXICLOUD_S3_ACCESS_KEY_FILE",
+                "OXICLOUD_S3_SECRET_KEY_FILE",
+                "OXICLOUD_AZURE_ACCOUNT_KEY_FILE",
+                "OXICLOUD_AZURE_SAS_TOKEN_FILE",
+                "OXICLOUD_STORAGE_ENCRYPTION_KEY_FILE",
+            ] {
+                wipe_env();
+                set("OXICLOUD_STORAGE_ENTRIES", "local_main");
+                set("OXICLOUD_STORAGE_local_main_BACKEND", "local");
+                set(var, "/run/secrets/x");
+                let result = parse_storage_entries();
+                unsafe { env::remove_var(var) };
+                let err = result.expect_err(var);
+                assert!(err.contains(var), "err was: {err}");
+            }
         }
 
         #[test]
