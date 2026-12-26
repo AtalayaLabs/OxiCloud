@@ -20,7 +20,9 @@ use crate::domain::entities::file::File;
 use crate::domain::services::name_conflict::{ConflictPolicy, NameKind};
 use crate::domain::services::path_service::{normalize_storage_name, normalize_storage_name_owned};
 
-use super::name_conflict_pg::{CandidateInsertError, elect_and_insert_in_tx};
+use super::name_conflict_pg::{
+    CandidateInsertError, elect_and_insert_in_tx, sibling_name_exists_in_other_table,
+};
 use super::transaction_utils::retry_on_deadlock;
 use crate::infrastructure::services::blob_handler::BlobHandler;
 
@@ -511,6 +513,19 @@ impl FileBlobWriteRepository {
             ));
         };
 
+        // #907: the unique index covers files only, so a folder of the same
+        // name has to be refused here.
+        if let Err(err) = self.refuse_folder_name_clash(fid, &name).await {
+            if let Err(rollback_err) = self.dedup.remove_reference(blob_hash).await {
+                tracing::error!(
+                    "Blob orphaned after refused INSERT — hash: {}, err: {}",
+                    &blob_hash[..12],
+                    rollback_err
+                );
+            }
+            return Err(err);
+        }
+
         // ONE round-trip: derive owner + materialized path from the parent
         // folder and insert in a single statement. (Was resolve_user_id +
         // INSERT + lookup_folder_path = 3 trips, two of them re-reading the
@@ -639,6 +654,29 @@ impl FileBlobWriteRepository {
             created_by,
             updated_by,
         )
+    }
+
+    /// `AlreadyExists` when a live folder in `folder_id` is called `name`.
+    async fn refuse_folder_name_clash(
+        &self,
+        folder_id: &str,
+        name: &str,
+    ) -> Result<(), DomainError> {
+        let parent =
+            Uuid::parse_str(folder_id).map_err(|_| DomainError::not_found("Folder", folder_id))?;
+        let db_err =
+            |e| DomainError::internal_error("FileBlobWrite", format!("folder name check: {e}"));
+        let mut conn = self.pool.acquire().await.map_err(db_err)?;
+        if sibling_name_exists_in_other_table(&mut conn, parent, name, NameKind::File)
+            .await
+            .map_err(db_err)?
+        {
+            return Err(DomainError::already_exists(
+                "File",
+                format!("a folder named '{name}' already exists in this folder"),
+            ));
+        }
+        Ok(())
     }
 
     /// Variant of [`Self::save_file_with_blob_impl`] that atomically elects the

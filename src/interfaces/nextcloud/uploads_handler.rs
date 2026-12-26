@@ -16,7 +16,7 @@ use crate::common::mime_detect::filename_from_path;
 // see `escape_markup` for why.
 use crate::common::text::escape_markup as xml_escape;
 use crate::interfaces::errors::AppError;
-use crate::interfaces::nextcloud::webdav_handler::with_nc_write_headers;
+use crate::interfaces::nextcloud::webdav_handler::{nc_resolve_or_fallback, with_nc_write_headers};
 use crate::interfaces::upload_ingest::{
     ingest_stream_to_cas, stream_body_to_path, stream_from_files,
 };
@@ -436,6 +436,18 @@ async fn handle_assemble(
     // root names now work.
     let internal_path =
         crate::interfaces::nextcloud::webdav_handler::nc_to_internal_path(chroot, &dest_subpath)?;
+
+    // #907: refuse before the assembly reads a byte. The chunks stay on disk,
+    // so the client can retry the MOVE.
+    let existing = nc_resolve_or_fallback(&state, &internal_path, drive_id).await;
+    super::check_assembly_target(existing.as_ref(), req.headers())?;
+    if let Some(expected) = req.headers().get("oc-total-length") {
+        // Counted on disk, not from the in-memory counter.
+        nc.chunked_uploads
+            .forget_session_bytes(&user.username, upload_id);
+        let assembled = session_bytes_so_far(nc, &user.username, upload_id).await?;
+        super::verify_total_length(expected, assembled)?;
+    }
 
     let filename = filename_from_path(&dest_subpath).to_string();
     let ingested = ingest_stream_to_cas(

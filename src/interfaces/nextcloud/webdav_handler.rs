@@ -1498,12 +1498,7 @@ async fn handle_move(
     // it didn't exist (the response then drops from 201 Created to 204
     // No Content per §9.9.4 because the URI's resource was replaced
     // rather than newly created).
-    let overwrite_forbidden = req
-        .headers()
-        .get("overwrite")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim().eq_ignore_ascii_case("F"))
-        .unwrap_or(false);
+    let overwrite_forbidden = super::overwrite_forbidden(req.headers());
 
     // Parse destination path: extract subpath after /remote.php/dav/files/{user}/
     // — the URL user-segment carries the drive marker on multi-drive
