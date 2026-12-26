@@ -1833,8 +1833,9 @@ pub async fn oidc_unlink(
     get,
     path = "/api/auth/oidc/callback",
     params(
-        ("code" = String, Query, description = "Authorization code from the OIDC provider"),
-        ("state" = String, Query, description = "CSRF state value echoed by the provider"),
+        ("code" = Option<String>, Query, description = "Authorization code from the OIDC provider"),
+        ("state" = Option<String>, Query, description = "CSRF state value echoed by the provider"),
+        ("error" = Option<String>, Query, description = "Sent instead of `code` when the provider refused the sign-in"),
     ),
     responses(
         (status = 302, description = "Redirect to frontend with one-time exchange code"),
@@ -1866,8 +1867,6 @@ pub async fn oidc_callback(
         ));
     }
 
-    tracing::info!("OIDC callback received with code");
-
     // #117: the IdP redirected the browser to whichever listed redirect_uri the
     // flow used, so the callback's own request origin picks that entry's
     // frontend base. Unlisted/absent origin falls back to the primary. Computed
@@ -1877,6 +1876,23 @@ pub async fn oidc_callback(
         .unwrap()
         .redirect_for_origin(request_origin(&headers).as_deref())
         .frontend_url;
+
+    if query.code.is_empty() {
+        tracing::info!(
+            target: "audit",
+            event = "oidc.callback_rejected",
+            reason = if query.error.is_some() { "idp_error" } else { "missing_code" },
+            // Attacker-controllable: escaped by Debug, and bounded.
+            idp_error = ?query.error.as_deref().map(|e| e.chars().take(64).collect::<String>()),
+            "👮🏻‍♂️ OIDC callback without a code",
+        );
+        // The key is ours, never the IdP's text.
+        return Ok(
+            Redirect::temporary(&format!("{frontend_url}/login?login_error=sso_refused"))
+                .into_response(),
+        );
+    }
+    tracing::info!("OIDC callback received with code");
 
     // Capture IP + UA so the OIDC-minted session row lands populated
     // (admin panel would otherwise show "—" for SSO logins). Callback
@@ -1908,13 +1924,13 @@ pub async fn oidc_callback(
         Ok(r) => r,
         Err(e) => {
             tracing::error!("OIDC callback failed: {}", e);
-            // AccessDenied covers the CSRF/state/code/nonce validation
-            // failures (the common "refresh replayed a consumed state"
-            // case). Everything else is bucketed as a generic callback
-            // failure — operators dig into the log line above for the
-            // specifics; end-users only need "try again" guidance.
+            // AccessDenied covers a refused token exchange, a bad ID token,
+            // an account that may not sign in and disabled provisioning.
+            // They share one neutral key so the page does not tell whether
+            // an account exists; the audit line has the reason (#675).
             let reason = match e.kind {
-                crate::domain::errors::ErrorKind::AccessDenied => "callback_denied",
+                crate::domain::errors::ErrorKind::AccessDenied
+                | crate::domain::errors::ErrorKind::AccountDeactivated => "sso_refused",
                 _ => "callback_failed",
             };
             let redirect_url = format!("{}/login?login_error={}", frontend_url, reason);
@@ -1997,10 +2013,12 @@ pub async fn oidc_callback(
             let key = match reason {
                 "idp_asserts_unverified" => "email_not_verified_at_idp",
                 "claim_absent_and_required" => "email_verification_required",
+                // The only case the "link expired or already used" copy fits.
+                "invalid_or_expired_state" => "callback_denied",
                 // Future-proof fallback — a new backend reason without an
                 // explicit map here lands on the generic bucket rather
                 // than silently 200'ing the user through.
-                _ => "callback_denied",
+                _ => "sso_refused",
             };
             let redirect_url = format!("{}/login?login_error={}", frontend_url, key);
             tracing::info!(
@@ -2296,6 +2314,137 @@ pub async fn send_magic_link(
         .map_err(AppError::from)?;
 
     Ok(uniform_ok())
+}
+
+#[cfg(test)]
+mod oidc_callback_error_tests {
+    use super::*;
+    use crate::common::config::AppConfig;
+    use crate::common::di::{AppServiceFactory, Bootstrap};
+    use axum::{Router, extract::connect_info::MockConnectInfo, routing};
+    use tower::ServiceExt;
+
+    /// An IdP that refuses every token request, as on a wrong client secret.
+    async fn refusing_idp() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let discovery = serde_json::json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/auth"),
+            "token_endpoint": format!("{issuer}/token"),
+            "jwks_uri": format!("{issuer}/jwks"),
+        });
+        let idp = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                routing::get(move || async move { Json(discovery) }),
+            )
+            .route(
+                "/token",
+                routing::post(|| async { (StatusCode::BAD_REQUEST, "invalid_client") }),
+            );
+        tokio::spawn(async move { axum::serve(listener, idp).await });
+        issuer
+    }
+
+    async fn app_state(issuer_url: String, dir: &std::path::Path) -> Arc<AppState> {
+        let mut config = AppConfig {
+            storage_path: dir.to_path_buf(),
+            ..AppConfig::default()
+        };
+        config.oidc.enabled = true;
+        config.oidc.issuer_url = issuer_url;
+        config.oidc.frontend_url = "http://app.test".into();
+        let lazy = || {
+            sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(std::time::Duration::from_millis(200))
+                .connect_lazy("postgres://none@127.0.0.1:1/none")
+                .expect("lazy pool")
+        };
+        Arc::new(
+            AppServiceFactory::with_config(
+                config.storage_path.clone(),
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("frontend/static/locales"),
+                config,
+            )
+            .build_app_state(
+                Some(crate::infrastructure::db::DbPools {
+                    primary: lazy(),
+                    maintenance: lazy(),
+                }),
+                Bootstrap::SpecOnly,
+            )
+            .await
+            .expect("service graph builds without a database"),
+        )
+    }
+
+    /// Where the browser ends up, or the status when it is not redirected.
+    async fn landing(state: &Arc<AppState>, query: &str) -> String {
+        let response = Router::new()
+            .route("/cb", routing::get(oidc_callback))
+            .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))))
+            .with_state(state.clone())
+            .oneshot(
+                axum::http::Request::get(format!("/cb?{query}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        match response.headers().get("location") {
+            Some(location) => location.to_str().unwrap().to_string(),
+            None => response.status().to_string(),
+        }
+    }
+
+    /// #675: a refusal by the IdP left the browser on a raw 400, because the
+    /// query has no `code`.
+    #[tokio::test]
+    async fn an_idp_refusal_lands_on_the_login_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app_state("http://127.0.0.1:1".into(), dir.path()).await;
+        for query in [
+            "error=access_denied&state=x",
+            "error=%3Cscript%3E&error_description=secret",
+            "",
+        ] {
+            assert_eq!(
+                landing(&state, query).await,
+                "http://app.test/login?login_error=sso_refused",
+                "query: {query}"
+            );
+        }
+    }
+
+    /// #675: a refused token exchange (wrong client secret, redirect URI
+    /// mismatch) was shown as "link expired or already used".
+    #[tokio::test]
+    async fn a_refused_token_exchange_is_not_reported_as_an_expired_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app_state(refusing_idp().await, dir.path()).await;
+        let auth = &state
+            .auth_service
+            .as_ref()
+            .unwrap()
+            .auth_application_service;
+        let authorize_url = auth.prepare_oidc_authorize(None, None).await.unwrap();
+        let oidc_state = authorize_url
+            .split('&')
+            .find_map(|p| p.strip_prefix("state="))
+            .unwrap();
+        let query = format!("code=any&state={oidc_state}");
+
+        assert_eq!(
+            landing(&state, &query).await,
+            "http://app.test/login?login_error=sso_refused"
+        );
+        // The state is consumed now: here the expired-link copy is right.
+        assert_eq!(
+            landing(&state, &query).await,
+            "http://app.test/login?login_error=callback_denied"
+        );
+    }
 }
 
 #[cfg(test)]

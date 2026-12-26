@@ -69,6 +69,10 @@ describe('loginErrorMessage', () => {
 	// ── Forward-compat: unknown keys never blank out. A new backend
 	//    reason without an explicit case here still surfaces SOMETHING
 	//    the user can act on (retry).
+	it('sso_refused → generic refusal', () => {
+		expect(loginErrorMessage('sso_refused')).toMatch(/refused/i);
+	});
+
 	it('unknown key → generic non-empty fallback', () => {
 		const msg = loginErrorMessage('never_heard_of_this_reason');
 		expect(msg).toBeTruthy();

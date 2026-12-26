@@ -784,8 +784,12 @@ pub struct OidcAuthorizeResponseDto {
 /// Query parameters received on the OIDC callback
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct OidcCallbackQueryDto {
+    /// Empty when the IdP refused: it then sends `error` instead (RFC 6749 §4.1.2.1).
+    #[serde(default)]
     pub code: String,
+    #[serde(default)]
     pub state: String,
+    pub error: Option<String>,
 }
 
 /// Request body for the OIDC one-time code exchange endpoint

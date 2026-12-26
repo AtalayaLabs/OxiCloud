@@ -18,7 +18,7 @@ header "Location" contains "redirect_uri=http%3A%2F%2F127.0.0.1%3A8087%2Fapi%2Fa
 
 # Full chain: the callback exchanges the code with the flow's URI and
 # redirects to the matching frontend base. Regression: using the primary
-# on the token request → IdP rejects → login_error=callback_denied.
+# on the token request → IdP rejects → login_error=sso_refused.
 GET {{idp_url_lan}}
 [Options]
 location: true

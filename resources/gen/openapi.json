@@ -6720,7 +6720,7 @@
             "name": "code",
             "in": "query",
             "description": "Authorization code from the OIDC provider",
-            "required": true,
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -6729,7 +6729,16 @@
             "name": "state",
             "in": "query",
             "description": "CSRF state value echoed by the provider",
-            "required": true,
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "description": "Sent instead of `code` when the provider refused the sign-in",
+            "required": false,
             "schema": {
               "type": "string"
             }

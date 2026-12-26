@@ -669,6 +669,8 @@
 				await goto(resolveDynamic(redirectTarget), { replaceState: true });
 				return;
 			}
+			// Say so instead of showing a bare login form (#675).
+			loginErrorNotice = loginErrorMessage('callback_failed');
 			// Exchange failed — fall through to the normal login UI. Drop
 			// the loader guard so the form appears; if we leave it true
 			// the user stares at a spinner indefinitely.

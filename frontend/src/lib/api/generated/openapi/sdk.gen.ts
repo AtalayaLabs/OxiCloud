@@ -1615,7 +1615,7 @@ export const oidcBackchannelLogout = <ThrowOnError extends boolean = false>(opti
  *
  * Reachable with NO credential at all.
  */
-export const oidcCallback = <ThrowOnError extends boolean = false>(options: Options<OidcCallbackData, ThrowOnError>): RequestResult<unknown, OidcCallbackErrors, ThrowOnError, 'data'> => (options.client ?? client).get<unknown, OidcCallbackErrors, ThrowOnError, 'data'>({
+export const oidcCallback = <ThrowOnError extends boolean = false>(options?: Options<OidcCallbackData, ThrowOnError>): RequestResult<unknown, OidcCallbackErrors, ThrowOnError, 'data'> => (options?.client ?? client).get<unknown, OidcCallbackErrors, ThrowOnError, 'data'>({
     responseStyle: 'data',
     url: '/api/auth/oidc/callback',
     ...options

@@ -96,6 +96,15 @@ HTTP 200
 # returning a redirect.
 
 
+# #675: our own callback reports a refusal as `login_error`. It was sent
+# back to the IdP, which signed in again, for ever.
+GET {{base_url}}/login?login_error=sso_refused
+[Options]
+location: false
+
+HTTP 200
+
+
 # ─────────────────────────────────────────────────────────────
 # Step 3b — Loop-guard: /login?oidc_code=… must also NOT redirect.
 #           This is the callback landing URL — the SPA reads the code

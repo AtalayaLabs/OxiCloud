@@ -1349,3 +1349,35 @@ Content-Type: application/json
 HTTP 200
 [Asserts]
 jsonpath "$.oxicloud_status" == 200
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 14 — Failed callbacks name the right cause (#675). A code the
+#           IdP refuses (400 on the token request) was shown as
+#           "link expired", and an IdP `error=` callback was a raw 400.
+# ─────────────────────────────────────────────────────────────
+GET {{base_url}}/api/auth/oidc/authorize
+[Options]
+location: false
+
+HTTP 307
+[Captures]
+refused_state: header "Location" regex "[?&]state=([a-f0-9]+)"
+
+
+GET {{base_url}}/api/auth/oidc/callback?code=not-a-real-code&state={{refused_state}}
+[Options]
+location: false
+
+HTTP 307
+[Asserts]
+header "Location" == "http://localhost:8087/login?login_error=sso_refused"
+
+
+GET {{base_url}}/api/auth/oidc/callback?error=access_denied&state={{refused_state}}
+[Options]
+location: false
+
+HTTP 307
+[Asserts]
+header "Location" == "http://localhost:8087/login?login_error=sso_refused"

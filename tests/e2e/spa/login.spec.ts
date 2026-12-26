@@ -50,11 +50,9 @@ test('register with mismatched passwords shows a validation error', async ({ pag
 
 test('an oidc callback code is exchanged on load', async ({ page }) => {
   // Landing with ?oidc_code triggers the SPA's OIDC code-exchange path; a bogus
-  // code fails and falls back to the login form (exercises the handler).
+  // code fails and the page says so (#675).
   await page.goto('/login?oidc_code=fake-code-123');
-  await expect(
-    page.getByTestId('login-form').or(page.locator('.auth-error')).first(),
-  ).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('login-error-notice')).toBeVisible({ timeout: 15_000 });
 });
 
 test('request a magic link from the login page', async ({ page }) => {

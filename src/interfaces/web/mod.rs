@@ -478,6 +478,7 @@ fn web_routes_embedded(shell: Option<Arc<AppShell>>) -> Router<Arc<AppState>> {
 /// Loop-guards mirror the SPA:
 /// - `?error=…` — the IdP bounced us back; falling through lets the SPA render
 ///   the error rather than looping straight back to the failing IdP.
+/// - `?login_error=…` — our own callback refused the sign-in (#675).
 /// - `?oidc_code=…` — the callback landing carries the exchange code; the SPA
 ///   must handle it, not another authorize round-trip.
 async fn oidc_standalone_login_redirect(
@@ -486,16 +487,7 @@ async fn oidc_standalone_login_redirect(
     next: Next,
 ) -> Response {
     if req.method() == axum::http::Method::GET && req.uri().path() == "/login" {
-        let has_loop_guard_param = req
-            .uri()
-            .query()
-            .map(|q| {
-                q.split('&')
-                    .any(|p| p.starts_with("error=") || p.starts_with("oidc_code="))
-            })
-            .unwrap_or(false);
-
-        let should_redirect = !has_loop_guard_param
+        let should_redirect = !has_loop_guard_param(req.uri().query())
             && state
                 .auth_service
                 .as_ref()
@@ -513,6 +505,16 @@ async fn oidc_standalone_login_redirect(
         }
     }
     next.run(req).await
+}
+
+fn has_loop_guard_param(query: Option<&str>) -> bool {
+    query.is_some_and(|q| {
+        q.split('&').any(|p| {
+            ["error=", "login_error=", "oidc_code="]
+                .iter()
+                .any(|guard| p.starts_with(guard))
+        })
+    })
 }
 
 /// Build the `content-security-policy` header value served on every response.
@@ -732,6 +734,18 @@ fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #675: SSO-only installs sent a refused sign-in straight back to the IdP,
+    /// which signed in again: an endless loop instead of the message.
+    #[test]
+    fn a_refused_sign_in_is_not_sent_back_to_the_idp() {
+        for query in ["login_error=sso_refused", "a=b&error=x", "oidc_code=c"] {
+            assert!(has_loop_guard_param(Some(query)), "{query}");
+        }
+        for query in [None, Some(""), Some("source=logged_out"), Some("x=error=")] {
+            assert!(!has_loop_guard_param(query), "{query:?}");
+        }
+    }
 
     /// Regression pin. `/_app/immutable/*` used to wear a status-blind
     /// `SetResponseHeaderLayer::overriding`, so a MISS under that prefix
