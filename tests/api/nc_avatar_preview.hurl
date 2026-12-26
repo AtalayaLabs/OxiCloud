@@ -158,7 +158,10 @@ GET {{base_url}}/index.php/avatar/av_guest/64
 {{bob_nc_user}}: {{bob_nc_password}}
 
 HTTP 200
+[Captures]
+hidden: body
 [Asserts]
+header "Cache-Control" == "private, max-age=3600"
 header "Content-Type" == "image/svg+xml"
 header "ETag" not exists
 
@@ -214,6 +217,53 @@ header "Content-Type" == "image/png"
 header "Cache-Control" startsWith "private"
 
 
+# Another internal user, seen by an ordinary one, and unchanged.
+POST {{base_url}}/api/admin/users
+Authorization: Bearer {{jwt}}
+Content-Type: application/json
+{ "username": "av_eve", "password": "AvatarPass123!", "email": "av_eve@example.com", "role": "user" }
+
+HTTP 201
+[Captures]
+av_eve_id: jsonpath "$.user.id"
+
+
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "av_eve", "password": "AvatarPass123!" }
+
+HTTP 200
+[Captures]
+av_eve_jwt: jsonpath "$.access_token"
+
+
+PUT {{base_url}}/api/auth/me/image
+Authorization: Bearer {{av_eve_jwt}}
+Content-Type: application/json
+{ "image": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=" }
+
+HTTP 200
+
+
+GET {{base_url}}/index.php/avatar/av_eve/64
+[BasicAuth]
+{{bob_nc_user}}: {{bob_nc_password}}
+
+HTTP 200
+[Captures]
+eve_etag: header "ETag"
+[Asserts]
+header "Content-Type" == "image/png"
+
+
+GET {{base_url}}/index.php/avatar/av_eve/64
+If-None-Match: {{eve_etag}}
+[BasicAuth]
+{{bob_nc_user}}: {{bob_nc_password}}
+
+HTTP 304
+
+
 # A grant between them makes the guest visible.
 GET {{base_url}}/api/folders
 Authorization: Bearer {{av_bob_jwt}}
@@ -242,6 +292,25 @@ header "Cache-Control" startsWith "private"
 
 
 DELETE {{base_url}}/api/admin/users/{{av_guest_id}}
+Authorization: Bearer {{jwt}}
+
+HTTP 200
+
+
+# The name is unknown now, and the answer is the one from before.
+GET {{base_url}}/index.php/avatar/av_guest/64
+[BasicAuth]
+{{bob_nc_user}}: {{bob_nc_password}}
+
+HTTP 200
+[Asserts]
+body == "{{hidden}}"
+header "Content-Type" == "image/svg+xml"
+header "Cache-Control" == "private, max-age=3600"
+header "ETag" not exists
+
+
+DELETE {{base_url}}/api/admin/users/{{av_eve_id}}
 Authorization: Bearer {{jwt}}
 
 HTTP 200

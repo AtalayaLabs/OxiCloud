@@ -269,7 +269,8 @@ fn svg_initials_response(username: &str, size: u32) -> Response {
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "image/svg+xml"),
-            (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
+            // Short and private: it depends on who asks.
+            (header::CACHE_CONTROL, "private, max-age=3600"),
             (
                 header::CONTENT_SECURITY_POLICY,
                 "default-src 'none'; style-src 'unsafe-inline'",
