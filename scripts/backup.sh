@@ -2,4 +2,7 @@
 
 NOW="$(date '+%Y-%m-%d %H:%M:%S')"
 
-pg_dump postgres://postgres:postgres@localhost:5432/oxicloud  -F c --disable-triggers > "backup.${NOW}.dump"
+# In the environment: the arguments of a process are visible to every user.
+export PGPASSWORD="${PGPASSWORD:-postgres}"
+
+pg_dump postgres://postgres@localhost:5432/oxicloud  -F c --disable-triggers > "backup.${NOW}.dump"

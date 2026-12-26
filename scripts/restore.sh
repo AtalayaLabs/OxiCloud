@@ -37,8 +37,10 @@ DUMP="${1:?usage: $0 <dump-file>}"
 # Admin connection — connect to the `postgres` maintenance DB so we can
 # drop `oxicloud` itself (can't drop the DB you're connected to). Both
 # connection strings share credentials from the sandbox setup.
-ADMIN="postgres://postgres:postgres@localhost:5432/postgres"
-TARGET="postgres://postgres:postgres@localhost:5432/oxicloud"
+# In the environment: the arguments of a process are visible to every user.
+export PGPASSWORD="${PGPASSWORD:-postgres}"
+ADMIN="postgres://postgres@localhost:5432/postgres"
+TARGET="postgres://postgres@localhost:5432/oxicloud"
 
 # 1. Terminate every connection to `oxicloud` so DROP DATABASE can
 #    proceed. OxiCloud running against 5432? rust-analyzer with
