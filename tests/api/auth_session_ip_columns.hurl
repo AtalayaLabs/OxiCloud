@@ -154,10 +154,10 @@ jsonpath "$.sessions[0].last_seen_ip.country" not exists
 # 5b — the same observation, rolled up onto the USER.
 #
 # `auth.users.last_seen_at` / `last_seen_ip` feed the admin users
-# list's "last connection" column. They are written by the SAME
-# flush that wrote the session columns above, so this needs no
-# retry of its own: the previous request already proved the flush
-# ran.
+# list's "last connection" column. The same flush writes them, but
+# in a second statement after the one for the session columns, so
+# the user can still lag behind what the previous request saw.
+# Hence the retry.
 #
 # Why a column at all rather than max() over the user's sessions:
 # `delete_expired_sessions` REMOVES expired rows, so a derived
@@ -177,6 +177,9 @@ jsonpath "$.sessions[0].last_seen_ip.country" not exists
 # ─────────────────────────────────────────────────────────────
 GET {{base_url}}/api/admin/users/{{fixture_id}}
 Authorization: Bearer {{admin_token}}
+[Options]
+retry: 40
+retry-interval: 1000ms
 
 HTTP 200
 [Asserts]
