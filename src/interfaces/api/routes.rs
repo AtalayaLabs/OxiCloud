@@ -1215,3 +1215,155 @@ pub fn main_api_router(subs: ApiSubRouters) -> GatedRouter<Arc<AppState>> {
         .merge(subs.public)
         .merge(subs.protected)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::dtos::user_dto::CurrentCaller;
+    use crate::application::ports::scope_ports::ScopeSet;
+    use crate::common::di::{AppServiceFactory, Bootstrap};
+    use crate::domain::entities::user::{CallerKind, UserRole};
+    use crate::interfaces::middleware::policy::{gate, policy_gate_layer};
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::StatusCode;
+    use axum::middleware::{Next, from_fn, from_fn_with_state};
+    use tower::ServiceExt;
+
+    /// The real service graph on a pool that cannot connect, as
+    /// `generate-openapi` builds it.
+    async fn app_state(base_path: &str) -> Arc<AppState> {
+        let mut config = crate::common::config::AppConfig {
+            base_path: base_path.to_string(),
+            storage_path: std::env::temp_dir().join("oxicloud-routes-test"),
+            ..Default::default()
+        };
+        config.features = crate::common::config::FeaturesConfig::all_enabled();
+        let lazy = || {
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(std::time::Duration::from_secs(2))
+                .connect_lazy("postgres://spec-only@127.0.0.1:1/oxicloud_spec_only")
+                .expect("a parseable connection string")
+        };
+        let pools = crate::infrastructure::db::DbPools {
+            primary: lazy(),
+            maintenance: lazy(),
+        };
+        let locales =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("frontend/static/locales");
+        AppServiceFactory::with_config(config.storage_path.clone(), locales, config)
+            .build_app_state(Some(pools), Bootstrap::SpecOnly)
+            .await
+            .expect("service graph builds without a database")
+            .into()
+    }
+
+    /// Signs every request in as `kind`, then mounts under `base` as
+    /// `main.rs` does.
+    fn mount(app: Router, base: &str, kind: CallerKind) -> Router {
+        let app = app.layer(from_fn(
+            move |mut request: Request, next: Next| async move {
+                request.extensions_mut().insert(Arc::new(CurrentCaller {
+                    scopes: ScopeSet::full(),
+                    id: uuid::Uuid::new_v4(),
+                    username: Arc::from("plain"),
+                    email: Arc::from("plain@example.com"),
+                    kind,
+                    dpop_jkt: None,
+                    token: Default::default(),
+                }));
+                next.run(request).await
+            },
+        ));
+        if base.is_empty() {
+            app
+        } else {
+            Router::new().nest(base, app)
+        }
+    }
+
+    /// `/api` with the gate `main.rs` puts on it.
+    async fn gated_api(base: &str, kind: CallerKind) -> Router {
+        let state = app_state(base).await;
+        let policies = Arc::new(app_policies(&state));
+        let gate_state = state.clone();
+        let mut subs = ApiSubRouters::new(&state);
+        subs.protected = subs.protected.route_layer(from_fn(
+            move |request: Request, next: Next| {
+                let (policies, state) = (policies.clone(), gate_state.clone());
+                async move { gate(&policies, &state.core.config.base_path, request, next).await }
+            },
+        ));
+        let api = main_api_router(subs).into_router().with_state(state);
+        mount(Router::new().nest("/api", api), base, kind)
+    }
+
+    async fn send(app: &Router, method: &str, uri: String, mime: &str, body: String) -> Response {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", mime)
+            .body(Body::from(body))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                9,
+            ))));
+        app.clone().oneshot(request).await.unwrap()
+    }
+
+    const USER: CallerKind = CallerKind::Internal(UserRole::User);
+
+    /// Declarations are written without the base path but were looked up
+    /// with it, so on `OXICLOUD_BASE_PATH=/oxi` none matched and any signed-in
+    /// user passed the admin gate.
+    #[tokio::test]
+    async fn the_admin_gate_holds_under_a_base_path() {
+        for base in ["", "/oxi"] {
+            let app = gated_api(base, USER).await;
+            for (method, path, expected) in [
+                ("GET", "/api/admin/dashboard", StatusCode::FORBIDDEN),
+                (
+                    "PUT",
+                    "/api/admin/settings/registration",
+                    StatusCode::FORBIDDEN,
+                ),
+                ("GET", "/api/status", StatusCode::OK),
+            ] {
+                let uri = format!("{base}{path}");
+                let response = send(&app, method, uri, "application/json", "{}".into()).await;
+                assert_eq!(response.status(), expected, "{method} {base}{path}");
+            }
+        }
+    }
+
+    /// Same hole on the surfaces mounted beside `/api`, through the layer
+    /// `main.rs` applies: a guest reached the DAV trees.
+    #[tokio::test]
+    async fn the_dav_gates_hold_under_a_base_path() {
+        for base in ["", "/oxi"] {
+            let state = app_state(base).await;
+            for (kind, expected) in [
+                (CallerKind::External, StatusCode::FORBIDDEN),
+                (USER, StatusCode::OK),
+            ] {
+                let stubs = Router::new()
+                    .route("/webdav/{*path}", axum::routing::any(|| async {}))
+                    .route(
+                        "/remote.php/dav/files/{user}",
+                        axum::routing::any(|| async {}),
+                    )
+                    .route_layer(from_fn_with_state(state.clone(), policy_gate_layer));
+                let app = mount(stubs, base, kind);
+                for path in ["/webdav/a.txt", "/remote.php/dav/files/plain"] {
+                    let uri = format!("{base}{path}");
+                    let response = send(&app, "GET", uri, "text/plain", String::new()).await;
+                    assert_eq!(response.status(), expected, "{kind:?} {base}{path}");
+                }
+            }
+        }
+    }
+}

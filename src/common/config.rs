@@ -5994,6 +5994,17 @@ pub fn parse_base_path(raw: &str) -> String {
     stripped.to_string()
 }
 
+/// `path` as the routes declare it, without the deployment prefix that
+/// [`AppConfig::base_path`] nests everything under. Needed wherever a full
+/// path (`MatchedPath`, `OriginalUri`) is compared with a route literal.
+pub fn strip_base_path<'a>(path: &'a str, base_path: &str) -> &'a str {
+    match path.strip_prefix(base_path) {
+        Some("") if !base_path.is_empty() => "/",
+        Some(rest) if rest.starts_with('/') => rest,
+        _ => path,
+    }
+}
+
 /// Gets a default global configuration
 pub fn default_config() -> AppConfig {
     AppConfig::default()
@@ -6372,6 +6383,18 @@ mod tests {
         };
         assert_eq!(config.prefixed_path("/login"), "/oxicloud/login");
         assert_eq!(config.prefixed_path("/api/auth"), "/oxicloud/api/auth");
+    }
+
+    #[test]
+    fn strip_base_path_undoes_the_prefix_and_only_at_a_segment_break() {
+        use super::strip_base_path;
+        assert_eq!(strip_base_path("/api/admin", ""), "/api/admin");
+        assert_eq!(strip_base_path("/oxi/api/admin", "/oxi"), "/api/admin");
+        assert_eq!(strip_base_path("/a/b/webdav", "/a/b"), "/webdav");
+        assert_eq!(strip_base_path("/oxi", "/oxi"), "/");
+        assert_eq!(strip_base_path("/oxide/api", "/oxi"), "/oxide/api");
+        // A prefix that looks like a route is stripped once, not twice.
+        assert_eq!(strip_base_path("/api/api/admin", "/api"), "/api/admin");
     }
 
     /// The derived (no `OXICLOUD_BASE_URL`) public URL must carry the

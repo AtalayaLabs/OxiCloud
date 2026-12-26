@@ -49,6 +49,7 @@ use crate::application::dtos::user_dto::CurrentCaller;
 use crate::application::ports::scope_ports::{Access, Op, ScopeReq};
 use crate::application::services::scope_policy::{Denial, evaluate};
 use crate::application::services::scope_table::PolicyRegistry;
+use crate::common::config::strip_base_path;
 use crate::common::di::AppState;
 use crate::interfaces::api::policy_declarations::{dav_area, declarations};
 use crate::interfaces::errors::AppError;
@@ -86,9 +87,16 @@ fn registry() -> &'static PolicyRegistry {
 /// resolved path — so a declaration written against the template matches.
 /// Without a `MatchedPath` the request reached no route, and there is
 /// nothing to authorize.
-fn op_for(request: &Request) -> Option<Op> {
+///
+/// `MatchedPath` includes the deployment's base path and declarations do
+/// not, so it is stripped first; unstripped, no declaration matches and
+/// every operation falls back to "any signed-in user".
+fn op_for(request: &Request, base_path: &str) -> Option<Op> {
     let matched = request.extensions().get::<MatchedPath>()?;
-    op_from_parts(request.method().as_str(), matched.as_str())
+    op_from_parts(
+        request.method().as_str(),
+        strip_base_path(matched.as_str(), base_path),
+    )
 }
 
 /// The resolution itself, free of axum so it can be tested directly —
@@ -252,17 +260,28 @@ fn deny(denial: Denial) -> Response {
 /// only a `Public` policy admits — not "pass through", which is the
 /// fail-open arm `require_internal_user_layer` still carries.
 pub async fn policy_gate_layer(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let Some(op) = op_for(&request) else {
+    gate(registry(), &state.core.config.base_path, request, next).await
+}
+
+/// [`policy_gate_layer`] with its two inputs explicit, so a test can drive
+/// it with the real declarations without installing them process-wide.
+pub(crate) async fn gate(
+    registry: &PolicyRegistry,
+    base_path: &str,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(op) = op_for(&request, base_path) else {
         // No matched route: nothing to authorize, and the router will
         // answer 404 on its own.
         return next.run(request).await;
     };
 
-    let policy = match registry().compile_one(op) {
+    let policy = match registry.compile_one(op) {
         Ok(p) => p,
         Err(e) => {
             // A declaration that cannot compile is a BOOT error, caught
@@ -727,20 +746,7 @@ mod tests {
                 .route_layer(axum::middleware::from_fn(
                     move |request: Request, next: Next| {
                         let registry = Arc::clone(&local);
-                        async move {
-                            let Some(op) = op_for(&request) else {
-                                return next.run(request).await;
-                            };
-                            let policy = registry.compile_one(op).expect("compiles");
-                            let kind = request
-                                .extensions()
-                                .get::<Arc<CurrentCaller>>()
-                                .map(|c| c.kind);
-                            match evaluate(&policy, kind, None) {
-                                Ok(()) => next.run(request).await,
-                                Err(d) => deny(d),
-                            }
-                        }
+                        async move { gate(&registry, "", request, next).await }
                     },
                 ));
         let api: Router<()> = Router::new().nest("/admin", admin);
@@ -770,18 +776,7 @@ mod tests {
     /// The gate's logic without the `State` it never reads, so a test can
     /// compose it without building an `AppState`.
     async fn gate_without_state(request: Request, next: Next) -> Response {
-        let Some(op) = op_for(&request) else {
-            return next.run(request).await;
-        };
-        let policy = registry().compile_one(op).expect("declarations compile");
-        let kind = request
-            .extensions()
-            .get::<Arc<CurrentCaller>>()
-            .map(|c| c.kind);
-        match evaluate(&policy, kind, None) {
-            Ok(()) => next.run(request).await,
-            Err(d) => deny(d),
-        }
+        gate(registry(), "", request, next).await
     }
 }
 
