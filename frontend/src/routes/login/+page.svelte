@@ -70,7 +70,6 @@
 	let setupShowConfirm = $state(false);
 	let setupCapsOn = $state(false);
 	let setupError = $state('');
-	let setupSuccess = $state('');
 	const setupMatchState = $derived(
 		setupConfirm.length === 0 ? '' : setupPassword === setupConfirm ? 'ok' : 'bad'
 	);
@@ -141,13 +140,32 @@
 	let loginIdentifierInput = $state<HTMLInputElement | null>(null);
 	let registerEmailInput = $state<HTMLInputElement | null>(null);
 	let setupEmailInput = $state<HTMLInputElement | null>(null);
-	// "Account created, follow the email link" banner. Set by the
-	// register submit handler right before switching mode='login',
-	// so the message stays on screen for the whole time the user is
-	// looking at the login form (instead of vanishing on the register
+	// "Account created" banner. Set by the register AND admin-setup
+	// submit handlers right before switching mode='login', so the
+	// message stays on screen for the whole time the user is looking
+	// at the login form (instead of vanishing on the register/setup
 	// form under a hard-to-read timeout). Cleared on the next
 	// successful login OR when the user dismisses it.
 	let postRegisterNotice = $state<string | null>(null);
+	// Highlighted second line of the same banner: "confirm your email
+	// before you can sign in". Only set after a PASSWORD signup on a
+	// server with `require_verified_email`, whose login is refused with
+	// `EmailNotVerified` until the address is confirmed. The wording
+	// holds whether the server mails the link at registration or only
+	// on the first refused login: it points at the inbox first and at
+	// signing in as the fallback. Email-only signups verify through the
+	// magic link itself; the setup admin is the Owner, stamped verified.
+	let postRegisterVerifyHint = $state<string | null>(null);
+
+	// Floor on how long the spinner stays up after a register/setup
+	// submit, so a fast response doesn't flash the button state
+	// instead of visibly spinning before the form swaps to login.
+	const MIN_SPINNER_MS = 250;
+
+	async function waitOutMinSpinner(startedAt: number) {
+		const remaining = MIN_SPINNER_MS - (Date.now() - startedAt);
+		if (remaining > 0) await new Promise((r) => setTimeout(r, remaining));
+	}
 
 	// The redirect target is an in-SPA destination (e.g. /files or a deep link a
 	// guard bounced us from). It's user-supplied via the query string so its exact
@@ -322,6 +340,7 @@
 			}
 			session.setUser(data.user);
 			postRegisterNotice = null;
+			postRegisterVerifyHint = null;
 			// When the backend flags `force_password_change` the user's
 			// current credential is an admin-set temporary password;
 			// route them to the profile page (`?forcePasswordChange=1`
@@ -469,12 +488,25 @@
 			return;
 		}
 		busy = true;
+		const startedAt = Date.now();
 		try {
 			// Username is optional since PR 18 — pass undefined when the
 			// field is left blank so the backend keeps `username = None`
 			// (the user can claim a handle later via profile settings).
 			await register(regEmail, regPassword, regUsername.trim() || undefined);
+			// Prefill the login identifier with what was just registered so
+			// it need not be typed again. Login accepts either: the backend
+			// dispatches on `@`, and usernames cannot contain one.
+			const createdIdentifier = regUsername.trim() || regEmail.trim();
+			const needsVerification = regPassword.length > 0 && serverConfig.auth.require_verified_email;
 			regUsername = regEmail = regPassword = regConfirm = '';
+			username = createdIdentifier;
+			postRegisterVerifyHint = needsVerification
+				? t(
+						'auth.verify_email_before_login',
+						'Confirm your email address before you can use your account. Open the confirmation link from your inbox, then sign in. If no link has arrived, signing in sends one.'
+					)
+				: null;
 			// Move the success notice to the LOGIN screen so it's actually
 			// readable — the register form is about to be replaced, so a
 			// message shown here would flash and disappear.
@@ -482,6 +514,7 @@
 				'auth.account_success',
 				'If the address is available, a confirmation email is on its way. Follow the link to finish.'
 			);
+			await waitOutMinSpinner(startedAt);
 			mode = 'login';
 		} catch (err) {
 			if (err instanceof ApiError && err.status === 0) {
@@ -535,7 +568,6 @@
 	async function onSetup(e: SubmitEvent) {
 		e.preventDefault();
 		setupError = '';
-		setupSuccess = '';
 		// Client-side password length gate. The threshold comes from
 		// `/api/config` (hydrated at boot in `serverConfig.auth`), so
 		// this check ALWAYS matches whatever the server enforces —
@@ -559,21 +591,23 @@
 			return;
 		}
 		busy = true;
+		const startedAt = Date.now();
 		try {
 			await setupAdmin(setupEmail, setupPassword);
 			setupEmail = setupPassword = setupConfirm = '';
 			// Admin now exists — fold the setup affordance away and return to login.
 			setupAvailable = false;
-			setupSuccess = t('auth.admin_success', 'Administrator created. You can now sign in.');
-			// 7 seconds — the message is one sentence; 2 s clipped it
-			// before the eye tracked from the button to the notice.
-			// The follow-up state (mode='login') is a UI reset with no
-			// data risk, so a longer read window is pure quality-of-
-			// life. Ed feedback 2026-09-15.
-			setTimeout(() => {
-				mode = 'login';
-				setupSuccess = '';
-			}, 7000);
+			// Show the success line on the LOGIN screen, like register does,
+			// instead of on the setup form under a timeout: a 2 s timeout
+			// clipped the sentence and a 7 s one left the user idling on a
+			// dead form. On the login screen it stays until dismissed.
+			postRegisterVerifyHint = null;
+			postRegisterNotice = t('auth.admin_success', 'Administrator created. You can now sign in.');
+			// `setupAdmin` always creates the `admin` user; prefill it so
+			// only the password is left to type.
+			if (passwordLoginEnabled) username = 'admin';
+			await waitOutMinSpinner(startedAt);
+			mode = 'login';
 		} catch (err) {
 			setupError =
 				err instanceof Error ? err.message : t('auth.admin_create_error', 'Setup failed');
@@ -963,13 +997,23 @@
 							role="status"
 							data-testid="login-post-register-notice"
 						>
-							<span>{postRegisterNotice}</span>
+							<span>
+								{postRegisterNotice}
+								{#if postRegisterVerifyHint}
+									<strong class="auth-notice__hint" data-testid="login-post-register-verify-hint"
+										>{postRegisterVerifyHint}</strong
+									>
+								{/if}
+							</span>
 							<button
 								type="button"
 								class="auth-notice-dismiss"
 								aria-label={t('common.dismiss', 'Dismiss')}
 								data-testid="login-post-register-dismiss-btn"
-								onclick={() => (postRegisterNotice = null)}>×</button
+								onclick={() => {
+									postRegisterNotice = null;
+									postRegisterVerifyHint = null;
+								}}>×</button
 							>
 						</div>
 					{/if}
@@ -1299,9 +1343,6 @@
 						{#if setupError}<div class="auth-error" style="display: block" role="alert">
 								{setupError}
 							</div>{/if}
-						{#if setupSuccess}<div class="auth-success" style="display: block">
-								{setupSuccess}
-							</div>{/if}
 
 						<form class="auth-form" data-testid="login-setup-form" onsubmit={onSetup} novalidate>
 							<div class="auth-input-group">
@@ -1471,6 +1512,14 @@
 
 	.auth-notice-dismiss:hover {
 		opacity: 0.7;
+	}
+
+	/* Second, emphasised line of the post-register banner (email must be
+	   confirmed first) — on its own line so it is not read as part of
+	   the "account created" sentence. */
+	.auth-notice__hint {
+		display: block;
+		margin-top: var(--space-1);
 	}
 
 	/* Dedicated error view — centered in the auth-panel with the
