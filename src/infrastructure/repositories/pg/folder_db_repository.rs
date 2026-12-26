@@ -14,7 +14,7 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use super::name_conflict_pg::elect_and_insert_in_tx;
+use super::name_conflict_pg::{CandidateInsertError, elect_and_insert_in_tx};
 use super::transaction_utils::retry_on_deadlock;
 use crate::application::dtos::folder_dto::{
     FolderOrderBy, FolderResourceCursor, FolderResourceRow,
@@ -494,6 +494,43 @@ impl FolderDbRepository {
     }
 }
 
+/// `(id, parent_id, path, created_at, content_modified_at, tree_modified_at,
+/// created_by, updated_by, drive_id)`
+type InsertedFolderRow = (
+    Uuid,
+    Option<Uuid>,
+    String,
+    i64,
+    i64,
+    i64,
+    Option<Uuid>,
+    Option<Uuid>,
+    Uuid,
+);
+
+/// Binds: `$1` name, `$2` parent id, `$3` caller id. No row when the parent is
+/// missing or trashed (#908); lock mode as in `INSERT_FILE_CTE_SQL`.
+const INSERT_FOLDER_CTE_SQL: &str = r#"
+    WITH parent AS (
+        SELECT id, drive_id FROM storage.folders
+         WHERE id = $2::uuid AND NOT is_trashed
+           FOR NO KEY UPDATE
+    )
+    INSERT INTO storage.folders
+        (name, parent_id, drive_id, created_by, updated_by)
+    SELECT $1, parent.id, parent.drive_id, $3, $3
+      FROM parent
+    RETURNING id,
+              parent_id,
+              path,
+              EXTRACT(EPOCH FROM created_at)::bigint,
+              EXTRACT(EPOCH FROM content_modified_at)::bigint,
+              EXTRACT(EPOCH FROM tree_modified_at)::bigint,
+              created_by,
+              updated_by,
+              drive_id
+"#;
+
 impl FolderRepository for FolderDbRepository {
     async fn create_folder(
         &self,
@@ -526,16 +563,7 @@ impl FolderRepository for FolderDbRepository {
         // legacy `user_id` column is no longer written to on new rows
         // (migration `20260902000000_files_folders_user_id_nullable.sql`);
         // provenance flows through `created_by` / `updated_by` (§14).
-        let drive_id: Uuid = if let Some(ref pid) = parent_id {
-            sqlx::query_scalar::<_, Uuid>(
-                "SELECT drive_id FROM storage.folders WHERE id = $1::uuid",
-            )
-            .bind(pid)
-            .fetch_optional(self.pool())
-            .await
-            .map_err(|e| DomainError::internal_error("FolderDb", format!("parent lookup: {e}")))?
-            .ok_or_else(|| DomainError::not_found("Folder", pid))?
-        } else {
+        let Some(pid) = parent_id else {
             return Err(DomainError::internal_error(
                 "FolderDb",
                 "Cannot create root folder — root folders are reserved for the \
@@ -554,38 +582,15 @@ impl FolderRepository for FolderDbRepository {
         //
         // RETURNING surfaces the two provenance columns so the built
         // entity / DTO carries fresh values without a re-read.
-        let row = sqlx::query_as::<
-            _,
-            (
-                Uuid,
-                Option<Uuid>,
-                String,
-                i64,
-                i64,
-                i64,
-                Option<Uuid>,
-                Option<Uuid>,
-            ),
-        >(
-            r#"
-            INSERT INTO storage.folders
-                (name, parent_id, drive_id, created_by, updated_by)
-            VALUES ($1, $2::uuid, $3, $4, $4)
-            RETURNING id,
-                      parent_id,
-                      path,
-                      EXTRACT(EPOCH FROM created_at)::bigint,
-                      EXTRACT(EPOCH FROM content_modified_at)::bigint,
-                      EXTRACT(EPOCH FROM tree_modified_at)::bigint,
-                      created_by,
-                      updated_by
-            "#,
-        )
-        .bind(&name)
-        .bind(&parent_id)
-        .bind(drive_id)
-        .bind(caller_id)
-        .fetch_one(self.pool())
+        let parent_uuid =
+            Uuid::parse_str(&pid).map_err(|_| DomainError::not_found("Folder", pid.as_str()))?;
+        let row = retry_on_deadlock("folders.insert", || {
+            sqlx::query_as::<_, InsertedFolderRow>(INSERT_FOLDER_CTE_SQL)
+                .bind(&name)
+                .bind(parent_uuid)
+                .bind(caller_id)
+                .fetch_optional(self.pool())
+        })
         .await
         .map_err(|e| {
             if let sqlx::Error::Database(ref db_err) = e
@@ -597,10 +602,11 @@ impl FolderRepository for FolderDbRepository {
                 );
             }
             DomainError::internal_error("FolderDb", format!("insert: {e}"))
-        })?;
+        })?
+        .ok_or_else(|| DomainError::not_found("Folder", pid))?;
 
         Self::row_to_folder(
-            row.0, name, row.2, row.1, drive_id, row.3, row.4, row.5,
+            row.0, name, row.2, row.1, row.8, row.3, row.4, row.5,
             // Fresh from RETURNING — caller_id was bound to both columns.
             row.6, row.7,
         )
@@ -626,17 +632,6 @@ impl FolderRepository for FolderDbRepository {
                 };
                 let parent_uuid = Uuid::parse_str(pid)
                     .map_err(|_| DomainError::not_found("Folder", pid.as_str()))?;
-                let drive_id: Uuid = sqlx::query_scalar::<_, Uuid>(
-                    "SELECT drive_id FROM storage.folders WHERE id = $1 AND NOT is_trashed",
-                )
-                .bind(parent_uuid)
-                .fetch_optional(self.pool())
-                .await
-                .map_err(|e| {
-                    DomainError::internal_error("FolderDb", format!("parent lookup: {e}"))
-                })?
-                .ok_or_else(|| DomainError::not_found("Folder", pid.as_str()))?;
-
                 let (row, actual_name) = elect_and_insert_in_tx(
                     self.pool(),
                     "folders.insert_on_conflict",
@@ -646,39 +641,13 @@ impl FolderRepository for FolderDbRepository {
                     NameKind::Folder,
                     |conn, candidate| {
                         Box::pin(async move {
-                            let row = sqlx::query_as::<
-                                _,
-                                (
-                                    Uuid,
-                                    Option<Uuid>,
-                                    String,
-                                    i64,
-                                    i64,
-                                    i64,
-                                    Option<Uuid>,
-                                    Option<Uuid>,
-                                ),
-                            >(
-                                r#"
-                                INSERT INTO storage.folders
-                                    (name, parent_id, drive_id, created_by, updated_by)
-                                VALUES ($1, $2, $3, $4, $4)
-                                RETURNING id,
-                                          parent_id,
-                                          path,
-                                          EXTRACT(EPOCH FROM created_at)::bigint,
-                                          EXTRACT(EPOCH FROM content_modified_at)::bigint,
-                                          EXTRACT(EPOCH FROM tree_modified_at)::bigint,
-                                          created_by,
-                                          updated_by
-                                "#,
-                            )
-                            .bind(&candidate)
-                            .bind(parent_uuid)
-                            .bind(drive_id)
-                            .bind(caller_id)
-                            .fetch_one(conn)
-                            .await?;
+                            let row = sqlx::query_as::<_, InsertedFolderRow>(INSERT_FOLDER_CTE_SQL)
+                                .bind(&candidate)
+                                .bind(parent_uuid)
+                                .bind(caller_id)
+                                .fetch_optional(conn)
+                                .await?
+                                .ok_or(CandidateInsertError::ParentNotFound)?;
                             Ok((row, candidate))
                         })
                     },
@@ -690,7 +659,7 @@ impl FolderRepository for FolderDbRepository {
                     actual_name,
                     row.2,
                     row.1,
-                    drive_id,
+                    row.8,
                     row.3,
                     row.4,
                     row.5,
@@ -1110,11 +1079,15 @@ impl FolderRepository for FolderDbRepository {
         // (`cascade_folder_path`) then propagates the new drive_id to
         // every descendant folder + file in the subtree — see
         // `migrations/20260807000000_cascade_drive_id_on_folder_move.sql`.
+        //
+        // `dest` is locked and must be live (#908, see `INSERT_FILE_CTE_SQL`).
         let row = retry_on_deadlock("folders.move", || {
             sqlx::query_as::<_, FolderRow>(
                 r#"
                 WITH dest AS (
-                    SELECT drive_id FROM storage.folders WHERE id = $1::uuid
+                    SELECT drive_id FROM storage.folders
+                     WHERE id = $1::uuid AND NOT is_trashed
+                       FOR NO KEY UPDATE
                 )
                 UPDATE storage.folders f
                    SET parent_id  = $1::uuid,
@@ -1122,6 +1095,7 @@ impl FolderRepository for FolderDbRepository {
                        updated_at = NOW(),
                        updated_by = $3
                  WHERE f.id = $2::uuid AND NOT f.is_trashed
+                   AND ($1::uuid IS NULL OR EXISTS (SELECT 1 FROM dest))
                 RETURNING f.id, f.name, f.path, f.parent_id, f.drive_id,
                           EXTRACT(EPOCH FROM f.created_at)::bigint,
                           EXTRACT(EPOCH FROM f.content_modified_at)::bigint,
@@ -2441,6 +2415,7 @@ impl FolderDbRepository {
 #[cfg(all(test, feature = "integration_tests"))]
 mod tree_etag_immediate_bump_tests {
     use super::FolderDbRepository;
+    use crate::common::errors::ErrorKind;
     use crate::domain::repositories::folder_repository::FolderRepository;
     use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
     use chrono::{DateTime, Utc};
@@ -2633,6 +2608,77 @@ mod tree_etag_immediate_bump_tests {
             .execute(&pool)
             .await
             .expect("cleanup");
+    }
+
+    async fn set_trashed(pool: &PgPool, id: Uuid) {
+        sqlx::query("UPDATE storage.folders SET is_trashed = TRUE WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("trash folder");
+    }
+
+    /// #908: a folder created below a trashed parent was live but unreachable.
+    /// The same call on the live parent first proves the refusal is the trash's.
+    #[tokio::test]
+    async fn a_trashed_parent_refuses_a_new_folder() {
+        use crate::domain::services::name_conflict::ConflictPolicy;
+        let pool = test_pool().await;
+        let repo = FolderDbRepository::new(std::sync::Arc::new(pool.clone()));
+        let (user, drive, root) = seed_user(&pool).await;
+        let scope = format!("rust-test-908-mk-{}", &Uuid::new_v4().to_string()[..8]);
+        let top = create(&pool, &scope, root, drive, user).await;
+
+        let make = |policy| {
+            repo.create_folder_on_conflict("sub".into(), Some(top.to_string()), user, policy)
+        };
+        let live = make(ConflictPolicy::Fail).await.expect("live parent");
+        assert_eq!(live.drive_id(), drive);
+
+        set_trashed(&pool, top).await;
+        let fail = make(ConflictPolicy::Fail).await.map(|f| f.id().to_string());
+        let rename = make(ConflictPolicy::Rename)
+            .await
+            .map(|f| f.id().to_string());
+
+        sqlx::query("DELETE FROM storage.folders WHERE id = $1")
+            .bind(top)
+            .execute(&pool)
+            .await
+            .expect("cleanup");
+        assert_eq!(fail.unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(rename.unwrap_err().kind, ErrorKind::NotFound);
+    }
+
+    /// #908: moving a live folder below a trashed one hid it without trashing it.
+    #[tokio::test]
+    async fn a_trashed_parent_refuses_a_folder_move() {
+        let pool = test_pool().await;
+        let repo = FolderDbRepository::new(std::sync::Arc::new(pool.clone()));
+        let (user, drive, root) = seed_user(&pool).await;
+        let scope = format!("rust-test-908-mv-{}", &Uuid::new_v4().to_string()[..8]);
+        let top = create(&pool, &scope, root, drive, user).await;
+        let moved = create(&pool, "moved", top, drive, user).await.to_string();
+        let live = create(&pool, "live", top, drive, user).await.to_string();
+        let bin = create(&pool, "bin", top, drive, user).await;
+        set_trashed(&pool, bin).await;
+
+        let refused = repo
+            .move_folder(&moved, Some(&bin.to_string()), user)
+            .await
+            .map(|f| f.id().to_string());
+        let allowed = repo
+            .move_folder(&moved, Some(&live), user)
+            .await
+            .map(|f| f.parent_id().map(str::to_string));
+
+        sqlx::query("DELETE FROM storage.folders WHERE id = $1")
+            .bind(top)
+            .execute(&pool)
+            .await
+            .expect("cleanup");
+        assert_eq!(refused.unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(allowed.expect("move into a live folder"), Some(live));
     }
 
     #[tokio::test]

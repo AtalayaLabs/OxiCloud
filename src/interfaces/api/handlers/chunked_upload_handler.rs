@@ -217,6 +217,18 @@ impl ChunkedUploadHandler {
             return AppError::from(err).into_response();
         }
 
+        // Grants survive trashing, so the check above admits a trashed folder.
+        // Refuse it before any chunk is sent (#908); finalize re-checks.
+        if let Some(ref fid) = request.folder_id
+            && let Err(err) = state
+                .applications
+                .folder_service_concrete
+                .get_folder_with_perms(fid, Subject::User(auth_user.id))
+                .await
+        {
+            return AppError::from(err).into_response();
+        }
+
         // ── Quota enforcement ────────────────────────────────────
         if let Some(storage_svc) = state.storage_usage_service.as_ref()
             && let Err(err) = storage_svc

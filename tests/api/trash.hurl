@@ -222,3 +222,389 @@ Authorization: Bearer {{token}}
 HTTP 200
 [Asserts]
 jsonpath "$.items[*].resource.name" not contains "to-delete"
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 17 – Nothing can be written into a trashed folder (#908)
+#
+# A REST upload with the `folder_id` of a trashed folder answered 201
+# and left a live file nobody could reach. Every REST door that takes
+# a target folder must answer 404, like WebDAV and NextCloud do.
+# The statuses are captured first and asserted together, so one run
+# names every open door.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/folders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "trashed-parent", "parent_id": "{{home_folder_id}}" }
+
+HTTP 201
+[Captures]
+tp_work: jsonpath "$.id"
+
+POST {{base_url}}/api/folders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "bin", "parent_id": "{{tp_work}}" }
+
+HTTP 201
+[Captures]
+tp_bin: jsonpath "$.id"
+
+POST {{base_url}}/api/folders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "late", "parent_id": "{{tp_work}}" }
+
+HTTP 201
+[Captures]
+tp_late: jsonpath "$.id"
+
+POST {{base_url}}/api/folders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "live", "parent_id": "{{tp_work}}" }
+
+HTTP 201
+[Captures]
+tp_live: jsonpath "$.id"
+
+POST {{base_url}}/api/folders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "dir-a", "parent_id": "{{tp_work}}" }
+
+HTTP 201
+[Captures]
+tp_dir_a: jsonpath "$.id"
+
+POST {{base_url}}/api/folders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "dir-b", "parent_id": "{{tp_work}}" }
+
+HTTP 201
+[Captures]
+tp_dir_b: jsonpath "$.id"
+
+POST {{base_url}}/api/folders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "dir-c", "parent_id": "{{tp_work}}" }
+
+HTTP 201
+[Captures]
+tp_dir_c: jsonpath "$.id"
+
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{token}}
+[MultipartFormData]
+folder_id: {{tp_work}}
+file: file,fixtures/hello-copy.txt; text/plain
+
+HTTP 201
+[Captures]
+tp_file_a: jsonpath "$.id"
+tp_hash: jsonpath "$.content_hash"
+
+POST {{base_url}}/api/files/by-hash
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "b.txt", "folder_id": "{{tp_work}}", "hash": "{{tp_hash}}" }
+
+HTTP 201
+[Captures]
+tp_file_b: jsonpath "$.id"
+
+POST {{base_url}}/api/files/by-hash
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "c.txt", "folder_id": "{{tp_work}}", "hash": "{{tp_hash}}" }
+
+HTTP 201
+[Captures]
+tp_file_c: jsonpath "$.id"
+
+# A chunked session opened while its folder is still live.
+POST {{base_url}}/api/uploads
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "filename": "late.txt", "folder_id": "{{tp_late}}", "content_type": "text/plain", "total_size": 32, "chunk_size": 1048576 }
+
+HTTP 201
+[Captures]
+tp_late_upload: jsonpath "$.upload_id"
+
+PATCH {{base_url}}/api/uploads/{{tp_late_upload}}?chunk_index=0
+Authorization: Bearer {{token}}
+Content-Type: application/octet-stream
+file,fixtures/hello.txt;
+
+HTTP 200
+
+DELETE {{base_url}}/api/folders/{{tp_bin}}
+Authorization: Bearer {{token}}
+
+HTTP 204
+
+DELETE {{base_url}}/api/folders/{{tp_late}}
+Authorization: Bearer {{token}}
+
+HTTP 204
+
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{token}}
+[MultipartFormData]
+folder_id: {{tp_bin}}
+file: file,fixtures/hello-copy.txt; text/plain
+
+HTTP *
+[Captures]
+s_upload: status
+
+POST {{base_url}}/api/files/by-hash
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "hash.txt", "folder_id": "{{tp_bin}}", "hash": "{{tp_hash}}" }
+
+HTTP *
+[Captures]
+s_by_hash: status
+
+POST {{base_url}}/api/files/delta/commit
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "file_hash": "{{tp_hash}}", "chunks": [{ "h": "{{tp_hash}}", "s": 32 }], "name": "delta.txt", "folder_id": "{{tp_bin}}" }
+
+HTTP *
+[Captures]
+s_delta: status
+
+POST {{base_url}}/api/uploads
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "filename": "chunked.txt", "folder_id": "{{tp_bin}}", "content_type": "text/plain", "total_size": 32, "chunk_size": 1048576 }
+
+HTTP *
+[Captures]
+s_session: status
+
+POST {{base_url}}/api/uploads/{{tp_late_upload}}/complete
+Authorization: Bearer {{token}}
+
+HTTP *
+[Captures]
+s_complete: status
+
+POST {{base_url}}/api/folders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "made", "parent_id": "{{tp_bin}}" }
+
+HTTP *
+[Captures]
+s_mkdir: status
+
+PUT {{base_url}}/api/files/{{tp_file_a}}/move
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "folder_id": "{{tp_bin}}" }
+
+HTTP *
+[Captures]
+s_move_file: status
+
+PUT {{base_url}}/api/folders/{{tp_dir_a}}/move
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "parent_id": "{{tp_bin}}" }
+
+HTTP *
+[Captures]
+s_move_folder: status
+
+POST {{base_url}}/api/batch/files/move
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "file_ids": ["{{tp_file_b}}"], "target_folder_id": "{{tp_bin}}" }
+
+HTTP *
+[Captures]
+s_batch_move_files: status
+
+POST {{base_url}}/api/batch/files/copy
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "file_ids": ["{{tp_file_c}}"], "target_folder_id": "{{tp_bin}}" }
+
+HTTP *
+[Captures]
+s_batch_copy_files: status
+
+POST {{base_url}}/api/batch/folders/move
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "folder_ids": ["{{tp_dir_b}}"], "target_folder_id": "{{tp_bin}}" }
+
+HTTP *
+[Captures]
+s_batch_move_folders: status
+
+POST {{base_url}}/api/batch/folders/copy
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "folder_ids": ["{{tp_dir_c}}"], "target_folder_id": "{{tp_bin}}" }
+
+HTTP *
+[Captures]
+s_batch_copy_folders: status
+
+POST {{base_url}}/api/batch/folders/create
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "folders": [{ "name": "batch-made", "parent_id": "{{tp_bin}}" }] }
+
+HTTP *
+[Captures]
+s_batch_mkdir: status
+
+GET {{base_url}}/ready
+
+HTTP 200
+[Asserts]
+variable "s_upload" == 404
+variable "s_by_hash" == 404
+variable "s_delta" == 404
+variable "s_session" == 404
+variable "s_complete" == 404
+variable "s_mkdir" == 404
+variable "s_move_file" == 404
+variable "s_move_folder" == 404
+variable "s_batch_move_files" == 404
+variable "s_batch_copy_files" == 404
+variable "s_batch_move_folders" == 404
+variable "s_batch_copy_folders" == 404
+variable "s_batch_mkdir" == 404
+
+# Controls: the same requests into a live folder succeed.
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{token}}
+[MultipartFormData]
+folder_id: {{tp_live}}
+file: file,fixtures/hello.txt; text/plain
+
+HTTP 201
+
+POST {{base_url}}/api/files/by-hash
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "hash.txt", "folder_id": "{{tp_live}}", "hash": "{{tp_hash}}" }
+
+HTTP 201
+
+POST {{base_url}}/api/files/delta/commit
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "file_hash": "{{tp_hash}}", "chunks": [{ "h": "{{tp_hash}}", "s": 32 }], "name": "delta.txt", "folder_id": "{{tp_live}}" }
+
+HTTP 201
+
+POST {{base_url}}/api/uploads
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "filename": "chunked.txt", "folder_id": "{{tp_live}}", "content_type": "text/plain", "total_size": 32, "chunk_size": 1048576 }
+
+HTTP 201
+[Captures]
+tp_live_upload: jsonpath "$.upload_id"
+
+PATCH {{base_url}}/api/uploads/{{tp_live_upload}}?chunk_index=0
+Authorization: Bearer {{token}}
+Content-Type: application/octet-stream
+file,fixtures/hello.txt;
+
+HTTP 200
+
+POST {{base_url}}/api/uploads/{{tp_live_upload}}/complete
+Authorization: Bearer {{token}}
+
+HTTP 201
+
+POST {{base_url}}/api/folders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "made", "parent_id": "{{tp_live}}" }
+
+HTTP 201
+
+PUT {{base_url}}/api/files/{{tp_file_a}}/move
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "folder_id": "{{tp_live}}" }
+
+HTTP 200
+
+PUT {{base_url}}/api/folders/{{tp_dir_a}}/move
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "parent_id": "{{tp_live}}" }
+
+HTTP 200
+
+POST {{base_url}}/api/batch/files/move
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "file_ids": ["{{tp_file_b}}"], "target_folder_id": "{{tp_live}}" }
+
+HTTP 200
+
+POST {{base_url}}/api/batch/files/copy
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "file_ids": ["{{tp_file_c}}"], "target_folder_id": "{{tp_live}}" }
+
+HTTP 200
+
+POST {{base_url}}/api/batch/folders/move
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "folder_ids": ["{{tp_dir_b}}"], "target_folder_id": "{{tp_live}}" }
+
+HTTP 200
+
+POST {{base_url}}/api/batch/folders/copy
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "folder_ids": ["{{tp_dir_c}}"], "target_folder_id": "{{tp_live}}" }
+
+HTTP 200
+
+POST {{base_url}}/api/batch/folders/create
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "folders": [{ "name": "batch-made", "parent_id": "{{tp_live}}" }] }
+
+HTTP 201
+
+# Nothing reached the trashed folder: it comes back empty.
+POST {{base_url}}/api/trash/{{tp_bin}}/restore
+Authorization: Bearer {{token}}
+
+HTTP 200
+
+GET {{base_url}}/api/folders/{{tp_bin}}/resources
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.items" count == 0
+
+DELETE {{base_url}}/api/folders/{{tp_work}}
+Authorization: Bearer {{token}}
+
+HTTP 204
+
+DELETE {{base_url}}/api/trash/empty
+Authorization: Bearer {{token}}
+
+HTTP 200
