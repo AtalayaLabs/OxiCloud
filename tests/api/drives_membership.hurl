@@ -805,6 +805,32 @@ editor_created_folder_id: jsonpath "$.id"
 jsonpath "$.name" == "editor-created-folder"
 
 
+# 27c — Bob links a file while he may share it. Later edits need the right to
+#       share at that time; deleting his own link always works.
+PATCH {{base_url}}/api/drives/{{team_drive_id}}/members/user/{{bob_user_id}}
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{ "role": "owner" }
+
+HTTP 200
+
+POST {{base_url}}/api/shares
+Authorization: Bearer {{bob_token}}
+Content-Type: application/json
+{ "item_id": "{{bob_editor_upload_id}}", "item_type": "file", "password": "BobLinkPass1!" }
+
+HTTP 201
+[Captures]
+bob_link_id: jsonpath "$.id"
+
+PUT {{base_url}}/api/shares/{{bob_link_id}}
+Authorization: Bearer {{bob_token}}
+Content-Type: application/json
+{ "max_downloads": 5 }
+
+HTTP 200
+
+
 # ─────────────────────────────────────────────────────────────
 # Step 28 — Viewer CAN read content in the drive (positive).
 #           Demote Bob back to Viewer, then confirm he can still
@@ -822,6 +848,28 @@ GET {{base_url}}/api/folders/{{team_root_folder_id}}
 Authorization: Bearer {{bob_token}}
 
 HTTP 200
+
+
+# 28b — See 27c: as a Viewer, Bob no longer changes his link…
+PUT {{base_url}}/api/shares/{{bob_link_id}}
+Authorization: Bearer {{bob_token}}
+Content-Type: application/json
+{ "password": "" }
+
+HTTP 403
+
+GET {{base_url}}/api/shares/{{bob_link_id}}
+Authorization: Bearer {{bob_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.has_password" == true
+
+# …but may still delete it.
+DELETE {{base_url}}/api/shares/{{bob_link_id}}
+Authorization: Bearer {{bob_token}}
+
+HTTP 204
 
 
 # ─────────────────────────────────────────────────────────────

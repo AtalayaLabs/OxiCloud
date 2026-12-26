@@ -181,6 +181,24 @@ impl ShareService {
         self.password_hasher.hash_password(password).await
     }
 
+    /// Only who may share the item now may create or change a link to it.
+    async fn require_share_right(
+        &self,
+        caller_id: Uuid,
+        item_type: &ShareItemType,
+        item_id: &str,
+    ) -> Result<(), DomainError> {
+        let item_id = Uuid::parse_str(item_id)
+            .map_err(|_| ShareServiceError::Validation("Invalid item UUID".to_string()))?;
+        let resource = match item_type {
+            ShareItemType::File => Resource::File(item_id),
+            ShareItemType::Folder => Resource::Folder(item_id),
+        };
+        self.authorization
+            .require(Subject::User(caller_id), Permission::Share, resource)
+            .await
+    }
+
     /// Fetch a share and verify that `requester_id` owns it.
     ///
     /// SECURITY: returns `NotFound` (not `Forbidden`) when the share exists
@@ -350,18 +368,7 @@ impl ShareUseCase for ShareService {
         // `owner` and `editor` role_grants only. `require` returns
         // `not_found` on denial (anti-enum, matches the shape used
         // by every other share route). See `docs/plan/authz_audit/`.
-        let item_uuid_for_authz = Uuid::parse_str(&dto.item_id)
-            .map_err(|_| ShareServiceError::Validation("Invalid item UUID".to_string()))?;
-        let resource_for_authz = match item_type {
-            ShareItemType::File => Resource::File(item_uuid_for_authz),
-            ShareItemType::Folder => Resource::Folder(item_uuid_for_authz),
-        };
-        self.authorization
-            .require(
-                Subject::User(user_id),
-                Permission::Share,
-                resource_for_authz,
-            )
+        self.require_share_right(user_id, &item_type, &dto.item_id)
             .await?;
 
         // D5: `forbid_public_links` policy gate. The drive owner can
@@ -560,6 +567,11 @@ impl ShareUseCase for ShareService {
     ) -> Result<ShareDto, DomainError> {
         // SECURITY: ownership-verified lookup — prevents IDOR
         let mut share = self.fetch_owned_share(id, requester_id).await?;
+
+        // The creator may have lost the right to share since. Deleting the
+        // link stays possible, that only takes access away.
+        self.require_share_right(requester_id, share.item_type(), share.item_id())
+            .await?;
 
         // Update password if provided (async, semaphore-bounded)
         if let Some(password) = dto.password {

@@ -200,6 +200,7 @@ pub async fn get_user_shares(
     request_body = UpdateShareDto,
     responses(
         (status = 200, description = "Share updated", body = crate::application::dtos::share_dto::ShareDto),
+        (status = 403, description = "The caller may no longer share the item", body = crate::interfaces::errors::ApiErrorBody),
         (status = 404, description = "Share not found", body = crate::interfaces::errors::ApiErrorBody)
     ),
     tag = "shares"
