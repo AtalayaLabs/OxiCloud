@@ -6781,6 +6781,14 @@ export type UnreadCountDto = {
     unread_count: number;
 };
 
+export type UnsavedTextDto = {
+    /**
+     * Names the text when confirming it.
+     */
+    hash: string;
+    text: string;
+};
+
 /**
  * Request body for updating an address book.
  */
@@ -13331,6 +13339,99 @@ export type UploadThumbnailResponses = {
 };
 
 export type UploadThumbnailResponse = UploadThumbnailResponses[keyof UploadThumbnailResponses];
+
+export type ConfirmUnsavedTextData = {
+    body?: never;
+    path: {
+        /**
+         * File ID
+         */
+        id: string;
+    };
+    query: {
+        /**
+         * `hash` of the text that has been stored.
+         */
+        hash: string;
+    };
+    url: '/api/files/{id}/unsaved-text';
+};
+
+export type ConfirmUnsavedTextErrors = {
+    /**
+     * Unauthenticated
+     */
+    401: ApiErrorBody;
+    /**
+     * The caller may not write to the file
+     */
+    403: ApiErrorBody;
+    /**
+     * File not found, or no unsaved text with this hash
+     */
+    404: ApiErrorBody;
+    /**
+     * Collaborative editing is disabled
+     */
+    503: ApiErrorBody;
+};
+
+export type ConfirmUnsavedTextError = ConfirmUnsavedTextErrors[keyof ConfirmUnsavedTextErrors];
+
+export type ConfirmUnsavedTextResponses = {
+    /**
+     * Confirmed: exactly this text is stored elsewhere and is dropped here
+     */
+    204: void;
+};
+
+export type ConfirmUnsavedTextResponse = ConfirmUnsavedTextResponses[keyof ConfirmUnsavedTextResponses];
+
+export type GetUnsavedTextData = {
+    body?: never;
+    path: {
+        /**
+         * File ID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/files/{id}/unsaved-text';
+};
+
+export type GetUnsavedTextErrors = {
+    /**
+     * Unauthenticated
+     */
+    401: ApiErrorBody;
+    /**
+     * The caller may not write to the file
+     */
+    403: ApiErrorBody;
+    /**
+     * File not found or not accessible
+     */
+    404: ApiErrorBody;
+    /**
+     * Collaborative editing is disabled
+     */
+    503: ApiErrorBody;
+};
+
+export type GetUnsavedTextError = GetUnsavedTextErrors[keyof GetUnsavedTextErrors];
+
+export type GetUnsavedTextResponses = {
+    /**
+     * The oldest text that never reached the file; stays until confirmed
+     */
+    200: UnsavedTextDto;
+    /**
+     * Nothing unsaved
+     */
+    204: void;
+};
+
+export type GetUnsavedTextResponse = GetUnsavedTextResponses[keyof GetUnsavedTextResponses];
 
 export type ListRootFoldersData = {
     body?: never;

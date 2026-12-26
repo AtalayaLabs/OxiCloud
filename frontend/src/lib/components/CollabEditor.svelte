@@ -102,7 +102,10 @@
 
 	import { CollabDoc, type SyncState } from '$lib/collab/collabDoc';
 	import { messageBus } from '$lib/message-bus/client.svelte';
+	import { drives } from '$lib/stores/drives.svelte';
 	import { session } from '$lib/stores/session.svelte';
+	import log from 'loglevel';
+	import { confirmUnsavedText, getUnsavedText } from '$lib/api/endpoints/collab';
 	import { deleteFile, getFile, uploadFile } from '$lib/api/endpoints/files';
 	import type { FileItem } from '$lib/api/types';
 	// Aliased: this module already binds `t` to CodeMirror's highlight
@@ -135,17 +138,25 @@
 		/** Flipped once the user deletes the copy, so the banner stops
 		 *  offering a file that is gone. */
 		deleted: boolean;
+		/** The text itself, to copy by hand when storing it failed. */
+		text: string;
+		/** Waits on the server, not in this editor: the file is usable. */
+		offered: boolean;
+		/** Somebody replaced the file, as opposed to the server refusing
+		 *  the text (access withdrawn, document too large). */
+		externalWrite: boolean;
 	}
 
 	/**
-	 * `notes.md` → `notes.conflict-2026-09-23T14-05-33.md`.
+	 * `notes.md` → `notes.conflict-2026-09-23T14-05-33-123.md`. Milliseconds,
+	 * because one conflict can leave two copies.
 	 *
 	 * Extension preserved so the copy opens in the same editor and
 	 * keeps its syntax highlighting; the marker goes before it, where
 	 * it cannot change how the file is handled.
 	 */
 	function conflictCopyName(original: string, now: Date): string {
-		const stamp = now.toISOString().slice(0, 19).replace(/:/g, '-');
+		const stamp = now.toISOString().slice(0, 23).replace(/[:.]/g, '-');
 		const dot = original.lastIndexOf('.');
 		// `dot <= 0` covers "no extension" and dotfiles like `.env`,
 		// where the leading dot is part of the name, not a suffix.
@@ -363,8 +374,11 @@
 		 *  rather than in a bar of their own means the editor chrome
 		 *  stays two bars deep, like the office editor's. */
 		toolbar?: Snippet;
+		/** The server will not open this file for co-editing, it is too large.
+		 *  Not called while a message about unsaved text is on screen. */
+		onTooLarge?: (fileId: string) => void;
 	}
-	let { fileId, filename, toolbar }: Props = $props();
+	let { fileId, filename, toolbar, onTooLarge }: Props = $props();
 
 	/** Who else has this file open, from the awareness registry. */
 	interface Peer {
@@ -384,6 +398,15 @@
 
 	let syncState = $state<SyncState>('idle');
 	let conflict = $state<ConflictState | null>(null);
+	/** The text on screen may exist nowhere else: keep the editor mounted. */
+	let unsaved = $state(false);
+	/** The refused file. Reported once no message is on screen any more. */
+	let tooLarge = $state<string | null>(null);
+	$effect(() => {
+		if (tooLarge === fileId && !conflict && !unsaved) onTooLarge?.(fileId);
+	});
+	/** Bumped to open the document again from scratch. */
+	let attempt = $state(0);
 
 	/**
 	 * Preserve the editor's text as a sibling file after the server
@@ -394,7 +417,14 @@
 	 * audit and the lifecycle hooks all apply exactly as they would to
 	 * any other new file; nothing here is a privileged back door.
 	 */
-	async function saveConflictCopy(fileId: string, name: string | undefined, text: string) {
+	async function saveConflictCopy(
+		fileId: string,
+		name: string | undefined,
+		text: string,
+		externalWrite: boolean,
+		offered = false
+	): Promise<boolean> {
+		if (!offered) unsaved = true;
 		// The filename prop is optional (the standalone /collab route
 		// mounts without it), so fall back to the server's copy.
 		let originalName = name;
@@ -404,20 +434,83 @@
 			originalName ??= file.name;
 			folderId = file.folder_id ?? null;
 		} catch {
-			// Non-fatal: an unknown folder still uploads, to the root.
+			// Non-fatal: the copy then goes to our own drive.
 			// Losing the text matters; losing its location does not.
 		}
 		const copyName = conflictCopyName(originalName ?? 'document.txt', new Date());
 		try {
-			const copy = await uploadFile(folderId, new File([text], copyName, { type: 'text/plain' }));
-			conflict = { copyName, copy, error: false, deleted: false };
+			const file = new File([text], copyName, { type: 'text/plain' });
+			// Without write access to that folder, keep the copy in our own drive.
+			const copy = await (folderId ? uploadFile(folderId, file) : Promise.reject()).catch(
+				async () => uploadFile(await ownRootFolder(), file)
+			);
+			showConflict(fileId, {
+				copyName,
+				copy,
+				error: false,
+				deleted: false,
+				text,
+				offered,
+				externalWrite
+			});
+			return true;
 		} catch {
 			// The buffer is now the ONLY place this text exists. Say so
 			// instead of letting the banner imply it was saved — the
 			// editor keeps rendering the content, so the user can still
 			// copy it out by hand.
-			conflict = { copyName, copy: null, error: true, deleted: false };
+			showConflict(fileId, {
+				copyName,
+				copy: null,
+				error: true,
+				deleted: false,
+				text,
+				offered,
+				externalWrite
+			});
+			return false;
 		}
+	}
+
+	/** A success never covers text that is only in this editor, nor shows up
+	 *  in another file. A failure always shows. */
+	function showConflict(fileId: string, next: ConflictState) {
+		const onlyHere = conflict?.error && !conflict.offered;
+		if (next.error || (!onlyHere && fileId === openFileId)) conflict = next;
+	}
+
+	/** Texts this editor has dealt with. A copy that failed once is not tried
+	 *  again until the file is opened anew. */
+	const handledTexts: string[] = [];
+	/** The file shown now; answers for an earlier one are dropped. */
+	let openFileId = '';
+	let rescue: Promise<void> | undefined;
+
+	/** Store what never reached the file as a copy, then let the server drop
+	 *  it. Without the confirmation it is offered again on the next open: a
+	 *  second copy is better than a lost text. */
+	async function rescueUnsavedTexts(fileId: string, name: string | undefined, stored?: string) {
+		try {
+			for (;;) {
+				const waiting = await getUnsavedText(fileId);
+				if (!waiting || handledTexts.includes(waiting.hash) || fileId !== openFileId) return;
+				handledTexts.push(waiting.hash);
+				const safe =
+					waiting.text === stored ||
+					(await saveConflictCopy(fileId, name, waiting.text, true, true));
+				if (!safe) return;
+				await confirmUnsavedText(fileId, waiting.hash);
+			}
+		} catch (e) {
+			log
+				.getLogger('oxi:collab')
+				.warn('unsaved text not confirmed, it will be offered again', { fileId, error: e });
+		}
+	}
+
+	async function ownRootFolder(): Promise<string | null> {
+		const own = (await drives.load()).find((d) => d.default_for_user);
+		return own?.root_folder_id ?? null;
 	}
 
 	/** Navigate to the saved copy, opening it in the viewer. */
@@ -471,7 +564,11 @@
 	 *  the user "syncing…" when the underlying transport has given
 	 *  up. Denied stays terminal (that's already a permanent state). */
 	const displayState = $derived<SyncState>(
-		messageBus.state === 'unavailable' && syncState !== 'denied' ? 'unavailable' : syncState
+		messageBus.state === 'unavailable' && syncState !== 'denied'
+			? 'unavailable'
+			: syncState === 'synced' && messageBus.state !== 'connected'
+				? 'disconnected'
+				: syncState
 	);
 
 	/** Tooltip for the state badge — the visible cue is the icon. */
@@ -489,7 +586,7 @@
 			? 'check-circle'
 			: displayState === 'syncing'
 				? 'circle-notch'
-				: displayState === 'disconnected'
+				: displayState === 'disconnected' || displayState === 'unavailable'
 					? 'exclamation-triangle'
 					: 'clock'
 	);
@@ -538,10 +635,21 @@
 	// mount aborts without touching a container that now belongs to
 	// a new fileId's mount.
 	$effect(() => {
-		if (!container) return;
-		const currentFileId = fileId;
-		const currentFilename = filename;
-		const currentContainer = container;
+		void attempt;
+		const target = container;
+		const id = fileId;
+		const name = filename;
+		if (!target) return;
+		// Untracked: connecting reads the connection state, and a dropped
+		// socket would remount the editor and throw the typed text away.
+		return untrack(() => mountEditor(target, id, name));
+	});
+
+	function mountEditor(
+		currentContainer: HTMLDivElement,
+		currentFileId: string,
+		currentFilename: string | undefined
+	) {
 		let cancelled = false;
 
 		// Kick the CollabDoc synchronously — it doesn't need the
@@ -553,18 +661,40 @@
 		// type into a new file for the sub-second window between
 		// mount and the fresh subscribe ack.
 		canWrite = false;
+		if (openFileId !== currentFileId) {
+			conflict = null;
+			unsaved = false;
+			tooLarge = null;
+			handledTexts.length = 0;
+		}
+		openFileId = currentFileId;
 
 		collab = new CollabDoc({
 			fileId: currentFileId,
 			onSyncStateChange: (s) => {
 				syncState = s;
 			},
-			onExternalWriteConflict: () => {
+			onExternalWriteConflict: (unsent) => {
 				// Capture the buffer synchronously, before any await:
 				// the doc is about to stop receiving updates and the
 				// component may unmount underneath us.
+				const rescued = unsent ? (collab?.yText().toString() ?? '') : '';
+				void (async () => {
+					const saved =
+						rescued !== '' &&
+						(await saveConflictCopy(currentFileId, currentFilename, rescued, true));
+					// If even this failed, the message stays: the editor has the
+					// newest text, and the server offers its own next time.
+					if (saved || rescued === '')
+						await rescueUnsavedTexts(currentFileId, currentFilename, rescued);
+				})();
+			},
+			onUnsaved: () => {
 				const rescued = collab?.yText().toString() ?? '';
-				void saveConflictCopy(currentFileId, currentFilename, rescued);
+				void saveConflictCopy(currentFileId, currentFilename, rescued, false);
+			},
+			onStale: () => {
+				attempt += 1;
 			},
 			onCapabilities: (caps) => {
 				// Record the permission only. Pushing it into the live
@@ -574,6 +704,14 @@
 				// reconfigure driven from this callback alone would
 				// leave the editor writable on a doc that never synced.
 				canWrite = caps.canWrite;
+				if (caps.canWrite) rescue = rescueUnsavedTexts(currentFileId, currentFilename);
+			},
+			onTooLarge: () => {
+				void (async () => {
+					await rescue;
+					await rescueUnsavedTexts(currentFileId, currentFilename);
+					if (!cancelled) tooLarge = currentFileId;
+				})();
 			}
 		});
 		collab.connect();
@@ -769,7 +907,7 @@
 			readOnlyCompartment = undefined;
 			reconfigureReadOnly = undefined;
 		};
-	});
+	}
 
 	// Extra defence for hot-module-reload / rare unmount paths where
 	// $effect cleanup somehow doesn't fire — Svelte's onDestroy is a
@@ -781,7 +919,7 @@
 </script>
 
 <div class="collab-editor">
-	{#if displayState === 'denied'}
+	{#if displayState === 'denied' && !unsaved}
 		<!-- Terminal state — no editor. Anti-enum: message covers
 		     "no Read grant" AND "unknown file" without leaking which. -->
 		<div class="collab-editor__denied">
@@ -789,7 +927,7 @@
 			<h2>Can't open this file</h2>
 			<p>You don't have access to it, or it doesn't exist.</p>
 		</div>
-	{:else if displayState === 'unavailable'}
+	{:else if displayState === 'unavailable' && syncState !== 'synced' && !unsaved}
 		<!-- Circuit breaker tripped — server is unreachable. The bus
 		     client stopped auto-retrying; only a user action can
 		     re-arm it. Refreshing the page is the simplest way. -->
@@ -852,6 +990,27 @@
 				{/if}
 			</div>
 		</div>
+		{#if displayState === 'unavailable'}
+			<div class="collab-editor__conflict" role="alert" data-testid="collab-editor-offline">
+				<p class="collab-editor__conflict-body">
+					{tr(
+						'collab.offline.body',
+						undefined,
+						'The connection is lost. Keep this page open: changes made here are only sent once it is back.'
+					)}
+				</p>
+				<div class="collab-editor__conflict-actions">
+					<button
+						type="button"
+						class="collab-editor__conflict-btn collab-editor__conflict-btn--primary"
+						onclick={() => messageBus.reconnect()}
+						data-testid="collab-editor-reconnect-btn"
+					>
+						{tr('collab.offline.reconnect', undefined, 'Connect again')}
+					</button>
+				</div>
+			</div>
+		{/if}
 		{#if conflict}
 			<!-- Every action names WHICH file it acts on. With two
 			     versions on screen, "delete it" / "reload" are
@@ -859,16 +1018,35 @@
 			     one. -->
 			<div class="collab-editor__conflict" role="alert" data-testid="collab-editor-conflict">
 				<p class="collab-editor__conflict-title">
-					{tr('collab.conflict.title', undefined, 'This file was changed by someone else')}
+					{conflict.externalWrite
+						? tr('collab.conflict.title', undefined, 'This file was changed by someone else')
+						: tr(
+								'collab.conflict.refused_title',
+								undefined,
+								'Your changes could not be saved to this file'
+							)}
 				</p>
 				{#if conflict.error}
 					<p class="collab-editor__conflict-body">
-						{tr(
-							'collab.conflict.save_failed',
-							undefined,
-							'Your unsaved changes could NOT be saved automatically. They exist only in this editor — copy them somewhere safe before leaving this page.'
-						)}
+						{conflict.offered
+							? tr(
+									'collab.conflict.offer_failed',
+									undefined,
+									'Earlier changes never reached this file, and a copy of them could not be saved. You can copy them here. They will be offered again the next time you open the file.'
+								)
+							: tr(
+									'collab.conflict.save_failed',
+									undefined,
+									'Your unsaved changes could NOT be saved automatically. They exist only in this editor — copy them somewhere safe before leaving this page.'
+								)}
 					</p>
+					<textarea
+						class="collab-editor__conflict-text"
+						readonly
+						rows="6"
+						aria-label={tr('collab.conflict.text_label', undefined, 'Unsaved text')}
+						data-testid="collab-editor-conflict-text">{conflict.text}</textarea
+					>
 				{:else if conflict.deleted}
 					<p class="collab-editor__conflict-body">
 						{tr('collab.conflict.deleted', { name: conflict.copyName }, 'Deleted {{name}}.')}
@@ -902,17 +1080,27 @@
 							{tr('collab.conflict.delete_copy', undefined, 'Delete my saved copy')}
 						</button>
 					{/if}
-					<button
-						type="button"
-						class="collab-editor__conflict-btn collab-editor__conflict-btn--primary"
-						onclick={() => location.reload()}
-					>
-						{tr(
-							'collab.conflict.open_current',
-							{ name: filename ?? '' },
-							"Discard what's on screen and open the updated {{name}}"
-						)}
-					</button>
+					{#if conflict.offered}
+						<button
+							type="button"
+							class="collab-editor__conflict-btn collab-editor__conflict-btn--primary"
+							onclick={() => (conflict = null)}
+						>
+							{tr('common.close', undefined, 'Close')}
+						</button>
+					{:else}
+						<button
+							type="button"
+							class="collab-editor__conflict-btn collab-editor__conflict-btn--primary"
+							onclick={() => location.reload()}
+						>
+							{tr(
+								'collab.conflict.open_current',
+								{ name: filename ?? '' },
+								"Discard what's on screen and open the updated {{name}}"
+							)}
+						</button>
+					{/if}
 				</div>
 			</div>
 		{/if}
@@ -1037,6 +1225,13 @@
 		font-family: var(--font-mono, monospace);
 		word-break: break-all;
 		color: var(--color-text);
+	}
+
+	.collab-editor__conflict-text {
+		width: 100%;
+		font-family: var(--font-mono, monospace);
+		color: var(--color-text);
+		background: var(--color-bg);
 	}
 
 	.collab-editor__conflict-actions {

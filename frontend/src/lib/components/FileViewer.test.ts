@@ -147,6 +147,20 @@ it('moves the actions into the editor row for a collab-editable file', async () 
 	cfg.features.markdown_collab = false;
 });
 
+// The size cap for co-editing is a server setting, so the server decides. The
+// editor would sit there disconnected; the plain preview still works.
+it('shows the plain preview once the server refuses a file as too large', async () => {
+	cfg.features.markdown_collab = true;
+	af.mockResolvedValue({ ok: true, text: async () => 'a very long log' });
+	render(FileViewer, {
+		props: { open: true, file: file({ name: 'big.md', mime_type: 'text/markdown' }) }
+	});
+	await fireEvent.click(await screen.findByTestId('collab-editor-stub-too-large'));
+	await screen.findByText('a very long log');
+	expect(screen.queryByTestId('collab-editor-stub')).toBeNull();
+	cfg.features.markdown_collab = false;
+});
+
 // A public-share visitor holds an anonymous session, and anonymous
 // sessions never get a WebSocket — `POST /api/rt/ticket` is off their
 // allowlist by design. Mounting the collaborative editor for them

@@ -175,6 +175,9 @@
 		}
 	}
 
+	/** Refused by the server as too large for co-editing: show the preview. */
+	let tooLargeId = $state<string | null>(null);
+
 	/**
 	 * Whether to hand this file to the collaborative editor rather than
 	 * the plain text preview.
@@ -203,12 +206,14 @@
 			session.isAuthenticated &&
 			serverConfig.loaded &&
 			serverConfig.features.markdown_collab === true &&
+			file.id !== tooLargeId &&
 			(kindOf(file) === 'text' || TEXTY_EXT_RE.test(file.name))
 	);
 
 	function close() {
 		open = false;
 		textContent = '';
+		tooLargeId = null;
 		zoom = 1;
 		pdfError = false;
 		onrefresh?.();
@@ -437,7 +442,11 @@
 					     lands in `kind === 'other'` and would otherwise
 					     miss the text branch. -->
 					<div class="fv__collab">
-						<CollabEditor fileId={file.id} filename={file.name}>
+						<CollabEditor
+							fileId={file.id}
+							filename={file.name}
+							onTooLarge={(id) => (tooLargeId = id)}
+						>
 							{#snippet toolbar()}
 								<!-- Icon-only: this row belongs to the document, not to the
 								     chrome, so the tools stay out of the way. Names live in

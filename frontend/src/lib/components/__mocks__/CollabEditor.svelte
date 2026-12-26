@@ -9,10 +9,14 @@
 		fileId: string;
 		filename?: string;
 		toolbar?: Snippet;
+		onTooLarge?: (fileId: string) => void;
 	}
-	let { toolbar }: Props = $props();
+	let { fileId, toolbar, onTooLarge }: Props = $props();
 </script>
 
 <div data-testid="collab-editor-stub">
 	{@render toolbar?.()}
+	<button data-testid="collab-editor-stub-too-large" onclick={() => onTooLarge?.(fileId)}
+		>too large</button
+	>
 </div>

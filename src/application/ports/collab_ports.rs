@@ -52,11 +52,13 @@ pub struct StoredDocSession {
     /// the last compaction. The service compacts (re-serialises `state`
     /// as a single snapshot) when this passes the configured threshold.
     pub updates_since_snapshot: i32,
-    /// Content hash of the last successful flush-to-blob write. `None`
-    /// on rows that have never been flushed (freshly-seeded from a blob
-    /// whose text has not yet been rewritten). Compared against the
+    /// Content hash of the text that is known to be in the file: the seed,
+    /// then every successful flush. Compared against the
     /// current CRDT text hash to short-circuit no-op flushes.
     pub last_flushed_content_hash: Option<String>,
+    /// The file blob `state` was seeded from or last flushed to. `None` on
+    /// rows older than the column.
+    pub blob_hash: Option<String>,
     pub last_flushed_at: Option<DateTime<Utc>>,
     pub last_activity_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
@@ -78,11 +80,12 @@ pub trait DocSessionRepository: Send + Sync + 'static {
     /// and reset `updates_since_snapshot` to 0. Called after
     /// compaction — the whole snapshot rotates atomically. Bumps
     /// `last_activity_at` to `NOW()`.
-    async fn save_snapshot(
+    async fn save_snapshot<'a>(
         &self,
         file_id: Uuid,
         state: &[u8],
         state_vector: &[u8],
+        blob_hash: Option<&'a str>,
     ) -> Result<(), DomainError>;
 
     /// Bump `updates_since_snapshot` and `last_activity_at`. Called
@@ -93,7 +96,29 @@ pub trait DocSessionRepository: Send + Sync + 'static {
     /// Stamp `last_flushed_content_hash` + `last_flushed_at` after a
     /// successful blob write. Elides on the flush path when the CRDT
     /// text hash matches the stamped value (no-op flush).
-    async fn record_flush(&self, file_id: Uuid, content_hash: &str) -> Result<(), DomainError>;
+    async fn record_flush<'a>(
+        &self,
+        file_id: Uuid,
+        content_hash: &str,
+        blob_hash: Option<&'a str>,
+    ) -> Result<(), DomainError>;
+
+    /// Put text aside that cannot go into its file. Idempotent per text.
+    async fn keep_unsaved_text(
+        &self,
+        file_id: Uuid,
+        text_hash: &str,
+        text: &str,
+    ) -> Result<(), DomainError>;
+
+    /// The oldest text put aside for this file, with its hash.
+    async fn oldest_unsaved_text(
+        &self,
+        file_id: Uuid,
+    ) -> Result<Option<(String, String)>, DomainError>;
+
+    /// `false` = there is no such text (any more).
+    async fn drop_unsaved_text(&self, file_id: Uuid, text_hash: &str) -> Result<bool, DomainError>;
 
     /// Remove the row for `file_id`. Called by idle-GC after a final
     /// flush, and by the file-delete cascade path (though the FK's
@@ -131,7 +156,15 @@ pub trait DocSessionRepository: Send + Sync + 'static {
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait DocContentReader: Send + Sync + 'static {
-    async fn read_content(&self, caller_id: Uuid, file_id: Uuid) -> Result<Vec<u8>, DomainError>;
+    /// `Ok(None)` when the content is larger than `max_bytes`. Must check the
+    /// recorded size before reading, and must never buffer past the limit
+    /// even when the recorded size is wrong.
+    async fn read_content(
+        &self,
+        caller_id: Uuid,
+        file_id: Uuid,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, DomainError>;
 
     /// The blob hash the file row currently points at, without
     /// streaming the content.

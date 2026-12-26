@@ -34,6 +34,7 @@ import type { RtWriteDeniedParams } from './frames';
 import type RtEventParams from '$lib/api/generated/asyncapi/RtEventParams';
 import type RtRevokedParams from '$lib/api/generated/asyncapi/RtRevokedParams';
 import {
+	isTransientSubscribeError,
 	parsePortMessage,
 	type LogLevel,
 	type LogMessage,
@@ -417,25 +418,8 @@ export class SharedWorkerBridge implements MessageBusClient {
 					// reconnect, causing folder reloads and collab
 					// editor flapping.
 					//
-					// Mirrors the per-tab client's `#failSubscribe`
-					// discriminator (`err.message === 'ws_closed' |
-					// 'not_connected' | 'send_failed'`). Adds
-					// `'reconnect'` and `'bridge_closed'` because the
-					// transport's aggressive reset throws those on
-					// pending topic waiters when manually re-armed.
-					//
-					// Plain Set — short-lived local lookup, not
-					// reactive state.
-					// eslint-disable-next-line svelte/prefer-svelte-reactivity
-					const transientMsgs = new Set([
-						'ws_closed',
-						'not_connected',
-						'send_failed',
-						'reconnect',
-						'bridge_closed'
-					]);
-					const msg = err?.message;
-					if (typeof msg === 'string' && transientMsgs.has(msg)) {
+					// Mirrors the per-tab client's `#failSubscribe`.
+					if (isTransientSubscribeError(err?.message)) {
 						busLog.debug('subscribe interrupted by transport — will replay on reconnect', {
 							topic,
 							error: err
