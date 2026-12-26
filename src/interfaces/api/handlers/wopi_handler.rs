@@ -23,11 +23,13 @@ use std::sync::Arc;
 use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::application::ports::file_ports::{FileRetrievalUseCase, FileUploadUseCase};
 use crate::application::services::wopi_lock_service::WopiLockService;
-use crate::application::services::wopi_token_service::WopiTokenService;
+use crate::application::services::wopi_token_service::{WopiTokenClaims, WopiTokenService};
+use crate::domain::entities::presented_token::PresentedToken;
 use crate::domain::repositories::drive_repository::DriveRepository;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::infrastructure::services::pg_acl_engine::PgAclEngine;
 use crate::infrastructure::services::wopi_discovery_service::WopiDiscoveryService;
+use crate::interfaces::middleware::user::{LiveRole, indeterminate_app_error, resolve_live_role};
 
 /// Shared state for WOPI handlers.
 #[derive(Clone)]
@@ -105,23 +107,66 @@ async fn require_wopi_perm(
     Ok((caller_uuid, file_uuid))
 }
 
+/// Authenticate a WOPI request: a valid token for THIS file, whose account
+/// is still active and has not revoked all its sessions since the mint. The
+/// token is checked locally, so without the live lookup a deactivated user
+/// kept reading and saving until it expired.
+async fn authenticate_wopi(
+    state: &WopiState,
+    access_token: &str,
+    file_id: &str,
+) -> Result<WopiTokenClaims, StatusCode> {
+    let reject = |reason: &'static str| {
+        tracing::info!(
+            target: "audit",
+            event = "wopi.token_rejected",
+            reason = reason,
+            file_id = %file_id,
+            "👮🏻‍♂️ WOPI request rejected",
+        );
+        StatusCode::UNAUTHORIZED
+    };
+    let claims = state
+        .token_service
+        .validate_token(access_token)
+        .map_err(|_| reject("invalid_or_expired"))?;
+    if claims.file_id != file_id {
+        return Err(reject("file_mismatch"));
+    }
+    let caller_id = uuid::Uuid::parse_str(&claims.sub).map_err(|_| reject("bad_subject"))?;
+    let auth = state
+        .app_state
+        .auth_service
+        .as_ref()
+        .ok_or_else(|| reject("auth_unavailable"))?;
+    // Audits its own refusals. No `sid` in a WOPI token: a plain logout does
+    // not cut off a save in progress, the token just runs out.
+    match resolve_live_role(
+        auth.auth_application_service.as_ref(),
+        caller_id,
+        "user",
+        PresentedToken::from_claims(claims.iat, None),
+    )
+    .await
+    {
+        LiveRole::Active(_) => Ok(claims),
+        LiveRole::Revoked => Err(StatusCode::UNAUTHORIZED),
+        LiveRole::Indeterminate { retryable } => {
+            Err(indeterminate_app_error(retryable).status_code)
+        }
+    }
+}
+
 /// GET /wopi/files/{file_id} — CheckFileInfo
 async fn check_file_info(
     Path(file_id): Path<String>,
     Query(token_query): Query<WopiTokenQuery>,
     State(state): State<WopiState>,
 ) -> Response {
-    let claims = match state
-        .token_service
-        .validate_token(&token_query.access_token)
-    {
+    let claims = match authenticate_wopi(&state, &token_query.access_token, &file_id).await {
         Ok(c) => c,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(status) => return status.into_response(),
     };
-
-    if claims.file_id != file_id {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
 
     // Redemption-time authz: even with a valid token, the caller must
     // still hold Read on this file. Catches revoked-grant-mid-session.
@@ -212,17 +257,10 @@ async fn get_file(
     Query(token_query): Query<WopiTokenQuery>,
     State(state): State<WopiState>,
 ) -> Response {
-    let claims = match state
-        .token_service
-        .validate_token(&token_query.access_token)
-    {
+    let claims = match authenticate_wopi(&state, &token_query.access_token, &file_id).await {
         Ok(c) => c,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(status) => return status.into_response(),
     };
-
-    if claims.file_id != file_id {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
 
     // Redemption-time authz — see require_wopi_perm docstring.
     if let Err(status) = require_wopi_perm(
@@ -263,15 +301,12 @@ async fn put_file(
     State(state): State<WopiState>,
     req: Request<Body>,
 ) -> Response {
-    let claims = match state
-        .token_service
-        .validate_token(&token_query.access_token)
-    {
+    let claims = match authenticate_wopi(&state, &token_query.access_token, &file_id).await {
         Ok(c) => c,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(status) => return status.into_response(),
     };
 
-    if claims.file_id != file_id || !claims.can_write {
+    if !claims.can_write {
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
@@ -327,25 +362,9 @@ async fn put_file(
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
 
-    // ── Streaming ingest: body → CDC chunk store (no temp file) ──
-    let content_type = file.mime_type.clone();
-    let ingested = match crate::interfaces::upload_ingest::ingest_body_to_cas(
-        req.into_body(),
-        &state.app_state.core.blob_handler,
-        &file.name,
-        &content_type,
-        usize::MAX,
-    )
-    .await
-    {
-        Ok(ingested) => ingested,
-        Err(e) => {
-            tracing::error!("WOPI PutFile: ingest failed: {}", e.message);
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-
-    // ── Atomic store: swap the file row onto the ingested blob ──
+    // Resolved before the ingest: once the blob is stored, only the upload
+    // service may bail out, because it is the one that releases it.
+    //
     // `drive_id` scopes the path-based lookups in
     // `update_file_streaming_with_perms` post-D0.
     //
@@ -400,6 +419,26 @@ async fn put_file(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+
+    // ── Streaming ingest: body → CDC chunk store (no temp file) ──
+    let content_type = file.mime_type.clone();
+    let ingested = match crate::interfaces::upload_ingest::ingest_body_to_cas(
+        req.into_body(),
+        &state.app_state.core.blob_handler,
+        &file.name,
+        &content_type,
+        state.app_state.core.config.storage.max_upload_size,
+    )
+    .await
+    {
+        Ok(ingested) => ingested,
+        Err(e) => {
+            tracing::error!("WOPI PutFile: ingest failed: {}", e.message);
+            return put_file_error_status(e.status_code).into_response();
+        }
+    };
+
+    // ── Atomic store: swap the file row onto the ingested blob ──
     let result = state
         .app_state
         .applications
@@ -419,8 +458,21 @@ async fn put_file(
         Ok(_file_dto) => StatusCode::OK.into_response(),
         Err(e) => {
             tracing::error!("WOPI PutFile failed: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            put_file_error_status(crate::interfaces::errors::AppError::from(e).status_code)
+                .into_response()
         }
+    }
+}
+
+/// PutFile only documents 413 for "will not store this much", so a full
+/// drive (507 on our other doors) is reported that way too. Everything else
+/// stays a 500, which editors treat as "keep the document and retry".
+fn put_file_error_status(status: StatusCode) -> StatusCode {
+    match status {
+        StatusCode::PAYLOAD_TOO_LARGE | StatusCode::INSUFFICIENT_STORAGE => {
+            StatusCode::PAYLOAD_TOO_LARGE
+        }
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -431,17 +483,10 @@ async fn file_operations(
     headers: HeaderMap,
     State(state): State<WopiState>,
 ) -> Response {
-    let claims = match state
-        .token_service
-        .validate_token(&token_query.access_token)
-    {
+    let claims = match authenticate_wopi(&state, &token_query.access_token, &file_id).await {
         Ok(c) => c,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(status) => return status.into_response(),
     };
-
-    if claims.file_id != file_id {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
 
     // Every lock op mutates shared state (LOCK / UNLOCK / REFRESH_LOCK
     // change the lock; GET_LOCK reads it but the read is only useful
@@ -724,17 +769,10 @@ async fn host_page(
     Query(token_query): Query<WopiTokenQuery>,
     State(state): State<WopiState>,
 ) -> Response {
-    let claims = match state
-        .token_service
-        .validate_token(&token_query.access_token)
-    {
+    let claims = match authenticate_wopi(&state, &token_query.access_token, &file_id).await {
         Ok(c) => c,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(status) => return status.into_response(),
     };
-
-    if claims.file_id != file_id {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
 
     // Re-verify ownership even though the token was valid — defence in depth.
     let requested_action = if claims.can_write { "edit" } else { "view" };
@@ -782,12 +820,11 @@ async fn host_page(
     // ∧ requested_action) rather than the incoming token's `can_write`
     // flag. Otherwise a Viewer who somehow reached this host page with
     // a stale edit-capable token would get another one re-minted.
-    let (token, ttl) = match state.token_service.generate_token(
-        &file_id,
-        &claims.sub,
-        &claims.username,
-        can_write_now,
-    ) {
+    //
+    // Never a later expiry: this page is opened with the WOPI token alone, so
+    // extending it here would let one token renew itself forever. A new
+    // session starts at `/api/wopi/editor-url`, behind the real login.
+    let (token, ttl) = match state.token_service.reissue(&claims, can_write_now) {
         Ok(t) => t,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
@@ -1000,6 +1037,25 @@ async fn wopi_not_found() -> Response {
         .status(StatusCode::NOT_FOUND)
         .body(Body::empty())
         .unwrap()
+}
+
+#[cfg(test)]
+mod put_file_error_tests {
+    use super::*;
+    use crate::common::errors::DomainError;
+    use crate::interfaces::errors::AppError;
+
+    // A refused save used to be a blanket 500, so the editor kept retrying a
+    // document the server would never accept.
+    #[test]
+    fn quota_and_size_refusals_are_413_and_faults_stay_500() {
+        let quota = AppError::from(DomainError::quota_exceeded("full"));
+        let too_large = AppError::payload_too_large("too large");
+        let fault = AppError::from(DomainError::internal_error("Blob", "disk"));
+        assert_eq!(put_file_error_status(quota.status_code), 413);
+        assert_eq!(put_file_error_status(too_large.status_code), 413);
+        assert_eq!(put_file_error_status(fault.status_code), 500);
+    }
 }
 
 #[cfg(test)]

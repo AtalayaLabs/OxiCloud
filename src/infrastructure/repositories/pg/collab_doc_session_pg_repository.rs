@@ -63,6 +63,19 @@ impl DocSessionRepository for CollabDocSessionPgRepository {
         }))
     }
 
+    async fn state_size(&self, file_id: Uuid) -> Result<Option<usize>, DomainError> {
+        let size: Option<i32> = sqlx::query_scalar(
+            "SELECT octet_length(state) FROM collab.doc_sessions WHERE file_id = $1",
+        )
+        .bind(file_id)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(|e| {
+            DomainError::internal_error("CollabDocSessionPg", format!("state_size: {e}"))
+        })?;
+        Ok(size.map(|n| n as usize))
+    }
+
     async fn save_snapshot(
         &self,
         file_id: Uuid,

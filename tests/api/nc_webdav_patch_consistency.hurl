@@ -315,6 +315,111 @@ status >= 400
 status < 500
 
 
+# ─────────────────────────────────────────────────────────────
+# Step A9 — PROPPATCH on the same three callers. The NC surface asked
+#          only for Read, so a VIEWER could write dead properties onto a
+#          file everyone on the drive sees; `/webdav/` asked for Update.
+#          A favorite is the caller's own state and stays open to readers.
+# ─────────────────────────────────────────────────────────────
+PROPPATCH {{base_url}}/remote.php/dav/files/{{nc_basic_viewer}}/ncpatch-file.txt
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{nc_basic_viewer}}: {{viewer_nc_password}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:propertyupdate xmlns:D="DAV:" xmlns:X="oxi:test" xmlns:oc="http://owncloud.org/ns">
+  <D:set>
+    <D:prop>
+      <oc:favorite>1</oc:favorite>
+      <X:viewerlabel>nope</X:viewerlabel>
+    </D:prop>
+  </D:set>
+</D:propertyupdate>
+```
+
+HTTP 403
+
+
+# Refused as a whole: neither the label nor the favorite landed.
+PROPFIND {{base_url}}/remote.php/dav/files/{{nc_basic_viewer}}/ncpatch-file.txt
+Depth: 0
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{nc_basic_viewer}}: {{viewer_nc_password}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:allprop/>
+</D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "count(//*[local-name()='viewerlabel'])" == 0
+xpath "string(//*[local-name()='favorite'])" == "0"
+
+
+PROPPATCH {{base_url}}/remote.php/dav/files/{{nc_basic_viewer}}/ncpatch-file.txt
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{nc_basic_viewer}}: {{viewer_nc_password}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:propertyupdate xmlns:D="DAV:" xmlns:oc="http://owncloud.org/ns">
+  <D:set>
+    <D:prop>
+      <oc:favorite>1</oc:favorite>
+    </D:prop>
+  </D:set>
+</D:propertyupdate>
+```
+
+HTTP 207
+[Asserts]
+xpath "string(//*[local-name()='propstat']/*[local-name()='status'])" contains "200 OK"
+
+
+PROPPATCH {{base_url}}/remote.php/dav/files/{{nc_basic_editor}}/ncpatch-file.txt
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{nc_basic_editor}}: {{editor_nc_password}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:propertyupdate xmlns:D="DAV:" xmlns:X="oxi:test">
+  <D:set>
+    <D:prop>
+      <X:editorlabel>yes</X:editorlabel>
+    </D:prop>
+  </D:set>
+</D:propertyupdate>
+```
+
+HTTP 207
+[Asserts]
+xpath "string(//*[local-name()='propstat']/*[local-name()='status'])" contains "200 OK"
+
+
+PROPPATCH {{base_url}}/remote.php/dav/files/{{nc_basic_outsider}}/ncpatch-file.txt
+Content-Type: application/xml; charset=utf-8
+[BasicAuth]
+{{nc_basic_outsider}}: {{outsider_nc_password}}
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:propertyupdate xmlns:D="DAV:" xmlns:X="oxi:test">
+  <D:set>
+    <D:prop>
+      <X:outsiderlabel>nope</X:outsiderlabel>
+    </D:prop>
+  </D:set>
+</D:propertyupdate>
+```
+
+HTTP *
+[Asserts]
+status >= 400
+status < 500
+
+
 # Cleanup Part A.
 DELETE {{base_url}}/webdav/@drive/{{shared_drive_id}}/ncpatch-file.txt
 Authorization: Bearer {{admin_jwt}}

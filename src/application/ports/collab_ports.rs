@@ -74,6 +74,10 @@ pub trait DocSessionRepository: Send + Sync + 'static {
     /// fresh doc from the blob text).
     async fn load(&self, file_id: Uuid) -> Result<Option<StoredDocSession>, DomainError>;
 
+    /// Byte length of the persisted `state`, without loading it. `None` when
+    /// the row is absent.
+    async fn state_size(&self, file_id: Uuid) -> Result<Option<usize>, DomainError>;
+
     /// Upsert the CRDT snapshot (state + state_vector) for `file_id`
     /// and reset `updates_since_snapshot` to 0. Called after
     /// compaction — the whole snapshot rotates atomically. Bumps
@@ -131,7 +135,15 @@ pub trait DocSessionRepository: Send + Sync + 'static {
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait DocContentReader: Send + Sync + 'static {
-    async fn read_content(&self, caller_id: Uuid, file_id: Uuid) -> Result<Vec<u8>, DomainError>;
+    /// `Ok(None)` when the content is larger than `max_bytes`. Must check the
+    /// recorded size before reading, and must never buffer past the limit
+    /// even when the recorded size is wrong.
+    async fn read_content(
+        &self,
+        caller_id: Uuid,
+        file_id: Uuid,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, DomainError>;
 
     /// The blob hash the file row currently points at, without
     /// streaming the content.

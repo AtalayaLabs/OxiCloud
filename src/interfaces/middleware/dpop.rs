@@ -35,6 +35,7 @@
 //! fires `dpop.replay_detected` and returns 401 with the standard
 //! `invalid_dpop_proof` error shape.
 
+use axum::body::Body;
 use axum::extract::{OriginalUri, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -46,6 +47,7 @@ use crate::common::di::AppState;
 use crate::infrastructure::services::dpop_verifier::{
     DpopRequestContext, DpopVerifyError, verify as verify_proof,
 };
+use crate::interfaces::api::cookie_auth::presented_refresh_token;
 use crate::interfaces::errors::AppError;
 use crate::interfaces::middleware::auth::CurrentCaller;
 
@@ -139,20 +141,26 @@ pub async fn require_dpop_on_refresh_layer(
     }
 
     // The session's binding, found from the refresh token on the wire.
-    // `None` covers every "nothing to enforce" case — no cookie, unknown
+    // `None` covers every "nothing to enforce" case — no token, unknown
     // token, an unbound session (app password / NC client / pre-DPoP) — and
     // leaves the verdict to the handler, which owns what an invalid refresh
     // token means. This layer only ever ADDS a possession requirement.
     let Some(auth) = state.auth_service.as_ref() else {
         return next.run(request).await;
     };
-    let presented = refresh_token_from_request(&request);
+    let (presented, request) = match take_refresh_token(request).await {
+        Ok(split) => split,
+        Err(error) => return error.into_response(),
+    };
     let expected_jkt = match presented {
-        Some(token) => auth
+        Some(token) => match auth
             .auth_application_service
             .refresh_session_binding(&token)
             .await
-            .unwrap_or(None),
+        {
+            Ok(jkt) => jkt,
+            Err(error) => return AppError::from(error).into_response(),
+        },
         None => None,
     };
     if expected_jkt.is_none() {
@@ -162,17 +170,19 @@ pub async fn require_dpop_on_refresh_layer(
     enforce_proof(state, request, next, expected_jkt.as_deref(), None).await
 }
 
-/// The refresh token as the handler will read it: cookie first, matching
-/// `auth_handler::refresh_token`'s own precedence. The JSON body is NOT
-/// consulted here — reading it would consume the stream the handler needs,
-/// and a body-only refresh (the API-test and NC-client shape) carries no
-/// browser key to bind to anyway.
-fn refresh_token_from_request(request: &Request) -> Option<String> {
-    let cookies = request.headers().get("cookie")?.to_str().ok()?;
-    cookies.split(';').find_map(|c| {
-        let (name, value) = c.split_once('=')?;
-        (name.trim() == "oxicloud_refresh").then(|| value.trim().to_owned())
-    })
+/// A refresh body is one token; the cap only bounds what is buffered here.
+const REFRESH_BODY_LIMIT: usize = 16 * 1024;
+
+/// The refresh token the handler will use, and the request with its body
+/// intact. Same function as the handler's: when the two disagreed, a token
+/// in the body escaped the check made on the cookie.
+async fn take_refresh_token(request: Request) -> Result<(Option<String>, Request), AppError> {
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, REFRESH_BODY_LIMIT)
+        .await
+        .map_err(|_| AppError::payload_too_large("Refresh request body unreadable or too large"))?;
+    let token = presented_refresh_token(&parts.headers, &bytes);
+    Ok((token, Request::from_parts(parts, Body::from(bytes))))
 }
 
 /// Shared DPoP policy for both entry points: verify the proof against
@@ -492,6 +502,39 @@ fn dpop_verification_failed_response(
 mod tests {
     use super::*;
     use axum::http::HeaderMap;
+
+    /// A stolen, key-bound refresh token sent in the JSON body skipped the
+    /// proof: the gate looked at the cookie, the handler used the body.
+    #[tokio::test]
+    async fn refresh_gate_checks_the_token_the_handler_will_use() {
+        let request = |body: &'static str, cookie: Option<&'static str>| {
+            let mut r = Request::new(Body::from(body));
+            if let Some(c) = cookie {
+                r.headers_mut()
+                    .insert("cookie", HeaderValue::from_static(c));
+            }
+            r
+        };
+        let json = r#"{"refresh_token":"from-body"}"#;
+        let cookie = Some("oxicloud_refresh=from-cookie");
+        for (body, cookie, expected) in [
+            (json, None, Some("from-body")),
+            (json, cookie, Some("from-body")),
+            ("", cookie, Some("from-cookie")),
+            ("", None, None),
+        ] {
+            let (token, rebuilt) = take_refresh_token(request(body, cookie))
+                .await
+                .expect("small body");
+            assert_eq!(token.as_deref(), expected);
+            let left = axum::body::to_bytes(rebuilt.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            assert_eq!(left, body, "the handler must still get the body");
+        }
+        let oversized = Request::new(Body::from(vec![b' '; REFRESH_BODY_LIMIT + 1]));
+        assert!(take_refresh_token(oversized).await.is_err());
+    }
 
     #[test]
     fn external_scheme_host_prefers_forwarded_headers() {

@@ -40,8 +40,8 @@
 //!   port is declared; the concrete `FileManagementService` bridge waits
 //!   for the write-content API surface — see
 //!   [`docs/plan/markdown-collab.md`] § Flush-to-blob).
-//! - **Out of scope (later):** WebDAV out-of-band write eviction, oversized-
-//!   file refusal at attach (`max_doc_bytes`), malformed-frame handling.
+//! - **Out of scope (later):** WebDAV out-of-band write eviction,
+//!   malformed-frame handling.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -578,7 +578,11 @@ impl ActorState {
                 // First-ever attach — seed the CRDT with the current
                 // file text. Empty `Vec<u8>` for a brand-new file
                 // reads as an empty document, which is correct.
-                let content = seed_content.unwrap_or_default();
+                // No seed means the row vanished since `attach_file` saw it:
+                // fail, an empty doc would be flushed over the file.
+                let content = seed_content.ok_or_else(|| {
+                    DomainError::internal_error("collab", "session row vanished during attach")
+                })?;
                 let text = String::from_utf8(content).map_err(|e| {
                     CollabError::Storage(DomainError::new(
                         ErrorKind::InvalidInput,
@@ -1127,6 +1131,33 @@ pub struct CollabSessionService {
     /// per (caller, file) pair; no per-service cache needed.
     authz: Arc<dyn CollabAuthzGate>,
     limits: CollabLimits,
+    /// Serialises the load/seed step per file. Striped, so there is nothing
+    /// to clean up; two files on one stripe merely wait for each other.
+    attach_locks: [tokio::sync::Mutex<()>; ATTACH_LOCKS],
+}
+
+const ATTACH_LOCKS: usize = 64;
+
+/// A file of exactly `max_doc_bytes` encodes to slightly more than that; it
+/// must reopen from its own snapshot.
+const STATE_FRAMING_SLACK: usize = 1024;
+
+/// Collect `stream` into memory, or `None` as soon as it exceeds `max_bytes`.
+pub(crate) async fn collect_capped<E>(
+    stream: impl futures::Stream<Item = Result<bytes::Bytes, E>>,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, E> {
+    use futures::StreamExt;
+    let mut stream = std::pin::pin!(stream);
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if out.len() + chunk.len() > max_bytes {
+            return Ok(None);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Some(out))
 }
 
 impl CollabSessionService {
@@ -1144,6 +1175,7 @@ impl CollabSessionService {
             writer,
             authz,
             limits,
+            attach_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
         }
     }
 
@@ -1178,12 +1210,29 @@ impl CollabSessionService {
         if let Some(existing) = self.sessions.get(&file_id) {
             return Ok(existing.clone());
         }
-        // Slow path: load persisted state OR seed from the blob.
-        // Read seed content BEFORE holding the DashMap slot so the
-        // network call doesn't block other file-ids' attaches.
-        let seed = match self.repo.load(file_id).await? {
+        // Slow path: load persisted state OR seed from the blob, one caller
+        // at a time per file — N simultaneous attaches used to buffer the
+        // whole file N times.
+        let _loading = self.attach_locks[file_id.as_bytes()[15] as usize % ATTACH_LOCKS]
+            .lock()
+            .await;
+        if let Some(existing) = self.sessions.get(&file_id) {
+            return Ok(existing.clone());
+        }
+        let max = self.limits.max_doc_bytes;
+        let too_large = || CollabError::DocTooLarge {
+            file_id,
+            limit_bytes: max,
+        };
+        let seed = match self.repo.state_size(file_id).await? {
+            Some(size) if size > max + STATE_FRAMING_SLACK => return Err(too_large()),
             Some(_) => None, // load-path — actor reads from repo itself
-            None => Some(self.reader.read_content(caller_id, file_id).await?),
+            None => Some(
+                self.reader
+                    .read_content(caller_id, file_id, max)
+                    .await?
+                    .ok_or_else(too_large)?,
+            ),
         };
         // The blob this actor's CRDT corresponds to, as of right now.
         // Baseline for the flush's compare-and-swap — read on EVERY
@@ -1217,9 +1266,6 @@ impl CollabSessionService {
         let (tx, rx) = mpsc::channel::<SessionMsg>(64);
         tokio::spawn(run_actor(state, rx));
         let session = CollabSession { inbox: tx };
-        // Race: another task may have spawned first. entry() collapses
-        // the two to whichever landed first; the other's tokio::spawn
-        // simply exits when its inbox drops.
         Ok(self.sessions.entry(file_id).or_insert(session).clone())
     }
 
@@ -1516,6 +1562,9 @@ mod tests {
         async fn load(&self, file_id: Uuid) -> Result<Option<StoredDocSession>, DomainError> {
             Ok(self.rows.read().await.get(&file_id).cloned())
         }
+        async fn state_size(&self, file_id: Uuid) -> Result<Option<usize>, DomainError> {
+            Ok(self.rows.read().await.get(&file_id).map(|r| r.state.len()))
+        }
         async fn save_snapshot(
             &self,
             file_id: Uuid,
@@ -1597,8 +1646,10 @@ mod tests {
             &self,
             _caller_id: Uuid,
             _file_id: Uuid,
-        ) -> Result<Vec<u8>, DomainError> {
-            Ok(self.content.lock().unwrap().clone())
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, DomainError> {
+            let content = self.content.lock().unwrap().clone();
+            Ok((content.len() <= max_bytes).then_some(content))
         }
 
         async fn current_blob_hash(
@@ -2938,6 +2989,124 @@ mod tests {
         // ordering is the whole safety property. If the update had
         // slipped through, `get_text` would return 500 x's.
         assert_eq!(session.get_text().await.unwrap(), "");
+    }
+
+    /// The cap was only checked on updates, so opening any file pulled it
+    /// into memory whole. At the limit it opens (and reopens from its own
+    /// snapshot), one byte over it does not.
+    #[tokio::test]
+    async fn attach_refuses_a_file_over_max_doc_bytes() {
+        let limits = CollabLimits {
+            max_doc_bytes: 200,
+            ..CollabLimits::default()
+        };
+        let file_id = Uuid::new_v4();
+
+        let svc = service_with_seed(&"x".repeat(201), limits);
+        assert!(matches!(
+            svc.attach_file(Uuid::nil(), file_id).await,
+            Err(CollabError::DocTooLarge {
+                limit_bytes: 200,
+                ..
+            })
+        ));
+        assert_eq!(svc.live_session_count(), 0);
+
+        let svc = service_with_seed(&"x".repeat(200), limits);
+        svc.attach_file(Uuid::nil(), file_id).await.unwrap();
+        svc.shutdown(file_id).await;
+        let again = svc.attach_file(Uuid::nil(), file_id).await.unwrap();
+        assert_eq!(again.get_text().await.unwrap().len(), 200);
+    }
+
+    /// Sessions persisted before the cap applied to attach may be oversized.
+    #[tokio::test]
+    async fn attach_refuses_an_oversized_persisted_session() {
+        let repo = Arc::new(MemRepo::new());
+        let file_id = Uuid::new_v4();
+        repo.save_snapshot(file_id, &vec![0; 5000], &[])
+            .await
+            .unwrap();
+        let svc = CollabSessionService::new(
+            repo,
+            Arc::new(StubReader {
+                content: Mutex::new(vec![]),
+                blob_hash: Mutex::new(None),
+            }),
+            Arc::new(StubWriter),
+            Arc::new(AllowAll),
+            CollabLimits {
+                max_doc_bytes: 200,
+                ..CollabLimits::default()
+            },
+        );
+        assert!(matches!(
+            svc.attach_file(Uuid::nil(), file_id).await,
+            Err(CollabError::DocTooLarge { .. })
+        ));
+    }
+
+    /// Reader that counts its calls and yields, so concurrent attaches overlap.
+    #[derive(Default)]
+    struct CountingReader(std::sync::atomic::AtomicUsize);
+    #[async_trait]
+    impl DocContentReader for CountingReader {
+        async fn read_content(
+            &self,
+            _caller_id: Uuid,
+            _file_id: Uuid,
+            _max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, DomainError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok(Some(b"shared".to_vec()))
+        }
+        async fn current_blob_hash(
+            &self,
+            _caller_id: Uuid,
+            _file_id: Uuid,
+        ) -> Result<Option<String>, DomainError> {
+            Ok(None)
+        }
+    }
+
+    /// Twenty clients opening one document at once must read it once.
+    #[tokio::test]
+    async fn concurrent_attaches_read_the_file_once() {
+        let reader = Arc::new(CountingReader::default());
+        let svc = CollabSessionService::new(
+            Arc::new(MemRepo::new()),
+            reader.clone(),
+            Arc::new(StubWriter),
+            Arc::new(AllowAll),
+            CollabLimits::default(),
+        );
+        let file_id = Uuid::new_v4();
+        let attached =
+            futures::future::join_all((0..20).map(|_| svc.attach_file(Uuid::nil(), file_id))).await;
+        for session in attached {
+            assert_eq!(session.unwrap().get_text().await.unwrap(), "shared");
+        }
+        assert_eq!(reader.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A blob longer than its recorded size must not be buffered past the
+    /// cap: the stream is dropped at the first chunk that crosses it.
+    #[tokio::test]
+    async fn collect_capped_stops_at_the_limit() {
+        let polled = std::cell::Cell::new(0);
+        let chunks = |n: usize| {
+            futures::stream::iter((0..n).map(|_| {
+                polled.set(polled.get() + 1);
+                Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"12345"))
+            }))
+        };
+        assert!(collect_capped(chunks(1000), 12).await.unwrap().is_none());
+        assert_eq!(polled.get(), 3);
+        assert_eq!(
+            collect_capped(chunks(2), 10).await.unwrap().as_deref(),
+            Some(&b"1234512345"[..])
+        );
     }
 
     #[tokio::test]

@@ -642,7 +642,8 @@ pub enum OidcCallbackResult {
     /// Auto-link decision refused during the OIDC LOGIN callback path
     /// (existing local user matched by email but the decision tree
     /// rejected). `reason` is one of `auto_link_disabled`,
-    /// `auto_link_email_not_verified`, `already_linked_elsewhere`;
+    /// `auto_link_email_not_verified`, `auto_link_local_email_unverified`,
+    /// `already_linked_elsewhere`;
     /// the handler maps each to a distinct CamelCase `error_type`
     /// on the 409 response so the login page can switch on it.
     /// See docs/plan/oidc-account-linking.md § Auto-link.
@@ -752,12 +753,41 @@ struct PendingOidcFlow {
     /// `redirect_uri` sent on `/authorize`; the token request must repeat it
     /// (RFC 6749 §4.1.3), so it is fixed per flow, not per config (#117).
     redirect_uri: String,
+    /// Also held as a cookie by the browser that started the flow. Without
+    /// it a valid callback URL could be opened in somebody else's browser.
+    browser_nonce: String,
+}
+
+/// A started OIDC flow: where to send the browser, and the binding to give it.
+pub struct OidcFlowStart {
+    pub authorize_url: String,
+    pub state: String,
+    pub browser_nonce: String,
+    pub redirect: crate::common::config::OidcRedirect,
+}
+
+/// A finished login, kept briefly for a duplicate callback request from the
+/// same browser (a stale service worker fetched it twice, #510).
+#[derive(Clone)]
+struct CompletedOidcLogin {
+    exchange_code: String,
+    browser_nonce: String,
+}
+
+/// What a callback's `state` entitles this browser to.
+enum OidcFlowClaim {
+    Fresh(PendingOidcFlow),
+    Replay { exchange_code: String },
 }
 
 /// Tracks a pending one-time token exchange after successful OIDC callback
 #[derive(Clone)]
 struct PendingOidcToken {
     auth_response: AuthResponseDto,
+    /// The flow that earned it and its browser binding: a planted
+    /// `/login?oidc_code=…` link must not sign a victim into another account.
+    state: String,
+    browser_nonce: String,
 }
 
 /// Interior state for OIDC — protected by RwLock for hot-reload.
@@ -806,7 +836,7 @@ pub struct AuthApplicationService {
     /// Pending one-time token codes for secure token delivery after OIDC callback.
     /// Auto-expires after 60 seconds via moka TTL; max 10 000 entries for DoS protection.
     pending_oidc_tokens: Cache<String, PendingOidcToken>,
-    completed_oidc_logins: Cache<String, String>,
+    completed_oidc_logins: Cache<String, CompletedOidcLogin>,
     /// Back-Channel Logout replay guard — dedupes logout_tokens by their
     /// `jti` claim within the token's freshness window (5 min per BCL §2.6).
     /// A cooperative IdP will not re-send a logout_token, but the endpoint
@@ -2743,7 +2773,9 @@ impl AuthApplicationService {
             .await
         {
             Ok(session) => Ok(session.dpop_jkt().map(str::to_owned)),
-            Err(_) => Ok(None),
+            Err(e) if e.kind == ErrorKind::NotFound => Ok(None),
+            // A failed read is not proof that the session is unbound.
+            Err(e) => Err(e),
         }
     }
 
@@ -2841,12 +2873,9 @@ impl AuthApplicationService {
         let user = self.user_storage.get_user_by_id(parent.user_id()).await?;
         check_account_admission(&user, self.require_verified_email, "refresh_grace")?;
 
-        let access_token = self.token_service.generate_access_token(
-            &user,
-            Some(child.id()),
-            child.dpop_jkt(),
-            None,
-        )?;
+        let access_token = self
+            .token_service
+            .generate_session_access_token(&user, &child)?;
         let user_dto = self.build_self_user_dto(user.id(), &child).await?;
         let force_password_change = self.read_force_password_change(user.id()).await;
 
@@ -2876,8 +2905,8 @@ impl AuthApplicationService {
     /// `_client_ip` is accepted and deliberately not stored. A rotated
     /// session INHERITS `created_ip` from its parent, so that column keeps
     /// meaning "where this session family was authorised" rather than
-    /// drifting to "where it last refreshed" — see the `Session::new` call
-    /// below. The refresh request's own address is not lost: the ordinary
+    /// drifting to "where it last refreshed" — see
+    /// `Session::rotated`. The refresh request's own address is not lost: the ordinary
     /// per-request stamp records it as `last_seen_ip`, which is exactly what it
     /// is.
     ///
@@ -2965,72 +2994,22 @@ impl AuthApplicationService {
         // used to pay two BEGIN/COMMIT pairs per refresh, and DAV clients
         // rotate constantly (benches/ROUND12.md §4).
         //
-        // The DPoP binding travels with the family: if the parent session
-        // was bound to a browser-held keypair, the refreshed session MUST
-        // be bound to the same one (see `docs/plan/dpop.md` Gate 7). Same
-        // browser → same key → same jkt. Skipping this would let a
-        // refresh silently downgrade the session to unbound, and every
-        // subsequent request would fail DPoP verification once required
-        // mode enforces per-session binding.
+        // DPoP binding, scope, origin, creation IP and OIDC provenance (needed
+        // for RP-initiated and Back-Channel Logout) travel with the family —
+        // see `Session::rotated`.
         let new_refresh_token = self.token_service.generate_refresh_token();
-        let mut new_session = Session::new(
+        let new_session = session.rotated(
             &admitted,
             new_refresh_token.clone(),
-            // `created_ip` is INHERITED, not re-captured from this refresh
-            // — the same reasoning the `origin` argument below gives, and
-            // for a sharper reason.
-            //
-            // Re-capturing would make the column mean "IP at the last
-            // rotation", which for a client refreshing hourly is a moving
-            // value, and it would destroy the pair's whole purpose: a
-            // mismatch between `created_ip` and `last_seen_ip` is the
-            // stolen-credential signal, and a thief who refreshes once
-            // would overwrite the honest value with their own. Inheriting
-            // keeps "where this session family was authorised" stable for
-            // the family's life, which is the question an operator reading
-            // the device list is actually asking.
-            //
-            // `client_ip` of the refresh request is not discarded: it is
-            // observed as `last_seen_ip` by the ordinary per-request stamp.
-            session.created_ip().map(str::to_owned),
             user_agent,
             self.token_service.refresh_token_expiry_days(),
-            session.family_id(),
-            // A rotation doesn't change how the user first authenticated,
-            // so origin is inherited from the parent row. Also keeps the
-            // admin panel's origin column stable across the natural
-            // refresh cycle apiFetch triggers on every 401.
-            session.origin(),
         );
-        if let Some(jkt) = session.dpop_jkt() {
-            new_session = new_session.with_dpop_jkt(jkt.to_string());
-        }
-        // Carry over the OIDC provenance so RP-initiated logout still
-        // works after a refresh. Without this, an OIDC session rotates
-        // into a row with `oidc_id_token = NULL` on the very first
-        // refresh (which apiFetch triggers transparently on any 401),
-        // and the `/api/auth/logout` handler then has no `id_token_hint`
-        // to build the IdP's `end_session_endpoint` URL — user gets a
-        // local-only logout and stays signed in on the IdP.
-        // `oidc_sid` follows the same rule so Back-Channel Logout can
-        // still target this device via the IdP's sid claim after refresh.
-        if let Some(id_token) = session.oidc_id_token() {
-            new_session = new_session.with_oidc_id_token(id_token.to_string());
-        }
-        if let Some(sid) = session.oidc_sid() {
-            new_session = new_session.with_oidc_sid(sid.to_string());
-        }
 
         // Mint the access token AFTER the new session is fully
-        // configured — the `sid` claim points at the new row's id,
-        // and `cnf.jkt` inherits from the parent so DPoP proof
-        // enforcement (Gate 9) still holds across the rotation.
-        let access_token = self.token_service.generate_access_token(
-            user,
-            Some(new_session.id()),
-            session.dpop_jkt(),
-            None,
-        )?;
+        // configured — the `sid` claim points at the new row's id.
+        let access_token = self
+            .token_service
+            .generate_session_access_token(user, &new_session)?;
 
         // Build the SelfUserDto before `new_session` is consumed by
         // the rotate call — the builder reads `session.dpop_jkt()`
@@ -5715,7 +5694,7 @@ impl AuthApplicationService {
         nc_flow_token: Option<String>,
         intent: FlowIntent,
         origin: Option<&str>,
-    ) -> Result<(String, String), DomainError> {
+    ) -> Result<OidcFlowStart, DomainError> {
         use rand_core::{OsRng, RngCore};
         use sha2::{Digest, Sha256};
         let random_hex = || {
@@ -5725,11 +5704,12 @@ impl AuthApplicationService {
         };
         let state_token = hex::encode(random_hex());
         let nonce = hex::encode(random_hex());
+        let browser_nonce = hex::encode(random_hex());
         let pkce_verifier = base64_url_encode(&random_hex());
         let pkce_challenge = base64_url_encode(&Sha256::digest(pkce_verifier.as_bytes()));
-        let redirect_uri = self
+        let redirect = self
             .oidc_config()
-            .map(|c| c.redirect_for_origin(origin).uri)
+            .map(|c| c.redirect_for_origin(origin))
             .ok_or_else(|| {
                 DomainError::new(
                     ErrorKind::InternalError,
@@ -5739,7 +5719,7 @@ impl AuthApplicationService {
             })?;
 
         let authorize_url = oidc
-            .get_authorize_url(&state_token, &nonce, &pkce_challenge, &redirect_uri)
+            .get_authorize_url(&state_token, &nonce, &pkce_challenge, &redirect.uri)
             .await?;
         // Stored only once the URL exists (auto-expires after 10 min via moka TTL).
         self.pending_oidc_flows.insert(
@@ -5749,10 +5729,16 @@ impl AuthApplicationService {
                 nonce,
                 nc_flow_token,
                 intent,
-                redirect_uri,
+                redirect_uri: redirect.uri.clone(),
+                browser_nonce: browser_nonce.clone(),
             },
         );
-        Ok((state_token, authorize_url))
+        Ok(OidcFlowStart {
+            authorize_url,
+            state: state_token,
+            browser_nonce,
+            redirect,
+        })
     }
 
     /// Prepare the OIDC authorization flow: generates CSRF state, PKCE pair,
@@ -5771,7 +5757,7 @@ impl AuthApplicationService {
         &self,
         pending_flow: Option<&str>,
         origin: Option<&str>,
-    ) -> Result<String, DomainError> {
+    ) -> Result<OidcFlowStart, DomainError> {
         let oidc = self.oidc_service().ok_or_else(|| {
             DomainError::new(
                 ErrorKind::InternalError,
@@ -5780,7 +5766,7 @@ impl AuthApplicationService {
             )
         })?;
 
-        let (state_token, authorize_url) = self
+        let flow = self
             .begin_oidc_flow(
                 &oidc,
                 pending_flow.map(str::to_string),
@@ -5791,10 +5777,10 @@ impl AuthApplicationService {
 
         tracing::info!(
             "OIDC authorize flow prepared (state={}...)",
-            &state_token[..8]
+            &flow.state[..8]
         );
 
-        Ok(authorize_url)
+        Ok(flow)
     }
 
     /// Prepare an OIDC authorize flow for the SELF-SERVICE LINK path.
@@ -5809,7 +5795,7 @@ impl AuthApplicationService {
         &self,
         user_id: Uuid,
         origin: Option<&str>,
-    ) -> Result<String, DomainError> {
+    ) -> Result<OidcFlowStart, DomainError> {
         let oidc = self.oidc_service().ok_or_else(|| {
             DomainError::new(
                 ErrorKind::InternalError,
@@ -5833,7 +5819,7 @@ impl AuthApplicationService {
             ));
         }
 
-        let (_state_token, authorize_url) = self
+        let flow = self
             .begin_oidc_flow(&oidc, None, FlowIntent::Link { user_id }, origin)
             .await?;
 
@@ -5844,7 +5830,7 @@ impl AuthApplicationService {
             "🔗 self-service OIDC link flow initiated"
         );
 
-        Ok(authorize_url)
+        Ok(flow)
     }
 
     /// Detach the current OIDC identity from a user. Refuses if the
@@ -6062,6 +6048,53 @@ impl AuthApplicationService {
         Ok(())
     }
 
+    /// Resolve a callback's `state` for the browser presenting it.
+    ///
+    /// Checked before the flow is consumed, so a stranger opening the URL
+    /// cannot burn the login of the browser that owns it.
+    fn claim_oidc_flow(
+        &self,
+        state: &str,
+        browser_nonce: Option<&str>,
+    ) -> Result<OidcFlowClaim, DomainError> {
+        let pending = self.pending_oidc_flows.get(state);
+        let completed = self.completed_oidc_logins.get(state);
+        let expected = pending
+            .as_ref()
+            .map(|f| f.browser_nonce.as_str())
+            .or(completed.as_ref().map(|c| c.browser_nonce.as_str()));
+
+        let reason = match expected {
+            None => "invalid_or_expired_state",
+            Some(expected) if browser_nonce != Some(expected) => "browser_mismatch",
+            Some(_) => {
+                if let Some(flow) = self.pending_oidc_flows.remove(state) {
+                    return Ok(OidcFlowClaim::Fresh(flow));
+                }
+                match completed {
+                    Some(done) => {
+                        return Ok(OidcFlowClaim::Replay {
+                            exchange_code: done.exchange_code,
+                        });
+                    }
+                    // A concurrent duplicate consumed the flow just now.
+                    None => "invalid_or_expired_state",
+                }
+            }
+        };
+        tracing::warn!(
+            target: "audit",
+            event = "oidc.callback_rejected",
+            reason = reason,
+            "👮🏻‍♂️ OIDC callback refused: state unknown, expired, or started in another browser",
+        );
+        Err(DomainError::new(
+            ErrorKind::AccessDenied,
+            "OIDC",
+            "Invalid or expired OIDC state — possible CSRF attack. Please try logging in again.",
+        ))
+    }
+
     /// Handle the OIDC callback: validate CSRF state, exchange code with PKCE,
     /// validate ID token nonce, find or create user (JIT provisioning),
     /// issue internal tokens, and return a one-time exchange code.
@@ -6073,51 +6106,39 @@ impl AuthApplicationService {
         &self,
         code: &str,
         state: &str,
+        browser_nonce: Option<&str>,
         locale_registry: &crate::common::locale::LocaleRegistry,
         client_ip: Option<String>,
         user_agent: Option<String>,
     ) -> Result<OidcCallbackResult, DomainError> {
-        // 0. Validate CSRF state and retrieve PKCE verifier + nonce + optional NC token
-        //    (entry is auto-expired by moka TTL — remove returns None if expired)
-        let flow = match self.pending_oidc_flows.remove(state) {
-            Some(flow) => flow,
-            None => {
-                if let Some(exchange_code) = self.completed_oidc_logins.get(state) {
-                    tracing::info!(
-                        target: "audit",
-                        event = "oidc.callback_replayed",
-                        reason = "duplicate_callback",
-                        "👮🏻‍♂️ Replayed a recently-completed OIDC login for a duplicate callback (consumed state)",
-                    );
-                    // No continuation on a REPLAY: the state entry that
-                    // held it was consumed by the first callback, and that
-                    // one already carried it. A replay is a duplicate
-                    // request, so the first response is the real one.
-                    return Ok(OidcCallbackResult::WebLogin {
-                        exchange_code,
-                        pending_flow: None,
-                    });
-                }
-                tracing::warn!(
+        // 0. Validate CSRF state + browser binding and retrieve PKCE verifier,
+        //    nonce and optional NC token
+        let PendingOidcFlow {
+            pkce_verifier,
+            nonce,
+            nc_flow_token,
+            intent,
+            redirect_uri,
+            browser_nonce,
+        } = match self.claim_oidc_flow(state, browser_nonce)? {
+            OidcFlowClaim::Fresh(flow) => flow,
+            OidcFlowClaim::Replay { exchange_code } => {
+                tracing::info!(
                     target: "audit",
-                    event = "oidc.callback_rejected",
-                    reason = "invalid_or_expired_state",
-                    "👮🏻‍♂️ OIDC callback with invalid/expired state token",
+                    event = "oidc.callback_replayed",
+                    reason = "duplicate_callback",
+                    "👮🏻‍♂️ Replayed a recently-completed OIDC login for a duplicate callback (consumed state)",
                 );
-                return Err(DomainError::new(
-                    ErrorKind::AccessDenied,
-                    "OIDC",
-                    "Invalid or expired OIDC state — possible CSRF attack. Please try logging in again.",
-                ));
+                // No continuation on a REPLAY: the state entry that
+                // held it was consumed by the first callback, and that
+                // one already carried it. A replay is a duplicate
+                // request, so the first response is the real one.
+                return Ok(OidcCallbackResult::WebLogin {
+                    exchange_code,
+                    pending_flow: None,
+                });
             }
         };
-        let (pkce_verifier, nonce, nc_flow_token, intent, redirect_uri) = (
-            flow.pkce_verifier,
-            flow.nonce,
-            flow.nc_flow_token,
-            flow.intent,
-            flow.redirect_uri,
-        );
 
         // Clone the Arc and config out of the RwLock so we don't hold the lock across await points
         let (oidc, oidc_config) = {
@@ -6381,6 +6402,7 @@ impl AuthApplicationService {
                     .await?;
                 existing_user
             }
+            Err(e) if e.kind != ErrorKind::NotFound => return Err(e),
             Err(_) => {
                 // User doesn't exist by federation subject — try to
                 // match by email under the same normalization the
@@ -6394,11 +6416,34 @@ impl AuthApplicationService {
                 //     mean we can't safely pick one to auto-link;
                 //     admin must resolve.
                 let normalized = crate::common::text::normalize_email_for_link(&oidc_email);
-                let candidates = self
+                let mut candidates = Vec::new();
+                for user in self
                     .user_storage
                     .list_users_by_normalized_email(&normalized)
-                    .await
-                    .unwrap_or_default();
+                    .await?
+                {
+                    // An admin's pending SSO approval is independent of local
+                    // credentials. Adding a fallback password must not revoke it.
+                    let pending_sso = self.user_storage.is_sso_pending(user.id()).await?
+                        && user.role() == UserRole::User
+                        && user.is_active()
+                        && !user.is_external();
+                    let trusted = pending_sso
+                        || local_email_trusted(
+                            &user,
+                            self.user_storage.is_opaque_registered(user.id()).await?,
+                        );
+                    candidates.push(LinkCandidate {
+                        user,
+                        pending_sso,
+                        trusted,
+                    });
+                }
+                // A squatter's unverified `victim+x@` row must not make the
+                // victim's own account ambiguous.
+                if candidates.iter().any(|c| c.trusted) {
+                    candidates.retain(|c| c.trusted);
+                }
 
                 if candidates.len() > 1 {
                     tracing::warn!(
@@ -6414,30 +6459,21 @@ impl AuthApplicationService {
                     });
                 }
 
-                if let Some(matched) = candidates.into_iter().next() {
+                if let Some(LinkCandidate {
+                    user: matched,
+                    pending_sso,
+                    trusted,
+                }) = candidates.into_iter().next()
+                {
                     // Auto-link decision tree — see
                     // docs/plan/oidc-account-linking.md § Auto-link.
-                    // An admin's pending SSO approval is independent of local
-                    // credentials. Adding a fallback password must not revoke it.
-                    let pending_sso = self.user_storage.is_sso_pending(matched.id()).await?
-                        && matched.role() == UserRole::User
-                        && matched.is_active()
-                        && !matched.is_external();
-                    let can_auto_link = oidc_email_link_allowed(
+                    if let Some(reason) = auto_link_refusal(
                         oidc_config.auto_link_email_match,
                         pending_sso,
                         claims.email_verified,
                         matched.federation_kind().is_none(),
-                    );
-
-                    if !can_auto_link {
-                        let reason = if !oidc_config.auto_link_email_match && !pending_sso {
-                            "auto_link_disabled"
-                        } else if claims.email_verified != Some(true) {
-                            "auto_link_email_not_verified"
-                        } else {
-                            "already_linked_elsewhere"
-                        };
+                        trusted,
+                    ) {
                         tracing::warn!(
                             target: "audit",
                             event = "federation.auto_link_refused",
@@ -6746,11 +6782,22 @@ impl AuthApplicationService {
         let exchange_code = hex::encode(code_bytes);
 
         // Store auth response (auto-expires after 60 s via moka TTL)
-        self.pending_oidc_tokens
-            .insert(exchange_code.clone(), PendingOidcToken { auth_response });
+        self.pending_oidc_tokens.insert(
+            exchange_code.clone(),
+            PendingOidcToken {
+                auth_response,
+                state: state.to_string(),
+                browser_nonce: browser_nonce.clone(),
+            },
+        );
 
-        self.completed_oidc_logins
-            .insert(state.to_string(), exchange_code.clone());
+        self.completed_oidc_logins.insert(
+            state.to_string(),
+            CompletedOidcLogin {
+                exchange_code: exchange_code.clone(),
+                browser_nonce,
+            },
+        );
 
         tracing::info!("OIDC login successful, one-time exchange code generated");
 
@@ -6764,19 +6811,37 @@ impl AuthApplicationService {
 
     /// Exchange a one-time code for the authentication tokens.
     /// The code is single-use and expires after 60 seconds (moka TTL).
-    pub fn exchange_oidc_token(&self, one_time_code: &str) -> Result<AuthResponseDto, DomainError> {
-        let pending = self
-            .pending_oidc_tokens
-            .remove(one_time_code)
-            .ok_or_else(|| {
-                DomainError::new(
-                    ErrorKind::AccessDenied,
-                    "OIDC",
-                    "Invalid or expired exchange code. Please try logging in again.",
-                )
-            })?;
-
-        Ok(pending.auth_response)
+    ///
+    /// `browser_nonce` looks up what the caller's browser holds for a flow's
+    /// `state`. Checked before the code is consumed, so a stranger cannot
+    /// burn it.
+    pub fn exchange_oidc_token<'a>(
+        &self,
+        one_time_code: &str,
+        browser_nonce: impl FnOnce(&str) -> Option<&'a str>,
+    ) -> Result<AuthResponseDto, DomainError> {
+        let reason = match self.pending_oidc_tokens.get(one_time_code) {
+            Some(p) if browser_nonce(&p.state) != Some(p.browser_nonce.as_str()) => {
+                "browser_mismatch"
+            }
+            Some(_) => match self.pending_oidc_tokens.remove(one_time_code) {
+                Some(pending) => return Ok(pending.auth_response),
+                // A concurrent duplicate consumed the code just now.
+                None => "invalid_or_expired_code",
+            },
+            None => "invalid_or_expired_code",
+        };
+        tracing::warn!(
+            target: "audit",
+            event = "oidc.exchange_rejected",
+            reason = reason,
+            "👮🏻‍♂️ OIDC code exchange refused: code unknown, expired, or earned in another browser",
+        );
+        Err(DomainError::new(
+            ErrorKind::AccessDenied,
+            "OIDC",
+            "Invalid or expired exchange code. Please try logging in again.",
+        ))
     }
 
     /// Map OIDC groups to internal role.
@@ -7252,9 +7317,213 @@ fn oidc_email_link_allowed(
     (auto_link || pending) && verified == Some(true) && unlinked
 }
 
+/// A local account whose email matches the IdP's.
+struct LinkCandidate {
+    user: User,
+    pending_sso: bool,
+    trusted: bool,
+}
+
+/// May the local account's own email claim be believed? Anyone can register
+/// a stranger's address, so it counts only once proven, or while nobody has
+/// ever held a way into the account.
+fn local_email_trusted(user: &User, opaque_registered: bool) -> bool {
+    user.is_email_verified()
+        || (!user.has_password() && !opaque_registered && user.last_login_at().is_none())
+}
+
+/// Reason key when the matched account must not be linked, `None` to link.
+fn auto_link_refusal(
+    auto_link: bool,
+    pending: bool,
+    verified: Option<bool>,
+    unlinked: bool,
+    local_trusted: bool,
+) -> Option<&'static str> {
+    if oidc_email_link_allowed(auto_link, pending, verified, unlinked) {
+        // Refused rather than linked with the credentials wiped: grants and
+        // shares the squatter planted would outlive the wipe.
+        (!local_trusted).then_some("auto_link_local_email_unverified")
+    } else if !auto_link && !pending {
+        Some("auto_link_disabled")
+    } else if verified != Some(true) {
+        Some("auto_link_email_not_verified")
+    } else {
+        Some("already_linked_elsewhere")
+    }
+}
+
+#[cfg(test)]
+mod oidc_browser_binding_tests {
+    use super::*;
+
+    /// Only the in-process flow caches are used; the pool never connects.
+    fn service() -> AuthApplicationService {
+        let pool = Arc::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://invalid:5432/none")
+                .expect("lazy pool"),
+        );
+        AuthApplicationService::new(
+            Arc::new(UserPgRepository::new(pool.clone())),
+            Arc::new(SessionPgRepository::new(pool)),
+            Arc::new(Argon2PasswordHasher::new(8, 1, 1)),
+            Arc::new(JwtTokenService::new("secret".to_string(), 3600, 86400)),
+            PathBuf::from("."),
+        )
+    }
+
+    /// `state` alone used to be enough: an attacker could have a victim open
+    /// their callback URL (signing the victim into the attacker's account),
+    /// and anyone replaying a used URL was handed the victim's login code.
+    #[tokio::test]
+    async fn a_callback_works_only_in_the_browser_that_started_the_flow() {
+        let auth = service();
+        auth.pending_oidc_flows.insert(
+            "pending".into(),
+            PendingOidcFlow {
+                pkce_verifier: String::new(),
+                nonce: String::new(),
+                nc_flow_token: None,
+                intent: FlowIntent::Login,
+                redirect_uri: String::new(),
+                browser_nonce: "mine".into(),
+            },
+        );
+        auth.completed_oidc_logins.insert(
+            "done".into(),
+            CompletedOidcLogin {
+                exchange_code: "code".into(),
+                browser_nonce: "mine".into(),
+            },
+        );
+
+        for state in ["pending", "done"] {
+            for stranger in [None, Some("theirs")] {
+                assert!(
+                    auth.claim_oidc_flow(state, stranger).is_err(),
+                    "{state} handed to a browser presenting {stranger:?}"
+                );
+            }
+        }
+        // The refusals above must not have used the owner's flow up.
+        assert!(matches!(
+            auth.claim_oidc_flow("pending", Some("mine")),
+            Ok(OidcFlowClaim::Fresh(_))
+        ));
+        assert!(auth.claim_oidc_flow("pending", Some("mine")).is_err());
+        // The same browser's duplicate request still gets its code (#510).
+        assert!(matches!(
+            auth.claim_oidc_flow("done", Some("mine")),
+            Ok(OidcFlowClaim::Replay { exchange_code }) if exchange_code == "code"
+        ));
+    }
+
+    /// Binding only the callback left login CSRF open: an attacker kept their
+    /// own unused code and had a victim open `/login?oidc_code=…`.
+    #[tokio::test]
+    async fn a_login_code_works_only_in_the_browser_that_earned_it() {
+        let auth = service();
+        let auth_response = serde_json::from_value(serde_json::json!({
+            "user": {
+                "full": {
+                    "user": {
+                        "id": Uuid::nil(), "email": "attacker@example.com",
+                        "role": "user", "is_external": false
+                    },
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "active": true,
+                    "storage_quota_bytes": 0,
+                    "storage_used_bytes": 0,
+                    "sso_pending": false,
+                    "has_password": false,
+                    "opaque_registered": false,
+                    "opaque_migrated": false
+                },
+                "ui_preferences": {},
+                "notify_on_share": false,
+                "is_dpop_bound": false,
+                "force_password_change": false,
+                "can_edit_image": false,
+                "is_upgradable": false
+            },
+            "access_token": "attacker-token",
+            "refresh_token": "r",
+            "token_type": "Bearer",
+            "expires_in": 1
+        }))
+        .expect("auth response");
+        auth.pending_oidc_tokens.insert(
+            "code".into(),
+            PendingOidcToken {
+                auth_response,
+                state: "state".into(),
+                browser_nonce: "mine".into(),
+            },
+        );
+
+        for stranger in [None, Some("theirs")] {
+            assert!(
+                auth.exchange_oidc_token("code", |_| stranger).is_err(),
+                "session handed to a browser presenting {stranger:?}"
+            );
+        }
+        // The refusals above must not have used the owner's code up.
+        let mine = |state: &str| (state == "state").then_some("mine");
+        let session = auth.exchange_oidc_token("code", mine).expect("own browser");
+        assert_eq!(session.access_token, "attacker-token");
+        assert!(auth.exchange_oidc_token("code", mine).is_err());
+    }
+}
+
 #[cfg(test)]
 mod sso_preprovision_policy_tests {
-    use super::oidc_email_link_allowed;
+    use super::{User, UserRole, auto_link_refusal, local_email_trusted, oidc_email_link_allowed};
+
+    fn local_user(password: Option<&str>) -> User {
+        User::new(
+            "victim@example.com".into(),
+            Some("squatter".into()),
+            password.map(Into::into),
+            None,
+            None,
+            None,
+            UserRole::User,
+            0,
+            false,
+        )
+        .expect("valid user")
+    }
+
+    /// Anyone could register the victim's address with their own password and
+    /// wait: the victim's first SSO login was linked to that account while
+    /// the attacker's credentials kept working.
+    #[test]
+    fn unverified_local_account_with_credentials_is_not_auto_linked() {
+        let refusal = |user: &User, opaque| {
+            auto_link_refusal(
+                true,
+                false,
+                Some(true),
+                true,
+                local_email_trusted(user, opaque),
+            )
+        };
+        let unverified = Some("auto_link_local_email_unverified");
+
+        let mut squatted = local_user(Some("$argon2id$hash"));
+        assert_eq!(refusal(&squatted, false), unverified);
+        assert_eq!(refusal(&local_user(None), true), unverified);
+        let mut was_logged_in = local_user(None);
+        was_logged_in.register_login();
+        assert_eq!(refusal(&was_logged_in, false), unverified);
+
+        assert_eq!(refusal(&local_user(None), false), None);
+        squatted.mark_email_verified();
+        assert_eq!(refusal(&squatted, false), None);
+    }
+
     #[test]
     fn pending_invitation_requires_verified_email_and_unlinked_identity() {
         assert!(oidc_email_link_allowed(false, true, Some(true), true));

@@ -45,14 +45,13 @@ const MAX_METADATA_ENTRY_BYTES: u64 = 256 * 1024;
 /// to find twenty bytes.
 const PDF_SCAN_WINDOW: usize = 64 * 1024;
 
-/// Largest PDF the object-model pass will parse, when the window scan found
-/// nothing.
-///
-/// That pass reads and inflates the whole document, so it needs a ceiling
-/// the window scan does not. 64 MiB is far above any document whose `/Info`
-/// is worth chasing and well under `MAX_DERIVE_BYTES`; past it the file
-/// reports no claimed date, exactly as it did before the pass existed.
+/// Largest PDF the `/Info` pass will read, when the window scan found
+/// nothing. 64 MiB is far above any document whose `/Info` is worth chasing;
+/// past it the file reports no claimed date.
 const MAX_PDF_PARSE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Most that pass may inflate, over all object streams of one PDF.
+const MAX_PDF_INFLATED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The creation date this document claims, or `None`.
 ///
@@ -147,14 +146,10 @@ fn local_suffix(name: &[u8]) -> &[u8] {
 ///    lives at the tail and a linearized document repeats `/Info` near the
 ///    head, so 128 KiB total covers the overwhelming majority at a flat cost
 ///    — rather than pulling a 500 MB document into RAM to find twenty bytes.
-/// 2. **Resolve `/Info` through the object model** only when the scan finds
+/// 2. **Look the `/Info` object up by number** only when the scan finds
 ///    nothing. PDF 1.5+ may place the `/Info` dictionary inside a
 ///    *compressed object stream*, where the key is deflated and no byte scan
-///    can see it. That needs a real parse.
-///
-/// Keeping the scan rather than always parsing is the point: the second pass
-/// reads and inflates the whole file, so making it the only path would turn a
-/// bounded read at upload time into a whole-document parse for every PDF.
+///    can see it.
 ///
 /// If a revised document has several `/CreationDate` entries, the LAST one in
 /// the file wins: PDF appends revisions, so the latest trailer is the live
@@ -197,37 +192,116 @@ fn pdf_creation_date_scanned(path: &Path) -> Option<DateTime<Utc>> {
     None
 }
 
-/// Pass 2 — follow the trailer's `/Info` reference properly.
+/// Pass 2 — find the object the trailer's `/Info` names, plain or inside an
+/// object stream.
 ///
-/// This is what reaches a `/CreationDate` inside a compressed object stream:
-/// `lopdf` parses the cross-reference (including xref streams), inflates the
-/// object streams, and resolves the reference.
+/// Not `lopdf::Document::load`: it inflates every xref and object stream with
+/// no size limit and offers no option for one, so a small PDF could exhaust
+/// memory on upload. This inflates object streams only, against one budget.
 ///
-/// `lopdf` is not a new dependency — `pdf-extract` has always pulled it, so
-/// it was compiled in but not importable. Declaring it directly costs a line
-/// in `Cargo.toml` and no build time.
-///
-/// **Size-gated**, because this pass reads and inflates the whole document
-/// rather than a window. Above the cap a PDF simply reports no claimed date,
-/// which is the same answer it gave before this pass existed — the cheap
-/// scan already had its chance.
-///
-/// Still inside the caller's `catch_unwind`, and that is not belt-and-braces:
-/// `text_extractor::extract_pdf` needs its own guard because `pdf_extract`
-/// panics on malformed input, and `lopdf` is the parser underneath it.
+/// Encrypted documents report no date: their strings are not readable here.
 fn pdf_creation_date_parsed(path: &Path) -> Option<DateTime<Utc>> {
-    if std::fs::metadata(path).ok()?.len() > MAX_PDF_PARSE_BYTES {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_PDF_PARSE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_PDF_PARSE_BYTES {
         return None;
     }
-    let doc = lopdf::Document::load(path).ok()?;
-    // `/Info` is normally an indirect reference, but a direct dictionary is
-    // legal and some producers emit one.
-    let info = doc.trailer.get(b"Info").ok()?;
-    let dict = match info {
-        lopdf::Object::Reference(id) => doc.get_object(*id).ok()?.as_dict().ok()?,
-        direct => direct.as_dict().ok()?,
+
+    // The last one, as everywhere in a PDF: revisions are appended.
+    let (number, generation) = find_all(&bytes, b"/Info")
+        .filter_map(|at| {
+            let mut tokens = bytes[at + b"/Info".len()..]
+                .split(|b| b.is_ascii_whitespace())
+                .filter(|token| !token.is_empty());
+            Some((ascii_number(tokens.next()?)?, ascii_number(tokens.next()?)?))
+        })
+        .last()?;
+
+    let header = format!("{number} {generation} obj");
+    let plain = find_all(&bytes, header.as_bytes())
+        // `14 0 obj` is not object 4.
+        .filter(|at| *at == 0 || !bytes[at - 1].is_ascii_digit())
+        .last();
+    if let Some(at) = plain {
+        let object = &bytes[at..];
+        return scan_pdf_creation_date(&object[..find(object, b"endobj").unwrap_or(object.len())]);
+    }
+
+    let mut budget = MAX_PDF_INFLATED_BYTES;
+    let mut found = None;
+    let mut from = 0;
+    while let Some(at) = find(&bytes[from..], b"/ObjStm").map(|at| from + at) {
+        // A stream dictionary is a handful of short keys around `/ObjStm`.
+        let dict_end = bytes.len().min(at + 1024);
+        let Some(data) = stream_data_at(&bytes[..dict_end], at) else {
+            from = dict_end;
+            continue;
+        };
+
+        let mut inflated = Vec::new();
+        let mut limited = flate2::read::ZlibDecoder::new(&bytes[data..]).take(budget);
+        // A bad checksum still leaves the usable part in `inflated`.
+        let _ = limited.read_to_end(&mut inflated);
+        budget = limited.limit();
+        if budget == 0 {
+            return None;
+        }
+        // Never read the same input twice, or the pass turns quadratic.
+        from = data + limited.into_inner().total_in() as usize;
+
+        let dict = &bytes[at.saturating_sub(1024)..data];
+        let dict = &dict[find_all(dict, b" obj").last().unwrap_or(0)..];
+        if let Some(object) = object_in_stream(dict, &inflated, number) {
+            found = scan_pdf_creation_date(object).or(found);
+        }
+    }
+    found
+}
+
+/// Where the data of the stream whose dictionary contains `at` begins.
+fn stream_data_at(bytes: &[u8], at: usize) -> Option<usize> {
+    let after = at + find(&bytes[at..], b"stream")? + b"stream".len();
+    let newline = bytes[after..].iter().take(2).position(|b| *b == b'\n')?;
+    Some(after + newline + 1)
+}
+
+/// Object `number` out of an inflated object stream: a table of
+/// `number offset` pairs, then at `/First` the objects the offsets count from.
+fn object_in_stream<'a>(dict: &[u8], stream: &'a [u8], number: u32) -> Option<&'a [u8]> {
+    let first = &dict[find(dict, b"/First")? + b"/First".len()..];
+    let first = ascii_number(
+        first
+            .trim_ascii_start()
+            .split(|b| !b.is_ascii_digit())
+            .next()?,
+    )? as usize;
+    let objects = stream.get(first..)?;
+
+    let pairs = || {
+        let mut numbers = stream[..first]
+            .split(|b| b.is_ascii_whitespace())
+            .filter_map(ascii_number);
+        std::iter::from_fn(move || Some((numbers.next()?, numbers.next()? as usize)))
     };
-    parse_pdf_date(dict.get(b"CreationDate").ok()?.as_str().ok()?)
+    let (_, start) = pairs().find(|(n, _)| *n == number)?;
+    let end = pairs().map(|(_, at)| at).filter(|at| *at > start).min();
+    objects.get(start..end.unwrap_or(objects.len()).min(objects.len()))
+}
+
+fn ascii_number(token: &[u8]) -> Option<u32> {
+    std::str::from_utf8(token).ok()?.parse().ok()
+}
+
+fn find_all<'a>(haystack: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    haystack
+        .windows(needle.len())
+        .enumerate()
+        .filter(move |(_, window)| *window == needle)
+        .map(|(at, _)| at)
 }
 
 /// The last `/CreationDate (...)` in a byte window.
@@ -262,6 +336,12 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 fn pdf_string_at(bytes: &[u8]) -> Option<Vec<u8>> {
     const MAX_DATE_LEN: usize = 64;
     let open = bytes.iter().position(|b| !b.is_ascii_whitespace())?;
+    // The hexadecimal form of the same string: `<443A32303139>`.
+    if bytes[open] == b'<' {
+        let hex = &bytes[open + 1..bytes.len().min(open + 1 + 2 * MAX_DATE_LEN)];
+        let end = hex.iter().position(|b| *b == b'>')?;
+        return hex::decode(&hex[..end]).ok();
+    }
     if bytes.get(open)? != &b'(' {
         return None;
     }
@@ -643,7 +723,7 @@ mod tests {
             // every European document, and plausible enough to ship.
             ("doc-date.pdf", "application/pdf", 1_551_694_920),
             // ⚠ `/Info` inside a COMPRESSED OBJECT STREAM, which the window
-            // scan cannot see — only the `lopdf` pass reaches it. A distinct
+            // scan cannot see — only the second pass reaches it. A distinct
             // instant from the plain PDF above, so passing by accidentally
             // reading the other fixture is impossible.
             ("doc-date-objstm.pdf", "application/pdf", 1_699_346_700),
@@ -703,8 +783,71 @@ mod tests {
         assert_eq!(
             pdf_creation_date_parsed(&objstm).map(|d| d.timestamp()),
             Some(1_699_346_700),
-            "lopdf did not resolve /Info out of the object stream",
+            "/Info was not found in the object stream",
         );
+    }
+
+    /// A PDF whose only object stream holds `/Info` after `padding` spaces.
+    fn objstm_pdf(padding: usize) -> Vec<u8> {
+        use std::io::Write;
+        let mut objects = b"9 0 4 3 42 ".to_vec();
+        objects.resize(objects.len() + padding, b' ');
+        objects.extend_from_slice(b"<< /CreationDate (D:20190304102200Z) >>");
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        zlib.write_all(&objects).unwrap();
+
+        let mut pdf =
+            b"%PDF-1.5\n5 0 obj << /N 2 /First 8 /Type /ObjStm /Filter /FlateDecode >>\nstream\r\n"
+                .to_vec();
+        pdf.extend(zlib.finish().unwrap());
+        pdf.extend_from_slice(b"\nendstream endobj\n6 0 obj << /Type /XRef /Size 7 /W [1 4 2] /Info 4 0 R /Length 42 >>\nstream\n");
+        let xref_at = find_all(&pdf, b"6 0 obj").last().unwrap();
+        // Real xref rows for objects 4 and 5, so a full parser agrees.
+        pdf.extend([0u8; 4 * 7]);
+        pdf.extend([2, 0, 0, 0, 5, 0, 1, 1, 0, 0, 0, 9, 0, 0]);
+        pdf.extend_from_slice(
+            format!("\nendstream endobj\nstartxref\n{xref_at}\n%%EOF\n").as_bytes(),
+        );
+        pdf
+    }
+
+    /// A PDF of a few hundred KB was inflated in full on upload, in a hook
+    /// with no concurrency limit. The date behind the bomb proves whether the
+    /// reader went through it; the small twin proves the file is otherwise
+    /// readable.
+    #[test]
+    fn a_pdf_bomb_claims_no_date_without_being_inflated() {
+        let path = temp_path("bomb.pdf");
+        std::fs::write(&path, objstm_pdf(1024)).unwrap();
+        assert_eq!(
+            extract(&path, "application/pdf").map(|d| d.timestamp()),
+            Some(1_551_694_920),
+        );
+
+        std::fs::write(&path, objstm_pdf(MAX_PDF_INFLATED_BYTES as usize)).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() < 1024 * 1024);
+        assert_eq!(extract(&path, "application/pdf"), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Word puts `/Info` before a cross-reference table that is longer than
+    /// the scan window once a document has a few thousand objects.
+    #[test]
+    fn an_info_object_outside_both_scan_windows_is_found_by_number() {
+        let path = temp_path("middle.pdf");
+        let gap = vec![b' '; PDF_SCAN_WINDOW + 1024];
+        let mut body = b"%PDF-1.4\n".to_vec();
+        body.extend_from_slice(&gap);
+        body.extend_from_slice(b"14 0 obj << /CreationDate (D:2001) >> endobj\n");
+        body.extend_from_slice(b"4 0 obj << /CreationDate <443A3230313930333034> >> endobj\n");
+        body.extend_from_slice(&gap);
+        body.extend_from_slice(b"trailer << /Info 4 0 R /Root 1 0 R >>\n");
+        std::fs::write(&path, &body).unwrap();
+        assert_eq!(
+            extract(&path, "application/pdf").map(|d| d.to_rfc3339()),
+            Some("2019-03-04T00:00:00+00:00".to_owned()),
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Unsupported content must not even reach a parser — the gate is the

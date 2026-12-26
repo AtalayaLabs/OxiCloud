@@ -249,6 +249,12 @@ impl AdminSettingsService {
                 ),
             ));
         }
+        // Neither URL is part of the DTO; switching OIDC off stays possible.
+        if dto.enabled {
+            self.load_effective_oidc_config()
+                .await?
+                .check_frontend_host()?;
+        }
         let cat = "oidc";
         let by = Some(updated_by);
 

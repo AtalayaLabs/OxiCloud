@@ -351,6 +351,40 @@ Content-Type: application/json
 HTTP 400
 
 
+# Same rule on the generic door: DELETE /api/grants/{id} used to delete the
+# row first and only then ask, so the refusal came back on an orphaned drive.
+GET {{base_url}}/api/drives/{{alice_shared_drive_id}}/members
+Authorization: Bearer {{alice_token}}
+
+HTTP 200
+[Captures]
+alice_owner_grant_id: jsonpath "$[0].id"
+[Asserts]
+jsonpath "$" count == 1
+
+DELETE {{base_url}}/api/grants/{{alice_owner_grant_id}}
+Authorization: Bearer {{alice_token}}
+
+HTTP 400
+
+GET {{base_url}}/api/drives/{{alice_shared_drive_id}}/members
+Authorization: Bearer {{alice_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$"         count == 1
+jsonpath "$[0].role" == "owner"
+
+
+# An expiry on the last owner is a delayed removal, so it is refused too.
+PATCH {{base_url}}/api/drives/{{alice_shared_drive_id}}/members/user/{{alice_user_id}}
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{ "role": "owner", "expires_at": "2099-01-01T00:00:00Z" }
+
+HTTP 400
+
+
 # ─────────────────────────────────────────────────────────────
 # Step 17 — Empty group is refused (would orphan the drive's Owner).
 # ─────────────────────────────────────────────────────────────
@@ -486,6 +520,8 @@ GET {{base_url}}/api/drives
 Authorization: Bearer {{bob_token}}
 
 HTTP 200
+[Captures]
+bob_personal_root_id: jsonpath "$[0].root_folder_id"
 [Asserts]
 jsonpath "$[*].id" not contains {{team_drive_id}}
 
@@ -768,6 +804,46 @@ Authorization: Bearer {{bob_token}}
 HTTP 403
 
 
+# 26c.ii — Editor DELETE via /api/grants/{id} → 403, and the member is still
+#          there. The handler used to delete the row before the Manage check.
+POST {{base_url}}/api/drives/{{team_drive_id}}/members
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{
+  "subject": { "type": "user", "id": "{{admin_user_id}}" },
+  "role": "viewer"
+}
+
+HTTP 201
+[Captures]
+probe_grant_id: jsonpath "$.id"
+
+DELETE {{base_url}}/api/grants/{{probe_grant_id}}
+Authorization: Bearer {{bob_token}}
+
+HTTP 403
+
+GET {{base_url}}/api/drives/{{team_drive_id}}/members
+Authorization: Bearer {{alice_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$[*].id" contains "{{probe_grant_id}}"
+
+# …while an Owner still removes it through the same door.
+DELETE {{base_url}}/api/grants/{{probe_grant_id}}
+Authorization: Bearer {{alice_token}}
+
+HTTP 204
+
+GET {{base_url}}/api/drives/{{team_drive_id}}/members
+Authorization: Bearer {{alice_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$[*].id" not contains "{{probe_grant_id}}"
+
+
 # 26d — Editor renames the drive (root folder) → 403.
 #       Folder rename normally requires `Permission::Update` (which
 #       Editor has on every folder in the drive via the engine's drive
@@ -803,6 +879,57 @@ HTTP 201
 editor_created_folder_id: jsonpath "$.id"
 [Asserts]
 jsonpath "$.name" == "editor-created-folder"
+
+
+# 27b — The drive's ROOT folder cannot be moved: an Editor could drag a whole
+#       shared drive into their own personal drive with one PUT. Refused for
+#       the Owner too, on the single and the batch door.
+PUT {{base_url}}/api/folders/{{team_root_folder_id}}/move
+Authorization: Bearer {{bob_token}}
+Content-Type: application/json
+{ "parent_id": "{{bob_personal_root_id}}" }
+
+HTTP 405
+
+POST {{base_url}}/api/batch/folders/move
+Authorization: Bearer {{bob_token}}
+Content-Type: application/json
+{ "folder_ids": ["{{team_root_folder_id}}"], "target_folder_id": "{{bob_personal_root_id}}" }
+
+HTTP 405
+
+PUT {{base_url}}/api/folders/{{team_root_folder_id}}/move
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{ "parent_id": "{{editor_created_folder_id}}" }
+
+HTTP 405
+
+GET {{base_url}}/api/folders/{{team_root_folder_id}}
+Authorization: Bearer {{alice_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.parent_id" == null
+
+# …while an ordinary folder still moves.
+POST {{base_url}}/api/folders
+Authorization: Bearer {{bob_token}}
+Content-Type: application/json
+{ "name": "editor-moved-folder", "parent_id": "{{team_root_folder_id}}" }
+
+HTTP 201
+[Captures]
+editor_moved_folder_id: jsonpath "$.id"
+
+PUT {{base_url}}/api/folders/{{editor_moved_folder_id}}/move
+Authorization: Bearer {{bob_token}}
+Content-Type: application/json
+{ "parent_id": "{{editor_created_folder_id}}" }
+
+HTTP 200
+[Asserts]
+jsonpath "$.parent_id" == "{{editor_created_folder_id}}"
 
 
 # ─────────────────────────────────────────────────────────────

@@ -40,13 +40,6 @@ impl SessionPgRepository {
 
     /// Decode one `auth.sessions` row.
     ///
-    /// Extracted while adding [`find_family_successor`]: the same
-    /// fourteen-field `Session::from_raw` call was already written out at
-    /// four callsites in this file, and a fifth copy is how a newly added
-    /// column ends up read in three places and forgotten in two. The
-    /// existing callsites are left alone in this change (a security fix is
-    /// the wrong diff to bury a sweep in) but should migrate here.
-    ///
     /// The SELECT list must name every column below, in any order.
     fn session_from_row(row: &sqlx::postgres::PgRow) -> Session {
         Session::from_raw(
@@ -66,6 +59,7 @@ impl SessionPgRepository {
             row.get("last_seen_at"),
             row.get("last_seen_ip"),
         )
+        .with_scope(row.get("scope"))
     }
 }
 
@@ -83,9 +77,9 @@ impl SessionRepository for SessionPgRepository {
                         INSERT INTO auth.sessions (
                             id, user_id, refresh_token, expires_at,
                             created_ip, user_agent, created_at, revoked, family_id,
-                            oidc_id_token, oidc_sid, dpop_jkt, origin, last_seen_at
+                            oidc_id_token, oidc_sid, dpop_jkt, origin, last_seen_at, scope
                         ) VALUES (
-                            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
+                            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
                         )
                         "#,
                 )
@@ -111,6 +105,7 @@ impl SessionRepository for SessionPgRepository {
                 // "never served a request" — which is what the refresh grace
                 // tests (`docs/plan/refresh-token-grace.md`).
                 .bind(session_clone.last_seen_at())
+                .bind(session_clone.scope())
                 .execute(&mut **tx)
                 .await
                 .map_err(Self::map_sqlx_error)?;
@@ -156,7 +151,7 @@ impl SessionRepository for SessionPgRepository {
             SELECT
                 id, user_id, refresh_token, expires_at,
                 created_ip, user_agent, created_at, revoked, family_id,
-                oidc_id_token, oidc_sid, dpop_jkt, origin, last_seen_at, last_seen_ip
+                oidc_id_token, oidc_sid, dpop_jkt, origin, last_seen_at, last_seen_ip, scope
             FROM auth.sessions
             WHERE id = $1
             "#,
@@ -166,23 +161,7 @@ impl SessionRepository for SessionPgRepository {
         .await
         .map_err(Self::map_sqlx_error)?;
 
-        Ok(Session::from_raw(
-            row.get("id"),
-            row.get("user_id"),
-            row.get("refresh_token"),
-            row.get("expires_at"),
-            row.get("created_ip"),
-            row.get("user_agent"),
-            row.get("created_at"),
-            row.get("revoked"),
-            row.get("family_id"),
-            row.get("oidc_id_token"),
-            row.get("oidc_sid"),
-            row.get("dpop_jkt"),
-            crate::domain::entities::session::SessionOrigin::from_wire(row.get("origin")),
-            row.get("last_seen_at"),
-            row.get("last_seen_ip"),
-        ))
+        Ok(Self::session_from_row(&row))
     }
 
     /// Gets a session by refresh token — returns revoked sessions too so the
@@ -196,7 +175,7 @@ impl SessionRepository for SessionPgRepository {
             SELECT
                 id, user_id, refresh_token, expires_at,
                 created_ip, user_agent, created_at, revoked, family_id,
-                oidc_id_token, oidc_sid, dpop_jkt, origin, last_seen_at, last_seen_ip
+                oidc_id_token, oidc_sid, dpop_jkt, origin, last_seen_at, last_seen_ip, scope
             FROM auth.sessions
             WHERE refresh_token = $1
             "#,
@@ -206,23 +185,7 @@ impl SessionRepository for SessionPgRepository {
         .await
         .map_err(Self::map_sqlx_error)?;
 
-        Ok(Session::from_raw(
-            row.get("id"),
-            row.get("user_id"),
-            row.get("refresh_token"),
-            row.get("expires_at"),
-            row.get("created_ip"),
-            row.get("user_agent"),
-            row.get("created_at"),
-            row.get("revoked"),
-            row.get("family_id"),
-            row.get("oidc_id_token"),
-            row.get("oidc_sid"),
-            row.get("dpop_jkt"),
-            crate::domain::entities::session::SessionOrigin::from_wire(row.get("origin")),
-            row.get("last_seen_at"),
-            row.get("last_seen_ip"),
-        ))
+        Ok(Self::session_from_row(&row))
     }
 
     /// Gets all sessions for a user
@@ -235,7 +198,7 @@ impl SessionRepository for SessionPgRepository {
             SELECT
                 id, user_id, refresh_token, expires_at,
                 created_ip, user_agent, created_at, revoked, family_id,
-                oidc_id_token, oidc_sid, dpop_jkt, origin, last_seen_at, last_seen_ip
+                oidc_id_token, oidc_sid, dpop_jkt, origin, last_seen_at, last_seen_ip, scope
             FROM auth.sessions
             WHERE user_id = $1
             ORDER BY created_at DESC
@@ -246,28 +209,7 @@ impl SessionRepository for SessionPgRepository {
         .await
         .map_err(Self::map_sqlx_error)?;
 
-        let sessions = rows
-            .into_iter()
-            .map(|row| {
-                Session::from_raw(
-                    row.get("id"),
-                    row.get("user_id"),
-                    row.get("refresh_token"),
-                    row.get("expires_at"),
-                    row.get("created_ip"),
-                    row.get("user_agent"),
-                    row.get("created_at"),
-                    row.get("revoked"),
-                    row.get("family_id"),
-                    row.get("oidc_id_token"),
-                    row.get("oidc_sid"),
-                    row.get("dpop_jkt"),
-                    crate::domain::entities::session::SessionOrigin::from_wire(row.get("origin")),
-                    row.get("last_seen_at"),
-                    row.get("last_seen_ip"),
-                )
-            })
-            .collect();
+        let sessions = rows.iter().map(Self::session_from_row).collect();
 
         Ok(sessions)
     }
@@ -286,7 +228,7 @@ impl SessionRepository for SessionPgRepository {
             SELECT
                 id, user_id, refresh_token, expires_at,
                 created_ip, user_agent, created_at, revoked, family_id,
-                oidc_id_token, oidc_sid, dpop_jkt, origin, last_seen_at, last_seen_ip
+                oidc_id_token, oidc_sid, dpop_jkt, origin, last_seen_at, last_seen_ip, scope
             FROM auth.sessions
             WHERE family_id = $1 AND created_at > $2
             ORDER BY created_at ASC
@@ -323,7 +265,7 @@ impl SessionRepository for SessionPgRepository {
             SELECT
                 id, user_id, refresh_token, expires_at,
                 created_ip, user_agent, created_at, revoked, family_id,
-                oidc_id_token, oidc_sid, dpop_jkt, origin, last_seen_at, last_seen_ip
+                oidc_id_token, oidc_sid, dpop_jkt, origin, last_seen_at, last_seen_ip, scope
             FROM auth.sessions
             WHERE ($1::uuid IS NULL OR user_id = $1)
               AND ($2 OR (revoked = false AND expires_at > NOW()))
@@ -339,28 +281,7 @@ impl SessionRepository for SessionPgRepository {
         .await
         .map_err(Self::map_sqlx_error)?;
 
-        let sessions = rows
-            .into_iter()
-            .map(|row| {
-                Session::from_raw(
-                    row.get("id"),
-                    row.get("user_id"),
-                    row.get("refresh_token"),
-                    row.get("expires_at"),
-                    row.get("created_ip"),
-                    row.get("user_agent"),
-                    row.get("created_at"),
-                    row.get("revoked"),
-                    row.get("family_id"),
-                    row.get("oidc_id_token"),
-                    row.get("oidc_sid"),
-                    row.get("dpop_jkt"),
-                    crate::domain::entities::session::SessionOrigin::from_wire(row.get("origin")),
-                    row.get("last_seen_at"),
-                    row.get("last_seen_ip"),
-                )
-            })
-            .collect();
+        let sessions = rows.iter().map(Self::session_from_row).collect();
 
         Ok(sessions)
     }
@@ -717,9 +638,9 @@ impl SessionStoragePort for SessionPgRepository {
                         INSERT INTO auth.sessions (
                             id, user_id, refresh_token, expires_at,
                             created_ip, user_agent, created_at, revoked, family_id,
-                            oidc_id_token, oidc_sid, dpop_jkt, origin, last_seen_at
+                            oidc_id_token, oidc_sid, dpop_jkt, origin, last_seen_at, scope
                         ) VALUES (
-                            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
+                            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
                         )
                         "#,
                 )
@@ -745,6 +666,7 @@ impl SessionStoragePort for SessionPgRepository {
                 // "never served a request" — which is what the refresh grace
                 // tests (`docs/plan/refresh-token-grace.md`).
                 .bind(session_clone.last_seen_at())
+                .bind(session_clone.scope())
                 .execute(&mut **tx)
                 .await
                 .map_err(Self::map_sqlx_error)?;

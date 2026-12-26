@@ -2721,7 +2721,7 @@ impl AppServiceFactory {
                 .chunk_dir
                 .clone()
                 .unwrap_or_else(|| self.storage_path.join(".uploads"));
-            let chunk_base = chunk_root.join("nextcloud");
+            let chunk_base = chunk_root.join(NextcloudChunkedUploadService::SUBDIR);
             let chunked_uploads = Arc::new(NextcloudChunkedUploadService::new(chunk_base));
 
             let file_id_repo = Arc::new(
@@ -2936,6 +2936,7 @@ impl AppServiceFactory {
                             pool.clone(),
                         ),
                     ),
+                    Arc::new(SharePgRepository::new(pool.clone())),
                 )
                 .with_default_shared_drive_quota(self.config.storage.default_quotas.shared_drive_bytes),
             ),
@@ -3483,6 +3484,8 @@ impl AppServiceFactory {
 
             // Load OIDC config from env vars (the snapshot from startup)
             let env_oidc = crate::common::config::OidcConfig::from_env();
+            let hosts_set_in_env = env_oidc.enabled
+                && std::env::var("OXICLOUD_OIDC_FRONTEND_URL").is_ok_and(|v| !v.is_empty());
 
             let admin_svc = Arc::new(AdminSettingsService::new(
                 settings_repo.clone(),
@@ -3508,6 +3511,14 @@ impl AppServiceFactory {
                             "OIDC",
                             format!("Invalid OXICLOUD_OIDC_REDIRECT_URI: {msg}"),
                         ));
+                    }
+                    if let Err(e) = eff.check_frontend_host() {
+                        if hosts_set_in_env {
+                            return Err(e);
+                        }
+                        // OIDC switched on in the panel: refusing to start
+                        // would lock the admin out of switching it off.
+                        tracing::error!("{}", e.message);
                     }
                     let oidc_svc = Arc::new(
                         crate::infrastructure::services::oidc_service::OidcService::new(
@@ -5021,10 +5032,8 @@ fn build_email_sender(cfg: &crate::common::config::SmtpConfig) -> EmailSenderBun
 /// would re-hit the AuthorizationEngine on a code path the collab
 /// service has already gated.
 ///
-/// **Size not gated here** either. The plan's `max_doc_bytes` guard
-/// (default 1 MiB, refuse-to-open beyond) is enforced at
-/// `attach_file` — this reader is a pure byte source. If the file
-/// is not UTF-8, the actor's `load_or_seed` surfaces
+/// Content over `max_bytes` is `None`: refused on the recorded size before
+/// anything is read, and again while streaming. If the file is not UTF-8, the actor's `load_or_seed` surfaces
 /// `DomainError::InvalidInput`, which the WS handler maps to a
 /// `collab.protocol_violation` audit line + close.
 struct FileBlobDocContentReader {
@@ -5039,22 +5048,25 @@ impl crate::application::ports::collab_ports::DocContentReader for FileBlobDocCo
         &self,
         _caller_id: uuid::Uuid,
         file_id: uuid::Uuid,
-    ) -> Result<Vec<u8>, crate::common::errors::DomainError> {
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, crate::common::errors::DomainError> {
         use crate::application::ports::storage_ports::FileReadPort;
-        use futures::StreamExt;
-        let stream = self.file_read.get_file_stream(&file_id.to_string()).await?;
-        let mut stream = Box::into_pin(stream);
-        let mut out: Vec<u8> = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| {
-                crate::common::errors::DomainError::internal_error(
-                    "CollabDocContentReader",
-                    format!("stream read failed: {e}"),
-                )
-            })?;
-            out.extend_from_slice(&bytes);
+        let id = file_id.to_string();
+        if self.file_read.get_file(&id).await?.size() > max_bytes as u64 {
+            return Ok(None);
         }
-        Ok(out)
+        let stream = self.file_read.get_file_stream(&id).await?;
+        crate::application::services::collab_session_service::collect_capped(
+            Box::into_pin(stream),
+            max_bytes,
+        )
+        .await
+        .map_err(|e| {
+            crate::common::errors::DomainError::internal_error(
+                "CollabDocContentReader",
+                format!("stream read failed: {e}"),
+            )
+        })
     }
 
     async fn current_blob_hash(

@@ -529,6 +529,64 @@ impl DrivePolicies {
         Err(DomainError::operation_not_supported("Share", message))
     }
 
+    /// `require_public_link_password` gate, for every write that creates a
+    /// link, re-grants its token or clears its password.
+    pub fn refuse_passwordless_link(
+        &self,
+        ctx: PublicLinkGateContext,
+        has_password: bool,
+    ) -> Result<(), DomainError> {
+        if !self.require_public_link_password || has_password {
+            return Ok(());
+        }
+        tracing::info!(
+            target: "audit",
+            event = "drive.public_link_refused",
+            reason = "password_required",
+            caller_id = %ctx.caller_id,
+            item_type = ctx.item_type,
+            item_id = %ctx.item_id,
+            "👮🏻‍♂️ public link refused: drive policy requires a password",
+        );
+        Err(DomainError::operation_not_supported(
+            "Drive",
+            "This drive requires public links to have a password.",
+        ))
+    }
+
+    /// `max_public_link_days` gate, for every write that sets a link's
+    /// expiry. `None` means never, so it is over any cap. Refuses rather
+    /// than clamps: the caller must not get a shorter link than it asked for.
+    pub fn refuse_link_expiry(
+        &self,
+        ctx: PublicLinkGateContext,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<(), DomainError> {
+        let Some(cap_days) = self.max_public_link_days else {
+            return Ok(());
+        };
+        let requested_secs = expires_at.map(|ts| ts.timestamp());
+        let cap_secs = chrono::Utc::now().timestamp() + (cap_days as i64) * 86_400;
+        if requested_secs.is_some_and(|ts| ts <= cap_secs) {
+            return Ok(());
+        }
+        tracing::info!(
+            target: "audit",
+            event = "drive.public_link_refused",
+            reason = "expiry_over_cap",
+            caller_id = %ctx.caller_id,
+            item_type = ctx.item_type,
+            item_id = %ctx.item_id,
+            cap_days = cap_days,
+            requested_expires_at = ?requested_secs,
+            "👮🏻‍♂️ public link refused: expiry exceeds the drive's cap",
+        );
+        Err(DomainError::operation_not_supported(
+            "Drive",
+            format!("This drive caps public links at {cap_days} days."),
+        ))
+    }
+
     /// D5 `forbid_sharing` gate: refuses **per-resource** grants on
     /// resources in this drive when the policy is on. Drive-level
     /// membership stays unaffected — otherwise a drive that disables
@@ -537,10 +595,8 @@ impl DrivePolicies {
     /// sharing of individual files; access happens through drive
     /// membership only."
     ///
-    /// Enforced at `grant_handler::create_grant` for File / Folder
-    /// resources. The Drive-resource branch of `/api/grants` and the
-    /// `/api/drives/{id}/members` routes deliberately don't call this
-    /// gate.
+    /// Enforced at `DriveManagementService::refuse_grant_by_policy` for
+    /// File / Folder resources; it deliberately skips this gate for Drive.
     ///
     /// Returns `Ok(())` when the policy is off; emits a
     /// `grant.rejected` audit line and returns `OperationNotSupported`
@@ -646,14 +702,10 @@ impl DrivePolicies {
     }
 
     /// D5 `forbid_external_sharing` gate, shared by every entry point
-    /// that creates a grant on a resource in this drive
-    /// (`grant_handler::create_grant`,
-    /// `DriveManagementService::set_member_role`). Each caller
-    /// resolves `is_external` from whichever source naturally fits
-    /// (the just-created `User` entity in the email path, a
-    /// `get_user_flags` probe in the user-by-id path); the gate
-    /// itself owns the decision + audit + canonical error so the
-    /// shape stays in lockstep across surfaces. See `docs/plan/drive.md` §8.
+    /// that writes a grant on a resource in this drive, through
+    /// `DriveManagementService::refuse_grant_by_policy`. The gate itself
+    /// owns the decision + audit + canonical error. See
+    /// `docs/plan/drive.md` §8.
     ///
     /// Returns `Ok(())` when the subject is allowed (policy off, subject
     /// is not a User, or the User is not external). Returns
@@ -837,6 +889,34 @@ mod public_link_gate_tests {
             format!("{err}").contains("does not allow public links"),
             "narrower knob should be reported, got: {err}"
         );
+    }
+
+    /// Both rules lived inline in link creation, so granting a link's token
+    /// through `/api/grants` or editing the link afterwards skipped them.
+    #[test]
+    fn password_rule_refuses_only_links_without_one() {
+        let p = DrivePolicies {
+            require_public_link_password: true,
+            ..Default::default()
+        };
+        assert!(p.refuse_passwordless_link(ctx(), false).is_err());
+        assert!(p.refuse_passwordless_link(ctx(), true).is_ok());
+        let off = DrivePolicies::default();
+        assert!(off.refuse_passwordless_link(ctx(), false).is_ok());
+    }
+
+    #[test]
+    fn expiry_cap_refuses_later_and_never() {
+        let p = DrivePolicies {
+            max_public_link_days: Some(7),
+            ..Default::default()
+        };
+        let in_days = |d| Some(chrono::Utc::now() + chrono::Duration::days(d));
+        assert!(p.refuse_link_expiry(ctx(), in_days(6)).is_ok());
+        assert!(p.refuse_link_expiry(ctx(), in_days(8)).is_err());
+        assert!(p.refuse_link_expiry(ctx(), None).is_err());
+        let off = DrivePolicies::default();
+        assert!(off.refuse_link_expiry(ctx(), None).is_ok());
     }
 }
 

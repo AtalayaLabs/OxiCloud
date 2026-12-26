@@ -30,8 +30,10 @@
 
 use chrono::{DateTime, FixedOffset, Utc};
 use sqlx::PgPool;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use crate::application::ports::file_lifecycle::FileLifecycleHook;
@@ -41,6 +43,7 @@ use crate::infrastructure::services::blob_handler::BlobHandler;
 use crate::infrastructure::services::document_date_extractor;
 use crate::infrastructure::services::document_format;
 use crate::infrastructure::services::exif_service::{ExifMetadata, ExifService};
+use crate::infrastructure::services::image_decode::MAX_ALLOC_BYTES;
 
 pub struct MediaMetadataService {
     pool: Arc<PgPool>,
@@ -51,6 +54,24 @@ pub struct MediaMetadataService {
     /// Tier-1 scratch directory for `stream_blob_to_tempfile`. Pulled
     /// from `AppConfig::temp_dir` (env `OXICLOUD_TEMP_DIR`) at DI time.
     temp_dir: PathBuf,
+    /// [`EXTRACTION_BUDGET`] in MiB, shared by every extraction in flight.
+    budget: Arc<Semaphore>,
+}
+
+/// Memory all concurrent extractions may take together. Every upload spawns
+/// one, so without it N parallel uploads cost N whole files.
+const EXTRACTION_BUDGET: u64 = MAX_ALLOC_BYTES;
+const MIB: u64 = 1024 * 1024;
+
+/// What one extraction takes out of [`EXTRACTION_BUDGET`], in MiB. Images are
+/// parsed from memory; the other parsers read a bounded part.
+fn extraction_cost(mime_type: &str, size: u64) -> u32 {
+    let bytes = if MediaMetadataService::is_image_file(mime_type) {
+        size.clamp(64 * MIB, EXTRACTION_BUDGET)
+    } else {
+        128 * MIB
+    };
+    bytes.div_ceil(MIB) as u32
 }
 
 impl MediaMetadataService {
@@ -59,6 +80,7 @@ impl MediaMetadataService {
             pool,
             dedup,
             temp_dir,
+            budget: Arc::new(Semaphore::new((EXTRACTION_BUDGET / MIB) as usize)),
         }
     }
 
@@ -94,6 +116,7 @@ impl MediaMetadataService {
             pool: self.pool.clone(),
             dedup: self.dedup.clone(),
             temp_dir: self.temp_dir.clone(),
+            budget: self.budget.clone(),
         })
     }
 
@@ -117,7 +140,7 @@ impl MediaMetadataService {
             // `read_exif(path)` plus a `read_track(path)` fallback for
             // date-less images (2-3 opens per image, benches/ROUND12.md §M4:
             // 1.44x warm geomean, 2-3x cold-cache).
-            let buf = std::fs::read(path).ok()?;
+            let buf = read_prefix(path, MAX_ALLOC_BYTES).ok()?;
             // Rich EXIF (GPS / camera / orientation / dimensions + naive date)
             // from the proven kamadak extractor.
             let kamadak = ExifService::extract(&buf);
@@ -175,6 +198,12 @@ impl MediaMetadataService {
         mime_type: &str,
     ) -> Result<(), DomainError> {
         let blob_hash = source_hash;
+        let size = self.dedup.blob_size(blob_hash).await?;
+        let _permit = self
+            .budget
+            .acquire_many(extraction_cost(mime_type, size))
+            .await
+            .map_err(|e| DomainError::internal_error("MediaMetadataService", e.to_string()))?;
         // File-extension hint for the tempfile suffix — helps
         // `nom-exif`'s content sniffer land the right parser branch.
         let suffix = if Self::is_video_file(mime_type) {
@@ -271,6 +300,14 @@ impl MediaMetadataService {
     // Content-keyed the row is already there, so a copy and a dedup hit are
     // both no-ops. See
     // `migrations/20261105000000_exif_metadata_content_keyed.sql`.
+}
+
+/// The first `max` bytes of a file. `image/*` is the uploader's claim, so a
+/// huge file is not read whole; EXIF sits at the front of nearly every format.
+fn read_prefix(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    std::fs::File::open(path)?.take(max).read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 /// Capture date + GPS extracted via `nom-exif`.
@@ -558,6 +595,34 @@ mod tests {
     fn a_jpeg_without_exif_yields_nothing_to_store() {
         let path = Path::new("tests/fixtures/dedup-test.jpg");
         assert!(MediaMetadataService::extract_blocking(path, "image/jpeg").is_none());
+    }
+
+    /// Any upload typed `image/*` was read into RAM whole. A capped read must
+    /// stop at the cap and still leave the EXIF of a large real photo usable.
+    #[test]
+    fn a_huge_image_is_read_up_to_the_cap_and_still_yields_exif() {
+        let mut photo = std::fs::read("tests/fixtures/exif-sample.jpg").unwrap();
+        photo.resize(1024 * 1024, 0);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &photo).unwrap();
+
+        let prefix = read_prefix(file.path(), 64 * 1024).unwrap();
+        assert_eq!(prefix.len(), 64 * 1024);
+        let meta = ExifService::extract(&prefix).expect("EXIF is in the prefix");
+        assert_eq!(meta.orientation, Some(6));
+    }
+
+    /// Each upload spawned an extraction with no limit, so N parallel uploads
+    /// held N files in RAM. The cost decides how many may run at once.
+    #[test]
+    fn the_extraction_budget_fits_any_one_file_but_not_many_large_ones() {
+        let budget = (EXTRACTION_BUDGET / MIB) as u32;
+        let raw = extraction_cost("image/x-canon-cr2", 100 * MIB);
+        assert_eq!(raw, 100);
+        // Never more than there is, or the acquire would wait forever.
+        assert_eq!(extraction_cost("image/tiff", u64::MAX), budget);
+        assert_eq!(budget / extraction_cost("image/jpeg", 1), 8);
+        assert_eq!(budget / extraction_cost("application/pdf", u64::MAX), 4);
     }
 
     #[test]

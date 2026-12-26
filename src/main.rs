@@ -218,8 +218,14 @@ fn make_socket(addr: &SocketAddr, reuse_port: bool) -> std::io::Result<Socket> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Before anything can build a TLS client, including the subcommands below.
+    // Before anything can build a TLS client, including the subcommands and the PDF child below.
     common::tls_posture::install_crypto_provider();
+
+    // The PDF extractor child: before anything reads `.env` or the config.
+    use oxicloud::infrastructure::services::search_index::pdf_child;
+    if std::env::args_os().nth(1).as_deref() == Some(pdf_child::CHILD_ARG.as_ref()) {
+        std::process::exit(pdf_child::run_child());
+    }
 
     // ── Operator subcommand dispatch ─────────────────────────────────
     //
@@ -1492,6 +1498,14 @@ async fn run(config: common::config::AppConfig) -> Result<(), Box<dyn std::error
                     app_state.clone(),
                     oxicloud::interfaces::middleware::policy::policy_gate_layer,
                 ))
+                .layer(axum::middleware::from_fn_with_state(
+                    app_state.clone(),
+                    require_no_password_change_pending_layer,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    app_state.clone(),
+                    require_dpop_layer,
+                ))
                 .layer(axum::middleware::from_fn(csrf_middleware))
                 .layer(axum::middleware::from_fn_with_state(
                     app_state.clone(),
@@ -1517,14 +1531,10 @@ async fn run(config: common::config::AppConfig) -> Result<(), Box<dyn std::error
             .layer(SetRequestIdLayer::x_request_id(UuidRequestId));
     }
 
-    // Increase the default body limit to allow large file uploads.
-    // Uses architecture-appropriate limit: 10 GB on 64-bit, 1 GB on 32-bit.
-    // Without this Axum caps Multipart bodies at 2 MB.
-    #[cfg(target_pointer_width = "64")]
-    const BODY_LIMIT: usize = 10 * 1024 * 1024 * 1024; // 10 GB
-    #[cfg(target_pointer_width = "32")]
-    const BODY_LIMIT: usize = 1024 * 1024 * 1024; // 1 GB
-    app = app.layer(DefaultBodyLimit::max(BODY_LIMIT));
+    // Small by default; the upload routes raise it for themselves.
+    app = app.layer(DefaultBodyLimit::max(
+        oxicloud::interfaces::api::routes::DEFAULT_BODY_LIMIT,
+    ));
 
     // ── HTTP compression (gzip + Brotli) ─────────────────────────────────
     // Negotiates the best encoding via Accept-Encoding. Policy: compress

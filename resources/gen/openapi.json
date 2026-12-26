@@ -3633,6 +3633,16 @@
               }
             }
           },
+          "400": {
+            "description": "OIDC callback and frontend URL are on different hosts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized",
             "content": {
@@ -6375,7 +6385,7 @@
           "auth"
         ],
         "summary": "POST /api/auth/magic-link/send — request a sign-in link by email.",
-        "description": "Always returns 200 with a uniform message regardless of outcome, so\nthe response shape doesn't leak account existence. The real outcome\n(sent / no-account / has-credential / account-deactivated /\nmalformed-email) is recorded in the `audit` channel via\n`MagicLinkInviteService::send_login_link`.\n\n503 only when the magic-link feature isn't configured at all\n(SMTP env missing) — operators need to know about misconfiguration;\nit's not a state an anonymous caller can probe via timing because\nthe absence of the entire feature is visible from any other\nendpoint touching `/api/auth/magic-link/*`.\n\nPR 12 rate limits:\n- **Per-source-IP**, 200/hour — bounds the cost of one attacker\n  spreading low per-email volumes over many target addresses.\n- **Per-target-email**, 5/hour, keyed on the normalised email —\n  stops the endpoint from being an email-bombing primitive against\n  a single known recipient.\nBoth caps return the uniform 200 (never 429 to anonymous callers,\notherwise the status itself becomes an enumeration oracle); the\nreal reason is recorded in the audit channel.\nAuthenticated callers (Authorization header or access cookie\npresent) bypass both limits.\n\nReachable with NO credential at all.",
+        "description": "Always returns 200 with a uniform message regardless of outcome, so\nthe response shape doesn't leak account existence. The real outcome\n(sent / no-account / has-credential / account-deactivated /\nmalformed-email) is recorded in the `audit` channel via\n`MagicLinkInviteService::send_login_link`.\n\n503 only when the magic-link feature isn't configured at all\n(SMTP env missing) — operators need to know about misconfiguration;\nit's not a state an anonymous caller can probe via timing because\nthe absence of the entire feature is visible from any other\nendpoint touching `/api/auth/magic-link/*`.\n\nPR 12 rate limits:\n- **Per-source-IP**, 200/hour — bounds the cost of one attacker\n  spreading low per-email volumes over many target addresses.\n- **Per-target-email**, 5/hour, keyed on the normalised email —\n  stops the endpoint from being an email-bombing primitive against\n  a single known recipient.\nBoth caps return the uniform 200 (never 429 to anonymous callers,\notherwise the status itself becomes an enumeration oracle); the\nreal reason is recorded in the audit channel.\nAuthenticated callers (a valid token of a live user account) bypass\nboth limits.\n\nReachable with NO credential at all.",
         "operationId": "send_magic_link",
         "requestBody": {
           "content": {
@@ -6774,7 +6784,7 @@
           "auth"
         ],
         "summary": "Exchange a one-time OIDC code for access + refresh tokens.",
-        "description": "The frontend calls this after being redirected back with `?oidc_code=…`.\nThe exchange code is valid for a single use and expires in 60 s.\n\nReachable with NO credential at all.",
+        "description": "The frontend calls this after being redirected back with `?oidc_code=…`.\nThe exchange code is valid for a single use, only in the browser that\nstarted the login, and expires in 60 s.\n\nReachable with NO credential at all.",
         "operationId": "oidc_exchange",
         "requestBody": {
           "content": {
@@ -7580,7 +7590,17 @@
             }
           },
           "401": {
-            "description": "Refresh token missing, expired, or revoked",
+            "description": "Refresh token missing, expired, or revoked, or its key-bound session presented no valid DPoP proof",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
             "content": {
               "application/json": {
                 "schema": {
@@ -9196,6 +9216,7 @@
           "calendars"
         ],
         "summary": "Create a calendar owned by the caller.",
+        "description": "Requires an INTERNAL user. An external (grant-only) account is refused: it is a guest invited to specific resources, and this surface aggregates more than that invitation implied.",
         "operationId": "create_calendar",
         "requestBody": {
           "content": {
@@ -9220,6 +9241,16 @@
           },
           "400": {
             "description": "Invalid input"
+          },
+          "403": {
+            "description": "External users cannot own calendars",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -9229,7 +9260,7 @@
         ],
         "x-oxicloud-policy": {
           "principal": "user",
-          "role": null,
+          "role": "internal",
           "scope": [
             "calendar:rw"
           ]
@@ -10845,6 +10876,16 @@
                 }
               }
             }
+          },
+          "507": {
+            "description": "Too many uploaded chunks are still waiting for a commit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -12299,6 +12340,16 @@
                 }
               }
             }
+          },
+          "405": {
+            "description": "Drive root, or a move the drive's policy forbids",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -12678,7 +12729,7 @@
             }
           },
           "405": {
-            "description": "Drive resource: personal drives have immutable membership",
+            "description": "Refused by a drive policy, or drive resource: personal drives have immutable membership",
             "content": {
               "application/json": {
                 "schema": {
@@ -13013,7 +13064,7 @@
             }
           },
           "405": {
-            "description": "Drive resource: personal drives have immutable membership",
+            "description": "Refused by a drive policy, or drive resource: personal drives have immutable membership",
             "content": {
               "application/json": {
                 "schema": {
@@ -13058,8 +13109,38 @@
           "204": {
             "description": "Grant revoked (or did not exist)"
           },
+          "400": {
+            "description": "Drive resource: last owner cannot be removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller can read the resource but may not revoke grants on it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Caller lacks Share permission on the underlying resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Drive resource: personal drives have immutable membership",
             "content": {
               "application/json": {
                 "schema": {
@@ -16842,6 +16923,16 @@
           },
           "404": {
             "description": "Share not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Refused by the drive's public-link policy",
             "content": {
               "application/json": {
                 "schema": {

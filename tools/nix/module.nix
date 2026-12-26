@@ -7,6 +7,15 @@
 }: let
   cfg = config.services.oxicloud;
 
+  # Written only when they differ from the server default: a set variable
+  # overrides what an admin saved in the panel.
+  oidcHardeningEnv = lib.concatStringsSep "\n" (
+    lib.optional (!cfg.oauth2.autoProvision) "OXICLOUD_OIDC_AUTO_PROVISION=false"
+    ++ lib.optional (cfg.oauth2.adminGroups != "") "OXICLOUD_OIDC_ADMIN_GROUPS='${cfg.oauth2.adminGroups}'"
+    # Without OIDC this would leave no way to sign in.
+    ++ lib.optional (cfg.oauth2.enable && cfg.oauth2.disablePasswordLogin) "OXICLOUD_OIDC_DISABLE_PASSWORD_LOGIN=true"
+  );
+
   generatedEnv = pkgs.writeText "oxicloud-generated.env" ''
     OXICLOUD_STORAGE_PATH=${cfg.storagePath}
     OXICLOUD_STATIC_PATH=${cfg.staticPath}
@@ -36,6 +45,7 @@
     OXICLOUD_OIDC_REDIRECT_URI=${cfg.oauth2.redirectUri}
     OXICLOUD_OIDC_SCOPES=${cfg.oauth2.scopes}
     OXICLOUD_OIDC_FRONTEND_URL=${cfg.oauth2.frontendUrl}
+    ${oidcHardeningEnv}
 
     OXICLOUD_WOPI_ENABLED=${lib.boolToString cfg.wopi.enable}
     OXICLOUD_WOPI_DISCOVERY_URL=${cfg.wopi.discoveryUrl}

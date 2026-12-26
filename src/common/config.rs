@@ -2,6 +2,7 @@ use std::env;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::domain::errors::DomainError;
 use crate::infrastructure::services::timeout_blob_backend::TimeoutPolicy;
 
 /// Cache configuration
@@ -1981,6 +1982,31 @@ pub struct OidcRedirect {
     pub is_primary: bool,
 }
 
+impl OidcRedirect {
+    /// This entry's own authorize URL when a login starts on another origin:
+    /// the browser-binding cookie must be set on the host the IdP returns to.
+    pub fn authorize_url_if_foreign(&self, request_origin: Option<&str>) -> Option<String> {
+        if request_origin == Some(self.origin.as_str()) {
+            return None;
+        }
+        self.uri
+            .strip_suffix(OIDC_CALLBACK_PATH)
+            .map(|base| format!("{base}/api/auth/oidc/authorize"))
+    }
+
+    /// Path of the browser-binding cookie: it has to reach the callback and
+    /// the code exchange. `/` when a proxy gives the two no common prefix.
+    pub fn flow_cookie_path(&self) -> String {
+        let prefix = || {
+            let callback = url::Url::parse(&self.uri).ok()?;
+            let frontend = callback.join(&self.frontend_url).ok()?;
+            let base = callback.path().strip_suffix(OIDC_CALLBACK_PATH)?;
+            (frontend.path().trim_end_matches('/') == base).then(|| format!("{base}/api/auth/oidc"))
+        };
+        prefix().unwrap_or_else(|| "/".into())
+    }
+}
+
 fn url_origin(url: &url::Url) -> String {
     url.origin().ascii_serialization()
 }
@@ -2037,6 +2063,30 @@ impl OidcConfig {
                 })
             })
             .collect()
+    }
+
+    /// The browser-binding cookie lives on the primary callback's host, and the
+    /// SPA swaps the login code on the frontend's: on two hosts every login
+    /// fails. Hosts only, because cookies ignore ports.
+    pub fn check_frontend_host(&self) -> Result<(), DomainError> {
+        let primary = self.redirect_for_origin(None);
+        let same_host = url::Url::parse(&primary.uri).is_ok_and(|callback| {
+            // Joined like the browser resolves it: empty stays on the host.
+            callback
+                .join(&primary.frontend_url)
+                .is_ok_and(|frontend| frontend.host_str() == callback.host_str())
+        });
+        if same_host {
+            return Ok(());
+        }
+        Err(DomainError::validation_error(format!(
+            "OIDC logins cannot finish: the first OXICLOUD_OIDC_REDIRECT_URI entry ('{}') and the \
+             frontend URL ('{}', from OXICLOUD_OIDC_FRONTEND_URL or else the server base URL) are \
+             on different hosts. Put the frontend host's own callback \
+             (https://<frontend host>{OIDC_CALLBACK_PATH}) first in OXICLOUD_OIDC_REDIRECT_URI and \
+             register it at the identity provider.",
+            primary.uri, primary.frontend_url
+        )))
     }
 
     /// Entry whose origin equals `origin`, else the primary. The request
@@ -2139,6 +2189,55 @@ mod oidc_redirect_tests {
         assert_eq!(r.uri, PRIMARY);
         assert!(r.is_primary);
         assert_eq!(c.redirect_for_origin(None).uri, PRIMARY);
+    }
+
+    /// A login opened on an unlisted hostname used to finish on the primary;
+    /// it still must, now that the callback needs a cookie set on that host.
+    #[test]
+    fn a_login_on_another_origin_restarts_on_the_entry_it_returns_to() {
+        let c = cfg(&format!("{PRIMARY},{LAN}"));
+        for origin in [Some("https://alias.example"), None] {
+            assert_eq!(
+                c.redirect_for_origin(origin)
+                    .authorize_url_if_foreign(origin)
+                    .as_deref(),
+                Some("https://cloud.example.com/api/auth/oidc/authorize")
+            );
+        }
+        for origin in [
+            Some("https://cloud.example.com"),
+            Some("http://192.168.1.10:8086"),
+        ] {
+            let entry = c.redirect_for_origin(origin);
+            assert_eq!(entry.authorize_url_if_foreign(origin), None);
+        }
+    }
+
+    /// A frontend on another host never sends the cookie the code exchange
+    /// needs, so that config must be refused; the vite port split must not be.
+    #[test]
+    fn the_frontend_must_share_the_primary_callbacks_host() {
+        let check = |uris: &str, frontend: &str| {
+            OidcConfig {
+                frontend_url: frontend.into(),
+                ..cfg(uris)
+            }
+            .check_frontend_host()
+        };
+        const DEV: &str = "http://localhost:8086/api/auth/oidc/callback";
+        assert!(check(DEV, "http://localhost:5173").is_ok());
+        assert!(check(PRIMARY, "https://CLOUD.example.com/oxi/").is_ok());
+        assert!(check(PRIMARY, "").is_ok());
+        assert!(OidcConfig::default().check_frontend_host().is_ok());
+        // Later entries bring their own frontend base.
+        assert!(check(&format!("{PRIMARY},{LAN}"), "https://cloud.example.com").is_ok());
+
+        for uris in [PRIMARY.to_string(), format!("{PRIMARY},{LAN}")] {
+            let err = check(&uris, "http://192.168.1.10:8086").unwrap_err();
+            assert_eq!(err.kind, crate::domain::errors::ErrorKind::InvalidInput);
+            assert!(err.message.contains(PRIMARY), "{}", err.message);
+            assert!(err.message.contains("http://192.168.1.10:8086"));
+        }
     }
 
     #[test]
@@ -5994,6 +6093,17 @@ pub fn parse_base_path(raw: &str) -> String {
     stripped.to_string()
 }
 
+/// `path` as the routes declare it, without the deployment prefix that
+/// [`AppConfig::base_path`] nests everything under. Needed wherever a full
+/// path (`MatchedPath`, `OriginalUri`) is compared with a route literal.
+pub fn strip_base_path<'a>(path: &'a str, base_path: &str) -> &'a str {
+    match path.strip_prefix(base_path) {
+        Some("") if !base_path.is_empty() => "/",
+        Some(rest) if rest.starts_with('/') => rest,
+        _ => path,
+    }
+}
+
 /// Gets a default global configuration
 pub fn default_config() -> AppConfig {
     AppConfig::default()
@@ -6372,6 +6482,18 @@ mod tests {
         };
         assert_eq!(config.prefixed_path("/login"), "/oxicloud/login");
         assert_eq!(config.prefixed_path("/api/auth"), "/oxicloud/api/auth");
+    }
+
+    #[test]
+    fn strip_base_path_undoes_the_prefix_and_only_at_a_segment_break() {
+        use super::strip_base_path;
+        assert_eq!(strip_base_path("/api/admin", ""), "/api/admin");
+        assert_eq!(strip_base_path("/oxi/api/admin", "/oxi"), "/api/admin");
+        assert_eq!(strip_base_path("/a/b/webdav", "/a/b"), "/webdav");
+        assert_eq!(strip_base_path("/oxi", "/oxi"), "/");
+        assert_eq!(strip_base_path("/oxide/api", "/oxi"), "/oxide/api");
+        // A prefix that looks like a route is stripped once, not twice.
+        assert_eq!(strip_base_path("/api/api/admin", "/api"), "/api/admin");
     }
 
     /// The derived (no `OXICLOUD_BASE_URL`) public URL must carry the

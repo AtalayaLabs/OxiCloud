@@ -7,10 +7,12 @@
 //! OXICLOUD_TRUST_PROXY_CIDR=127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,::1/128
 //! ```
 //!
-//! When the TCP peer address falls inside one of those CIDRs the leftmost
-//! entry of `X-Forwarded-For` (or `X-Real-Ip`) is used as the effective
-//! client IP.  When the peer is **not** trusted, or no proxy headers are
-//! present, the raw TCP peer address is returned.
+//! When the TCP peer address falls inside one of those CIDRs,
+//! `X-Forwarded-For` is read from the RIGHT, skipping trusted hops: the
+//! first untrusted address is the client. Entries further left arrived in
+//! the client's own request and prove nothing. `X-Real-Ip` is used only
+//! when there is no `X-Forwarded-For`.  When the peer is **not** trusted,
+//! or no proxy headers are present, the raw TCP peer address is returned.
 //!
 //! IPv4-mapped IPv6 addresses (`::ffff:x.x.x.x`) are automatically
 //! normalised to their IPv4 equivalent before CIDR lookup.
@@ -119,7 +121,6 @@ pub fn log_config() {
     }
 }
 
-/// Returns `true` when `peer` falls inside one of the configured CIDR ranges.
 /// Browser-facing origin of a request (`X-Forwarded-*`, else `Host`), in
 /// [`crate::common::config::normalize_origin`] form. Selects among the
 /// operator's OIDC redirect entries only (#117).
@@ -128,17 +129,64 @@ pub fn request_origin(headers: &axum::http::HeaderMap) -> Option<String> {
     crate::common::config::normalize_origin(&scheme, &host)
 }
 
+/// Returns `true` when `peer` falls inside one of the configured CIDR ranges.
 pub fn is_trusted_proxy(peer: IpAddr) -> bool {
-    let cidrs = trusted_cidrs();
-    if cidrs.is_empty() {
-        return false;
-    }
+    in_cidrs(trusted_cidrs(), peer)
+}
+
+fn in_cidrs(cidrs: &[(IpAddr, u8)], ip: IpAddr) -> bool {
     cidrs
         .iter()
-        .any(|&(base, prefix)| cidr_contains(base, prefix, peer))
+        .any(|&(base, prefix)| cidr_contains(base, prefix, ip))
 }
 
 // ─── IP extraction ───────────────────────────────────────────────────────────
+
+/// One forwarded address: bare, with a port, or bracketed IPv6.
+fn parse_forwarded_ip(entry: &str) -> Option<IpAddr> {
+    entry
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| entry.parse::<SocketAddr>().ok().map(|a| a.ip()))
+        .or_else(|| {
+            let v6 = entry.strip_prefix('[')?.strip_suffix(']')?;
+            v6.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
+        })
+        .map(normalise)
+}
+
+/// The client address a TRUSTED peer reports, or `None` to use the peer.
+fn forwarded_client_ip(headers: &axum::http::HeaderMap, cidrs: &[(IpAddr, u8)]) -> Option<IpAddr> {
+    let mut client = None;
+    let mut has_xff = false;
+    // Several header lines are one list, in order.
+    let entries = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .rev()
+        .flat_map(|line| line.as_bytes().rsplit(|b| *b == b','))
+        .map(|entry| entry.trim_ascii())
+        .filter(|entry| !entry.is_empty());
+    for entry in entries {
+        has_xff = true;
+        // Garbage was not written by a trusted hop, so nothing left of it
+        // counts either; keep the last hop that is vouched for.
+        let Some(ip) = std::str::from_utf8(entry).ok().and_then(parse_forwarded_ip) else {
+            break;
+        };
+        client = Some(ip);
+        if !in_cidrs(cidrs, ip) {
+            break;
+        }
+    }
+    if has_xff {
+        return client;
+    }
+    headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_forwarded_ip(v.trim()))
+}
 
 /// Resolve the effective client IP for a request.
 ///
@@ -154,16 +202,15 @@ pub fn client_ip<B>(req: &Request<B>, include_port: bool) -> String {
     client_ip_from_parts(req.headers(), peer, include_port)
 }
 
-/// A resolved client-IP source that borrows from the request instead of
-/// allocating a `String`. [`std::fmt::Display`] renders it directly into the
+/// A resolved client-IP source, held without allocating a `String`.
+/// [`std::fmt::Display`] renders it directly into the
 /// caller's buffer (the tracing span's field storage), so the per-request
 /// span factory no longer materializes an intermediate `String` on every
 /// request (benches/ROUND13.md §H2). Bytes rendered are identical to
 /// [`client_ip`]/[`client_ip_from_parts`] for all four cases.
-pub enum ClientIpDisplay<'a> {
-    /// Proxy-forwarded client address (borrowed from `X-Forwarded-For` /
-    /// `X-Real-Ip`), already trimmed.
-    Forwarded(&'a str),
+pub enum ClientIpDisplay {
+    /// Proxy-forwarded client address (`X-Forwarded-For` / `X-Real-Ip`).
+    Forwarded(IpAddr),
     /// Direct TCP peer, rendered with the port.
     PeerWithPort(SocketAddr),
     /// Direct TCP peer, rendered as the bare IP.
@@ -172,10 +219,10 @@ pub enum ClientIpDisplay<'a> {
     Unknown,
 }
 
-impl std::fmt::Display for ClientIpDisplay<'_> {
+impl std::fmt::Display for ClientIpDisplay {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ClientIpDisplay::Forwarded(s) => f.write_str(s),
+            ClientIpDisplay::Forwarded(ip) => write!(f, "{ip}"),
             ClientIpDisplay::PeerWithPort(addr) => write!(f, "{addr}"),
             ClientIpDisplay::PeerIp(ip) => write!(f, "{ip}"),
             ClientIpDisplay::Unknown => f.write_str("unknown"),
@@ -184,45 +231,38 @@ impl std::fmt::Display for ClientIpDisplay<'_> {
 }
 
 /// Zero-allocation twin of [`client_ip_from_parts`]: resolves the client-IP
-/// source without producing an owned `String`. The returned value borrows
-/// `headers`, so it must be `Display`-rendered before `headers` is dropped
-/// (the span factory does this synchronously).
-pub fn client_ip_display_from_parts<'a>(
-    headers: &'a axum::http::HeaderMap,
+/// source without producing an owned `String`.
+pub fn client_ip_display_from_parts(
+    headers: &axum::http::HeaderMap,
     peer: Option<SocketAddr>,
     include_port: bool,
-) -> ClientIpDisplay<'a> {
-    if let Some(peer_addr) = peer {
-        if is_trusted_proxy(peer_addr.ip()) {
-            if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-                && let Some(ip) = xff
-                    .split(',')
-                    .next()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                return ClientIpDisplay::Forwarded(ip);
-            }
-            if let Some(xri) = headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return ClientIpDisplay::Forwarded(xri);
-            }
-        }
-        return if include_port {
-            ClientIpDisplay::PeerWithPort(peer_addr)
-        } else {
-            ClientIpDisplay::PeerIp(peer_addr.ip())
-        };
+) -> ClientIpDisplay {
+    resolve(headers, peer, include_port, trusted_cidrs())
+}
+
+fn resolve(
+    headers: &axum::http::HeaderMap,
+    peer: Option<SocketAddr>,
+    include_port: bool,
+    cidrs: &[(IpAddr, u8)],
+) -> ClientIpDisplay {
+    let Some(peer) = peer else {
+        return ClientIpDisplay::Unknown;
+    };
+    if in_cidrs(cidrs, peer.ip())
+        && let Some(ip) = forwarded_client_ip(headers, cidrs)
+    {
+        return ClientIpDisplay::Forwarded(ip);
     }
-    ClientIpDisplay::Unknown
+    if include_port {
+        ClientIpDisplay::PeerWithPort(peer)
+    } else {
+        ClientIpDisplay::PeerIp(peer.ip())
+    }
 }
 
 /// Zero-allocation twin of [`client_ip`] for the request-span factory.
-pub fn client_ip_display<B>(req: &Request<B>, include_port: bool) -> ClientIpDisplay<'_> {
+pub fn client_ip_display<B>(req: &Request<B>, include_port: bool) -> ClientIpDisplay {
     let peer: Option<SocketAddr> = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -239,38 +279,7 @@ pub fn client_ip_from_parts(
     peer: Option<SocketAddr>,
     include_port: bool,
 ) -> String {
-    if let Some(peer_addr) = peer {
-        if is_trusted_proxy(peer_addr.ip()) {
-            // Try X-Forwarded-For first (leftmost = original client)
-            if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-                && let Some(ip) = xff
-                    .split(',')
-                    .next()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                return ip.to_string();
-            }
-
-            // Then X-Real-Ip
-            if let Some(xri) = headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return xri.to_string();
-            }
-        }
-
-        return if include_port {
-            peer_addr.to_string()
-        } else {
-            peer_addr.ip().to_string()
-        };
-    }
-
-    "unknown".to_string()
+    client_ip_display_from_parts(headers, peer, include_port).to_string()
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -278,6 +287,94 @@ pub fn client_ip_from_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Resolve with `lines` as the X-Forwarded-For header lines and the
+    /// proxies 127.0.0.0/8, 10.0.0.0/8 and fd00::/8 trusted.
+    fn via(peer: &str, lines: &[&str], real_ip: Option<&str>) -> String {
+        let cidrs: Vec<_> = ["127.0.0.0/8", "10.0.0.0/8", "fd00::/8"]
+            .into_iter()
+            .filter_map(parse_cidr)
+            .collect();
+        let mut headers = axum::http::HeaderMap::new();
+        for line in lines {
+            headers.append("x-forwarded-for", line.parse().unwrap());
+        }
+        if let Some(ip) = real_ip {
+            headers.insert("x-real-ip", ip.parse().unwrap());
+        }
+        resolve(&headers, Some(peer.parse().unwrap()), false, &cidrs).to_string()
+    }
+
+    /// The leftmost entry was trusted, so behind an appending proxy a client
+    /// chose its own address and rotated past rate limit and lockout.
+    #[test]
+    fn a_client_cannot_choose_its_address_behind_an_appending_proxy() {
+        for forged in ["1.1.1.1", "2.2.2.2, 3.3.3.3", "10.9.9.9", "garbage", ""] {
+            let line = format!("{forged}, 203.0.113.7");
+            assert_eq!(
+                via("127.0.0.1:9", &[&line], None),
+                "203.0.113.7",
+                "{forged:?}"
+            );
+            // The proxy may append its own header line instead.
+            assert_eq!(
+                via("127.0.0.1:9", &[forged, "203.0.113.7"], None),
+                "203.0.113.7",
+                "{forged:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_hops_are_skipped_and_an_overwriting_proxy_still_works() {
+        assert_eq!(via("127.0.0.1:9", &["203.0.113.7"], None), "203.0.113.7");
+        assert_eq!(
+            via("127.0.0.1:9", &["6.6.6.6, 203.0.113.7, 10.0.0.2"], None),
+            "203.0.113.7"
+        );
+        // A client inside the trusted range is still the client.
+        assert_eq!(
+            via("127.0.0.1:9", &["10.0.0.5, 10.0.0.2"], None),
+            "10.0.0.5"
+        );
+    }
+
+    #[test]
+    fn garbage_falls_back_to_the_last_vouched_address() {
+        assert_eq!(via("127.0.0.1:9", &["unknown"], None), "127.0.0.1");
+        assert_eq!(
+            via("127.0.0.1:9", &["6.6.6.6, unknown, 10.0.0.2"], None),
+            "10.0.0.2"
+        );
+        // A present but unusable list must not hand over to X-Real-Ip.
+        assert_eq!(
+            via("127.0.0.1:9", &["unknown"], Some("6.6.6.6")),
+            "127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn ports_brackets_and_mapped_addresses_are_accepted() {
+        for (entry, ip) in [
+            ("203.0.113.7:4711", "203.0.113.7"),
+            ("2001:db8::1", "2001:db8::1"),
+            ("[2001:db8::1]", "2001:db8::1"),
+            ("[2001:db8::1]:443", "2001:db8::1"),
+            ("::ffff:203.0.113.7", "203.0.113.7"),
+        ] {
+            assert_eq!(via("[fd00::2]:9", &[entry], None), ip, "{entry}");
+        }
+    }
+
+    #[test]
+    fn real_ip_is_the_fallback_and_an_untrusted_peer_is_never_believed() {
+        assert_eq!(via("127.0.0.1:9", &[], Some("203.0.113.7")), "203.0.113.7");
+        assert_eq!(via("127.0.0.1:9", &[], Some("junk")), "127.0.0.1");
+        assert_eq!(
+            via("198.51.100.1:9", &["203.0.113.7"], Some("203.0.113.7")),
+            "198.51.100.1"
+        );
+    }
 
     #[test]
     fn ipv4_cidr_host() {

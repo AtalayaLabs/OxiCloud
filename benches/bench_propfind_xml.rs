@@ -80,7 +80,7 @@ mod before {
     type Result<T> = std::result::Result<T, quick_xml::Error>;
 
     fn folder_prop_is_known(prop: &QualifiedName, quota: Option<(i64, Option<i64>)>) -> bool {
-        if prop.namespace != "DAV:" {
+        if &*prop.namespace != "DAV:" {
             return false;
         }
         match prop.name.as_str() {
@@ -93,7 +93,7 @@ mod before {
     }
 
     fn file_prop_is_known(prop: &QualifiedName) -> bool {
-        prop.namespace == "DAV:"
+        &*prop.namespace == "DAV:"
             && matches!(
                 prop.name.as_str(),
                 "resourcetype"
@@ -109,12 +109,12 @@ mod before {
     fn write_qname_empty<W: Write>(xml_writer: &mut Writer<W>, prop: &QualifiedName) -> Result<()> {
         if prop.namespace.is_empty() {
             xml_writer.write_event(Event::Empty(BytesStart::new(prop.name.as_str())))?;
-        } else if prop.namespace == "DAV:" {
+        } else if &*prop.namespace == "DAV:" {
             xml_writer.write_event(Event::Empty(BytesStart::new(format!("D:{}", prop.name))))?;
         } else {
             let tag = format!("X:{}", prop.name);
             let mut start = BytesStart::new(tag.as_str());
-            start.push_attribute(("xmlns:X", prop.namespace.as_str()));
+            start.push_attribute(("xmlns:X", &*prop.namespace));
             xml_writer.write_event(Event::Empty(start))?;
         }
         Ok(())
@@ -157,7 +157,7 @@ mod before {
             };
             let mut start = BytesStart::new(tag.as_str());
             if !name.namespace.is_empty() {
-                start.push_attribute(("xmlns:X", name.namespace.as_str()));
+                start.push_attribute(("xmlns:X", &*name.namespace));
             }
             match value {
                 Some(v) if !v.is_empty() => {
@@ -277,7 +277,7 @@ mod before {
         quota: Option<(i64, Option<i64>)>,
     ) -> Result<()> {
         for prop in props {
-            if prop.namespace == "DAV:" {
+            if &*prop.namespace == "DAV:" {
                 match prop.name.as_str() {
                     "resourcetype" => {
                         xml_writer.write_event(Event::Start(BytesStart::new("D:resourcetype")))?;
@@ -360,7 +360,7 @@ mod before {
         props: &[&QualifiedName],
     ) -> Result<()> {
         for prop in props {
-            if prop.namespace == "DAV:" {
+            if &*prop.namespace == "DAV:" {
                 match prop.name.as_str() {
                     "resourcetype" => {
                         xml_writer.write_event(Event::Empty(BytesStart::new("D:resourcetype")))?;

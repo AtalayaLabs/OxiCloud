@@ -744,6 +744,27 @@ async fn main() -> ExitCode {
     }
     eprintln!("dpop-hurl-helper: scenario 10 (bound session + wrong-jkt proof → 401) ✓");
 
+    // ── Scenario 11: the WS upgrade authenticates itself outside the
+    //    DPoP middleware and used to take a bound bearer without a proof.
+    //    `rt_bus_check.sh` covers the allowed ways in (ticket, unbound).
+    let res_ws = match http
+        .get(format!("{base}/api/rt/ws"))
+        .bearer_auth(&access)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return fail(format!("ws upgrade send: {e}")),
+    };
+    if let Err(e) = expect_status("ws_upgrade_bound_no_proof", &res_ws, 401) {
+        return fail(e);
+    }
+    eprintln!("dpop-hurl-helper: scenario 11 (WS upgrade, bound bearer, no proof → 401) ✓");
+
     eprintln!("dpop-hurl-helper: all scenarios passed");
     ExitCode::SUCCESS
 }

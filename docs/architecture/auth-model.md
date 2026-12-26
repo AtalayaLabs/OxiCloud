@@ -218,7 +218,7 @@ Three rows carry the non-obvious facts, and a paraphrase loses exactly these:
 
 A refresh re-reads the account and applies the same `check_account_admission` as a fresh login. Without that, a session established once would outlive any later tightening: deactivate a user and their client keeps rotating tokens indefinitely.
 
-`auth.sessions.origin` records which credential minted the session (`SessionOrigin { Password, Opaque, MagicLink, Oidc, Device, Unknown }`). It is not yet read at refresh — it becomes load-bearing when phase 2 lands, because the ceiling must come from the credential that minted the session rather than from the refresh itself. Otherwise refreshing a device-flow session would widen it to the interactive ceiling: a privilege escalation reached by waiting an hour.
+`auth.sessions.origin` records which credential minted the session (`SessionOrigin { Password, Opaque, MagicLink, Oidc, Device, Unknown }`). `auth.sessions.scope` records what that credential was granted (`NULL` = unrestricted) and is copied on every rotation: otherwise refreshing a device-flow session would widen it to the interactive ceiling, a privilege escalation reached by waiting an hour. A `device` session without a recorded scope gets no token; the device has to pair again.
 
 ## Admission
 
@@ -316,7 +316,7 @@ It refreshes the role as well as checking it — a demotion previously stayed in
 
 An **indeterminate** result keeps the socket open. Dropping every connection on a database blip is worse than a bounded delay in noticing a revocation, and the next tick retries 30 s later — the same reasoning as answering 503 rather than 403 on the HTTP path: don't act on an answer you don't have.
 
-**Why polling rather than a signal.** An eviction signal from the revoke path would be immediate and free when idle, and the plumbing exists (`EvictFolders` / `EvictCollab` already ride the outbound channel as internal control frames). It was not chosen because the message bus is **in-process** today — `BusReplicator` is the multi-instance seam and a day-1 noop — so on any deployment that grows a second node a signal would silently fail to reach sockets on other nodes, and the failure mode is "revocation didn't take effect". Polling is node-independent by construction.
+**Why polling rather than a signal.** An eviction signal from the revoke path would be immediate and free when idle, and the plumbing exists (`RecheckGrants` already rides the outbound channel as an internal control frame). It was not chosen because the message bus is **in-process** today — `BusReplicator` is the multi-instance seam and a day-1 noop — so on any deployment that grows a second node a signal would silently fail to reach sockets on other nodes, and the failure mode is "revocation didn't take effect". Polling is node-independent by construction.
 
 The upgrade path, when `BusReplicator` becomes real or 30 s proves too slow for an incident: keep this poll as a backstop and add the signal for immediacy. The poll is the half that survives a missed signal, so it is not wasted work.
 

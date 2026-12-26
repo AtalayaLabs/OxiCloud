@@ -572,6 +572,7 @@ pub async fn rename_folder(
     responses(
         (status = 200, description = "Moved folder", body = FolderDto),
         (status = 404, description = "Folder or destination not found", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 405, description = "Drive root, or a move the drive's policy forbids", body = crate::interfaces::errors::ApiErrorBody),
     ),
     tag = "folders"
 )]

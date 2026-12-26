@@ -49,6 +49,7 @@ use crate::application::dtos::user_dto::CurrentCaller;
 use crate::application::ports::scope_ports::{Access, Op, ScopeReq};
 use crate::application::services::scope_policy::{Denial, evaluate};
 use crate::application::services::scope_table::PolicyRegistry;
+use crate::common::config::strip_base_path;
 use crate::common::di::AppState;
 use crate::interfaces::api::policy_declarations::{dav_area, declarations};
 use crate::interfaces::errors::AppError;
@@ -86,9 +87,16 @@ fn registry() -> &'static PolicyRegistry {
 /// resolved path — so a declaration written against the template matches.
 /// Without a `MatchedPath` the request reached no route, and there is
 /// nothing to authorize.
-fn op_for(request: &Request) -> Option<Op> {
+///
+/// `MatchedPath` includes the deployment's base path and declarations do
+/// not, so it is stripped first; unstripped, no declaration matches and
+/// every operation falls back to "any signed-in user".
+fn op_for(request: &Request, base_path: &str) -> Option<Op> {
     let matched = request.extensions().get::<MatchedPath>()?;
-    op_from_parts(request.method().as_str(), matched.as_str())
+    op_from_parts(
+        request.method().as_str(),
+        strip_base_path(matched.as_str(), base_path),
+    )
 }
 
 /// The resolution itself, free of axum so it can be tested directly —
@@ -154,13 +162,16 @@ fn method_static(method: &str) -> &'static str {
         // first sighting for no reason.
         "SEARCH" => "SEARCH",
         "MKCALENDAR" => "MKCALENDAR",
-        // Anything else falls back to the interner. It MUST still produce
-        // an `Op`: `op_from_parts` returning `None` makes the gate pass
-        // the request THROUGH, so returning `None` for an unrecognised
-        // method would let an exotic one skip the gate entirely. An
-        // unknown method matches no declaration and so compiles to the
-        // default policy, which is what refuses it — the same as before.
-        other => leak(other),
+        // Anything else shares one placeholder. It MUST still produce an
+        // `Op`: `op_from_parts` returning `None` makes the gate pass the
+        // request THROUGH, so returning `None` for an unrecognised method
+        // would let an exotic one skip the gate entirely. The placeholder
+        // matches no per-verb declaration and counts as a write, exactly
+        // as the name itself would.
+        //
+        // Never interned: the method is client-chosen, so interning it
+        // would leak one allocation per name a client invents.
+        _ => "UNKNOWN",
     }
 }
 
@@ -252,17 +263,28 @@ fn deny(denial: Denial) -> Response {
 /// only a `Public` policy admits — not "pass through", which is the
 /// fail-open arm `require_internal_user_layer` still carries.
 pub async fn policy_gate_layer(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let Some(op) = op_for(&request) else {
+    gate(registry(), &state.core.config.base_path, request, next).await
+}
+
+/// [`policy_gate_layer`] with its two inputs explicit, so a test can drive
+/// it with the real declarations without installing them process-wide.
+pub(crate) async fn gate(
+    registry: &PolicyRegistry,
+    base_path: &str,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(op) = op_for(&request, base_path) else {
         // No matched route: nothing to authorize, and the router will
         // answer 404 on its own.
         return next.run(request).await;
     };
 
-    let policy = match registry().compile_one(op) {
+    let policy = match registry.compile_one(op) {
         Ok(p) => p,
         Err(e) => {
             // A declaration that cannot compile is a BOOT error, caught
@@ -372,11 +394,10 @@ mod tests {
     #[test]
     fn an_unrecognised_method_still_yields_an_op() {
         let op = op_from_parts("WEIRD", "/api/files/{id}");
-        assert!(
-            matches!(op, Some(Op::Rest("WEIRD", "/api/files/{id}"))),
-            "an unknown method must still produce an Op so the gate \
-             applies: {op:?}"
-        );
+        // One shared Op for every unknown name: interning the name itself
+        // leaked memory per request to anyone who varied it.
+        assert_eq!(op, Some(Op::Rest("UNKNOWN", "/api/files/{id}")));
+        assert_eq!(op, op_from_parts("OTHER", "/api/files/{id}"));
 
         // And the policy it compiles to must demand a user, not nothing.
         let policy = declarations()
@@ -727,20 +748,7 @@ mod tests {
                 .route_layer(axum::middleware::from_fn(
                     move |request: Request, next: Next| {
                         let registry = Arc::clone(&local);
-                        async move {
-                            let Some(op) = op_for(&request) else {
-                                return next.run(request).await;
-                            };
-                            let policy = registry.compile_one(op).expect("compiles");
-                            let kind = request
-                                .extensions()
-                                .get::<Arc<CurrentCaller>>()
-                                .map(|c| c.kind);
-                            match evaluate(&policy, kind, None) {
-                                Ok(()) => next.run(request).await,
-                                Err(d) => deny(d),
-                            }
-                        }
+                        async move { gate(&registry, "", request, next).await }
                     },
                 ));
         let api: Router<()> = Router::new().nest("/admin", admin);
@@ -770,18 +778,7 @@ mod tests {
     /// The gate's logic without the `State` it never reads, so a test can
     /// compose it without building an `AppState`.
     async fn gate_without_state(request: Request, next: Next) -> Response {
-        let Some(op) = op_for(&request) else {
-            return next.run(request).await;
-        };
-        let policy = registry().compile_one(op).expect("declarations compile");
-        let kind = request
-            .extensions()
-            .get::<Arc<CurrentCaller>>()
-            .map(|c| c.kind);
-        match evaluate(&policy, kind, None) {
-            Ok(()) => next.run(request).await,
-            Err(d) => deny(d),
-        }
+        gate(registry(), "", request, next).await
     }
 }
 

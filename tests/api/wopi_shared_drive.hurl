@@ -147,6 +147,44 @@ body contains "audit-#18 shared-drive WOPI PutFile canary"
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 7 — PutFile had no quota gate at all. It is charged to the
+# drive the file lives in: a save that grows it past the cap is
+# refused (413, the status WOPI documents for a save that is too
+# big) and leaves the content alone; a save that shrinks it passes
+# even though the drive is already over.
+# ─────────────────────────────────────────────────────────────
+PATCH {{base_url}}/api/drives/{{wopi_drive_id}}/quota
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "quota_bytes": 10 }
+
+HTTP 200
+
+
+POST {{base_url}}/wopi/files/{{wopi_file_id}}/contents?access_token={{wopi_edit_token}}
+Content-Type: application/octet-stream
+```
+this save is longer than the previous content of the file, so it grows the drive past its cap
+```
+
+HTTP 413
+
+
+GET {{base_url}}/wopi/files/{{wopi_file_id}}/contents?access_token={{wopi_edit_token}}
+
+HTTP 200
+[Asserts]
+body contains "audit-#18 shared-drive WOPI PutFile canary"
+
+
+POST {{base_url}}/wopi/files/{{wopi_file_id}}/contents?access_token={{wopi_edit_token}}
+Content-Type: application/octet-stream
+`shorter`
+
+HTTP 200
+
+
+# ─────────────────────────────────────────────────────────────
 # Cleanup — delete the file, then delete the shared drive
 # (D3b: empty-drive precondition holds since the file is gone).
 # ─────────────────────────────────────────────────────────────

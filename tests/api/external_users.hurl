@@ -358,6 +358,24 @@ Content-Type: application/json
 
 HTTP 403
 
+# 11l-bis — bob CANNOT create a calendar. MKCALENDAR was gated with the
+#        rest of /caldav (11i), but `POST /api/calendars` reached the same
+#        `CalendarService::create_calendar` ungated and answered 201.
+POST {{base_url}}/api/calendars
+Authorization: Bearer {{bob_access_token}}
+Content-Type: application/json
+{ "name": "rogue-calendar" }
+
+HTTP 403
+
+# …and still lists: a calendar can be shared with a guest.
+GET {{base_url}}/api/calendars
+Authorization: Bearer {{bob_access_token}}
+
+HTTP 200
+[Asserts]
+body not contains "rogue-calendar"
+
 # 11m — …but bob CAN still READ both surfaces. This is the half the
 #        fix must not break, and the reason the gate is per-route
 #        rather than on the whole nest: address books and playlists
@@ -428,6 +446,15 @@ Content-Type: application/json
 HTTP 201
 [Captures]
 alice_playlist_id: jsonpath "$.id"
+
+POST {{base_url}}/api/calendars
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{ "name": "alice-calendar" }
+
+HTTP 201
+[Captures]
+alice_calendar_id: jsonpath "$.id"
 
 # 11o — the SYSTEM address book ("OxiCloud Users", id `system`) is the
 #        internal-user directory, not a real book: it's synthesised in
@@ -685,6 +712,44 @@ HTTP 200
 [Asserts]
 jsonpath "$.message" contains "sign-in link"
 
+# 16d-bis — A made-up token is not "authenticated". Regression: the mere
+#       presence of the header lifted both caps, so anyone could mail-bomb
+#       a known address. Two sends reach the cap, the third must not mail.
+POST {{base_url}}/api/auth/magic-link/send
+Authorization: Bearer forged
+Content-Type: application/json
+{ "email": "bob@externalcompany.com" }
+
+HTTP 200
+
+POST {{base_url}}/api/auth/magic-link/send
+Authorization: Bearer forged
+Content-Type: application/json
+{ "email": "bob@externalcompany.com" }
+
+HTTP 200
+
+GET {{base_url}}/api/admin/smtp/test/captured?to=bob@externalcompany.com
+Authorization: Bearer {{alice_token}}
+
+HTTP 200
+[Captures]
+bob_last_link: jsonpath "$.text_body" regex "/magic/v1/([A-Za-z0-9_-]+)"
+
+POST {{base_url}}/api/auth/magic-link/send
+Authorization: Bearer forged
+Content-Type: application/json
+{ "email": "bob@externalcompany.com" }
+
+HTTP 200
+
+GET {{base_url}}/api/admin/smtp/test/captured?to=bob@externalcompany.com
+Authorization: Bearer {{alice_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.text_body" contains "/magic/v1/{{bob_last_link}}"
+
 # 16e — Authenticated callers bypass both anti-flood caps. Alice
 #       resends to bob with her Bearer token; the per-email and
 #       per-IP counters are not consulted (a logged-in user
@@ -697,6 +762,13 @@ Content-Type: application/json
 HTTP 200
 [Asserts]
 jsonpath "$.message" contains "sign-in link"
+
+GET {{base_url}}/api/admin/smtp/test/captured?to=bob@externalcompany.com
+Authorization: Bearer {{alice_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.text_body" not contains "/magic/v1/{{bob_last_link}}"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -711,6 +783,11 @@ Authorization: Bearer {{alice_token}}
 HTTP *
 
 DELETE {{base_url}}/api/playlists/{{alice_playlist_id}}
+Authorization: Bearer {{alice_token}}
+
+HTTP *
+
+DELETE {{base_url}}/api/calendars/{{alice_calendar_id}}
 Authorization: Bearer {{alice_token}}
 
 HTTP *

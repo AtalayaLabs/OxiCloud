@@ -1490,8 +1490,8 @@ export const logout = <ThrowOnError extends boolean = false>(options: Options<Lo
  * Both caps return the uniform 200 (never 429 to anonymous callers,
  * otherwise the status itself becomes an enumeration oracle); the
  * real reason is recorded in the audit channel.
- * Authenticated callers (Authorization header or access cookie
- * present) bypass both limits.
+ * Authenticated callers (a valid token of a live user account) bypass
+ * both limits.
  *
  * Reachable with NO credential at all.
  */
@@ -1625,7 +1625,8 @@ export const oidcCallback = <ThrowOnError extends boolean = false>(options: Opti
  * Exchange a one-time OIDC code for access + refresh tokens.
  *
  * The frontend calls this after being redirected back with `?oidc_code=…`.
- * The exchange code is valid for a single use and expires in 60 s.
+ * The exchange code is valid for a single use, only in the browser that
+ * started the login, and expires in 60 s.
  *
  * Reachable with NO credential at all.
  */
@@ -2193,6 +2194,8 @@ export const listCalendars = <ThrowOnError extends boolean = false>(options?: Op
 
 /**
  * Create a calendar owned by the caller.
+ *
+ * Requires an INTERNAL user. An external (grant-only) account is refused: it is a guest invited to specific resources, and this surface aggregates more than that invitation implied.
  */
 export const createCalendar = <ThrowOnError extends boolean = false>(options: Options<CreateCalendarData, ThrowOnError>): RequestResult<CreateCalendarResponses, CreateCalendarErrors, ThrowOnError, 'data'> => (options.client ?? client).post<CreateCalendarResponses, CreateCalendarErrors, ThrowOnError, 'data'>({
     responseStyle: 'data',
