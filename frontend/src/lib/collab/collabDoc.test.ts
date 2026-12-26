@@ -8,8 +8,10 @@ allowConsole('warn', 'collab subscription revocation, which warns by design');
 const { bus } = vi.hoisted(() => {
 	let release: (() => void) | null = null;
 	let reconnect: (() => void) | null = null;
+	let onBytes: ((bytes: Uint8Array) => void) | null = null;
 	return {
 		bus: {
+			state: 'connected',
 			sent: [] as Uint8Array[],
 			/** Revoked callbacks the docs registered, so a test can
 			 *  play the server evicting a session. */
@@ -20,8 +22,17 @@ const { bus } = vi.hoisted(() => {
 					return () => {};
 				}
 			),
-			registerBinaryHandler: vi.fn(() => () => {}),
-			registerWriteDeniedHandler: vi.fn(() => () => {}),
+			registerBinaryHandler: vi.fn((_id: string, cb: (bytes: Uint8Array) => void) => {
+				onBytes = cb;
+				return () => {};
+			}),
+			deliver: (bytes: Uint8Array) => onBytes?.(bytes),
+			/** Play the server refusing an update. */
+			refuse: null as ((r: { reason: string }) => void) | null,
+			registerWriteDeniedHandler: vi.fn((_id: string, cb: (r: { reason: string }) => void) => {
+				bus.refuse = cb;
+				return () => {};
+			}),
 			collabFlush: vi.fn(async () => {}),
 			/** Write permission comes from HERE now, not from the subscribe
 			 *  ack — `CollabDoc` asks on its own behalf because an ack is
@@ -60,12 +71,14 @@ const { bus } = vi.hoisted(() => {
 });
 vi.mock('$lib/message-bus/client.svelte', () => ({ messageBus: bus }));
 
-import { CollabDoc } from './collabDoc';
-import { KIND_AWARENESS, KIND_SYNC, decodeFrame } from './wireCodec';
+import { CollabDoc, type CollabDocOpts } from './collabDoc';
+import * as Y from 'yjs';
+import { KIND_AWARENESS, KIND_SYNC, KIND_UPDATE, decodeFrame, encodeFrame } from './wireCodec';
 
 beforeEach(() => {
 	bus.sent.length = 0;
 	bus.revokes.length = 0;
+	bus.state = 'connected';
 	vi.clearAllMocks();
 	bus.collabCapabilities.mockResolvedValue({ canWrite: true });
 });
@@ -258,6 +271,7 @@ describe('external-write conflict', () => {
 		doc.connect();
 		await bus.open();
 
+		doc.yText().insert(0, 'typed');
 		bus.revoke('external_write_conflict');
 
 		// Miss this and the user's edits are gone on the next reload,
@@ -280,6 +294,422 @@ describe('external-write conflict', () => {
 		bus.revoke('resource_deleted');
 
 		expect(onExternalWriteConflict).not.toHaveBeenCalled();
+		doc.destroy();
+	});
+});
+
+// A laptop that wakes up after the file was changed elsewhere left a copy of
+// the old text every time, although nothing had been typed on it.
+describe('text the server may not have', () => {
+	const FILE = '11111111-2222-3333-4444-555555555555';
+	const SETTLE = 1_300;
+	async function connected() {
+		const conflict = vi.fn<(unsent: boolean) => void>();
+		const unsaved = vi.fn();
+		const stale = vi.fn();
+		const doc = new CollabDoc({
+			fileId: FILE,
+			onExternalWriteConflict: conflict,
+			onUnsaved: unsaved,
+			onStale: stale
+		});
+		bus.collabCapabilities.mockResolvedValue({ canWrite: true });
+		void doc.connect();
+		await bus.open();
+		await flushMicrotasks();
+		return {
+			doc,
+			conflict,
+			unsaved,
+			stale,
+			revoke: bus.revoke,
+			type: (t: string) => doc.yText().insert(0, t)
+		};
+	}
+	const settle = () => new Promise((r) => setTimeout(r, SETTLE));
+
+	it('is none when nothing was typed, or the server answered since', async () => {
+		const { doc, conflict, stale, revoke, type } = await connected();
+		type('received');
+		await settle();
+		bus.reopen();
+		revoke('external_write_conflict');
+		// Opened again, which also offers what the server kept.
+		expect(stale).toHaveBeenCalledOnce();
+		expect(conflict).not.toHaveBeenCalled();
+		doc.destroy();
+	});
+
+	it('is what was typed just now, also when the server saw no conflict', async () => {
+		const { doc, conflict, revoke, type } = await connected();
+		type('on its way');
+		revoke('external_write');
+		expect(conflict).toHaveBeenCalledExactlyOnceWith(true);
+		doc.destroy();
+	});
+
+	it('is what was typed while disconnected, whatever is answered later', async () => {
+		const { doc, conflict, revoke, type } = await connected();
+		bus.collabCapabilities.mockResolvedValue(null);
+		type('offline');
+		await settle();
+		bus.collabCapabilities.mockResolvedValue({ canWrite: true });
+		bus.reopen();
+		type('online again');
+		await settle();
+		revoke('external_write_conflict');
+		expect(conflict).toHaveBeenCalledExactlyOnceWith(true);
+		doc.destroy();
+	});
+
+	it('is what the server refused, although it answers', async () => {
+		const { doc, conflict, unsaved, revoke, type } = await connected();
+		const denied = (
+			bus.registerWriteDeniedHandler.mock.calls.at(-1) as unknown as [
+				string,
+				(p: { file_id: string; reason: string }) => void
+			]
+		)[1];
+		type('refused');
+		denied({ file_id: FILE, reason: 'no_edit' });
+		expect(unsaved).toHaveBeenCalledOnce();
+		// Handed over: the next notice must not make a second copy.
+		await settle();
+		revoke('external_write');
+		expect(conflict).not.toHaveBeenCalled();
+		doc.destroy();
+	});
+});
+
+// Two tabs share one socket. The one still showing the replaced document took
+// the other's sync reply for its own and showed both texts as one.
+it('takes nothing from the wire once revoked', async () => {
+	const unregister = vi.fn();
+	bus.registerBinaryHandler.mockReturnValueOnce(unregister);
+	const onCapabilities = vi.fn();
+	const doc = new CollabDoc({
+		fileId: '11111111-2222-3333-4444-555555555555',
+		onCapabilities
+	});
+	let answer: (caps: { canWrite: boolean }) => void = () => {};
+	bus.collabCapabilities.mockReturnValueOnce(new Promise((r) => (answer = r)));
+	void doc.connect();
+	await bus.open();
+	bus.revoke('external_write');
+	expect(unregister).toHaveBeenCalledOnce();
+	// Asked before the end, answered after it.
+	answer({ canWrite: true });
+	await flushMicrotasks();
+	expect(onCapabilities).not.toHaveBeenCalled();
+	expect(doc.canWrite).toBe(false);
+	doc.destroy();
+});
+
+// Text typed while the socket was down was never sent, and everything typed
+// later built on it, so the server parked that too: all of it was lost.
+describe('edits made offline', () => {
+	const FILE = '11111111-2222-3333-4444-555555555555';
+
+	/** Enough of the server: one document, answering SYNC, applying UPDATE. */
+	function serverWith(text: string) {
+		const doc = new Y.Doc();
+		doc.getText('content').insert(0, text);
+		const updates: Uint8Array[] = [];
+		return {
+			updates,
+			text: () => doc.getText('content').toString(),
+			doc,
+			/** Work off what the client sent since the last call. */
+			serve() {
+				for (const bytes of bus.sent.splice(0)) {
+					const frame = decodeFrame(bytes);
+					if (frame?.kind === KIND_UPDATE) {
+						updates.push(frame.payload);
+						Y.applyUpdate(doc, frame.payload);
+					} else if (frame?.kind === KIND_SYNC) {
+						// As the real server: nothing in common is another document.
+						const theirs = [...Y.decodeStateVector(frame.payload).keys()];
+						const ours = Y.decodeStateVector(Y.encodeStateVector(doc));
+						if (theirs.length > 0 && !theirs.some((id) => ours.has(id))) {
+							bus.revoke('external_write_conflict');
+							continue;
+						}
+						const reply = Y.encodeStateAsUpdate(doc, frame.payload);
+						bus.deliver(encodeFrame(KIND_SYNC, FILE, reply));
+					}
+				}
+			}
+		};
+	}
+
+	/** What `serverWith` started from, without anybody's edits. */
+	function seedOf(doc: Y.Doc) {
+		const seed = new Y.Doc();
+		seed.clientID = doc.clientID;
+		seed.getText('content').insert(0, 'one');
+		return Y.encodeStateAsUpdate(seed);
+	}
+
+	async function openDoc(server: ReturnType<typeof serverWith>, opts: Partial<CollabDocOpts> = {}) {
+		const doc = new CollabDoc({ fileId: FILE, ...opts });
+		doc.connect();
+		await bus.open();
+		await flushMicrotasks();
+		server.serve();
+		return doc;
+	}
+
+	function type(doc: CollabDoc, text: string) {
+		doc.yText().insert(doc.yText().length, text);
+	}
+
+	function typeOffline(doc: CollabDoc, text: string) {
+		bus.state = 'disconnected';
+		type(doc, text);
+		bus.sent.length = 0; // no socket, nothing arrives
+		bus.state = 'connected';
+	}
+
+	/** The server works off sync and permission in order, then the rest. */
+	async function reconnect(server: ReturnType<typeof serverWith>) {
+		bus.reopen();
+		server.serve();
+		await flushMicrotasks();
+		server.serve();
+	}
+
+	it('reach the server after the reconnect, once', async () => {
+		const server = serverWith('one');
+		const doc = await openDoc(server);
+		typeOffline(doc, ' two');
+		type(doc, ' three');
+		server.serve();
+		expect(server.text()).toBe('one');
+
+		await reconnect(server);
+		expect(server.text()).toBe('one two three');
+		expect(doc.yText().toString()).toBe('one two three');
+
+		// Sending it again changes nothing.
+		await reconnect(server);
+		expect(server.text()).toBe('one two three');
+		doc.destroy();
+	});
+
+	it('merge with what others typed meanwhile', async () => {
+		const server = serverWith('x'.repeat(5000));
+		const doc = await openDoc(server);
+		typeOffline(doc, ' mine');
+		doc.yText().delete(0, 10);
+		bus.sent.length = 0;
+		server.doc.getText('content').insert(0, 'theirs ');
+
+		await reconnect(server);
+		expect(server.text()).toBe(`theirs ${'x'.repeat(4990)} mine`);
+		expect(doc.yText().toString()).toBe(server.text());
+		doc.destroy();
+	});
+
+	// The server adds every received byte to the size of the document, so
+	// sending a large text it already had ended in "document too large".
+	it('are the only thing sent, unless the server lost more', async () => {
+		const server = serverWith('one');
+		const doc = await openDoc(server);
+		type(doc, 'x'.repeat(5000));
+		server.serve();
+		typeOffline(doc, ' two');
+		server.updates.length = 0;
+		await reconnect(server);
+		expect(server.updates).toHaveLength(1);
+		expect(server.updates[0].length).toBeLessThan(200);
+
+		// Back from a crash without anything typed here.
+		const crashed = serverWith('');
+		Y.applyUpdate(crashed.doc, seedOf(server.doc));
+		await reconnect(crashed);
+		expect(crashed.text()).toBe(doc.yText().toString());
+		doc.destroy();
+	});
+
+	// All tabs of a file get each other's sync answers. One for a tab opened
+	// after the file was replaced made this one send its text into the new file.
+	it('are not sent because of the answer another tab got', async () => {
+		const onExternalWriteConflict = vi.fn();
+		const doc = await openDoc(serverWith(''), { onExternalWriteConflict });
+		typeOffline(doc, 'mine');
+		const fresh = serverWith('replaced');
+		bus.reopen();
+		bus.deliver(encodeFrame(KIND_SYNC, FILE, Y.encodeStateAsUpdate(fresh.doc)));
+		type(doc, '!');
+		expect(bus.sent.map((b) => decodeFrame(b)?.kind)).not.toContain(KIND_UPDATE);
+		fresh.serve();
+		await flushMicrotasks();
+		fresh.serve();
+		expect(fresh.text()).toBe('replaced');
+		expect(doc.yText().toString()).toBe('mine!');
+		expect(onExternalWriteConflict).toHaveBeenCalledExactlyOnceWith(true);
+		doc.destroy();
+	});
+
+	/** Permission questions, answered by hand in the order they were asked. */
+	function questions() {
+		const asked: ((a: { canWrite: boolean } | null) => void)[] = [];
+		bus.collabCapabilities.mockImplementation((() => new Promise((r) => asked.push(r))) as never);
+		return asked;
+	}
+
+	it('are sent later when the permission could not be read at first', async () => {
+		vi.useFakeTimers();
+		const server = serverWith('one');
+		const doc = await openDoc(server);
+		typeOffline(doc, ' two');
+		const asked = questions();
+		bus.reopen();
+		server.serve();
+		asked[0](null);
+		await flushMicrotasks();
+		server.serve();
+		expect(server.text()).toBe('one');
+
+		await vi.advanceTimersByTimeAsync(2_000);
+		server.serve();
+		asked.at(-1)!({ canWrite: true });
+		await flushMicrotasks();
+		server.serve();
+		expect(server.text()).toBe('one two');
+		doc.destroy();
+		vi.useRealTimers();
+	});
+
+	it('are handed over when write access is gone', async () => {
+		const server = serverWith('one');
+		const onUnsaved = vi.fn();
+		const doc = await openDoc(server, { onUnsaved });
+		typeOffline(doc, ' two');
+		bus.collabCapabilities.mockResolvedValue({ canWrite: false });
+		bus.reopen();
+		await flushMicrotasks();
+		expect(onUnsaved).toHaveBeenCalledTimes(1);
+		expect(doc.yText().toString()).toBe('one two');
+		doc.destroy();
+	});
+
+	it('are handed over when the server refuses the update or the subscription', async () => {
+		for (const refuse of [
+			() => bus.refuse?.({ reason: 'doc_too_large' }),
+			() => bus.revoke('subscribe_denied')
+		]) {
+			const onUnsaved = vi.fn();
+			const doc = await openDoc(serverWith('one'), { onUnsaved });
+			typeOffline(doc, ' two');
+			refuse();
+			refuse();
+			expect(onUnsaved).toHaveBeenCalledTimes(1);
+			doc.destroy();
+			bus.revokes.length = 0;
+		}
+	});
+
+	it('leaves a reader alone', async () => {
+		bus.collabCapabilities.mockResolvedValue({ canWrite: false });
+		const onUnsaved = vi.fn();
+		const doc = await openDoc(serverWith('one'), { onUnsaved });
+		bus.reopen();
+		await flushMicrotasks();
+		bus.revoke('subscribe_denied');
+		expect(onUnsaved).not.toHaveBeenCalled();
+		doc.destroy();
+	});
+
+	// Seeded again from the file, the same text has other ids: merging doubles it.
+	it('never merges into a document the server started afresh', async () => {
+		const onExternalWriteConflict = vi.fn();
+		const onStale = vi.fn();
+		const doc = await openDoc(serverWith('one'), { onExternalWriteConflict, onStale });
+		typeOffline(doc, ' two');
+		const fresh = serverWith('replaced');
+		bus.reopen();
+		fresh.serve();
+		fresh.serve();
+		expect(fresh.text()).toBe('replaced');
+		expect(doc.yText().toString()).toBe('one two');
+		expect(onExternalWriteConflict).toHaveBeenCalledExactlyOnceWith(true);
+		expect(onStale).not.toHaveBeenCalled();
+		doc.destroy();
+	});
+
+	// Without the author of a seed in it, the check that spots a replaced file
+	// must not be skipped.
+	it('never merges into a replaced file when the document started empty', async () => {
+		const onExternalWriteConflict = vi.fn();
+		const doc = await openDoc(serverWith(''), { onExternalWriteConflict });
+		typeOffline(doc, 'mine');
+		const fresh = serverWith('replaced');
+		bus.reopen();
+		fresh.serve();
+		fresh.serve();
+		expect(fresh.text()).toBe('replaced');
+		expect(onExternalWriteConflict).toHaveBeenCalledExactlyOnceWith(true);
+		doc.destroy();
+	});
+
+	// Edits on top of refused text were parked by the server and counted as saved.
+	it('ends the document after a refusal, whatever the permission says later', async () => {
+		const onUnsaved = vi.fn();
+		const onCapabilities = vi.fn();
+		const server = serverWith('one');
+		const doc = await openDoc(server, { onUnsaved, onCapabilities });
+		type(doc, ' two');
+		bus.sent.length = 0;
+		bus.refuse?.({ reason: 'doc_too_large' });
+		expect(onUnsaved).toHaveBeenCalledTimes(1);
+		bus.reopen();
+		await flushMicrotasks();
+		expect(bus.sent).toHaveLength(0);
+		expect(onCapabilities).toHaveBeenLastCalledWith({ canWrite: false });
+		doc.destroy();
+	});
+
+	// The question was asked before the text was sent again, the answer came after.
+	it('are not taken for received because of an older answer', async () => {
+		vi.useFakeTimers();
+		const onUnsaved = vi.fn();
+		const server = serverWith('one');
+		const doc = await openDoc(server, { onUnsaved });
+		typeOffline(doc, ' two');
+		const asked = questions();
+		bus.reopen();
+		server.serve();
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(asked).toHaveLength(2);
+		asked[0]({ canWrite: true });
+		await flushMicrotasks();
+		asked[1]({ canWrite: true });
+		await flushMicrotasks();
+		bus.refuse?.({ reason: 'doc_too_large' });
+		expect(onUnsaved).toHaveBeenCalledTimes(1);
+		doc.destroy();
+		vi.useRealTimers();
+	});
+
+	it('opens the current file when another tab ended this document', async () => {
+		const onStale = vi.fn();
+		const doc = await openDoc(serverWith('replaced'), { onStale });
+		bus.revoke('external_write_conflict');
+		expect(onStale).toHaveBeenCalledTimes(1);
+		doc.destroy();
+	});
+
+	it('opens a replaced file again when nothing is at risk', async () => {
+		const onExternalWriteConflict = vi.fn();
+		const onStale = vi.fn();
+		const doc = await openDoc(serverWith('one'), { onExternalWriteConflict, onStale });
+		const fresh = serverWith('replaced');
+		bus.reopen();
+		fresh.serve();
+		expect(onStale).toHaveBeenCalledTimes(1);
+		expect(onExternalWriteConflict).not.toHaveBeenCalled();
+		expect(fresh.text()).toBe('replaced');
 		doc.destroy();
 	});
 });

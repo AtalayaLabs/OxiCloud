@@ -362,6 +362,7 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
         .merge(folder_zip_router);
 
     // Create file routes for basic operations and trash-enabled delete
+    use crate::interfaces::api::handlers::collab_handler;
     let basic_file_router = GatedRouter::new()
         .route("/", get(list_files_query))
         .route("/upload", post(upload_file_with_thumbnails))
@@ -371,6 +372,16 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
         .route("/delta/commit", post(delta_commit))
         .route("/delta/download", post(delta_download_chunks))
         .route("/{id}/manifest", get(delta_file_manifest))
+        .route(
+            "/{id}/unsaved-text",
+            // Serves whoever is about to store it as a copy.
+            get(collab_handler::get_unsaved_text)
+                .policy([Condition::scope(Scope::Files, Access::ReadWrite)]),
+        )
+        .route(
+            "/{id}/unsaved-text",
+            delete(collab_handler::confirm_unsaved_text),
+        )
         .route("/{id}/content", put(replace_file_content))
         // Visitor-reachable, GET only — the DELETE on this same path
         // must NOT be, which is why the declaration names the verb.

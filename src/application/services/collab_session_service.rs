@@ -95,6 +95,9 @@ pub type CollabBroadcast = (u8, Vec<u8>);
 /// JSON `rt.revoked` notification instead.
 pub const INTERNAL_KIND_EVICTED: u8 = 0xFE;
 
+/// Eviction reason: the session held text the file will never get.
+pub const CONFLICT_REASON: &str = "external_write_conflict";
+
 /// Configuration knobs. Defaults track the plan doc's § Limits &
 /// guardrails table. Wired from `AppConfig::collab` in the DI layer
 /// (not yet — C1 lands with defaults only).
@@ -192,6 +195,10 @@ pub enum CollabError {
     /// introduced in the graceful-write-denied slice.
     #[error("doc size cap ({limit_bytes} B) exceeded on file {file_id}")]
     DocTooLarge { file_id: Uuid, limit_bytes: usize },
+    /// The client still holds the document from before the file was replaced.
+    /// Syncing would show both texts in one editor.
+    #[error("client holds a document from before the file was replaced")]
+    OtherDocument,
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -202,6 +209,10 @@ pub enum CollabError {
 /// the owned `yrs::Doc` flows through here; the actor's `run` loop is
 /// the only writer.
 enum SessionMsg {
+    /// See [`CollabSession::end_if_unwatched`].
+    EndIfUnwatched {
+        reply: oneshot::Sender<bool>,
+    },
     AttachSocket {
         socket_id: SocketId,
         reply: oneshot::Sender<()>,
@@ -368,6 +379,19 @@ impl CollabSession {
             .await
             .map_err(|_| CollabError::SessionGone)?;
         rx.await.map_err(|_| CollabError::SessionGone)
+    }
+
+    /// End the session unless a client has the document open or it holds text
+    /// not flushed yet. Decided by the actor, so nobody can subscribe in
+    /// between. `true` = it has ended.
+    async fn end_if_unwatched(&self) -> bool {
+        let (tx, rx) = oneshot::channel();
+        let sent = self.inbox.send(SessionMsg::EndIfUnwatched { reply: tx });
+        if sent.await.is_ok() && rx.await == Ok(false) {
+            return false;
+        }
+        self.inbox.closed().await;
+        true
     }
 
     pub async fn force_snapshot(&self) -> Result<(), CollabError> {
@@ -539,46 +563,70 @@ struct ActorState {
     doc_bytes: usize,
 }
 
+/// What a new actor starts from, see [`CollabSessionService::session_start`].
+struct SessionStart {
+    source: SessionSource,
+    /// Precondition of the first flush.
+    baseline_blob_hash: Option<String>,
+    /// The saved text is not in the file yet. Holds the attaching user when
+    /// they may write.
+    unsaved_by: Option<Uuid>,
+}
+
+enum SessionSource {
+    Saved(StoredDocSession),
+    File(Vec<u8>),
+}
+
+fn doc_from_state(state: &[u8]) -> Result<Doc, CollabError> {
+    let doc = Doc::new();
+    let update =
+        Update::decode_v1(state).map_err(|e| CollabError::BadUpdate(format!("load state: {e}")))?;
+    doc.transact_mut()
+        .apply_update(update)
+        .map_err(|e| CollabError::BadUpdate(format!("apply loaded state: {e}")))?;
+    Ok(doc)
+}
+
+fn doc_text(doc: &Doc) -> String {
+    let text_ref = doc.get_or_insert_text(ROOT_TEXT_NAME);
+    text_ref.get_string(&doc.transact())
+}
+
+/// Is the text of a saved session known to be in the file it belongs to?
+fn is_flushed(row: &StoredDocSession, text: &str) -> bool {
+    row.last_flushed_content_hash == Some(text_hash(text))
+}
+
+fn text_hash(text: &str) -> String {
+    blake3::hash(text.as_bytes()).to_hex().to_string()
+}
+
 impl ActorState {
-    /// Load the persisted snapshot into the actor's `Doc`, OR seed a
-    /// fresh doc from `seed_content` (the current file blob text) on
-    /// first-ever attach. Also stamps an initial snapshot row via the
-    /// repo so subsequent attaches follow the load-path.
+    /// Restore the saved session, or start a new document from the file text
+    /// and save it so the next attach finds it.
     async fn load_or_seed(
         file_id: Uuid,
         repo: Arc<dyn DocSessionRepository>,
         writer: Arc<dyn DocContentWriter>,
-        seed_content: Option<Vec<u8>>,
-        baseline_blob_hash: Option<String>,
+        start: SessionStart,
         limits: CollabLimits,
     ) -> Result<Self, CollabError> {
-        let doc = Doc::new();
-        let existing = repo.load(file_id).await?;
-        let last_flushed_content_hash = existing
-            .as_ref()
-            .and_then(|r| r.last_flushed_content_hash.clone());
-        let updates_since_snapshot = match existing {
-            Some(StoredDocSession {
-                state,
-                updates_since_snapshot,
-                ..
-            }) => {
-                // Restore from the persisted snapshot. Any updates
-                // layered on top since the last compaction are already
-                // folded into `state` — the snapshot IS the whole
-                // history collapsed.
-                let update = Update::decode_v1(&state)
-                    .map_err(|e| CollabError::BadUpdate(format!("load state: {e}")))?;
-                doc.transact_mut()
-                    .apply_update(update)
-                    .map_err(|e| CollabError::BadUpdate(format!("apply loaded state: {e}")))?;
-                updates_since_snapshot
-            }
-            None => {
-                // First-ever attach — seed the CRDT with the current
-                // file text. Empty `Vec<u8>` for a brand-new file
-                // reads as an empty document, which is correct.
-                let content = seed_content.unwrap_or_default();
+        let SessionStart {
+            source,
+            baseline_blob_hash,
+            unsaved_by,
+        } = start;
+        let (doc, updates_since_snapshot, last_flushed_content_hash) = match source {
+            SessionSource::Saved(row) => (
+                doc_from_state(&row.state)?,
+                row.updates_since_snapshot,
+                row.last_flushed_content_hash,
+            ),
+            SessionSource::File(content) => {
+                // Empty content for a brand-new file reads as an empty
+                // document, which is correct.
+                let content_hash = blake3::hash(&content).to_hex().to_string();
                 let text = String::from_utf8(content).map_err(|e| {
                     CollabError::Storage(DomainError::new(
                         ErrorKind::InvalidInput,
@@ -586,19 +634,21 @@ impl ActorState {
                         format!("seed content is not valid UTF-8: {e}"),
                     ))
                 })?;
+                let doc = Doc::new();
                 {
                     let text_ref = doc.get_or_insert_text(ROOT_TEXT_NAME);
                     let mut txn = doc.transact_mut();
                     text_ref.insert(&mut txn, 0, &text);
                 }
-                // Persist the seeded snapshot so a second attach hits
-                // the load-path and gets the same starting point.
                 let snapshot = doc
                     .transact()
                     .encode_state_as_update_v1(&StateVector::default());
                 let sv = doc.transact().state_vector().encode_v1();
-                repo.save_snapshot(file_id, &snapshot, &sv).await?;
-                0
+                let blob_hash = baseline_blob_hash.as_deref();
+                repo.save_snapshot(file_id, &snapshot, &sv, blob_hash)
+                    .await?;
+                repo.record_flush(file_id, &content_hash, blob_hash).await?;
+                (doc, 0, Some(content_hash))
             }
         };
         let (outbox, _) = broadcast::channel(limits.broadcast_capacity);
@@ -610,6 +660,8 @@ impl ActorState {
             .transact()
             .encode_state_as_update_v1(&StateVector::default())
             .len();
+        // Let the debouncer finish the flush.
+        let dirty_since = unsaved_by.map(|_| Instant::now());
         Ok(Self {
             file_id,
             doc,
@@ -620,9 +672,9 @@ impl ActorState {
             repo,
             outbox,
             writer,
-            last_writer_id: None,
-            first_dirty_at: None,
-            last_dirty_at: None,
+            last_writer_id: unsaved_by,
+            first_dirty_at: dirty_since,
+            last_dirty_at: dirty_since,
             flush_failures: 0,
             flush_retry_not_before: None,
             last_flushed_content_hash,
@@ -631,9 +683,45 @@ impl ActorState {
     }
 
     fn text(&self) -> String {
-        let text_ref = self.doc.get_or_insert_text(ROOT_TEXT_NAME);
-        let txn = self.doc.transact();
-        text_ref.get_string(&txn)
+        doc_text(&self.doc)
+    }
+
+    /// The file changed while this session held unsaved text. The text is put
+    /// aside first, then the clients are told.
+    async fn end_in_conflict(&mut self) {
+        let text = doc_text(&self.doc);
+        let kept = self
+            .repo
+            .keep_unsaved_text(self.file_id, &text_hash(&text), &text)
+            .await;
+        // Without the row the next open starts from the file. If the text could
+        // not be put aside, the row has to carry it.
+        let result = match kept {
+            Ok(()) => self.repo.delete(self.file_id).await.map_err(Into::into),
+            Err(e) => {
+                let _ = self.snapshot().await;
+                Err(CollabError::from(e))
+            }
+        };
+        if let Err(e) = result {
+            tracing::warn!(
+                target: "oxicloud::collab",
+                file_id = %self.file_id,
+                error = %e,
+                "unsaved collab text not put aside cleanly; the next open tries again",
+            );
+        }
+        tracing::warn!(
+            target: "audit",
+            event = "collab.session_conflicted",
+            reason = "external_write_conflict",
+            file_id = %self.file_id,
+            attached_sockets = self.attached.len(),
+            "👮🏻‍♂️ collab session ended with unflushed edits: file changed outside the session",
+        );
+        let _ = self
+            .outbox
+            .send((INTERNAL_KIND_EVICTED, CONFLICT_REASON.as_bytes().to_vec()));
     }
 
     /// Apply an incoming Yjs update. Errors on malformed bytes; a
@@ -674,6 +762,16 @@ impl ActorState {
         // so growth stays bounded by real doc size, not by the sum of
         // historical updates.
         self.doc_bytes = self.doc_bytes.saturating_add(bytes.len());
+        // Debouncer bookkeeping. `first_dirty_at` sticks on the FIRST
+        // update after a clean state; `last_dirty_at` advances on
+        // every update. Together they drive the tick-branch decision.
+        // Before anything that can fail: the text is in the doc now.
+        let now = Instant::now();
+        if self.first_dirty_at.is_none() {
+            self.first_dirty_at = Some(now);
+        }
+        self.last_dirty_at = Some(now);
+        self.last_writer_id = Some(caller_id);
         self.repo.touch_after_update(self.file_id).await?;
         self.updates_since_snapshot += 1;
         if self.updates_since_snapshot >= self.limits.snapshot_after_updates {
@@ -683,15 +781,6 @@ impl ActorState {
             crate::application::services::collab_wire::kind::UPDATE,
             bytes,
         ));
-        // Debouncer bookkeeping. `first_dirty_at` sticks on the FIRST
-        // update after a clean state; `last_dirty_at` advances on
-        // every update. Together they drive the tick-branch decision.
-        let now = Instant::now();
-        if self.first_dirty_at.is_none() {
-            self.first_dirty_at = Some(now);
-        }
-        self.last_dirty_at = Some(now);
-        self.last_writer_id = Some(caller_id);
         Ok(())
     }
 
@@ -727,7 +816,12 @@ impl ActorState {
         // Keeps the cap check anchored to reality on long sessions.
         self.doc_bytes = snapshot.len();
         self.repo
-            .save_snapshot(self.file_id, &snapshot, &sv)
+            .save_snapshot(
+                self.file_id,
+                &snapshot,
+                &sv,
+                self.last_known_blob_hash.as_deref(),
+            )
             .await?;
         self.updates_since_snapshot = 0;
         Ok(())
@@ -739,7 +833,15 @@ impl ActorState {
     fn sync_step_1(&self, client_sv_bytes: &[u8]) -> Result<Vec<u8>, CollabError> {
         let sv = StateVector::decode_v1(client_sv_bytes)
             .map_err(|e| CollabError::BadUpdate(format!("state-vector decode: {e}")))?;
-        Ok(self.doc.transact().encode_state_as_update_v1(&sv))
+        let txn = self.doc.transact();
+        let ours = txn.state_vector();
+        // Clients of the same document share at least the author of its seed.
+        // A file that started empty has none: then this can be wrong, and
+        // costs the client a copy, not its text.
+        if !sv.is_empty() && !sv.iter().any(|(c, _)| ours.contains_client(c)) {
+            return Err(CollabError::OtherDocument);
+        }
+        Ok(txn.encode_state_as_update_v1(&sv))
     }
 
     /// Return `true` when the debouncer's tick branch should fire a
@@ -902,7 +1004,13 @@ impl ActorState {
         //    successful flush-to-blob write." Order matters: DB
         //    first, so a crash between DB stamp and in-memory update
         //    loses only the short-circuit optimisation on next boot.
-        self.repo.record_flush(self.file_id, &content_hash).await?;
+        self.repo
+            .record_flush(
+                self.file_id,
+                &content_hash,
+                self.last_known_blob_hash.as_deref(),
+            )
+            .await?;
         self.last_flushed_content_hash = Some(content_hash);
         self.first_dirty_at = None;
         self.last_dirty_at = None;
@@ -970,6 +1078,15 @@ async fn run_actor(mut state: ActorState, mut inbox: mpsc::Receiver<SessionMsg>)
                     SessionMsg::GetText { reply } => {
                         let _ = reply.send(state.text());
                     }
+                    SessionMsg::EndIfUnwatched { reply } => {
+                        // Dirty = an update came in after the sweep's flush.
+                        let end = state.outbox.receiver_count() == 0
+                            && state.first_dirty_at.is_none();
+                        let _ = reply.send(end);
+                        if end {
+                            break;
+                        }
+                    }
                     SessionMsg::Snapshot { reply } => {
                         let _ = reply.send(state.snapshot().await);
                     }
@@ -992,6 +1109,11 @@ async fn run_actor(mut state: ActorState, mut inbox: mpsc::Receiver<SessionMsg>)
                         let _ = reply.send(result);
                     }
                     SessionMsg::Evict { reason } => {
+                        // Up to `debounce_max` of typing is not in the file yet.
+                        if reason == "external_write" && state.first_dirty_at.is_some() {
+                            state.end_in_conflict().await;
+                            break;
+                        }
                         // Best-effort broadcast — solo sessions (no
                         // live receivers) return `Err(SendError)` which
                         // is fine: nobody to notify. The kind byte is
@@ -1057,18 +1179,7 @@ async fn run_actor(mut state: ActorState, mut inbox: mpsc::Receiver<SessionMsg>)
                             &e,
                             CollabError::Storage(de) if de.kind == crate::common::errors::ErrorKind::PreconditionFailed
                         ) {
-                            tracing::warn!(
-                                target: "audit",
-                                event = "collab.session_conflicted",
-                                reason = "external_write_conflict",
-                                file_id = %state.file_id,
-                                attached_sockets = state.attached.len(),
-                                "👮🏻‍♂️ collab session ended with unflushed edits: file changed outside the session",
-                            );
-                            let _ = state.outbox.send((
-                                INTERNAL_KIND_EVICTED,
-                                b"external_write_conflict".to_vec(),
-                            ));
+                            state.end_in_conflict().await;
                             break;
                         }
                         // Arm the backoff before logging, so the log can state the
@@ -1127,7 +1238,12 @@ pub struct CollabSessionService {
     /// per (caller, file) pair; no per-service cache needed.
     authz: Arc<dyn CollabAuthzGate>,
     limits: CollabLimits,
+    /// Serialises starting and dropping a session per file. Striped, so there
+    /// is nothing to clean up; two files on one stripe wait for each other.
+    attach_locks: [tokio::sync::Mutex<()>; ATTACH_LOCKS],
 }
+
+const ATTACH_LOCKS: usize = 64;
 
 impl CollabSessionService {
     pub fn new(
@@ -1144,6 +1260,7 @@ impl CollabSessionService {
             writer,
             authz,
             limits,
+            attach_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
         }
     }
 
@@ -1175,52 +1292,109 @@ impl CollabSessionService {
         self.require_perm(caller_id, file_id, Permission::Read, "read")
             .await?;
         // Fast path: session already spawned — clone the handle.
-        if let Some(existing) = self.sessions.get(&file_id) {
+        // One whose actor has ended (a conflict) is replaced below.
+        if let Some(existing) = self.sessions.get(&file_id)
+            && !existing.inbox.is_closed()
+        {
             return Ok(existing.clone());
         }
-        // Slow path: load persisted state OR seed from the blob.
-        // Read seed content BEFORE holding the DashMap slot so the
-        // network call doesn't block other file-ids' attaches.
-        let seed = match self.repo.load(file_id).await? {
-            Some(_) => None, // load-path — actor reads from repo itself
-            None => Some(self.reader.read_content(caller_id, file_id).await?),
-        };
-        // The blob this actor's CRDT corresponds to, as of right now.
-        // Baseline for the flush's compare-and-swap — read on EVERY
-        // attach, not just the seeding one: on the load-path the
-        // snapshot may have been persisted long ago while the blob
-        // moved on, and an actor respawning after an idle GC must
-        // compare against today's blob, not the one it last wrote.
-        // Best-effort — a lookup failure leaves the baseline unknown
-        // and the flush writes blind, exactly as it did before.
-        let baseline_blob_hash = match self.reader.current_blob_hash(caller_id, file_id).await {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!(
-                    target: "oxicloud::collab",
-                    file_id = %file_id,
-                    error = %e,
-                    "could not read baseline blob hash — flush will not be able to detect an external write",
-                );
-                None
-            }
-        };
+        // Slow path: one caller at a time per file. Two at once each started
+        // their own document, and only one of them was kept.
+        let _loading = self.lock_file(file_id).await;
+        if let Some(existing) = self.sessions.get(&file_id)
+            && !existing.inbox.is_closed()
+        {
+            return Ok(existing.clone());
+        }
+        let start = self.session_start(caller_id, file_id).await?;
         let state = ActorState::load_or_seed(
             file_id,
             self.repo.clone(),
             self.writer.clone(),
-            seed,
-            baseline_blob_hash,
+            start,
             self.limits,
         )
         .await?;
         let (tx, rx) = mpsc::channel::<SessionMsg>(64);
         tokio::spawn(run_actor(state, rx));
         let session = CollabSession { inbox: tx };
-        // Race: another task may have spawned first. entry() collapses
-        // the two to whichever landed first; the other's tokio::spawn
-        // simply exits when its inbox drops.
-        Ok(self.sessions.entry(file_id).or_insert(session).clone())
+        // Under the lock: whatever is there has ended.
+        self.sessions.insert(file_id, session.clone());
+        Ok(session)
+    }
+
+    /// Held while a session starts and while the sweep drops its row.
+    async fn lock_file(&self, file_id: Uuid) -> tokio::sync::MutexGuard<'_, ()> {
+        self.attach_locks[file_id.as_bytes()[15] as usize % ATTACH_LOCKS]
+            .lock()
+            .await
+    }
+
+    /// Decide between the saved session and the file. The saved one counts only
+    /// while the file still is what it was derived from: any other writer may
+    /// have replaced the content, with or without telling us.
+    async fn session_start(
+        &self,
+        caller_id: Uuid,
+        file_id: Uuid,
+    ) -> Result<SessionStart, CollabError> {
+        // The hash BEFORE the content. A write in between then fails the first
+        // flush; read the other way round, that flush would overwrite it.
+        // Not knowing the hash is an error: every later flush relies on it.
+        let current = self.reader.current_blob_hash(caller_id, file_id).await?;
+        let start = |source, baseline_blob_hash| SessionStart {
+            source,
+            baseline_blob_hash,
+            unsaved_by: None,
+        };
+
+        let Some(row) = self.repo.load(file_id).await? else {
+            let content = self.reader.read_content(caller_id, file_id).await?;
+            return Ok(start(SessionSource::File(content), current));
+        };
+        let text = doc_text(&doc_from_state(&row.state)?);
+        let flushed = is_flushed(&row, &text);
+        if row.blob_hash.is_some() && row.blob_hash == current {
+            // A crash before the flush: finish it, or the file keeps the old
+            // text until somebody types.
+            let unsaved_by = if flushed {
+                None
+            } else {
+                self.may_write(caller_id, file_id).await
+            };
+            return Ok(SessionStart {
+                source: SessionSource::Saved(row),
+                baseline_blob_hash: current,
+                unsaved_by,
+            });
+        }
+
+        // Another blob, or a row from before `blob_hash` existed.
+        let content = self.reader.read_content(caller_id, file_id).await?;
+        if text.as_bytes() == content {
+            // Our own flush, whose record was lost in a crash.
+            self.repo
+                .record_flush(file_id, &text_hash(&text), current.as_deref())
+                .await?;
+            return Ok(start(SessionSource::Saved(row), current));
+        }
+        if flushed {
+            // Nothing unsaved in it: the file simply moved on.
+            return Ok(start(SessionSource::File(content), current));
+        }
+
+        // Unsaved text AND a changed file: the text waits apart, the file opens
+        // as it is now.
+        self.repo
+            .keep_unsaved_text(file_id, &text_hash(&text), &text)
+            .await?;
+        Ok(start(SessionSource::File(content), current))
+    }
+
+    async fn may_write(&self, caller_id: Uuid, file_id: Uuid) -> Option<Uuid> {
+        self.may_keep_unsaved_text(caller_id, file_id)
+            .await
+            .then_some(caller_id)
     }
 
     /// Test / graceful-shutdown helper. Drops the session's handle
@@ -1260,8 +1434,17 @@ impl CollabSessionService {
     /// Safe to call speculatively — a no-op if no session is live.
     /// Idempotent — repeat calls with the same reason drop cleanly.
     pub async fn evict_sessions_for_file(&self, file_id: Uuid, reason: &'static str) {
-        if let Some((_, session)) = self.sessions.remove(&file_id) {
+        let live = self.sessions.get(&file_id).map(|s| s.clone());
+        if let Some(session) = live {
             session.evict(reason).await;
+            // Registered until it has ended: it may still save unsaved text,
+            // and a new session must not have started from the row by then.
+            // A deleted file has no new session, and its caller waits for us.
+            if reason == "external_write" {
+                session.inbox.closed().await;
+            }
+            self.sessions
+                .remove_if(&file_id, |_, s| s.inbox.same_channel(&session.inbox));
             tracing::info!(
                 target: "audit",
                 event = "collab.session_evicted",
@@ -1272,50 +1455,97 @@ impl CollabSessionService {
         }
     }
 
+    /// May `caller_id`'s client store the unsaved text of a conflicted session
+    /// as a copy? A reader's may not: the text waits for somebody who may write.
+    pub async fn may_keep_unsaved_text(&self, caller_id: Uuid, file_id: Uuid) -> bool {
+        self.require_perm(caller_id, file_id, Permission::Update, "update")
+            .await
+            .is_ok()
+    }
+
+    /// Text that never reached the file because the file had changed, with its
+    /// hash. Stays until [`Self::confirm_unsaved_text_with_perms`].
+    pub async fn unsaved_text_with_perms(
+        &self,
+        caller_id: Uuid,
+        file_id: Uuid,
+    ) -> Result<Option<(String, String)>, DomainError> {
+        self.authz
+            .require(caller_id, file_id, Permission::Update)
+            .await?;
+        self.repo.oldest_unsaved_text(file_id).await
+    }
+
+    /// The caller has stored exactly the text with this hash elsewhere.
+    pub async fn confirm_unsaved_text_with_perms(
+        &self,
+        caller_id: Uuid,
+        file_id: Uuid,
+        text_hash: &str,
+    ) -> Result<bool, DomainError> {
+        self.authz
+            .require(caller_id, file_id, Permission::Update)
+            .await?;
+        self.repo.drop_unsaved_text(file_id, text_hash).await
+    }
+
     /// Idle-GC sweep: reap `collab.doc_sessions` rows whose
     /// `last_activity_at` is older than `older_than`, and drop the
     /// live actor (if any) for each. Called on a schedule by the
     /// `collab_idle_gc` job (see `docs/plan/markdown-collab.md
     /// § Backend step 5`). Returns the number of rows swept.
     ///
-    /// For each stale file_id, the sequence is:
-    ///
-    ///   1. If a live actor exists in the registry, ask it to
-    ///      `flush_to_blob` — belt-and-braces vs the periodic flush,
-    ///      so nothing dirty escapes the GC. Idempotent (short-circuits
-    ///      on unchanged content hash).
-    ///   2. Ask the actor to `shutdown` — the run loop breaks after
-    ///      any in-flight message finishes.
-    ///   3. Remove the row from `collab.doc_sessions` so a subsequent
-    ///      attach re-seeds fresh from the (now flushed) blob.
-    ///
-    /// A failure at any step logs and moves on to the next row — the
-    /// sweep is best-effort. The next tick retries whatever this
-    /// tick missed.
+    /// A live actor flushes once more and ends, unless somebody has the
+    /// document open. The row goes only when its text is in the file, so the
+    /// next attach can seed from there. Whatever fails is retried on the next
+    /// tick.
     pub async fn gc_stale(
         &self,
         older_than: chrono::DateTime<chrono::Utc>,
         limit: i64,
     ) -> Result<usize, CollabError> {
         let stale = self.repo.list_stale(older_than, limit).await?;
-        let count = stale.len();
+        let mut count = 0;
         for file_id in stale {
+            let _loading = self.lock_file(file_id).await;
             // Step 1: final flush if we have a live actor.
-            if let Some(session_entry) = self.sessions.get(&file_id) {
-                let session = session_entry.clone();
-                drop(session_entry); // release DashMap read guard before await
-                if let Err(e) = session.flush_to_blob().await {
+            let live = self.sessions.get(&file_id).map(|s| s.clone());
+            if let Some(session) = live.filter(|s| !s.inbox.is_closed()) {
+                let flushed = session.flush_to_blob().await;
+                if let Err(e) = &flushed {
                     tracing::warn!(
                         target: "oxicloud::collab",
                         file_id = %file_id,
                         error = %e,
-                        "🧹 idle-GC: final flush failed; deleting anyway",
+                        "🧹 idle-GC: final flush failed; keeping the session",
                     );
                 }
+                // Idle, but open: a new session would not know the document
+                // these clients edit, and what they type next would be lost.
+                if flushed.is_err() || !session.end_if_unwatched().await {
+                    self.repo.touch_after_update(file_id).await?;
+                    continue;
+                }
+                self.sessions
+                    .remove_if(&file_id, |_, s| s.inbox.same_channel(&session.inbox));
             }
-            // Step 2: drop the actor (best-effort).
-            self.shutdown(file_id).await;
-            // Step 3: remove the DB row so the next attach re-seeds
+            // The row can be the only place unsaved text exists. An unreadable
+            // one stays too, and must not stop the sweep.
+            if let Some(row) = self.repo.load(file_id).await? {
+                let in_file = doc_from_state(&row.state)
+                    .map(|doc| is_flushed(&row, &doc_text(&doc)))
+                    .unwrap_or(false);
+                if !in_file {
+                    tracing::warn!(
+                        target: "oxicloud::collab",
+                        file_id = %file_id,
+                        "🧹 idle-GC: session holds text that is not known to be in the file; keeping it",
+                    );
+                    self.repo.touch_after_update(file_id).await?;
+                    continue;
+                }
+            }
+            // Step 2: remove the DB row so the next attach re-seeds
             //         fresh from the blob (which now carries the CRDT text).
             if let Err(e) = self.repo.delete(file_id).await {
                 tracing::warn!(
@@ -1325,6 +1555,7 @@ impl CollabSessionService {
                     "🧹 idle-GC: delete failed; will retry on next tick",
                 );
             }
+            count += 1;
         }
         Ok(count)
     }
@@ -1502,25 +1733,58 @@ mod tests {
     // ── In-memory repo stub ────────────────────────────────────────────
 
     struct MemRepo {
+        unsaved: Mutex<Vec<(Uuid, String, String)>>,
         rows: RwLock<std::collections::HashMap<Uuid, StoredDocSession>>,
     }
     impl MemRepo {
         fn new() -> Self {
             Self {
                 rows: RwLock::new(Default::default()),
+                unsaved: Mutex::default(),
             }
         }
     }
     #[async_trait]
     impl DocSessionRepository for MemRepo {
+        async fn keep_unsaved_text(
+            &self,
+            file_id: Uuid,
+            text_hash: &str,
+            text: &str,
+        ) -> Result<(), DomainError> {
+            let mut all = self.unsaved.lock().unwrap();
+            if !all.iter().any(|(f, h, _)| *f == file_id && h == text_hash) {
+                all.push((file_id, text_hash.into(), text.into()));
+            }
+            Ok(())
+        }
+        async fn oldest_unsaved_text(
+            &self,
+            file_id: Uuid,
+        ) -> Result<Option<(String, String)>, DomainError> {
+            let all = self.unsaved.lock().unwrap();
+            let found = all.iter().find(|(f, ..)| *f == file_id);
+            Ok(found.map(|(_, h, t)| (h.clone(), t.clone())))
+        }
+        async fn drop_unsaved_text(
+            &self,
+            file_id: Uuid,
+            text_hash: &str,
+        ) -> Result<bool, DomainError> {
+            let mut all = self.unsaved.lock().unwrap();
+            let before = all.len();
+            all.retain(|(f, h, _)| *f != file_id || h != text_hash);
+            Ok(all.len() < before)
+        }
         async fn load(&self, file_id: Uuid) -> Result<Option<StoredDocSession>, DomainError> {
             Ok(self.rows.read().await.get(&file_id).cloned())
         }
-        async fn save_snapshot(
+        async fn save_snapshot<'a>(
             &self,
             file_id: Uuid,
             state: &[u8],
             state_vector: &[u8],
+            blob_hash: Option<&'a str>,
         ) -> Result<(), DomainError> {
             let now = Utc::now();
             let mut rows = self.rows.write().await;
@@ -1535,6 +1799,7 @@ mod tests {
                     last_flushed_content_hash: existing
                         .as_ref()
                         .and_then(|r| r.last_flushed_content_hash.clone()),
+                    blob_hash: blob_hash.map(Into::into),
                     last_flushed_at: existing.as_ref().and_then(|r| r.last_flushed_at),
                     last_activity_at: now,
                     created_at: existing.map(|r| r.created_at).unwrap_or(now),
@@ -1550,10 +1815,16 @@ mod tests {
             }
             Ok(())
         }
-        async fn record_flush(&self, file_id: Uuid, content_hash: &str) -> Result<(), DomainError> {
+        async fn record_flush<'a>(
+            &self,
+            file_id: Uuid,
+            content_hash: &str,
+            blob_hash: Option<&'a str>,
+        ) -> Result<(), DomainError> {
             let mut rows = self.rows.write().await;
             if let Some(r) = rows.get_mut(&file_id) {
                 r.last_flushed_content_hash = Some(content_hash.into());
+                r.blob_hash = blob_hash.map(Into::into);
                 r.last_flushed_at = Some(Utc::now());
             }
             Ok(())
@@ -2968,5 +3239,394 @@ mod tests {
             .await
             .expect("under-cap update must apply");
         assert_eq!(session.get_text().await.unwrap(), "hi");
+    }
+
+    // ── The file changes outside the session ─────────────────────────
+
+    /// A file row: content plus hash, read and compare-and-swapped as one.
+    struct FileStub {
+        content: Mutex<Vec<u8>>,
+        /// Content put in place right after the next hash read.
+        write_after_hash_read: Mutex<Option<&'static str>>,
+        hash_unreadable: Mutex<bool>,
+    }
+    impl FileStub {
+        fn hash(&self) -> String {
+            format!("blob-{}", blake3::hash(&self.content.lock().unwrap()))
+        }
+        fn put(&self, text: &str) {
+            *self.content.lock().unwrap() = text.as_bytes().to_vec();
+        }
+        fn text(&self) -> String {
+            String::from_utf8(self.content.lock().unwrap().clone()).unwrap()
+        }
+    }
+    #[async_trait]
+    impl DocContentReader for FileStub {
+        async fn read_content(&self, _: Uuid, _: Uuid) -> Result<Vec<u8>, DomainError> {
+            Ok(self.content.lock().unwrap().clone())
+        }
+        async fn current_blob_hash(&self, _: Uuid, _: Uuid) -> Result<Option<String>, DomainError> {
+            if *self.hash_unreadable.lock().unwrap() {
+                return Err(DomainError::internal_error("collab-test", "no database"));
+            }
+            let hash = self.hash();
+            if let Some(text) = self.write_after_hash_read.lock().unwrap().take() {
+                self.put(text);
+            }
+            Ok(Some(hash))
+        }
+    }
+    #[async_trait]
+    impl DocContentWriter for FileStub {
+        async fn write_content(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            content: Vec<u8>,
+            expected: Option<String>,
+        ) -> Result<String, DomainError> {
+            if expected.is_some_and(|e| e != self.hash()) {
+                return Err(DomainError::new(
+                    ErrorKind::PreconditionFailed,
+                    "collab-test",
+                    "blob hash moved",
+                ));
+            }
+            *self.content.lock().unwrap() = content;
+            Ok(self.hash())
+        }
+    }
+
+    struct World {
+        repo: Arc<MemRepo>,
+        file: Arc<FileStub>,
+        id: Uuid,
+        user: Uuid,
+    }
+    impl World {
+        fn new(text: &str) -> Self {
+            Self {
+                repo: Arc::new(MemRepo::new()),
+                file: Arc::new(FileStub {
+                    content: Mutex::new(text.as_bytes().to_vec()),
+                    write_after_hash_read: Mutex::new(None),
+                    hash_unreadable: Mutex::new(false),
+                }),
+                id: Uuid::new_v4(),
+                user: Uuid::new_v4(),
+            }
+        }
+        /// A server process: a second call is a restart on the same database.
+        fn boot(&self) -> CollabSessionService {
+            self.boot_with(Arc::new(AllowAll))
+        }
+        fn boot_with(&self, gate: Arc<dyn CollabAuthzGate>) -> CollabSessionService {
+            CollabSessionService::new(
+                self.repo.clone(),
+                self.file.clone(),
+                self.file.clone(),
+                gate,
+                CollabLimits {
+                    debounce_idle: Duration::from_millis(100),
+                    debounce_max: Duration::from_millis(500),
+                    debounce_tick: Duration::from_millis(20),
+                    ..CollabLimits::default()
+                },
+            )
+        }
+        async fn open(&self, svc: &CollabSessionService) -> CollabSession {
+            svc.attach_file(self.user, self.id).await.unwrap()
+        }
+        /// Leave a saved session behind whose text never reached the file.
+        async fn crash_with_unsaved_text(&self) -> String {
+            let session = self.open(&self.boot()).await;
+            dirty(&session, self.user, "UNSAVED").await;
+            session.force_snapshot().await.unwrap();
+            let text = session.get_text().await.unwrap();
+            session.shutdown().await;
+            text
+        }
+    }
+
+    async fn next_eviction(rx: &mut broadcast::Receiver<CollabBroadcast>) -> String {
+        loop {
+            let (kind, payload) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("an eviction within 2s")
+                .expect("channel open until the eviction");
+            if kind == INTERNAL_KIND_EVICTED {
+                return String::from_utf8(payload).unwrap();
+            }
+        }
+    }
+
+    /// Open, close, change the file elsewhere, open again: the old text came
+    /// back, and the next keystroke wrote it over the new file. Nothing here
+    /// tells the service about the write, as after a crash.
+    #[tokio::test]
+    async fn reopening_shows_a_file_changed_elsewhere() {
+        for edited in [false, true] {
+            for restarted in [false, true] {
+                let w = World::new("old");
+                let mut svc = w.boot();
+                let session = w.open(&svc).await;
+                if edited {
+                    dirty(&session, w.user, "x").await;
+                    assert!(session.flush_to_blob().await.unwrap());
+                }
+                svc.shutdown(w.id).await;
+                if restarted {
+                    svc = w.boot();
+                }
+                w.file.put("new");
+
+                let session = w.open(&svc).await;
+                assert_eq!(session.get_text().await.unwrap(), "new");
+                dirty(&session, w.user, "x").await;
+                assert!(session.flush_to_blob().await.unwrap());
+                assert!(w.file.text().contains("new"));
+            }
+        }
+    }
+
+    /// A crash after the blob swap, before its record: our own flush must not
+    /// look like somebody else's, or clients on the old document lose touch.
+    #[tokio::test]
+    async fn own_flush_without_its_record_keeps_the_session() {
+        let w = World::new("old");
+        let text = w.crash_with_unsaved_text().await;
+        w.file.put(&text);
+
+        let before = w.repo.load(w.id).await.unwrap().unwrap().state;
+        let session = w.open(&w.boot()).await;
+        assert_eq!(session.get_text().await.unwrap(), text);
+        let sv = doc_from_state(&before)
+            .unwrap()
+            .transact()
+            .state_vector()
+            .encode_v1();
+        let diff = session.sync_step_1(sv).await.unwrap();
+        assert!(diff.len() <= 2, "same document, nothing new: {diff:?}");
+        dirty(&session, w.user, "x").await;
+        assert!(session.flush_to_blob().await.unwrap());
+    }
+
+    /// Unsaved text and a changed file: the file opens as it is, and the text
+    /// waits until somebody confirms having stored it.
+    #[tokio::test]
+    async fn unsaved_text_over_a_changed_file_waits_for_a_confirmation() {
+        for legacy in [false, true] {
+            let w = World::new("old");
+            let text = w.crash_with_unsaved_text().await;
+            if legacy {
+                let mut rows = w.repo.rows.write().await;
+                let row = rows.get_mut(&w.id).unwrap();
+                row.blob_hash = None;
+                row.last_flushed_content_hash = None;
+            }
+            w.file.put("new");
+
+            let mut hash = String::new();
+            for _ in 0..2 {
+                let svc = w.boot();
+                let session = w.open(&svc).await;
+                assert_eq!(session.get_text().await.unwrap(), "new");
+                let offer = svc.unsaved_text_with_perms(w.user, w.id).await.unwrap();
+                let offered;
+                (hash, offered) = offer.expect("still there, nobody confirmed");
+                assert_eq!(offered, text);
+                svc.shutdown(w.id).await;
+            }
+            assert_eq!(w.file.text(), "new");
+
+            let svc = w.boot();
+            let wrong = text_hash("something else");
+            for (hash, dropped) in [(&wrong, false), (&hash, true)] {
+                let confirmed = svc
+                    .confirm_unsaved_text_with_perms(w.user, w.id, hash)
+                    .await;
+                assert_eq!(confirmed.unwrap(), dropped);
+                w.open(&svc).await;
+                let left = svc.unsaved_text_with_perms(w.user, w.id).await.unwrap();
+                assert_eq!(left.is_none(), dropped);
+            }
+        }
+    }
+
+    /// Rows from before the upgrade: a text hash if ever flushed, no blob hash.
+    #[tokio::test]
+    async fn sessions_saved_before_the_upgrade_follow_the_text() {
+        for (on_disk, expected) in [("new", "new"), ("old", "old")] {
+            let w = World::new("old");
+            let svc = w.boot();
+            w.open(&svc).await;
+            svc.shutdown(w.id).await;
+            w.repo.rows.write().await.get_mut(&w.id).unwrap().blob_hash = None;
+            w.file.put(on_disk);
+
+            let session = w.open(&w.boot()).await;
+            assert_eq!(session.get_text().await.unwrap(), expected);
+            dirty(&session, w.user, "x").await;
+            assert!(session.flush_to_blob().await.unwrap());
+            let row = w.repo.load(w.id).await.unwrap().unwrap();
+            assert_eq!(row.blob_hash, Some(w.file.hash()));
+        }
+    }
+
+    /// A reader opens the file as it is, and gets no hold of the other text.
+    #[tokio::test]
+    async fn a_reader_neither_sees_nor_drops_unsaved_text() {
+        let w = World::new("old");
+        let text = w.crash_with_unsaved_text().await;
+        w.file.put("new");
+        let svc = w.boot_with(Arc::new(ReadOnly));
+        let session = w.open(&svc).await;
+        assert_eq!(session.get_text().await.unwrap(), "new");
+        assert!(svc.unsaved_text_with_perms(w.user, w.id).await.is_err());
+        let confirmed = svc
+            .confirm_unsaved_text_with_perms(w.user, w.id, &text_hash(&text))
+            .await;
+        assert!(confirmed.is_err());
+        assert!(w.repo.oldest_unsaved_text(w.id).await.unwrap().is_some());
+    }
+
+    /// Without the hash every flush would be blind.
+    #[tokio::test]
+    async fn attach_fails_when_the_blob_hash_cannot_be_read() {
+        let w = World::new("old");
+        let svc = w.boot();
+        *w.file.hash_unreadable.lock().unwrap() = true;
+        assert!(svc.attach_file(w.user, w.id).await.is_err());
+        *w.file.hash_unreadable.lock().unwrap() = false;
+        w.open(&svc).await;
+        svc.shutdown(w.id).await;
+        *w.file.hash_unreadable.lock().unwrap() = true;
+        assert!(svc.attach_file(w.user, w.id).await.is_err());
+    }
+
+    /// Hash and content are two reads. A write between them must fail the
+    /// flush, not be overwritten by it.
+    #[tokio::test]
+    async fn a_write_between_the_attach_reads_is_not_overwritten() {
+        let w = World::new("old");
+        *w.file.write_after_hash_read.lock().unwrap() = Some("new");
+        let session = w.open(&w.boot()).await;
+        dirty(&session, w.user, "x").await;
+        assert!(session.flush_to_blob().await.is_err());
+        assert_eq!(w.file.text(), "new");
+    }
+
+    /// The hook ended a session with typing not yet flushed as if nothing was
+    /// pending, so no client kept a copy.
+    #[tokio::test]
+    async fn eviction_by_an_external_write_reports_unsaved_text() {
+        for (unsaved, reason) in [(true, "external_write_conflict"), (false, "external_write")] {
+            let w = World::new("old");
+            let svc = w.boot();
+            let session = w.open(&svc).await;
+            let mut rx = session.subscribe_updates().await.unwrap();
+            if unsaved {
+                dirty(&session, w.user, "x").await;
+            }
+            w.file.put("new");
+            svc.evict_sessions_for_file(w.id, "external_write").await;
+            assert_eq!(next_eviction(&mut rx).await, reason);
+            // Put aside before the clients are told, so they can ask for it.
+            let kept = w.repo.oldest_unsaved_text(w.id).await.unwrap();
+            assert_eq!(kept.is_some(), unsaved);
+            assert_eq!(w.open(&svc).await.get_text().await.unwrap(), "new");
+        }
+    }
+
+    /// The sweep dropped saved text that had never reached the file.
+    #[tokio::test]
+    async fn idle_gc_keeps_text_that_is_not_in_the_file() {
+        let w = World::new("old");
+        let text = w.crash_with_unsaved_text().await;
+        let svc = w.boot();
+        let cutoff = Utc::now() + chrono::Duration::hours(1);
+        assert_eq!(svc.gc_stale(cutoff, 10).await.unwrap(), 0);
+
+        let session = w.open(&svc).await;
+        assert_eq!(session.get_text().await.unwrap(), text);
+        assert_eq!(svc.gc_stale(cutoff, 10).await.unwrap(), 1);
+        assert_eq!(w.file.text(), text);
+    }
+
+    /// Never flushed before the upgrade, or not readable: not known to be in
+    /// the file. One such row must not stop the sweep for the others either.
+    #[tokio::test]
+    async fn idle_gc_keeps_rows_it_cannot_judge() {
+        for broken in [false, true] {
+            let w = World::new("old");
+            w.crash_with_unsaved_text().await;
+            {
+                let mut rows = w.repo.rows.write().await;
+                let row = rows.get_mut(&w.id).unwrap();
+                row.last_flushed_content_hash = None;
+                if broken {
+                    row.state = vec![0xff; 3];
+                }
+            }
+            let svc = w.boot();
+            let cutoff = Utc::now() + chrono::Duration::hours(1);
+            assert_eq!(svc.gc_stale(cutoff, 10).await.unwrap(), 0);
+            assert!(w.repo.load(w.id).await.unwrap().is_some());
+        }
+    }
+
+    /// The server died before the flush. The editor showed the text as saved
+    /// while the file kept the old one until somebody typed.
+    #[tokio::test]
+    async fn opening_finishes_a_flush_lost_in_a_crash() {
+        let w = World::new("old");
+        let text = w.crash_with_unsaved_text().await;
+        let svc = w.boot();
+        w.open(&svc).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(w.file.text(), text);
+    }
+
+    /// A client that slept through an external write came back with the old
+    /// document: both texts appeared in one editor.
+    #[tokio::test]
+    async fn a_client_of_the_replaced_document_is_not_merged() {
+        let w = World::new("old");
+        let svc = w.boot();
+        let sv_of = |state: Vec<u8>| {
+            let doc = doc_from_state(&state).unwrap();
+            let sv = doc.transact().state_vector();
+            sv.encode_v1()
+        };
+        let empty = StateVector::default().encode_v1();
+        let session = w.open(&svc).await;
+        let old = sv_of(session.sync_step_1(empty.clone()).await.unwrap());
+        assert!(session.sync_step_1(old.clone()).await.is_ok());
+        for replaced_by in ["new", ""] {
+            svc.shutdown(w.id).await;
+            w.file.put(replaced_by);
+            let session = w.open(&svc).await;
+            assert!(matches!(
+                session.sync_step_1(old.clone()).await,
+                Err(CollabError::OtherDocument)
+            ));
+            assert!(session.sync_step_1(empty.clone()).await.is_ok());
+        }
+    }
+
+    /// The sweep ended the session under an open editor. The next one did not
+    /// know the document, so everything typed after a pause was lost.
+    #[tokio::test]
+    async fn idle_gc_leaves_an_open_document_alone() {
+        let w = World::new("base");
+        let svc = w.boot();
+        let session = w.open(&svc).await;
+        let rx = session.subscribe_updates().await.unwrap();
+        let cutoff = Utc::now() + chrono::Duration::hours(1);
+        assert_eq!(svc.gc_stale(cutoff, 10).await.unwrap(), 0);
+        assert!(!session.inbox.is_closed());
+        drop(rx);
+        assert_eq!(svc.gc_stale(cutoff, 10).await.unwrap(), 1);
     }
 }

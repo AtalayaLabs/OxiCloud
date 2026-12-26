@@ -636,3 +636,18 @@ export type Assert<T extends true> = T;
  */
 export type Equal<A, B> =
 	(<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+
+const TRANSIENT_SUBSCRIBE_ERRORS = new Set([
+	'ws_closed',
+	'not_connected',
+	'send_failed',
+	// The transport's aggressive reset, and a bridge going away.
+	'reconnect',
+	'bridge_closed'
+]);
+
+/** The subscribe was interrupted, not refused: the transport sends it again
+ *  after the next connect. Worker and tab have to agree on this. */
+export function isTransientSubscribeError(message: string | undefined): boolean {
+	return message !== undefined && TRANSIENT_SUBSCRIBE_ERRORS.has(message);
+}

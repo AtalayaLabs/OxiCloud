@@ -1,9 +1,16 @@
 {
   "collab": {
+    "offline": {
+      "body": "The connection is lost. Keep this page open: changes made here are only sent once it is back.",
+      "reconnect": "Connect again"
+    },
     "conflict": {
       "title": "This file was changed by someone else",
+      "refused_title": "Your changes could not be saved to this file",
       "body": "Your unsaved changes could not be saved to {{name}}, so they were kept in a separate file:",
       "save_failed": "Your unsaved changes could NOT be saved automatically. They exist only in this editor — copy them somewhere safe before leaving this page.",
+      "offer_failed": "Earlier changes never reached this file, and a copy of them could not be saved. You can copy them here. They will be offered again the next time you open the file.",
+      "text_label": "Unsaved text",
       "deleted": "Deleted {{name}}.",
       "open_copy": "Open my saved copy",
       "delete_copy": "Delete my saved copy",

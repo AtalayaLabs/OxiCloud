@@ -665,6 +665,7 @@ HURL_FILES=( \
   "$API_DIR/grants.hurl" \
   "$API_DIR/grant_cleanup.hurl" \
   "$API_DIR/role_grants.hurl" \
+  "$API_DIR/collab_unsaved_text.hurl" \
   "$API_DIR/subject_groups.hurl" \
   "$API_DIR/groups_effective_members.hurl" \
   "$API_DIR/grants_nested_groups.hurl" \

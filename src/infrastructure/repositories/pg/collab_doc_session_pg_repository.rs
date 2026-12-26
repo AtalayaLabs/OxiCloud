@@ -39,6 +39,7 @@ impl DocSessionRepository for CollabDocSessionPgRepository {
                    state_vector,
                    updates_since_snapshot,
                    last_flushed_content_hash,
+                   blob_hash,
                    last_flushed_at,
                    last_activity_at,
                    created_at
@@ -57,17 +58,19 @@ impl DocSessionRepository for CollabDocSessionPgRepository {
             state_vector: r.get("state_vector"),
             updates_since_snapshot: r.get("updates_since_snapshot"),
             last_flushed_content_hash: r.try_get("last_flushed_content_hash").ok(),
+            blob_hash: r.get("blob_hash"),
             last_flushed_at: r.try_get("last_flushed_at").ok(),
             last_activity_at: r.get("last_activity_at"),
             created_at: r.get("created_at"),
         }))
     }
 
-    async fn save_snapshot(
+    async fn save_snapshot<'a>(
         &self,
         file_id: Uuid,
         state: &[u8],
         state_vector: &[u8],
+        blob_hash: Option<&'a str>,
     ) -> Result<(), DomainError> {
         // Upsert: first-attach path inserts the row; every subsequent
         // compaction updates state+state_vector and resets the counter.
@@ -76,11 +79,12 @@ impl DocSessionRepository for CollabDocSessionPgRepository {
         // on insert; kept unchanged on update via the WHERE-key clause.
         sqlx::query(
             r#"
-            INSERT INTO collab.doc_sessions (file_id, state, state_vector, updates_since_snapshot, last_activity_at)
-                 VALUES ($1, $2, $3, 0, NOW())
+            INSERT INTO collab.doc_sessions (file_id, state, state_vector, blob_hash, updates_since_snapshot, last_activity_at)
+                 VALUES ($1, $2, $3, $4, 0, NOW())
             ON CONFLICT (file_id) DO UPDATE
                     SET state = EXCLUDED.state,
                         state_vector = EXCLUDED.state_vector,
+                        blob_hash = EXCLUDED.blob_hash,
                         updates_since_snapshot = 0,
                         last_activity_at = NOW()
             "#,
@@ -88,6 +92,7 @@ impl DocSessionRepository for CollabDocSessionPgRepository {
         .bind(file_id)
         .bind(state)
         .bind(state_vector)
+        .bind(blob_hash)
         .execute(self.pool())
         .await
         .map_err(|e| DomainError::internal_error("CollabDocSessionPg", format!("save_snapshot: {e}")))?;
@@ -117,17 +122,84 @@ impl DocSessionRepository for CollabDocSessionPgRepository {
         Ok(())
     }
 
-    async fn record_flush(&self, file_id: Uuid, content_hash: &str) -> Result<(), DomainError> {
+    async fn keep_unsaved_text(
+        &self,
+        file_id: Uuid,
+        text_hash: &str,
+        text: &str,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "INSERT INTO collab.unsaved_texts (file_id, text_hash, content)
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(file_id)
+        .bind(text_hash)
+        .bind(text.as_bytes())
+        .execute(self.pool())
+        .await
+        .map_err(|e| {
+            DomainError::internal_error("CollabDocSessionPg", format!("keep_unsaved_text: {e}"))
+        })?;
+        Ok(())
+    }
+
+    async fn oldest_unsaved_text(
+        &self,
+        file_id: Uuid,
+    ) -> Result<Option<(String, String)>, DomainError> {
+        let err = |e: String| {
+            DomainError::internal_error("CollabDocSessionPg", format!("oldest_unsaved_text: {e}"))
+        };
+        let row: Option<(String, Vec<u8>)> = sqlx::query_as(
+            "SELECT text_hash, content FROM collab.unsaved_texts
+              WHERE file_id = $1 ORDER BY created_at, text_hash LIMIT 1",
+        )
+        .bind(file_id)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(|e| err(e.to_string()))?;
+        row.map(|(hash, content)| {
+            String::from_utf8(content)
+                .map(|text| (hash, text))
+                .map_err(|e| err(e.to_string()))
+        })
+        .transpose()
+    }
+
+    async fn drop_unsaved_text(&self, file_id: Uuid, text_hash: &str) -> Result<bool, DomainError> {
+        let done =
+            sqlx::query("DELETE FROM collab.unsaved_texts WHERE file_id = $1 AND text_hash = $2")
+                .bind(file_id)
+                .bind(text_hash)
+                .execute(self.pool())
+                .await
+                .map_err(|e| {
+                    DomainError::internal_error(
+                        "CollabDocSessionPg",
+                        format!("drop_unsaved_text: {e}"),
+                    )
+                })?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    async fn record_flush<'a>(
+        &self,
+        file_id: Uuid,
+        content_hash: &str,
+        blob_hash: Option<&'a str>,
+    ) -> Result<(), DomainError> {
         sqlx::query(
             r#"
             UPDATE collab.doc_sessions
                SET last_flushed_content_hash = $2,
+                   blob_hash = $3,
                    last_flushed_at = NOW()
              WHERE file_id = $1
             "#,
         )
         .bind(file_id)
         .bind(content_hash)
+        .bind(blob_hash)
         .execute(self.pool())
         .await
         .map_err(|e| {

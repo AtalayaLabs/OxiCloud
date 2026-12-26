@@ -2480,4 +2480,55 @@ curl -sS -X DELETE \
   "$base_url/api/folders/$s31_folder" > /dev/null
 log "S31 OK"
 
-log "All thirty-one message-bus scenarios passed."
+# ── Scenario 32 — Reopening a file that changed elsewhere ──────────────────
+#
+# The saved collab session outlived an external write: the next open loaded
+# the old text and the first keystroke wrote it over the new file. One round
+# per door that replaces content.
+log "S32: a collab session reopened after an external write continues from the new content."
+
+s32_root=$(curl -sS -H "Authorization: Bearer $admin_token" "$base_url/api/drives" \
+  | jq -r '(if type == "array" then . else (.drives // .items) end)
+           | map(select(.default_for_user != null and .default_for_user != false)) | .[0].root_folder_id')
+[[ -n "$s32_root" && "$s32_root" != "null" ]] || die "S32: admin home folder not found"
+
+for s32_door in webdav rest; do
+  s32_name="s32-$s32_door.md"
+  s32_body="$(mktemp -t rtbus_s32_body.XXXXXX)"
+  printf 'old text' > "$s32_body"
+  s32_file_id=$(curl -sS -X POST -H "Authorization: Bearer $admin_token" \
+    -F "folder_id=$s32_root" -F "file=@$s32_body;filename=$s32_name" \
+    "$base_url/api/files/upload" | jq -r '.id')
+  [[ -n "$s32_file_id" && "$s32_file_id" != "null" ]] || die "S32 ($s32_door): upload failed"
+
+  s32_type() {
+    "$HELPER_BIN" collab-fanout-write --url "$ws_url" --token "$admin_token" \
+      --file "$s32_file_id" --content "$1" --timeout 5s > /dev/null 2>&1 \
+      && "$HELPER_BIN" collab-flush --url "$ws_url" --token "$admin_token" \
+        --file "$s32_file_id" --timeout 3s > /dev/null 2>&1
+  }
+  s32_type "first " || die "S32 ($s32_door): first edit failed"
+
+  printf 'new text' > "$s32_body"
+  case $s32_door in
+    webdav) s32_status=$(curl -sS -o /dev/null -w "%{http_code}" -X PUT \
+      -H "Authorization: Bearer $admin_token" --data-binary "@$s32_body" \
+      "$base_url/webdav/$s32_name") ;;
+    rest) s32_status=$(curl -sS -o /dev/null -w "%{http_code}" -X PUT \
+      -H "Authorization: Bearer $admin_token" -F "file=@$s32_body;filename=$s32_name" \
+      "$base_url/api/files/$s32_file_id/content") ;;
+  esac
+  [[ "$s32_status" == 2* ]] || die "S32 ($s32_door): external write returned $s32_status"
+  rm -f "$s32_body"
+  sleep 0.5  # the eviction of the live session is asynchronous
+
+  s32_type "second " || die "S32 ($s32_door): edit after the external write failed"
+  s32_got=$(curl -sS -H "Authorization: Bearer $admin_token" "$base_url/api/files/$s32_file_id")
+  [[ "$s32_got" == *"new text"* && "$s32_got" == *"second "* && "$s32_got" != *"old text"* ]] \
+    || die "S32 ($s32_door): the external write was lost, file now reads: $s32_got"
+  curl -sS -o /dev/null -X DELETE -H "Authorization: Bearer $admin_token" \
+    "$base_url/api/files/$s32_file_id"
+done
+log "S32 OK (WebDAV PUT and REST replace both survive the next edit)"
+
+log "All thirty-two message-bus scenarios passed."

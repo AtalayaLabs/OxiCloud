@@ -12,7 +12,8 @@
  *      Doc's current state vector; server replies with `0x03 SYNC`
  *      carrying the missing updates, we `Y.applyUpdate`. `Y.Doc`
  *      converges even if the reply arrives before the outbound update
- *      — CRDT semantics are idempotent.
+ *      — CRDT semantics are idempotent. After a reconnect we then send
+ *      those of our own edits it lacks, see `#resume`.
  *   4. Local updates — every `Y.Doc.on('update')` fires an `0x01 UPDATE`
  *      out with the incremental bytes. The server broadcasts to other
  *      subscribers AND flushes to the file's blob via the debouncer.
@@ -85,18 +86,24 @@ export interface CollabDocOpts {
 	 *  UPDATE frames MUST be suppressed (server would reject them
 	 *  and, today, drop the WS). */
 	onCapabilities?: (caps: CollabCapabilities) => void;
-	/** The server ended this session because the file was replaced from
-	 *  outside it — a WebDAV PUT, a WOPI save, a re-upload — while this
-	 *  doc still held edits that had not reached the blob.
-	 *
-	 *  Distinct from a plain `external_write` eviction, which means the
-	 *  file changed but nothing of the user's was pending. This reason
-	 *  is the server's promise that unsaved text exists, and it is the
-	 *  consumer's cue to preserve the local buffer before re-attaching:
-	 *  the CRDT's edits can never reach the original file now, so a
-	 *  silent reload would discard them. */
-	onExternalWriteConflict?: () => void;
+	/** The file was replaced from outside this session, and text typed here
+	 *  may not be in it. What the server had received it keeps, see
+	 *  `getUnsavedText`. `unsent`: this doc may hold more than that, so its
+	 *  text has to be stored before it is given up. */
+	onExternalWriteConflict?: (unsent: boolean) => void;
+	/** The server will not take text the user typed: write access is gone or
+	 *  the document is too large. The local buffer is the only place that text
+	 *  exists. */
+	onUnsaved?: () => void;
+	/** The file was replaced while we were disconnected, and nothing here is
+	 *  unsaved: open it again with a new `CollabDoc`. */
+	onStale?: () => void;
 }
+
+/** Pause in typing after which receipt is checked. */
+const CONFIRM_MS = 1_000;
+/** Pause before asking again when a resync got no usable answer. */
+const RETRY_MS = 2_000;
 
 export class CollabDoc {
 	readonly fileId: string;
@@ -111,7 +118,14 @@ export class CollabDoc {
 	#syncState: SyncState = 'idle';
 	#onSyncStateChange?: (state: SyncState) => void;
 	#onCapabilities?: (caps: CollabCapabilities) => void;
-	#onExternalWriteConflict?: () => void;
+	#onExternalWriteConflict?: (unsent: boolean) => void;
+	#onUnsaved?: () => void;
+	#onStale?: () => void;
+	/** Reconnected, and not sure yet that this is still the server's document.
+	 *  Until then its frames are held back and none of ours are sent. */
+	#resyncing = false;
+	#held: { kind: number; payload: Uint8Array }[] = [];
+	#retryTimer: ReturnType<typeof setTimeout> | undefined;
 	/** Dispose fn returned by `messageBus.registerWriteDeniedHandler`,
 	 *  cleared in `destroy()`. */
 	#unregisterWriteDenied: (() => void) | null = null;
@@ -136,6 +150,14 @@ export class CollabDoc {
 		  ) => void)
 		| null = null;
 	#destroyed = false;
+	/** Local edits the server has not provably received yet. */
+	#unconfirmed = false;
+	/** Such edits when the connection changed. Until `#resume` has sent
+	 *  them again, no answer proves anything about them. */
+	#lost = false;
+	#edits = 0;
+	#revoked = false;
+	#confirmTimer: ReturnType<typeof setTimeout> | undefined;
 	/** Guards `announceDeparture` — `pagehide` and `destroy()` both
 	 *  call it and either may fire first. A second announce would
 	 *  bump the awareness clock again for a client that is already
@@ -147,6 +169,8 @@ export class CollabDoc {
 		this.#onSyncStateChange = opts.onSyncStateChange;
 		this.#onCapabilities = opts.onCapabilities;
 		this.#onExternalWriteConflict = opts.onExternalWriteConflict;
+		this.#onUnsaved = opts.onUnsaved;
+		this.#onStale = opts.onStale;
 		this.doc = new Y.Doc();
 		this.awareness = new awarenessProtocol.Awareness(this.doc);
 	}
@@ -185,6 +209,7 @@ export class CollabDoc {
 				fileId: this.fileId,
 				reason: params.reason
 			});
+			this.#rescue();
 			if (this.#canWrite) {
 				this.#canWrite = false;
 				this.#onCapabilities?.({ canWrite: false });
@@ -230,14 +255,29 @@ export class CollabDoc {
 				// treat unknown reasons defensively anyway.
 				const reason: string = revoked.reason;
 				this.#setSyncState(reason === 'subscribe_denied' ? 'denied' : 'disconnected');
+				// This document is over. Another tab may have the file open
+				// anew: syncing here would end its session, and its frames
+				// would be merged into the old text here.
+				this.#end();
 
-				// The server could not save our text and never will:
-				// the file was replaced from outside this session while
-				// we still held unflushed edits. Fired BEFORE the
+				// Our text can never reach this file now. Fired BEFORE the
 				// read-only flip below so the consumer can capture the
-				// buffer while it is still exactly what the user typed.
-				if (reason === 'external_write_conflict') {
-					this.#onExternalWriteConflict?.();
+				// buffer while it is still exactly what the user typed. A
+				// tab that merely slept through the change has nothing
+				// unsent and must not leave a copy each time.
+				const unsent = this.#hasUnsent();
+				const replaced = reason === 'external_write' || reason === 'external_write_conflict';
+				// Another tab's old document can end ours, too: with nothing
+				// typed here, the current file is what belongs on screen.
+				const reopen =
+					this.#resyncing || (this.#edits === 0 && reason === 'external_write_conflict');
+				if (replaced && reopen && !unsent) {
+					this.#onStale?.();
+				} else if (reason === 'external_write_conflict' || (replaced && unsent)) {
+					this.#onExternalWriteConflict?.(unsent);
+					this.#settled();
+				} else {
+					this.#rescue();
 				}
 
 				// A revocation always means "you no longer have Update on
@@ -283,9 +323,13 @@ export class CollabDoc {
 		// a separate follow-up slice).
 		this.#docUpdateHandler = (update, origin) => {
 			if (origin === this) return; // remote-applied, don't reflect
+			this.#edits++;
+			this.#unconfirmed = true;
 			if (!this.#canWrite) return; // read-only: swallow local edits
+			if (this.#resyncing) return; // `#resume` sends it
 			const frame = encodeFrame(KIND_UPDATE, this.fileId, update);
 			messageBus.sendBinary(frame);
+			this.#confirmSoon();
 		};
 		this.doc.on('update', this.#docUpdateHandler);
 
@@ -313,26 +357,21 @@ export class CollabDoc {
 		// anywhere — no HTTP request to fail, and the drop is logged at
 		// `debug`. Wait for the socket instead.
 		void messageBus.whenConnected().then(() => {
-			if (!this.#destroyed) this.#sendSyncStep1();
+			if (this.#destroyed) return;
+			this.#sendSyncStep1();
+			// First read of our own permission: it asks for THIS caller, so
+			// no cached ack can answer for somebody else. Asked any earlier
+			// the question is lost, and the editor stays read-only.
+			void this.#refreshCapabilities();
 		});
 		// And again after every reconnect: the bus replays subscribes on
 		// its own, but not binary frames, so without this a socket that
 		// dropped mid-session comes back with a doc nobody re-synced.
 		this.#offReconnect = messageBus.onReconnect(() => {
 			if (this.#destroyed) return;
-			this.#sendSyncStep1();
-			// Re-ask what we may do, too. A reconnect is the one moment we
-			// know the server has re-authorized everything — and a grant
-			// toggled while the socket was down is precisely the case the
-			// old ack-derived path claimed to handle and did not.
-			void this.#refreshCapabilities();
+			this.#lost ||= this.#unconfirmed;
+			this.#resync();
 		});
-
-		// First read of our own permission. Deliberately after the
-		// subscribe (which is the Read gate) and independent of its ack:
-		// this asks `rt.collab_capabilities` for THIS caller, so no cache
-		// between us and the server can answer for somebody else.
-		void this.#refreshCapabilities();
 	}
 
 	/**
@@ -349,18 +388,125 @@ export class CollabDoc {
 	 * editor's compartment reconfiguration for nothing.
 	 */
 	async #refreshCapabilities(): Promise<void> {
-		const caps = await messageBus.collabCapabilities(this.fileId);
-		if (this.#destroyed) return;
+		const round = this.#held;
+		const caps = await messageBus.collabCapabilities(this.fileId).catch(() => null);
+		if (this.#destroyed || this.#revoked || round !== this.#held) return;
+		// An explicit no. `null` only means we could not ask.
+		if (caps && !caps.canWrite) this.#rescue();
+		if (this.#revoked) return;
+		if (this.#resyncing) this.#resume(caps?.canWrite);
 		const canWrite = caps?.canWrite === true;
 		if (canWrite === this.#canWrite) return;
 		this.#canWrite = canWrite;
 		this.#onCapabilities?.({ canWrite });
 	}
 
-	/** Ask the server for everything this doc is missing. */
+	/** Ask the server for everything this doc is missing. After a reconnect also
+	 *  for our own edits: its answer then tells which of them it has. */
 	#sendSyncStep1(): void {
-		const sv = Y.encodeStateVector(this.doc);
-		messageBus.sendBinary(encodeFrame(KIND_SYNC, this.fileId, sv));
+		const sv = Y.decodeStateVector(Y.encodeStateVector(this.doc));
+		if (this.#resyncing && sv.has(this.doc.clientID)) sv.set(this.doc.clientID, 0);
+		messageBus.sendBinary(encodeFrame(KIND_SYNC, this.fileId, Y.encodeStateVector(sv)));
+	}
+
+	#resync(): void {
+		clearTimeout(this.#retryTimer);
+		this.#resyncing = true;
+		this.#held = [];
+		this.#sendSyncStep1();
+		// Re-ask what we may do, too. A reconnect is the one moment we
+		// know the server has re-authorized everything — and a grant
+		// toggled while the socket was down is precisely the case the
+		// old ack-derived path claimed to handle and did not.
+		void this.#refreshCapabilities();
+	}
+
+	/** The server answers in order, so with the answer about our permission it
+	 *  has also answered our sync, or ended this document because the file was
+	 *  replaced. A sync answer alone proves nothing: every tab with this file
+	 *  gets the answers of the others. */
+	#resume(canWrite: boolean | undefined): void {
+		const answers = this.#held.filter((f) => f.kind === KIND_SYNC);
+		if (canWrite === undefined || answers.length === 0) {
+			this.#retryTimer = setTimeout(() => {
+				if (!this.#destroyed && !this.#revoked && messageBus.state === 'connected') this.#resync();
+			}, RETRY_MS);
+			return;
+		}
+		const me = this.doc.clientID;
+		const received = answers.map(
+			(f) => Y.decodeStateVector(Y.encodeStateVectorFromUpdate(f.payload)).get(me) ?? 0
+		);
+		this.#resyncing = false;
+		for (const { payload } of this.#held) Y.applyUpdate(this.doc, payload, this);
+		this.#held = [];
+		this.#setSyncState('synced');
+
+		if (this.#edits === 0 || !(canWrite || this.#hasUnsent())) return;
+		// What was typed while the socket was down never arrived, and a server
+		// that crashed may have lost more. Only the difference: the server
+		// counts every byte against the size limit.
+		const has = Y.decodeStateVector(Y.encodeStateVector(this.doc));
+		has.set(me, Math.max(...received));
+		const missing = Y.encodeStateAsUpdate(this.doc, Y.encodeStateVector(has));
+		messageBus.sendBinary(encodeFrame(KIND_UPDATE, this.fileId, missing));
+		this.#lost = false;
+		if (!this.#unconfirmed) return;
+		// An answer already on its way is older than this frame.
+		this.#edits++;
+		this.#confirmSoon();
+	}
+
+	/** Take nothing from the wire any more, and ask for nothing. */
+	#end(): void {
+		this.#revoked = true;
+		this.#offReconnect?.();
+		this.#offReconnect = null;
+		this.#unregisterHandler?.();
+		this.#unregisterHandler = null;
+	}
+
+	/** Stop writing to, and syncing with, a document that is no longer ours. */
+	#leave(): void {
+		this.#end();
+		if (this.#syncState !== 'denied') this.#setSyncState('disconnected');
+		if (this.#canWrite) {
+			this.#canWrite = false;
+			this.#onCapabilities?.({ canWrite: false });
+		}
+	}
+
+	#hasUnsent(): boolean {
+		return this.#unconfirmed || this.#lost;
+	}
+
+	#settled(): void {
+		this.#unconfirmed = false;
+		this.#lost = false;
+	}
+
+	/** Hand the text to the consumer, once, if there is something to lose.
+	 *  This doc is over then: edits building on text the server refused would
+	 *  be parked there, unseen. */
+	#rescue(): void {
+		if (!this.#hasUnsent()) return;
+		this.#settled();
+		this.#onUnsaved?.();
+		this.#leave();
+	}
+
+	#confirmSoon(): void {
+		clearTimeout(this.#confirmTimer);
+		this.#confirmTimer = setTimeout(() => void this.#confirmReceived(), CONFIRM_MS);
+	}
+
+	/** The server handles a socket's frames in order, so an answer to a
+	 *  request sent after the edits proves that it has them. */
+	async #confirmReceived(): Promise<void> {
+		const edits = this.#edits;
+		const answer = await messageBus.collabCapabilities(this.fileId).catch(() => null);
+		// Handled is not accepted: a refusal is reported on its own.
+		if (answer?.canWrite && edits === this.#edits && !this.#lost) this.#unconfirmed = false;
 	}
 
 	/** Tell peers this client is leaving, by removing its own entry
@@ -407,6 +553,8 @@ export class CollabDoc {
 	destroy(): void {
 		if (this.#destroyed) return;
 		this.#destroyed = true;
+		clearTimeout(this.#confirmTimer);
+		clearTimeout(this.#retryTimer);
 		// FIRST — see `announceDeparture`. Everything below detaches
 		// the very machinery the announcement travels through.
 		this.announceDeparture();
@@ -505,6 +653,10 @@ export class CollabDoc {
 				// the update as "remote-applied" so `#docUpdateHandler`
 				// doesn't reflect it back to the wire.
 				try {
+					if (this.#resyncing) {
+						this.#held.push({ kind: frame.kind, payload: frame.payload });
+						break;
+					}
 					Y.applyUpdate(this.doc, frame.payload, this);
 					this.#setSyncState('synced');
 				} catch (err) {
