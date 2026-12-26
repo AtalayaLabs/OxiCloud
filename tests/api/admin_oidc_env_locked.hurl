@@ -45,6 +45,18 @@ jsonpath "$.error_type" == "Conflict"
 jsonpath "$.message" contains "OXICLOUD_OIDC_PROVIDER_NAME"
 
 
+# Pin: without a client secret nothing is reloaded either, so this is refused.
+PUT {{base_url}}/api/admin/settings/oidc
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "enabled": true,
+  "issuer_url": "http://127.0.0.1:9101",
+  "client_id": "oxicloud-251"
+}
+HTTP 400
+
+
 # Pin: OIDC switched on in the panel is offered by /api/config.
 PUT {{base_url}}/api/admin/settings/oidc
 Authorization: Bearer {{admin_token}}

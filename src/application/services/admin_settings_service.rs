@@ -279,6 +279,20 @@ impl AdminSettingsService {
                 "OIDC needs an issuer URL and a client ID to be enabled",
             ));
         }
+        if dto.enabled
+            && dto.client_secret.as_deref().unwrap_or("").is_empty()
+            && self
+                .load_effective_oidc_config()
+                .await?
+                .client_secret
+                .is_empty()
+        {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "OidcSettings",
+                "OIDC needs a client secret to be enabled",
+            ));
+        }
         // #1001: refuse a bad path here, not at the next login. Blank = default.
         if let Some(ref v) = dto.groups_claim
             && !v.trim().is_empty()
