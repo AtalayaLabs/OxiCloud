@@ -647,6 +647,7 @@ HURL_FILES=( \
   "$API_DIR/calendar_rest.hurl" \
   "$API_DIR/caldav_shared_roles.hurl" \
   "$API_DIR/caldav_recurring.hurl" \
+  "$API_DIR/caldav_object_etag.hurl" \
   "$API_DIR/caldav_tzid.hurl" \
   "$API_DIR/caldav_vtodo.hurl" \
   "$API_DIR/caldav_calendar_query.hurl" \

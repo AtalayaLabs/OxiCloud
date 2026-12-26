@@ -30,7 +30,8 @@ use uuid::Uuid;
 use super::dav_preconditions::{DavPreconditions, ical_object_uid};
 use crate::application::adapters::caldav_adapter::{
     CalDavAdapter, CalDavReportType, CalendarObjectRow, bundle_to_calendar_body,
-    extract_object_chunk, extract_vtimezone_chunks, group_objects_by_uid, vtimezone_tzid,
+    extract_object_chunk, extract_vtimezone_chunks, group_objects_by_uid, object_etag,
+    vtimezone_tzid,
 };
 use crate::application::adapters::sync_collection_xml;
 use crate::application::adapters::uid_from_multiget_href;
@@ -1022,12 +1023,32 @@ async fn handle_report(
                         .get_events_in_range(calendar_id, *start, *end, user.id)
                         .await
                         .map_err(AppError::from)?;
+                    let series = series_uids(&events);
+                    if !series.is_empty() {
+                        events.retain(|row| !is_series_row(row));
+                        events.extend(
+                            calendar_service
+                                .get_events_by_ical_uids(calendar_id, &series, user.id)
+                                .await
+                                .map_err(AppError::from)?,
+                        );
+                    }
                 }
                 if target != CompTarget::EventsOnly {
                     todos = calendar_service
                         .get_todos_in_range(calendar_id, *start, *end, user.id)
                         .await
                         .map_err(AppError::from)?;
+                    let series = series_uids(&todos);
+                    if !series.is_empty() {
+                        todos.retain(|row| !is_series_row(row));
+                        todos.extend(
+                            calendar_service
+                                .get_todos_by_ical_uids(calendar_id, &series, user.id)
+                                .await
+                                .map_err(AppError::from)?,
+                        );
+                    }
                 }
             } else {
                 unreachable!("no-range calendar-query streams above")
@@ -1218,26 +1239,15 @@ async fn handle_put(
         .await
         .map_err(AppError::from)?;
 
-    // The object surface still exposes a single resource per UID, so
-    // we return an ETag anchored on the master row when present,
-    // otherwise the first exception's id — events first, then todos
-    // (#754); a mixed body keys off the event side, matching the
-    // pre-#528 header contract for clients that only understand a
-    // single ETag per PUT.
-    let etag_source = result
-        .events
-        .iter()
-        .find(|e| e.recurrence_id.is_none())
-        .or_else(|| result.events.first())
-        .map(|e| e.id.to_string())
-        .or_else(|| {
-            result
-                .todos
-                .iter()
-                .find(|t| t.recurrence_id.is_none())
-                .or_else(|| result.todos.first())
-                .map(|t| t.id.to_string())
-        })
+    // The stored object, not only what this PUT wrote: a body may carry just
+    // one occurrence of a series.
+    let uid = match (result.events.first(), result.todos.first()) {
+        (Some(event), _) => event.ical_uid.as_str(),
+        (None, Some(todo)) => todo.ical_uid.as_str(),
+        (None, None) => "",
+    };
+    let etag = current_object_etag(calendar_service, calendar_id, uid, user.id)
+        .await?
         .unwrap_or_default();
 
     let status = if result.any_inserted {
@@ -1248,23 +1258,34 @@ async fn handle_put(
 
     Ok(Response::builder()
         .status(status)
-        .header(header::ETAG, format!("\"{}\"", etag_source))
+        .header(header::ETAG, format!("\"{etag}\""))
         .body(Body::empty())
         .unwrap())
 }
 
-/// ETag of a calendar object resource given all its stored rows (master +
-/// exception overrides): the id of the first row after
-/// `group_objects_by_uid` ordering — the master when present, otherwise
-/// the first exception. This is the same anchor the PROPFIND / REPORT
-/// emitters (`getetag`) and GET use; every replace deletes and reinserts
-/// the rows, so the id changes on each write.
-fn object_etag<T: CalendarObjectRow>(rows: &[T]) -> Option<String> {
+/// The ETag of the first object in `rows`, `None` if there is none.
+fn first_object_etag<T: CalendarObjectRow>(rows: &[T]) -> Option<String> {
     group_objects_by_uid(rows)
+        .first()
+        .map(|bundle| object_etag(bundle).into_owned())
+}
+
+/// UIDs of the series in a time-range result. The range query returns only
+/// their rows inside the range, but the client gets whole objects
+/// (RFC 4791 §7.8), and an ETag needs all rows.
+fn series_uids<T: CalendarObjectRow>(rows: &[T]) -> Vec<String> {
+    rows.iter()
+        .filter(|row| is_series_row(*row))
+        .map(|row| row.row_ical_uid().to_string())
+        .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
-        .flatten()
-        .next()
-        .map(|row| row.row_id().to_string())
+        .collect()
+}
+
+/// Textual, so a false hit only costs a lookup.
+fn is_series_row<T: CalendarObjectRow>(row: &T) -> bool {
+    let data = row.row_ical_data();
+    row.row_recurrence_id().is_some() || data.contains("RRULE") || data.contains("RDATE")
 }
 
 /// Current ETag of the object `ical_uid` in `calendar_id` (`None` when no
@@ -1280,14 +1301,14 @@ async fn current_object_etag(
         .get_events_by_ical_uids(calendar_id, &uids, user_id)
         .await
         .map_err(AppError::from)?;
-    if let Some(etag) = object_etag(&events) {
+    if let Some(etag) = first_object_etag(&events) {
         return Ok(Some(etag));
     }
     let todos = calendar_service
         .get_todos_by_ical_uids(calendar_id, &uids, user_id)
         .await
         .map_err(AppError::from)?;
-    Ok(object_etag(&todos))
+    Ok(first_object_etag(&todos))
 }
 
 // ─── GET (.ics) ──────────────────────────────────────────────────────
@@ -1360,23 +1381,19 @@ async fn handle_get(
         }
 
         // Group so the master (recurrence_id None) sits first,
-        // then flatten for the bundle emitter. ETag anchors on
-        // the first row of the first group — that's the master
-        // for a recurring object, or the sole row for a
-        // non-recurring one. Stable across bundle contents so
-        // If-Match on subsequent PUTs keys off the master's id.
+        // then flatten for the bundle emitter.
         let (etag_source, ical) = if !bundle.is_empty() {
             let grouped = group_objects_by_uid(&bundle);
             let flat: Vec<&_> = grouped.into_iter().flatten().collect();
             (
-                object_etag(&bundle).unwrap_or_default(),
+                first_object_etag(&bundle).unwrap_or_default(),
                 bundle_to_calendar_body(&flat),
             )
         } else {
             let grouped = group_objects_by_uid(&todos);
             let flat: Vec<&_> = grouped.into_iter().flatten().collect();
             (
-                object_etag(&todos).unwrap_or_default(),
+                first_object_etag(&todos).unwrap_or_default(),
                 bundle_to_calendar_body(&flat),
             )
         };
