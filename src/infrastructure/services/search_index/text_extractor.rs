@@ -82,7 +82,9 @@ pub fn extract(name: &str, mime: &str, bytes: &[u8], max_text_bytes: usize) -> E
 /// Normalization keeps the index lean and makes stored previews readable.
 fn normalize_and_cap(text: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(text.len().min(max_bytes));
-    for word in text.split_whitespace() {
+    // PostgreSQL refuses NUL in TEXT, so the text could never be stored.
+    let words = text.split(|c: char| c.is_whitespace() || c == '\0');
+    for word in words.filter(|w| !w.is_empty()) {
         if out.len() + word.len() + 1 > max_bytes {
             break;
         }
@@ -292,6 +294,15 @@ mod tests {
             ExtractedText::Text(t) => t,
             other => panic!("expected Text, got {other:?}"),
         }
+    }
+
+    /// PostgreSQL refused the text, and the third event took the row the failed
+    /// attempts left for "no text": the document was gone from content search.
+    #[test]
+    fn a_nul_behind_the_binary_check_is_left_out() {
+        let body = format!("{}one\0two \0", "x ".repeat(5000));
+        let text = text_of(extract("a.txt", "text/plain", body.as_bytes(), 64 * 1024));
+        assert!(text.ends_with("x one two"), "{text:?}");
     }
 
     #[test]
