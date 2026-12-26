@@ -684,7 +684,7 @@ Still to do:
 | A fifth auth bypass is added later | **Critical** | Route-coverage test over the assembled router; allowlist constant |
 | ~~`role` is a `SmolStr` — no compile error guides the change~~ | ~~High~~ **Resolved** | `CurrentCaller.kind` is a `CallerKind` enum (`feat/scopes`); the compiler guides the change |
 | Anonymous refresh outliving share revocation | ~~High~~ **Resolved by design** | Stateless sessions cannot refresh, and the engine re-checks the token grant per request — deleting a share denies every outstanding token immediately, whatever its TTL |
-| Outstanding token survives a share **password** change until TTL | **Low** | Bounded by `OXICLOUD_SHARE_SESSION_EXPIRY_SECS` (4 h). The pre-existing `oxi_share_unlock_{token}` cookie already has this property, so it is not a regression |
+| Outstanding token survives a share **password** change until TTL | ~~Low~~ **Resolved** (#912) | Ring entries and the `oxi_share_unlock_{token}` cookie carry a keyed digest of the password hash they were issued under; `ShareService::live_ring` drops the entries that no longer match |
 | Cookie collision downgrades a logged-in user's session | **High** | Distinct share-scoped cookie name |
 | A share with no `role_grants` token row 404s | **High** | Pre-flight gate on Phase 4: count must be 0, else backfill |
 | A Nextcloud surface builds `/api/s/{token}/file/{id}` | **High** | `public_shares.hurl:139-147` claims so — grep `nextcloud/`; **hard gate on Phase 4** |

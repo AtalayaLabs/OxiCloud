@@ -1,5 +1,6 @@
 //! Signed cookie issued after `/verify` so subsequent share requests bypass
-//! the password gate. JWT carries `sub` (share token), `exp`, `iat`.
+//! the password gate. JWT carries `sub` (share token), `pwv` (the
+//! `share_ring::password_version` it was issued under), `exp`, `iat`.
 
 use chrono::Utc;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
@@ -12,11 +13,19 @@ pub const DEFAULT_TTL_SECS: i64 = 3600;
 #[derive(Debug, Serialize, Deserialize)]
 struct UnlockClaims {
     sub: String,
+    /// Absent in cookies from before #912, which then match no password.
+    #[serde(default)]
+    pwv: Option<String>,
     exp: i64,
     iat: i64,
 }
 
-pub fn issue_jwt(secret: &str, share_token: &str, ttl_secs: i64) -> Result<String, DomainError> {
+pub fn issue_jwt(
+    secret: &str,
+    share_token: &str,
+    pwv: Option<&str>,
+    ttl_secs: i64,
+) -> Result<String, DomainError> {
     if secret.is_empty() {
         return Err(DomainError::internal_error(
             "ShareUnlockCookie",
@@ -26,6 +35,7 @@ pub fn issue_jwt(secret: &str, share_token: &str, ttl_secs: i64) -> Result<Strin
     let now = Utc::now().timestamp();
     let claims = UnlockClaims {
         sub: share_token.to_string(),
+        pwv: pwv.map(str::to_owned),
         exp: now + ttl_secs,
         iat: now,
     };
@@ -38,8 +48,9 @@ pub fn issue_jwt(secret: &str, share_token: &str, ttl_secs: i64) -> Result<Strin
 }
 
 /// `true` iff the JWT is well-formed, signed by `secret`, unexpired, and its
-/// `sub` matches `share_token`. Any failure returns `false`.
-pub fn verify_jwt(secret: &str, share_token: &str, jwt: &str) -> bool {
+/// `sub` and `pwv` match `share_token` and its current password version. Any
+/// failure returns `false`.
+pub fn verify_jwt(secret: &str, share_token: &str, pwv: Option<&str>, jwt: &str) -> bool {
     if secret.is_empty() || jwt.is_empty() {
         return false;
     }
@@ -55,7 +66,7 @@ pub fn verify_jwt(secret: &str, share_token: &str, jwt: &str) -> bool {
         &DecodingKey::from_secret(secret.as_bytes()),
         &validation,
     ) {
-        Ok(data) => data.claims.sub == share_token,
+        Ok(data) => data.claims.sub == share_token && data.claims.pwv.as_deref() == pwv,
         Err(_) => false,
     }
 }
@@ -98,48 +109,59 @@ mod tests {
 
     const TEST_SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const TOKEN: &str = "49dc31a5-62c8-4ce5-b82c-16092b513805";
+    const PWV: Option<&str> = Some("v1");
 
     #[test]
     fn issue_then_verify_succeeds() {
-        let jwt = issue_jwt(TEST_SECRET, TOKEN, 60).expect("issue");
-        assert!(verify_jwt(TEST_SECRET, TOKEN, &jwt));
+        let jwt = issue_jwt(TEST_SECRET, TOKEN, PWV, 60).expect("issue");
+        assert!(verify_jwt(TEST_SECRET, TOKEN, PWV, &jwt));
+    }
+
+    /// #912: this cookie alone re-minted a ring entry after the password had
+    /// been rotated, so it is bound to the password as well.
+    #[test]
+    fn verify_rejects_another_password_version() {
+        let jwt = issue_jwt(TEST_SECRET, TOKEN, PWV, 60).expect("issue");
+        assert!(!verify_jwt(TEST_SECRET, TOKEN, Some("v2"), &jwt));
+        let unversioned = issue_jwt(TEST_SECRET, TOKEN, None, 60).expect("issue");
+        assert!(!verify_jwt(TEST_SECRET, TOKEN, PWV, &unversioned));
     }
 
     #[test]
     fn verify_rejects_different_token() {
-        let jwt = issue_jwt(TEST_SECRET, TOKEN, 60).expect("issue");
-        assert!(!verify_jwt(TEST_SECRET, "other-token", &jwt));
+        let jwt = issue_jwt(TEST_SECRET, TOKEN, PWV, 60).expect("issue");
+        assert!(!verify_jwt(TEST_SECRET, "other-token", PWV, &jwt));
     }
 
     #[test]
     fn verify_rejects_different_secret() {
-        let jwt = issue_jwt(TEST_SECRET, TOKEN, 60).expect("issue");
+        let jwt = issue_jwt(TEST_SECRET, TOKEN, PWV, 60).expect("issue");
         let other_secret = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-        assert!(!verify_jwt(other_secret, TOKEN, &jwt));
+        assert!(!verify_jwt(other_secret, TOKEN, PWV, &jwt));
     }
 
     #[test]
     fn verify_rejects_expired_token() {
-        let jwt = issue_jwt(TEST_SECRET, TOKEN, -10).expect("issue");
-        assert!(!verify_jwt(TEST_SECRET, TOKEN, &jwt));
+        let jwt = issue_jwt(TEST_SECRET, TOKEN, PWV, -10).expect("issue");
+        assert!(!verify_jwt(TEST_SECRET, TOKEN, PWV, &jwt));
     }
 
     #[test]
     fn verify_rejects_garbage() {
-        assert!(!verify_jwt(TEST_SECRET, TOKEN, "not.a.jwt"));
-        assert!(!verify_jwt(TEST_SECRET, TOKEN, ""));
+        assert!(!verify_jwt(TEST_SECRET, TOKEN, PWV, "not.a.jwt"));
+        assert!(!verify_jwt(TEST_SECRET, TOKEN, PWV, ""));
     }
 
     #[test]
     fn issue_rejects_empty_secret() {
-        assert!(issue_jwt("", TOKEN, 60).is_err());
+        assert!(issue_jwt("", TOKEN, PWV, 60).is_err());
     }
 
     #[test]
     fn verify_rejects_empty_secret_or_jwt() {
-        let jwt = issue_jwt(TEST_SECRET, TOKEN, 60).expect("issue");
-        assert!(!verify_jwt("", TOKEN, &jwt));
-        assert!(!verify_jwt(TEST_SECRET, TOKEN, ""));
+        let jwt = issue_jwt(TEST_SECRET, TOKEN, PWV, 60).expect("issue");
+        assert!(!verify_jwt("", TOKEN, PWV, &jwt));
+        assert!(!verify_jwt(TEST_SECRET, TOKEN, PWV, ""));
     }
 
     #[test]
