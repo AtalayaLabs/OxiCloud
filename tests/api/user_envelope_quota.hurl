@@ -254,10 +254,24 @@ jsonpath "$.full.storage_used_bytes" == 0
 # Step 9 — Cleanup. Deleting `ue_owner` cascades through
 #          `default_for_user` (default Personal drive + root
 #          folder + files) and removes the `role_grants` rows
-#          tying them to the shared drive. The shared drive
-#          itself is owned by admin (the creator) and gets
-#          drained by `storage_cleanup_check.sh` later.
+#          tying them to the shared drive. The admin takes the
+#          shared drive over first, it must keep an owner;
+#          `storage_cleanup_check.sh` drains it later.
 # ─────────────────────────────────────────────────────────────
+GET {{base_url}}/api/auth/me
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Captures]
+admin_user_id: jsonpath "$.full.user.id"
+
+POST {{base_url}}/api/admin/drives/{{shared_drive_id}}/members
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "subject": { "type": "user", "id": "{{admin_user_id}}" }, "role": "owner" }
+
+HTTP 201
+
 DELETE {{base_url}}/api/admin/users/{{owner_user_id}}
 Authorization: Bearer {{admin_token}}
 

@@ -28,6 +28,7 @@ use crate::common::errors::{DomainError, ErrorKind};
 use crate::domain::entities::drive::{
     DriveKind, ExternalSharingGateContext, PublicLinkGateContext, SharingGateContext,
 };
+use crate::domain::entities::subject_group::INTERNAL_GROUP_ID;
 use crate::domain::repositories::drive_repository::{DriveRepository, DriveRepositoryError};
 use crate::domain::repositories::subject_group_repository::SubjectGroupRepository;
 use crate::domain::repositories::user_repository::UserRepositoryError;
@@ -196,7 +197,8 @@ impl DriveManagementService {
         }
 
         self.refuse_if_personal(drive_id, "set_member_role").await?;
-        if role == Role::Owner {
+        // Internal has users without rows to count, and may be added as an owner.
+        if role == Role::Owner && subject != Subject::Group(INTERNAL_GROUP_ID) {
             self.refuse_powerless_owner(caller_id, subject, "drive_membership.rejected")
                 .await?;
         }

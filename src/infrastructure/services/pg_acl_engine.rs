@@ -1488,9 +1488,8 @@ impl PgAclEngine {
     }
 
     /// Opens a transaction holding the drive's live Owner grants, or `None`
-    /// when the drive needs `subject` as its owner: another one whose grant ends
-    /// does not replace one without an end. The row locks make two concurrent
-    /// removals of the last two owners queue instead of both passing.
+    /// when the drive needs `subject` as its owner. The row locks make two
+    /// concurrent removals of the last two owners queue instead of both passing.
     async fn begin_unless_sole_owner(
         &self,
         drive_id: Uuid,
@@ -1499,29 +1498,12 @@ impl PgAclEngine {
         let err =
             |e: sqlx::Error| DomainError::internal_error("PgAcl", format!("owner guard: {e}"));
         let mut tx = self.pool.begin().await.map_err(err)?;
-        let owners: Vec<(String, Uuid, bool)> = sqlx::query_as(
-            "SELECT subject_type, subject_id, expires_at IS NULL FROM storage.role_grants \
-              WHERE resource_type = 'drive' AND resource_id = $1 AND role = 'owner' \
-                AND (expires_at IS NULL OR expires_at > now()) \
-              ORDER BY id FOR UPDATE",
-        )
-        .bind(drive_id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(err)?;
-        let (own, others): (Vec<_>, Vec<_>) = owners
-            .iter()
-            .partition(|(kind, id, _)| kind == subject.type_str() && *id == subject.id());
-        let needed = own.first().is_some_and(|(_, _, permanent)| {
-            others.is_empty() || (*permanent && !others.iter().any(|(_, _, p)| *p))
-        });
-        Ok((!needed).then_some(tx))
+        let lost = Self::ownerless_without(&mut tx, &[drive_id], subject, false).await?;
+        Ok(lost.is_empty().then_some(tx))
     }
 
     /// Names of the shared drives nobody could manage any more once `subject`, a
-    /// user or a group, is deleted. Counts who can really act: a group only
-    /// with a user in it, an owner whose grant ends not in place of one without
-    /// an end. Locks the owner grants until `tx` ends.
+    /// user or a group, is deleted. Locks the owner grants until `tx` ends.
     pub async fn drives_losing_their_owner(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         subject: Subject,
@@ -1548,12 +1530,27 @@ impl PgAclEngine {
         if drives.is_empty() {
             return Ok(Vec::new());
         }
+        Self::ownerless_without(tx, &drives, subject, true).await
+    }
+
+    /// Those of `drives` that have an owner now and none without the grant of
+    /// `subject`, or without `subject` itself when it is `deleted`. An owner
+    /// counts when a user stands behind the grant, and one whose grant ends
+    /// does not replace one without an end. Deactivated accounts count.
+    async fn ownerless_without(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        drives: &[Uuid],
+        subject: Subject,
+        deleted: bool,
+    ) -> Result<Vec<String>, DomainError> {
+        let err =
+            |e: sqlx::Error| DomainError::internal_error("PgAcl", format!("owner guard: {e}"));
         sqlx::query(
             "SELECT id FROM storage.role_grants \
               WHERE resource_type = 'drive' AND resource_id = ANY($1) AND role = 'owner' \
               ORDER BY id FOR UPDATE",
         )
-        .bind(&drives)
+        .bind(drives)
         .execute(&mut **tx)
         .await
         .map_err(err)?;
@@ -1568,7 +1565,7 @@ impl PgAclEngine {
                  SELECT subject_id, subject_id, subject_id <> $2 FROM owners \
                   WHERE subject_type = 'group' \
                  UNION \
-                 SELECT b.owner, m.member_group_id, b.remains AND m.member_group_id <> $2 \
+                 SELECT b.owner, m.member_group_id, b.remains AND NOT ($3 AND m.member_group_id = $2) \
                    FROM below b JOIN auth.subject_group_members m ON m.group_id = b.id \
                   WHERE m.member_group_id IS NOT NULL \
              ), able AS ( \
@@ -1576,22 +1573,29 @@ impl PgAclEngine {
                    FROM owners o JOIN auth.users u ON u.id = o.subject_id \
                   WHERE o.subject_type = 'user' \
                  UNION ALL \
-                 SELECT o.resource_id, o.permanent, b.remains AND m.member_user_id <> $2 \
+                 SELECT o.resource_id, o.permanent, b.remains AND NOT ($3 AND m.member_user_id = $2) \
                    FROM owners o \
                    JOIN below b ON b.owner = o.subject_id \
                    JOIN auth.subject_group_members m ON m.group_id = b.id \
                   WHERE o.subject_type = 'group' AND m.member_user_id IS NOT NULL \
+                 UNION ALL \
+                 SELECT o.resource_id, o.permanent, o.subject_id <> $2 \
+                   FROM owners o WHERE o.subject_type = 'group' AND o.subject_id = $4 \
              ) \
-             SELECT f.name FROM able a \
-               JOIN storage.drives d ON d.id = a.resource_id \
-               JOIN storage.folders f ON f.id = d.root_folder_id \
-              GROUP BY d.id, f.name \
+             SELECT coalesce(f.name, a.resource_id::text) AS name FROM able a \
+               LEFT JOIN storage.drives d ON d.id = a.resource_id \
+               LEFT JOIN storage.folders f ON f.id = d.root_folder_id \
+              GROUP BY a.resource_id, f.name \
              HAVING NOT bool_or(a.remains) \
                  OR (bool_or(a.permanent) AND NOT bool_or(a.permanent AND a.remains)) \
-              ORDER BY f.name",
+              ORDER BY 1",
         )
-        .bind(&drives)
+        .bind(drives)
         .bind(subject.id())
+        .bind(deleted)
+        // Its members are implicit, there are no rows for them. Only as the owner
+        // itself: groups above it pass nothing on to its members.
+        .bind(INTERNAL_GROUP_ID)
         .fetch_all(&mut **tx)
         .await
         .map_err(err)
@@ -3362,6 +3366,29 @@ mod owner_guard_integration_tests {
     use super::*;
     use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
 
+    /// Only a user who exists counts as an owner.
+    async fn user(pool: &sqlx::PgPool) -> Subject {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO auth.users (id, username, email, password_hash, role) \
+             VALUES ($1, $2, $2 || '@example.invalid', 'x', 'user')",
+        )
+        .bind(id)
+        .bind(format!("owner-guard-{}", id.simple()))
+        .execute(pool)
+        .await
+        .unwrap();
+        Subject::User(id)
+    }
+
+    async fn remove(pool: &sqlx::PgPool, users: [Subject; 2]) {
+        sqlx::query("DELETE FROM auth.users WHERE id = ANY($1)")
+            .bind(users.map(|u| u.id()).to_vec())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
     /// Two owners removed (or demoted) at the same moment: each request used
     /// to count two owners and both went through, orphaning the drive.
     #[tokio::test]
@@ -3379,8 +3406,7 @@ mod owner_guard_integration_tests {
 
         for round in 0..20 {
             let (drive, granter) = (Uuid::new_v4(), Uuid::new_v4());
-            let a = Subject::User(Uuid::new_v4());
-            let b = Subject::User(Uuid::new_v4());
+            let (a, b) = (user(&pool).await, user(&pool).await);
             for s in [a, b] {
                 engine
                     .set_drive_role_keeping_owner(granter, drive, s, Role::Owner, None)
@@ -3406,6 +3432,7 @@ mod owner_guard_integration_tests {
                 .execute(pool.as_ref())
                 .await
                 .unwrap();
+            remove(&pool, [a, b]).await;
             assert_eq!(owners, 1, "round {round}: drive must keep one owner");
             assert_eq!(applied.iter().filter(|x| **x).count(), 1, "round {round}");
         }
@@ -3427,8 +3454,7 @@ mod owner_guard_integration_tests {
         engine.pool = pool.clone();
 
         let (drive, granter) = (Uuid::new_v4(), Uuid::new_v4());
-        let permanent = Subject::User(Uuid::new_v4());
-        let temporary = Subject::User(Uuid::new_v4());
+        let (permanent, temporary) = (user(&pool).await, user(&pool).await);
         let end = Some(chrono::Utc::now() + chrono::Duration::days(1));
         let set = async |subject, role, end| {
             engine
@@ -3457,6 +3483,7 @@ mod owner_guard_integration_tests {
             .await
             .unwrap();
 
+        remove(&pool, [permanent, temporary]).await;
         assert_eq!((removed, demoted, limited), (false, false, false));
         assert_eq!((other_member, temporary_removed), (true, true));
     }

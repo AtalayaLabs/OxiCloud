@@ -212,6 +212,21 @@ Authorization: Bearer {{admin_token}}
 HTTP 204
 
 
+# The outer group is empty now: still an owner on paper, nobody behind it.
+DELETE {{base_url}}/api/admin/drives/{{nested_drive_id}}/members/user/{{ben_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 400
+
+
+PATCH {{base_url}}/api/admin/drives/{{nested_drive_id}}/members/user/{{ben_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "role": "editor" }
+
+HTTP 400
+
+
 # -- Deleting a user -----------------------------------------
 # The answer names the drives, so that the admin knows what to transfer.
 
@@ -280,12 +295,49 @@ HTTP 201
 solo_drive_id: jsonpath "$.id"
 
 
+# Internal inside the group changes nothing: its members get no access that way.
+POST {{base_url}}/api/groups/{{solo_id}}/members
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "group_id": "00000000-0000-0000-0000-000000000001" }
+
+HTTP 201
+
+
 DELETE {{base_url}}/api/admin/users/{{dan_id}}
 Authorization: Bearer {{admin_token}}
 
 HTTP 409
 [Asserts]
 jsonpath "$.message" contains "lo-solo_drive"
+
+
+# The Internal group has no member rows, but every internal user is in it.
+POST {{base_url}}/api/admin/drives/{{solo_drive_id}}/members
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "subject": { "type": "group", "id": "00000000-0000-0000-0000-000000000001" }, "role": "owner" }
+
+HTTP 201
+
+
+DELETE {{base_url}}/api/admin/users/{{dan_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+
+
+# Every later test would see it.
+DELETE {{base_url}}/api/admin/drives/{{solo_drive_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 204
+
+
+DELETE {{base_url}}/api/groups/{{solo_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 204
 
 
 # After the transfer the user goes, and the personal drive with them.
