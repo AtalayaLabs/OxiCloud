@@ -36,6 +36,9 @@ use crate::domain::services::authorization::{
     GrantCursor, IncomingGrantSummary, OutgoingResourceSummary, Permission, Resource, ResourceKind,
     Role, Subject,
 };
+use crate::interfaces::api::handlers::caller_flags::{
+    enrich_file_flags_batch, enrich_folder_flags_batch,
+};
 use crate::interfaces::errors::AppError;
 use crate::interfaces::middleware::auth::AuthUser;
 
@@ -1027,11 +1030,17 @@ pub async fn list_shared_with_me(
         state.drive_repo.get_by_ids(&drive_ids)
     );
     let file_map: HashMap<String, _> = match file_list {
-        Ok(files) => files.into_iter().map(|f| (f.id.clone(), f)).collect(),
+        Ok(mut files) => {
+            enrich_file_flags_batch(&state, &mut files, Subject::User(caller_id)).await;
+            files.into_iter().map(|f| (f.id.clone(), f)).collect()
+        }
         Err(e) => return AppError::from(e).into_response(),
     };
     let folder_map: HashMap<String, _> = match folder_list {
-        Ok(folders) => folders.into_iter().map(|f| (f.id.clone(), f)).collect(),
+        Ok(mut folders) => {
+            enrich_folder_flags_batch(&state, &mut folders, Subject::User(caller_id)).await;
+            folders.into_iter().map(|f| (f.id.clone(), f)).collect()
+        }
         Err(e) => return AppError::from(e).into_response(),
     };
     let drive_map: HashMap<Uuid, DriveDto> = match drive_list {
@@ -1049,24 +1058,12 @@ pub async fn list_shared_with_me(
     // looking each resolved resource up by id.
     let mut items: Vec<SharedWithMeItemDto> = Vec::with_capacity(summaries.len());
 
-    // Enrich caller flags on every returned resource DTO. Incoming
-    // grants pages are typically small (10-50 items), so N sequential
-    // helper calls is acceptable; the folded-into-SQL treatment
-    // photos got is overkill here. Follow-up path if this grows
-    // hot: same LATERAL EXISTS shape in `get_files_by_ids` /
-    // `get_folders_by_ids`.
     for summary in &summaries {
         let rid = summary.resource_id.to_string();
         match summary.resource_type {
             ResourceKind::File => match file_map.get(&rid) {
                 Some(file_dto) => {
-                    let mut dto = file_dto.clone().without_hierarchy_info();
-                    crate::interfaces::api::handlers::caller_flags::enrich_file_flags(
-                        &state,
-                        &mut dto,
-                        Subject::User(caller_id),
-                    )
-                    .await;
+                    let dto = file_dto.clone().without_hierarchy_info();
                     items.push(SharedWithMeItemDto {
                         resource_type: ResourceTypeDto::File,
                         permissions: summary.permissions.iter().map(|p| (*p).into()).collect(),
@@ -1082,13 +1079,7 @@ pub async fn list_shared_with_me(
             },
             ResourceKind::Folder => match folder_map.get(&rid) {
                 Some(folder_dto) => {
-                    let mut dto = folder_dto.clone().without_hierarchy_info();
-                    crate::interfaces::api::handlers::caller_flags::enrich_folder_flags(
-                        &state,
-                        &mut dto,
-                        Subject::User(caller_id),
-                    )
-                    .await;
+                    let dto = folder_dto.clone().without_hierarchy_info();
                     items.push(SharedWithMeItemDto {
                         resource_type: ResourceTypeDto::Folder,
                         permissions: summary.permissions.iter().map(|p| (*p).into()).collect(),
@@ -1289,11 +1280,17 @@ pub async fn list_my_shares(
         state.drive_repo.get_by_ids(&drive_ids)
     );
     let file_map: HashMap<String, _> = match file_list {
-        Ok(files) => files.into_iter().map(|f| (f.id.clone(), f)).collect(),
+        Ok(mut files) => {
+            enrich_file_flags_batch(&state, &mut files, Subject::User(caller_id)).await;
+            files.into_iter().map(|f| (f.id.clone(), f)).collect()
+        }
         Err(e) => return AppError::from(e).into_response(),
     };
     let folder_map: HashMap<String, _> = match folder_list {
-        Ok(folders) => folders.into_iter().map(|f| (f.id.clone(), f)).collect(),
+        Ok(mut folders) => {
+            enrich_folder_flags_batch(&state, &mut folders, Subject::User(caller_id)).await;
+            folders.into_iter().map(|f| (f.id.clone(), f)).collect()
+        }
         Err(e) => return AppError::from(e).into_response(),
     };
     let drive_map: HashMap<Uuid, DriveDto> = match drive_list {
@@ -1335,13 +1332,7 @@ pub async fn list_my_shares(
                     // to them. Keep `path` (unlike list_shared_with_me).
                     let mut dto = file_dto.clone();
                     // is_shared: TRUE by construction on this feed.
-                    // is_favorite: real EXISTS via the shared helper.
-                    crate::interfaces::api::handlers::caller_flags::enrich_file_flags(
-                        &state,
-                        &mut dto,
-                        Subject::User(caller_id),
-                    )
-                    .await;
+                    // is_favorite: filled for the whole page above.
                     dto.is_shared = true;
                     items.push(OutgoingResourceItemDto {
                         resource_type: ResourceTypeDto::File,
@@ -1358,12 +1349,6 @@ pub async fn list_my_shares(
             ResourceKind::Folder => match folder_map.get(&rid) {
                 Some(folder_dto) => {
                     let mut dto = folder_dto.clone();
-                    crate::interfaces::api::handlers::caller_flags::enrich_folder_flags(
-                        &state,
-                        &mut dto,
-                        Subject::User(caller_id),
-                    )
-                    .await;
                     dto.is_shared = true;
                     items.push(OutgoingResourceItemDto {
                         resource_type: ResourceTypeDto::Folder,

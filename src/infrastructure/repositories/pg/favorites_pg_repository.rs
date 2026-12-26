@@ -1,6 +1,6 @@
 use crate::application::dtos::display_helpers::ResourceCategory;
 use sqlx::{PgPool, Row};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::error;
 use uuid::Uuid;
@@ -303,8 +303,8 @@ impl FavoritesRepositoryPort for FavoritesPgRepository {
         &self,
         caller_id: Uuid,
         resource_type: &str,
-        resource_id: Uuid,
-    ) -> Result<(bool, bool)> {
+        resource_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, (bool, bool)>> {
         // One round trip, two per-row EXISTS in the SELECT. Both hit
         // covering indexes: `auth.user_favorites` UNIQUE on
         // `(user_id, item_id, item_type)` and
@@ -312,27 +312,28 @@ impl FavoritesRepositoryPort for FavoritesPgRepository {
         // Sub-millisecond on hot data.
         //
         // Positional tuple decode (Dio's pattern) — no per-column
-        // name lookup, no HashMap. Sqlx's 2-tuple `query_as` decodes
+        // name lookup. Sqlx's tuple `query_as` decodes
         // by index, matching the perf shape used in the
         // folder_db_repository listing hot path.
-        let (is_favorite, is_shared): (bool, bool) = sqlx::query_as(
-            "SELECT \
+        let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(
+            "SELECT r.id, \
                 EXISTS ( \
                     SELECT 1 FROM auth.user_favorites \
                      WHERE user_id = $1 \
-                       AND item_id = $2::text \
+                       AND item_id = r.id::text \
                        AND item_type = $3 \
                 ), \
                 EXISTS ( \
                     SELECT 1 FROM storage.role_grants \
-                     WHERE resource_id = $2 \
+                     WHERE resource_id = r.id \
                        AND resource_type = $3 \
-                )",
+                ) \
+             FROM UNNEST($2::uuid[]) AS r(id)",
         )
         .bind(caller_id)
-        .bind(resource_id)
+        .bind(resource_ids)
         .bind(resource_type)
-        .fetch_one(&*self.db_pool)
+        .fetch_all(&*self.db_pool)
         .await
         .map_err(|e| {
             error!("Database error running caller_flags: {}", e);
@@ -343,7 +344,10 @@ impl FavoritesRepositoryPort for FavoritesPgRepository {
             )
         })?;
 
-        Ok((is_favorite, is_shared))
+        Ok(rows
+            .into_iter()
+            .map(|(id, fav, shr)| (id, (fav, shr)))
+            .collect())
     }
 
     async fn list_resources_paged(
@@ -679,5 +683,63 @@ LIMIT $6"
             .collect();
 
         Ok(result)
+    }
+}
+
+#[cfg(feature = "integration_tests")]
+#[allow(dead_code)]
+mod integration_tests {
+    use super::*;
+
+    /// #921: one lookup answers a whole page, so each id must get its own
+    /// answer, for the asked type and the asking user only.
+    #[tokio::test]
+    async fn caller_flags_answers_each_id_of_a_page() {
+        let url = crate::integration_test_support::test_db_url();
+        let pool = Arc::new(PgPool::connect(&url).await.expect("connect to test DB"));
+        let user: Uuid = sqlx::query_scalar(
+            "INSERT INTO auth.users (username, email, password_hash, role)
+             VALUES ($1, $1 || '@example.test', 'x', 'user') RETURNING id",
+        )
+        .bind(format!("rust-test-flags-{}", Uuid::new_v4()))
+        .fetch_one(&*pool)
+        .await
+        .expect("insert user");
+        let [starred, granted, both, neither] = std::array::from_fn(|_| Uuid::new_v4());
+        let repo = FavoritesPgRepository::new(pool.clone());
+        for id in [starred, both] {
+            repo.add_favorite(user, &id.to_string(), "folder")
+                .await
+                .expect("star");
+        }
+        for id in [granted, both] {
+            sqlx::query(
+                "INSERT INTO storage.role_grants
+                     (subject_type, subject_id, resource_type, resource_id, role, granted_by)
+                 VALUES ('user', $1, 'folder', $2, 'viewer', $1)",
+            )
+            .bind(user)
+            .bind(id)
+            .execute(&*pool)
+            .await
+            .expect("grant");
+        }
+
+        let page = [starred, granted, both, neither];
+        let flags = repo.caller_flags(user, "folder", &page).await.unwrap();
+        assert_eq!(
+            page.map(|id| flags[&id]),
+            [(true, false), (false, true), (true, true), (false, false)]
+        );
+        let files = repo.caller_flags(user, "file", &page).await.unwrap();
+        assert_eq!(page.map(|id| files[&id]), [(false, false); 4]);
+        let other = repo.caller_flags(Uuid::new_v4(), "folder", &page).await;
+        assert_eq!(other.unwrap()[&both], (false, true));
+
+        sqlx::query("DELETE FROM storage.role_grants WHERE subject_id = $1")
+            .bind(user)
+            .execute(&*pool)
+            .await
+            .expect("cleanup");
     }
 }
