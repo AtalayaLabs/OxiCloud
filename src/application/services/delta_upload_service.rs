@@ -384,6 +384,8 @@ impl DeltaUploadService {
     where
         S: Stream<Item = Result<Bytes, DomainError>> + Send,
     {
+        // Imported here: #1042 drops the import at the top of the file.
+        use crate::application::ports::storage_ports::StorageUsagePort as _;
         let (_, quota) = self.quota.get_user_storage_info(caller_id).await?;
         let cap = loose_chunk_cap(self.max_total_size, quota);
         let budget = self.loose_chunks.get_with(caller_id, Default::default);
