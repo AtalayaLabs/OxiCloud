@@ -672,7 +672,12 @@ export class WsBusTransport implements BusTransport {
 							data: frame.error.data
 						});
 					} else {
+						// Nobody waits for this answer, but everybody on the topic
+						// has lost it. Same reason as a refused first subscribe.
 						busLog.warn('subscribe replay nacked', { topic, err: frame.error });
+						this.#activeTopics.delete(topic);
+						const params = { topic, reason: 'subscribe_denied' } as unknown as RtRevokedParams;
+						for (const l of this.#revokedListeners) l(topic, params);
 					}
 					return;
 				}

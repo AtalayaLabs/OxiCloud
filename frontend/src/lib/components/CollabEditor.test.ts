@@ -1,12 +1,28 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { fireEvent, render, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { createSubscriber } from 'svelte/reactivity';
+import { tick } from 'svelte';
 import { allowConsole } from '$lib/testing/allowConsole';
+import { EditorView } from '@codemirror/view';
 import * as Y from 'yjs';
 
-const { bus } = vi.hoisted(() => {
+const { bus, reactive } = vi.hoisted(() => {
 	let binaryHandler: ((bytes: Uint8Array) => void) | null = null;
+	let state = 'connected';
+	/** Set below: makes `state` reactive, as the real client's is. */
+	const reactive = { track: () => {}, changed: () => {} };
 	return {
+		reactive,
 		bus: {
+			get state() {
+				reactive.track();
+				return state;
+			},
+			setState: (next: string) => {
+				state = next;
+				reactive.changed();
+			},
+			reconnect: vi.fn(),
 			subscribe: vi.fn(() => () => {}),
 			registerBinaryHandler: vi.fn((_fileId: string, handler: (b: Uint8Array) => void) => {
 				binaryHandler = handler;
@@ -20,8 +36,8 @@ const { bus } = vi.hoisted(() => {
 			// permission no longer comes off the subscribe ack, because that
 			// ack is cached per topic and replayed to later subscribers.
 			collabCapabilities: vi.fn(async () => ({ canWrite: true })),
-			sendBinary: vi.fn(() => true),
-			whenConnected: vi.fn(async () => {}),
+			sendBinary: vi.fn(() => bus.state === 'connected'),
+			whenConnected: vi.fn(async () => void bus.state),
 			onReconnect: vi.fn(() => () => {}),
 			/** Deliver a server frame to the doc, as the socket would. */
 			deliver: (bytes: Uint8Array) => binaryHandler?.(bytes)
@@ -61,7 +77,15 @@ function syncFrame(): Uint8Array {
 	return encodeFrame(KIND_SYNC, FILE_ID, Y.encodeStateAsUpdate(source));
 }
 
-beforeEach(() => vi.clearAllMocks());
+reactive.track = createSubscriber((update) => {
+	reactive.changed = update;
+	return () => (reactive.changed = () => {});
+});
+
+beforeEach(() => {
+	vi.clearAllMocks();
+	bus.setState('connected');
+});
 
 describe('initial content', () => {
 	// CodeMirror and `y-codemirror.next` are dynamic imports, so several
@@ -136,7 +160,8 @@ describe('unsaved text waiting on the server', () => {
 		reconnected();
 		await new Promise((r) => setTimeout(r, 50));
 		expect(unsaved.getUnsavedText.mock.calls.length).toBeGreaterThan(1);
-		expect(files.uploadFile).toHaveBeenCalledOnce();
+		// Next to the file, then in the own drive.
+		expect(files.uploadFile).toHaveBeenCalledTimes(2);
 		await fireEvent.click(banner()!.querySelector('button')!);
 		expect(banner()).toBeNull();
 		first.unmount();
@@ -154,5 +179,64 @@ describe('unsaved text waiting on the server', () => {
 		await waitFor(() => expect(bus.collabCapabilities).toHaveBeenCalled());
 		await new Promise((r) => setTimeout(r, 50));
 		expect(unsaved.getUnsavedText).not.toHaveBeenCalled();
+	});
+});
+
+describe('connection loss', () => {
+	async function opened() {
+		render(CollabEditor, { fileId: FILE_ID, filename: 'README.md' });
+		await waitFor(() => expect(document.querySelector('.cm-content')).not.toBeNull());
+		bus.deliver(syncFrame());
+		await waitFor(() => expect(document.querySelector('.cm-content')?.textContent).toContain(BODY));
+		return document.querySelector('.cm-content');
+	}
+
+	// The mount effect read the connection state, so every drop started the
+	// editor afresh and the text typed since was gone.
+	it('keeps the editor and its text', async () => {
+		const editor = await opened();
+		for (const state of ['disconnected', 'connecting', 'connected']) {
+			bus.setState(state);
+			await tick();
+		}
+		expect(document.querySelector('.cm-content')).toBe(editor);
+		expect(bus.subscribe).toHaveBeenCalledTimes(1);
+	});
+
+	// "Server unreachable" replaced the editor, and its button reloaded the page.
+	it('keeps the text and offers to connect again when the bus gives up', async () => {
+		const editor = await opened();
+		bus.setState('unavailable');
+		await fireEvent.click(await screen.findByTestId('collab-editor-reconnect-btn'));
+		expect(bus.reconnect).toHaveBeenCalledTimes(1);
+		expect(document.querySelector('.cm-content')).toBe(editor);
+		expect(editor?.textContent).toContain(BODY);
+	});
+
+	// The flag that keeps rescued text on screen belonged to the file before.
+	it('does not show the editor for the next file when access to it is denied', async () => {
+		const view = render(CollabEditor, { fileId: FILE_ID, filename: 'README.md' });
+		await waitFor(() => expect(document.querySelector('.cm-content')).not.toBeNull());
+		bus.deliver(syncFrame());
+		const revoke = (n: number) => {
+			const call = bus.subscribe.mock.calls[n] as unknown as [
+				string,
+				unknown,
+				(r: { reason: string }) => void
+			];
+			allowConsole('warn', 'collab subscription revoked');
+			call[2]({ reason: 'subscribe_denied' });
+		};
+		await waitFor(() => expect(document.querySelector('.cm-content')?.textContent).toContain(BODY));
+		const editor = EditorView.findFromDOM(document.querySelector<HTMLElement>('.cm-editor')!);
+		editor?.dispatch({ changes: { from: 0, insert: 'mine ' } });
+		revoke(0);
+		await tick();
+		expect(document.querySelector('.cm-content')?.textContent).toContain('mine');
+
+		await view.rerender({ fileId: FILE_ID.replace('1', '9'), filename: 'other.md' });
+		await waitFor(() => expect(bus.subscribe).toHaveBeenCalledTimes(2));
+		revoke(1);
+		await screen.findByText("Can't open this file");
 	});
 });

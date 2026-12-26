@@ -577,3 +577,40 @@ it('subscribes again after an unsubscribe that overtook the first answer', async
 		.map((f) => f.method);
 	expect(sent).toEqual(['rt.subscribe', 'rt.unsubscribe', 'rt.subscribe']);
 });
+
+// Access withdrawn while the socket was down: the refusal was only logged, so
+// the editor went on as if nothing had happened.
+it('reports a refused replay as revoked', async () => {
+	const { t, needs } = makeTransport();
+	const revoked: unknown[] = [];
+	t.onRevoked((_topic, params) => revoked.push(params));
+	void t.subscribe('collab:f1').catch(() => {});
+
+	/** Open the next socket and answer its subscribe. */
+	async function connect(answer: object) {
+		await flushN();
+		t.provideTicket('sp', needs.at(-1)!);
+		await flushN();
+		const ws = FakeSocket.instances.at(-1)!;
+		ws.fireOpen();
+		await flushN();
+		const { id } = JSON.parse(ws.sent[0] as string) as { id: number };
+		ws.fireMessage(JSON.stringify({ jsonrpc: '2.0', id, ...answer }));
+		await flushN();
+		return ws;
+	}
+
+	const first = await connect({ result: { subscribed: 'collab:f1' } });
+	first.fireClose(1006);
+	vi.advanceTimersByTime(1_000);
+	const second = await connect({ error: { code: -32001, message: 'no_read' } });
+	expect(revoked).toEqual([{ topic: 'collab:f1', reason: 'subscribe_denied' }]);
+
+	// And it is not asked for again: another topic goes out alone.
+	void t.subscribe('folder:A').catch(() => {});
+	second.fireClose(1006);
+	vi.advanceTimersByTime(1_000);
+	const third = await connect({ result: { subscribed: 'folder:A' } });
+	expect(third.sent).toHaveLength(1);
+	expect(third.sent[0]).toContain('folder:A');
+});
