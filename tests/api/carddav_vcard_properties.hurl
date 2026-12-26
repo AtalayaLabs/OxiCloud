@@ -206,6 +206,66 @@ body contains "X-CUSTOM:kept"
 body not contains "+15551234567"
 
 
+# What a CardDAV client deletes stays deleted: a later edit of another field
+# must not write it again.
+PUT {{base_url}}/api/address-books/{{default_book_id}}/contacts/{{merge_contact_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "nickname": "Pin", "notes": "Old note" }
+
+HTTP 200
+
+
+GET {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+body contains "NICKNAME:Pin"
+body contains "NOTE:Old note"
+
+
+PUT {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{admin_token}}
+Content-Type: text/vcard
+```
+BEGIN:VCARD
+VERSION:3.0
+UID:dav-err-vcard-merge
+FN:Mergepin VCard
+N:VCard;Mergepin;;;
+END:VCARD
+```
+
+HTTP 204
+
+
+GET {{base_url}}/api/address-books/{{default_book_id}}/contacts?search=Mergepin
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Captures]
+merge_contact_id: jsonpath "$[0].id"
+
+
+PUT {{base_url}}/api/address-books/{{default_book_id}}/contacts/{{merge_contact_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "title": "Boss" }
+
+HTTP 200
+
+
+GET {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+body contains "TITLE:Boss"
+body not contains "NICKNAME"
+body not contains "NOTE"
+
+
 DELETE {{base_url}}/carddav/{{default_book_id}}/dav-err-vcard-merge.vcf
 Authorization: Bearer {{admin_token}}
 

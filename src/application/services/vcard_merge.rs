@@ -446,6 +446,9 @@ impl Card {
     }
 
     fn set_text(&mut self, name: &str, old: Option<&str>, new: Option<&str>) {
+        // Cards rendered by older versions lack some fields that are set. A property
+        // that a CardDAV client deleted is empty in the fields, too.
+        let old = old.filter(|_| self.first(name).is_some());
         let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
         if same_text(old, new) {
             return;
@@ -649,6 +652,32 @@ mod tests {
                 "TEL;TYPE=cell,pref:+15559999999"
             )
         );
+    }
+
+    // The old renderer left these out of the card of a REST contact, and only
+    // changed fields were written, so CardDAV clients never got to see them.
+    #[test]
+    fn an_edit_adds_fields_that_the_stored_card_lacks() {
+        let mut before = ContactService::parse_vcard(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:rest-1\r\nFN:Max\r\nN:;Max;;;\r\nEND:VCARD\r\n",
+        )
+        .expect("valid vcard");
+        before.set_nickname(Some("Maxi".to_string()));
+        before.set_photo_url(Some("https://example.org/a.jpg".to_string()));
+        before.set_anniversary(chrono::NaiveDate::from_ymd_opt(2010, 6, 1));
+        let mut after = before.clone();
+        after.set_title(Some("Boss".to_string()));
+        let merged = ContactService::edited_vcard(&before, &after);
+        for line in [
+            "NICKNAME:Maxi",
+            "PHOTO;VALUE=URI:https://example.org/a.jpg",
+            "ANNIVERSARY:20100601",
+            "TITLE:Boss",
+        ] {
+            assert_eq!(merged.matches(line).count(), 1, "{line} in {merged}");
+        }
+        after.set_vcard(merged.clone());
+        assert_eq!(ContactService::edited_vcard(&after, &after), merged);
     }
 
     #[test]
