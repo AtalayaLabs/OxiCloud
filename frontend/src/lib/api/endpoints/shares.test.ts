@@ -23,6 +23,12 @@ it('exercises the shares endpoints', async () => {
 	expect(f.mock.calls.length + j.mock.calls.length).toBeGreaterThan(0);
 });
 
+// `null` was sent as it is: "Password removed", and the link still asked for it.
+it('removes a password with an empty string', async () => {
+	await shares.updateShare('s', { password: null });
+	expect(JSON.parse((f.mock.calls[0][1] as { body: string }).body)).toEqual({ password: '' });
+});
+
 it('maps maxDownloads onto the wire as max_downloads', async () => {
 	await shares.createShare({ itemId: 'i', itemType: 'folder', maxDownloads: 2 });
 	const created = JSON.parse((f.mock.calls[0][1] as { body: string }).body);

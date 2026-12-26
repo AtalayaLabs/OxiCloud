@@ -69,11 +69,12 @@ export interface UpdateShareInput {
  */
 export async function updateShare(shareId: string, input: UpdateShareInput): Promise<ShareItem> {
 	const body: {
-		password?: string | null;
+		password?: string;
 		expires_at?: string | null;
 		max_downloads?: number | null;
 	} = {};
-	if (input.password !== undefined) body.password = input.password;
+	// The server removes the password on '' and ignores `null`.
+	if (input.password !== undefined) body.password = input.password ?? '';
 	if (input.expiresAt !== undefined) body.expires_at = expiryToIso(input.expiresAt);
 	if (input.maxDownloads !== undefined) body.max_downloads = input.maxDownloads;
 	const res = await apiFetch(`/api/shares/${encodeURIComponent(shareId)}`, {
