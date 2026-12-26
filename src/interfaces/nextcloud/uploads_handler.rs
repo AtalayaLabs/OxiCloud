@@ -479,7 +479,7 @@ async fn handle_assemble(
             &content_type,
             oc_mtime,
             user.id,
-            None,
+            crate::application::ports::file_ports::WriteCondition::Any,
         )
         .await
         .map_err(AppError::from)?;

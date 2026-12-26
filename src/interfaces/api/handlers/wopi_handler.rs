@@ -411,7 +411,7 @@ async fn put_file(
             &content_type,
             None,
             claims_sub_uuid,
-            None,
+            crate::application::ports::file_ports::WriteCondition::Any,
         )
         .await;
 

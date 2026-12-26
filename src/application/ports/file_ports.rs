@@ -13,6 +13,26 @@ use crate::common::errors::DomainError;
 use crate::domain::services::authorization::{Permission, Subject};
 use crate::domain::services::name_conflict::ConflictPolicy;
 
+/// What a streaming write requires of its target's current state
+/// (RFC 7232 preconditions carried into the write). The handler checks the
+/// headers before it reads the body; this is the same condition, enforced
+/// where the row is written, so a client that creates, overwrites or
+/// deletes the target while the body uploads cannot slip past it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WriteCondition<'a> {
+    /// No precondition: last write wins.
+    #[default]
+    Any,
+    /// `If-Match: *` — the target must exist.
+    Exists,
+    /// A specific `If-Match` validator (or PATCH): the target must exist
+    /// with this content hash. Checked as a compare-and-swap in the same
+    /// transaction as the row swap.
+    Matches(&'a str),
+    /// `If-None-Match: *` — the target must not exist.
+    Absent,
+}
+
 // ─────────────────────────────────────────────────────
 // Upload port
 // ─────────────────────────────────────────────────────
@@ -136,14 +156,11 @@ pub trait FileUploadUseCase: Send + Sync + 'static {
     /// Folder|Drive(id))` on the new-file branch. Handlers just plumb
     /// `caller_id` through — no protocol-layer authz.
     ///
-    /// `expected_hash`: forwarded to
-    /// `FileWritePort::update_file_content_with_blob` on the overwrite
-    /// branch for compare-and-swap; ignored on the new-file branch
-    /// (nothing to compare against). Pass `None` for plain PUT/WOPI/
-    /// chunked-upload last-write-wins semantics; pass the pre-write
-    /// snapshot's content hash for PATCH, where a concurrent write
-    /// during the (potentially slow) splice must be rejected rather
-    /// than silently clobbered.
+    /// `condition`: what the target's state must be AT THE WRITE, not
+    /// only when the handler checked the headers before reading the body
+    /// — a concurrent client can create, overwrite or delete the target
+    /// in between. See [`WriteCondition`]. Pass `WriteCondition::Any` for
+    /// unconditional PUT/WOPI/chunked-upload last-write-wins semantics.
     #[allow(clippy::too_many_arguments)]
     async fn update_file_streaming_with_perms(
         &self,
@@ -153,7 +170,7 @@ pub trait FileUploadUseCase: Send + Sync + 'static {
         content_type: &str,
         modified_at: Option<i64>,
         caller_id: Uuid,
-        expected_hash: Option<&str>,
+        condition: WriteCondition<'_>,
     ) -> Result<FileDto, DomainError>;
 }
 
@@ -576,7 +593,18 @@ pub trait FileManagementUseCase: Send + Sync + 'static {
     ) -> Result<FileDto, DomainError>;
 
     /// Deletes a file, enforcing that `caller_id` is the owner.
-    async fn delete_file_with_perms(&self, id: &str, caller_id: Uuid) -> Result<(), DomainError>;
+    ///
+    /// `expected_blob_hash`: when `Some`, the delete happens only if the
+    /// file's content hash still equals it, checked in the same statement
+    /// as the delete (`PreconditionFailed` otherwise). A conditional
+    /// DELETE passes the hash of the version its `If-Match` validated.
+    /// Ignored for external-mount children, which have no hash to guard.
+    async fn delete_file_with_perms(
+        &self,
+        id: &str,
+        caller_id: Uuid,
+        expected_blob_hash: Option<&str>,
+    ) -> Result<(), DomainError>;
 
     /// Smart delete: trash-first with dedup reference cleanup.
     ///

@@ -1235,7 +1235,11 @@ mod tests {
             unimplemented!()
         }
 
-        async fn delete_folder(&self, _id: &str) -> Result<(), DomainError> {
+        async fn delete_folder(
+            &self,
+            _id: &str,
+            _expected_tree_etag: Option<i64>,
+        ) -> Result<(), DomainError> {
             unimplemented!()
         }
 
@@ -1258,6 +1262,7 @@ mod tests {
             &self,
             _folder_id: &str,
             _caller_id: Uuid,
+            _expected_tree_etag: Option<i64>,
         ) -> Result<(), DomainError> {
             unimplemented!()
         }

@@ -126,6 +126,42 @@ const INSERT_FILE_CTE_SQL: &str = concat!(
 );
 
 impl FileBlobWriteRepository {
+    /// Classify a guarded file write (`delete_file`, `move_to_trash`)
+    /// that matched no row: `PreconditionFailed` when the row is still
+    /// there (so the `blob_hash` guard is what refused it), `NotFound`
+    /// otherwise. `live_only` restricts "still there" to non-trashed
+    /// rows, mirroring the write's own predicate.
+    ///
+    /// Runs only on the miss path, so a successful write pays nothing.
+    /// A failed lookup is reported as an internal error, never as
+    /// `NotFound`: a read failure is not proof that the row is absent.
+    async fn cas_miss_error(
+        &self,
+        file_id: &str,
+        expected_blob_hash: Option<&str>,
+        live_only: bool,
+    ) -> DomainError {
+        if expected_blob_hash.is_none() {
+            return DomainError::not_found("File", file_id);
+        }
+        let exists = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM storage.files \
+              WHERE id = $1::uuid AND (NOT $2 OR NOT is_trashed))",
+        )
+        .bind(file_id)
+        .bind(live_only)
+        .fetch_one(self.pool.as_ref())
+        .await;
+        match exists {
+            Ok(true) => DomainError::precondition_failed(
+                "File",
+                format!("file {file_id} changed since its ETag was validated"),
+            ),
+            Ok(false) => DomainError::not_found("File", file_id),
+            Err(e) => DomainError::internal_error("FileBlobWrite", format!("cas miss lookup: {e}")),
+        }
+    }
+
     pub fn new(
         pool: Arc<PgPool>,
         dedup: Arc<BlobHandler>,
@@ -272,9 +308,10 @@ impl FileBlobWriteRepository {
     /// held (same statement, same transaction — no gap a concurrent
     /// writer can land in). A mismatch leaves the row untouched and is
     /// reported back via the `matched` flag rather than silently
-    /// overwriting a sibling PATCH's content. `None` preserves the old
-    /// blind-overwrite behaviour for PUT/WOPI/chunked-upload finalize,
-    /// where last-write-wins is the intended HTTP semantics.
+    /// overwriting content written since the caller's snapshot. `None`
+    /// preserves blind-overwrite behavior for unconditional PUT/WOPI/
+    /// chunked-upload finalize; conditional PUT and PATCH pass a snapshot
+    /// hash so stale writes fail with a precondition error.
     async fn swap_blob_hash(
         &self,
         file_id: &str,
@@ -1319,19 +1356,31 @@ impl FileWritePort for FileBlobWriteRepository {
         )
     }
 
-    async fn delete_file(&self, id: &str) -> Result<(), DomainError> {
+    async fn delete_file(
+        &self,
+        id: &str,
+        expected_blob_hash: Option<&str>,
+    ) -> Result<(), DomainError> {
         // The PG trigger `trg_files_decrement_blob_ref` automatically
         // decrements storage.blobs.ref_count for the deleted row's blob_hash.
         // Disk cleanup of orphaned blobs (ref_count = 0) is handled by
         // garbage_collect().
-        let result = sqlx::query("DELETE FROM storage.files WHERE id = $1::uuid")
-            .bind(id)
-            .execute(self.pool.as_ref())
-            .await
-            .map_err(|e| DomainError::internal_error("FileBlobWrite", format!("delete: {e}")))?;
+        //
+        // The `blob_hash` guard sits in the DELETE itself, so a content
+        // swap committed after the caller's If-Match check makes this
+        // statement match nothing instead of destroying the newer content.
+        let result = sqlx::query(
+            "DELETE FROM storage.files \
+              WHERE id = $1::uuid AND ($2::text IS NULL OR blob_hash = $2)",
+        )
+        .bind(id)
+        .bind(expected_blob_hash)
+        .execute(self.pool.as_ref())
+        .await
+        .map_err(|e| DomainError::internal_error("FileBlobWrite", format!("delete: {e}")))?;
 
         if result.rows_affected() == 0 {
-            return Err(DomainError::not_found("File", id));
+            return Err(self.cas_miss_error(id, expected_blob_hash, false).await);
         }
 
         // Drop the read-side file_id → blob_hash mapping for the dead row.
@@ -1485,8 +1534,14 @@ impl FileWritePort for FileBlobWriteRepository {
 
     // ── Trash operations ──
 
-    async fn move_to_trash(&self, file_id: &str, caller_id: Uuid) -> Result<(), DomainError> {
+    async fn move_to_trash(
+        &self,
+        file_id: &str,
+        caller_id: Uuid,
+        expected_blob_hash: Option<&str>,
+    ) -> Result<(), DomainError> {
         // §14: `updated_by = $2` (caller_id), see move_file.
+        // `$3` is the compare-and-swap guard, see `delete_file`.
         let result = sqlx::query(
             r#"
             UPDATE storage.files
@@ -1496,16 +1551,18 @@ impl FileWritePort for FileBlobWriteRepository {
                    updated_at = NOW(),
                    updated_by = $2
              WHERE id = $1::uuid AND NOT is_trashed
+               AND ($3::text IS NULL OR blob_hash = $3)
             "#,
         )
         .bind(file_id)
         .bind(caller_id)
+        .bind(expected_blob_hash)
         .execute(self.pool.as_ref())
         .await
         .map_err(|e| DomainError::internal_error("FileBlobWrite", format!("trash: {e}")))?;
 
         if result.rows_affected() == 0 {
-            return Err(DomainError::not_found("File", file_id));
+            return Err(self.cas_miss_error(file_id, expected_blob_hash, true).await);
         }
         Ok(())
     }
@@ -1577,7 +1634,7 @@ impl FileWritePort for FileBlobWriteRepository {
         // manifest (walking chunks on last-ref), else falls back to
         // `storage.blobs.ref_count`. Counter state after this call is
         // already correct.
-        self.delete_file(file_id).await?;
+        self.delete_file(file_id, None).await?;
 
         // Physical cleanup only. `cleanup_if_orphaned` was previously
         // manifest-aware and did counter compensation for the old
@@ -1660,6 +1717,7 @@ impl FileWritePort for FileBlobWriteRepository {
 #[cfg(all(test, feature = "integration_tests"))]
 mod content_provenance_tests {
     use super::*;
+    use crate::domain::errors::ErrorKind;
     use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
     use chrono::{DateTime, Duration, Utc};
     use sqlx::postgres::PgPoolOptions;
@@ -1860,6 +1918,100 @@ mod content_provenance_tests {
         assert_eq!(lanes.len(), 1, "one row per (file, person)");
         assert_eq!(lanes[0].0, alice);
         assert!(lanes[0].1 > first, "the lane carries the LATEST change");
+    }
+
+    /// Regression pin, conditional DELETE (`If-Match`) on WebDAV and
+    /// NextCloud: the handler validated the ETag, then deleted in a
+    /// separate statement, so a PUT committed in between was deleted
+    /// unseen (a lost update — the DELETE twin of #920 for PUT). The
+    /// validated `blob_hash` now rides in the DELETE's own WHERE: a stale
+    /// one refuses with `PreconditionFailed` and the newer row survives.
+    /// Repository layer, because the race cannot be scheduled reliably
+    /// over HTTP; the statement is where the guarantee lives.
+    #[tokio::test]
+    async fn a_guarded_delete_refuses_content_changed_since_validation() {
+        let (pool, scope) = test_pool("gdel").await;
+        let (folder, drive) = seeded_root(&pool).await;
+        let alice = user(&pool, &scope, "alice").await;
+        let file = file_authored_by(&pool, &scope, folder, drive, alice, "file.txt").await;
+        let r = repo(pool.clone());
+
+        // The client validated HASH_A; a concurrent writer stored HASH_B.
+        r.swap_blob_hash(&file.to_string(), HASH_B, 9, None, alice, None)
+            .await
+            .expect("concurrent write");
+        let err = r
+            .delete_file(&file.to_string(), Some(HASH_A))
+            .await
+            .expect_err("a stale guard must refuse");
+        assert_eq!(err.kind, ErrorKind::PreconditionFailed);
+        assert!(file_exists(&pool, file).await, "the newer content survives");
+
+        // The current hash deletes.
+        r.delete_file(&file.to_string(), Some(HASH_B))
+            .await
+            .expect("current guard deletes");
+        assert!(!file_exists(&pool, file).await);
+
+        // A guarded delete of a row that is gone is NotFound, not 412:
+        // the miss classifier must not turn absence into a conflict.
+        let err = r
+            .delete_file(&file.to_string(), Some(HASH_B))
+            .await
+            .expect_err("gone");
+        assert_eq!(err.kind, ErrorKind::NotFound);
+    }
+
+    /// Same guard on the soft-delete path, which is what the NextCloud
+    /// DELETE takes when trash is enabled.
+    #[tokio::test]
+    async fn a_guarded_trash_refuses_content_changed_since_validation() {
+        let (pool, scope) = test_pool("gtrash").await;
+        let (folder, drive) = seeded_root(&pool).await;
+        let alice = user(&pool, &scope, "alice").await;
+        let file = file_authored_by(&pool, &scope, folder, drive, alice, "file.txt").await;
+        let r = repo(pool.clone());
+
+        r.swap_blob_hash(&file.to_string(), HASH_B, 9, None, alice, None)
+            .await
+            .expect("concurrent write");
+        let err = r
+            .move_to_trash(&file.to_string(), alice, Some(HASH_A))
+            .await
+            .expect_err("a stale guard must refuse");
+        assert_eq!(err.kind, ErrorKind::PreconditionFailed);
+        assert!(
+            !is_trashed(&pool, file).await,
+            "the newer content stays live"
+        );
+
+        r.move_to_trash(&file.to_string(), alice, Some(HASH_B))
+            .await
+            .expect("current guard trashes");
+        assert!(is_trashed(&pool, file).await);
+
+        // Already trashed: the row exists but is not live, so NotFound.
+        let err = r
+            .move_to_trash(&file.to_string(), alice, Some(HASH_B))
+            .await
+            .expect_err("already trashed");
+        assert_eq!(err.kind, ErrorKind::NotFound);
+    }
+
+    async fn file_exists(pool: &PgPool, file: Uuid) -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM storage.files WHERE id = $1)")
+            .bind(file)
+            .fetch_one(pool)
+            .await
+            .expect("read file row")
+    }
+
+    async fn is_trashed(pool: &PgPool, file: Uuid) -> bool {
+        sqlx::query_scalar("SELECT is_trashed FROM storage.files WHERE id = $1")
+            .bind(file)
+            .fetch_one(pool)
+            .await
+            .expect("read is_trashed")
     }
 
     /// A losing compare-and-swap must write NONE of the three. Without the

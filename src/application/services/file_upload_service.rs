@@ -4,11 +4,11 @@ use uuid::Uuid;
 use crate::application::dtos::file_dto::FileDto;
 use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::application::ports::file_lifecycle::{FileLifecycleHook, WriteSource};
-use crate::application::ports::file_ports::{FileUploadUseCase, StoredBlob};
+use crate::application::ports::file_ports::{FileUploadUseCase, StoredBlob, WriteCondition};
 use crate::application::ports::resource_access_hook::ResourceAccessHook;
 use crate::application::ports::storage_ports::{FileReadPort, FileWritePort, StorageUsagePort};
 use crate::application::services::storage_usage_service::StorageUsageService;
-use crate::common::errors::DomainError;
+use crate::common::errors::{DomainError, ErrorKind};
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::name_conflict::ConflictPolicy;
 use crate::infrastructure::repositories::pg::FileBlobReadRepository;
@@ -599,6 +599,30 @@ impl FileUploadService {
     }
 }
 
+/// Refuse a resolved target that contradicts the write's precondition.
+/// Runs after AuthZ (inside the resolution), so a caller who may not write
+/// learns nothing from the precondition's answer.
+fn condition_admits(
+    condition: WriteCondition<'_>,
+    target: StreamingTarget,
+) -> Result<StreamingTarget, DomainError> {
+    match (&target, condition) {
+        (StreamingTarget::Overwrite(_), WriteCondition::Absent) => {
+            Err(DomainError::precondition_failed(
+                "FileUpload",
+                "If-None-Match: the target resource already exists",
+            ))
+        }
+        (StreamingTarget::Create { .. }, WriteCondition::Exists | WriteCondition::Matches(_)) => {
+            Err(DomainError::precondition_failed(
+                "FileUpload",
+                "If-Match: the target resource does not exist",
+            ))
+        }
+        _ => Ok(target),
+    }
+}
+
 /// Where `update_file_streaming_with_perms` writes, once its checks pass.
 enum StreamingTarget {
     Overwrite(crate::domain::entities::file::File),
@@ -876,19 +900,24 @@ impl FileUploadUseCase for FileUploadService {
         content_type: &str,
         modified_at: Option<i64>,
         caller_id: Uuid,
-        expected_hash: Option<&str>,
+        condition: WriteCondition<'_>,
     ) -> Result<FileDto, DomainError> {
         // #916: owns the blob reference on every path; a refusal before the
         // write releases it here, so callers must not release it again.
         let target = match self
             .resolve_streaming_target(path, drive_id, caller_id)
             .await
+            .and_then(|t| condition_admits(condition, t))
         {
             Ok(t) => t,
             Err(e) => {
                 self.file_write.release_uncommitted_blob(&blob.hash).await;
                 return Err(e);
             }
+        };
+        let expected_hash = match condition {
+            WriteCondition::Matches(hash) => Some(hash),
+            _ => None,
         };
 
         let (parent_id, filename) = match target {
@@ -970,7 +999,19 @@ impl FileUploadUseCase for FileUploadService {
                 // existed locally with a real mtime.
                 modified_at,
             )
-            .await?;
+            .await
+            .map_err(|e| match condition {
+                // Created by someone else since the target was resolved:
+                // for `If-None-Match: *` that is the precondition failing,
+                // not a name conflict.
+                WriteCondition::Absent if e.kind == ErrorKind::AlreadyExists => {
+                    DomainError::precondition_failed(
+                        "FileUpload",
+                        "If-None-Match: the target resource already exists",
+                    )
+                }
+                _ => e,
+            })?;
         let dto = FileDto::from(created);
         self.maybe_update_storage_usage(&dto, caller_id);
         if let Some(hook) = &self.file_lifecycle_hook {
@@ -978,5 +1019,75 @@ impl FileUploadUseCase for FileUploadService {
         }
         self.notify_file_accessed(caller_id, &dto.id);
         Ok(dto)
+    }
+}
+
+#[cfg(test)]
+mod write_condition_tests {
+    use super::*;
+
+    fn overwrite() -> StreamingTarget {
+        StreamingTarget::Overwrite(
+            crate::domain::entities::file::File::new(
+                "00000000-0000-0000-0000-000000000001".into(),
+                "x.txt".into(),
+                crate::domain::services::path_service::StoragePath::from_string("/x.txt"),
+                1,
+                "text/plain".into(),
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn create() -> StreamingTarget {
+        StreamingTarget::Create {
+            parent_id: None,
+            filename: "x.txt".into(),
+        }
+    }
+
+    fn kind(r: Result<StreamingTarget, DomainError>) -> Option<ErrorKind> {
+        r.err().map(|e| e.kind)
+    }
+
+    // Regression pins (review of #989): the PUT preconditions were checked
+    // only before the body was read, so a concurrent client could slip in
+    // while it uploaded:
+    //   * `If-None-Match: *`, the file created meanwhile → the target
+    //     resolved to Overwrite and replaced the other client's content;
+    //   * a specific `If-Match`, the file deleted meanwhile → the target
+    //     resolved to Create and the file came back.
+    // Both must now be a 412 at the write.
+    #[test]
+    fn a_target_that_changed_state_during_the_upload_fails_the_precondition() {
+        let pf = Some(ErrorKind::PreconditionFailed);
+        assert_eq!(
+            kind(condition_admits(WriteCondition::Absent, overwrite())),
+            pf
+        );
+        assert_eq!(
+            kind(condition_admits(WriteCondition::Matches("h"), create())),
+            pf
+        );
+        assert_eq!(kind(condition_admits(WriteCondition::Exists, create())), pf);
+
+        assert_eq!(
+            kind(condition_admits(WriteCondition::Absent, create())),
+            None
+        );
+        assert_eq!(
+            kind(condition_admits(WriteCondition::Matches("h"), overwrite())),
+            None
+        );
+        assert_eq!(
+            kind(condition_admits(WriteCondition::Exists, overwrite())),
+            None
+        );
+        assert_eq!(
+            kind(condition_admits(WriteCondition::Any, overwrite())),
+            None
+        );
+        assert_eq!(kind(condition_admits(WriteCondition::Any, create())), None);
     }
 }

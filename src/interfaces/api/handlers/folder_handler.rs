@@ -256,7 +256,10 @@ impl FolderHandler {
         auth_user: AuthUser,
         Path(id): Path<String>,
     ) -> impl IntoResponse {
-        match service.delete_folder_with_perms(&id, auth_user.id).await {
+        match service
+            .delete_folder_with_perms(&id, auth_user.id, None)
+            .await
+        {
             Ok(_) => StatusCode::NO_CONTENT.into_response(),
             Err(err) => AppError::from(err).into_response(),
         }
@@ -277,7 +280,7 @@ impl FolderHandler {
             return match state
                 .applications
                 .folder_service
-                .delete_folder_with_perms(&id, user_id)
+                .delete_folder_with_perms(&id, user_id, None)
                 .await
             {
                 Ok(_) => StatusCode::NO_CONTENT.into_response(),
@@ -308,7 +311,10 @@ impl FolderHandler {
 
         // Fallback to permanent delete if trash is unavailable or failed
         let folder_service = &state.applications.folder_service;
-        match folder_service.delete_folder_with_perms(&id, user_id).await {
+        match folder_service
+            .delete_folder_with_perms(&id, user_id, None)
+            .await
+        {
             Ok(_) => {
                 tracing::info!("Folder permanently deleted: {}", id);
                 StatusCode::NO_CONTENT.into_response()
