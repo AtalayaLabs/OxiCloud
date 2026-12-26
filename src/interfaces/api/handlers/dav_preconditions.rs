@@ -53,6 +53,33 @@ impl DavPreconditions {
         self.if_match.as_deref().is_some_and(|v| v.trim() != "*")
     }
 
+    /// The condition the write itself must enforce, given the content hash
+    /// of the target as it was when [`check`](Self::check) passed (`None`
+    /// when it was absent). A specific `If-Match` pins that hash; `*`
+    /// asserts existence; `If-None-Match: *` asserts absence. Other
+    /// `If-None-Match` lists only guard against named versions, which the
+    /// pre-body check covers.
+    pub(crate) fn write_condition<'a>(
+        &self,
+        current_hash: Option<&'a str>,
+    ) -> crate::application::ports::file_ports::WriteCondition<'a> {
+        use crate::application::ports::file_ports::WriteCondition;
+        if self.pins_version() {
+            return current_hash.map_or(WriteCondition::Exists, WriteCondition::Matches);
+        }
+        if self.if_match.is_some() {
+            return WriteCondition::Exists;
+        }
+        if self
+            .if_none_match
+            .as_deref()
+            .is_some_and(|v| v.trim() == "*")
+        {
+            return WriteCondition::Absent;
+        }
+        WriteCondition::Any
+    }
+
     /// Evaluate against the target object's current ETag (`None` when the
     /// object does not exist). Order per RFC 7232 §6: `If-Match` first,
     /// then `If-None-Match`; for the unsafe methods handled here either
@@ -162,6 +189,38 @@ mod tests {
             map.append(name.clone(), HeaderValue::from_str(value).unwrap());
         }
         DavPreconditions::from_headers(&map)
+    }
+
+    // The pre-body check and the write must enforce the same condition;
+    // see `write_condition_tests` in `file_upload_service.rs` for why the
+    // write needs it at all (review of #989).
+    #[test]
+    fn write_condition_carries_each_header_into_the_write() {
+        use crate::application::ports::file_ports::WriteCondition;
+        let cond = |pairs: &[(HeaderName, &str)], hash| headers(pairs).write_condition(hash);
+        assert_eq!(cond(&[], Some("h")), WriteCondition::Any);
+        assert_eq!(
+            cond(&[(header::IF_MATCH, "\"e\"")], Some("h")),
+            WriteCondition::Matches("h")
+        );
+        assert_eq!(
+            cond(&[(header::IF_MATCH, "*")], Some("h")),
+            WriteCondition::Exists
+        );
+        assert_eq!(
+            cond(&[(header::IF_NONE_MATCH, "*")], None),
+            WriteCondition::Absent
+        );
+        assert_eq!(
+            cond(&[(header::IF_NONE_MATCH, " * ")], None),
+            WriteCondition::Absent
+        );
+        // A list of named versions only guards those versions; the
+        // pre-body check covers it.
+        assert_eq!(
+            cond(&[(header::IF_NONE_MATCH, "\"e\"")], Some("h")),
+            WriteCondition::Any
+        );
     }
 
     fn status(result: Result<(), AppError>) -> Option<StatusCode> {

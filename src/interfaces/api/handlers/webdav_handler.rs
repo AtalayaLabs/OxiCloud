@@ -2054,16 +2054,12 @@ async fn handle_put(
     // comma-separated lists and the weak/strong distinction.
     preconditions.check(current_etag.as_deref())?;
 
-    // Preserve the pre-ingest content snapshot for a specific If-Match
-    // validator. The repository checks it in the same transaction as the
-    // row swap, so concurrent writers cannot both pass the earlier ETag test.
-    // `If-Match: *` only asserts existence; unconditional PUT remains
-    // last-write-wins.
-    let expected_hash = if preconditions.pins_version() {
-        current_content_hash.as_deref()
-    } else {
-        None
-    };
+    // Carry the preconditions into the write: the check above ran before
+    // the body, and a concurrent client may create, overwrite or delete
+    // the target while it uploads. A specific If-Match validator becomes a
+    // compare-and-swap on the pre-ingest content hash, in the same
+    // transaction as the row swap.
+    let condition = preconditions.write_condition(current_content_hash.as_deref());
 
     // ── Streaming ingest ──────────────────────────────────────────────
     let filename = crate::common::mime_detect::filename_from_path(&path).to_string();
@@ -2110,7 +2106,7 @@ async fn handle_put(
             &content_type,
             None,
             user.id,
-            expected_hash,
+            condition,
         )
         .await;
 
@@ -2462,7 +2458,7 @@ pub(crate) async fn cas_write_patch(
             &content_type,
             None,
             caller_id,
-            Some(expected_hash),
+            crate::application::ports::file_ports::WriteCondition::Matches(expected_hash),
         )
         .await
         .map_err(AppError::from)

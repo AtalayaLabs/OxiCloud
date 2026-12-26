@@ -518,7 +518,7 @@ impl FileUploadUseCase for StubFileUploadUseCase {
         _content_type: &str,
         _modified_at: Option<i64>,
         _caller_id: Uuid,
-        _expected_hash: Option<&str>,
+        _condition: crate::application::ports::file_ports::WriteCondition<'_>,
     ) -> Result<FileDto, DomainError> {
         Ok(FileDto::default())
     }

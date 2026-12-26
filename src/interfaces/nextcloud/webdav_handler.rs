@@ -993,14 +993,11 @@ async fn handle_put(
     // Distinguish create (201) vs update (204) for the response status,
     // using the lookup already done above for the precondition check.
     let existed = existing.is_some();
-    // Carry a specific validator's pre-body snapshot into the row-swap CAS.
-    // `If-Match: *` only asserts that the resource exists, and unconditional
-    // PUT remains last-write-wins.
-    let expected_hash = if preconditions.pins_version() {
-        existing.as_ref().map(|file| file.content_hash.as_str())
-    } else {
-        None
-    };
+    // Carry the preconditions into the write (see the native WebDAV PUT):
+    // the check ran before the body, and the target may have been created,
+    // overwritten or deleted while it uploaded.
+    let condition =
+        preconditions.write_condition(existing.as_ref().map(|file| file.content_hash.as_str()));
 
     // ── Quota enforcement ─────────────────────────────────────────────
     if let Some(storage_svc) = state.storage_usage_service.as_ref()
@@ -1039,7 +1036,7 @@ async fn handle_put(
             &content_type,
             oc_mtime,
             session.user.id,
-            expected_hash,
+            condition,
         )
         .await
         .map_err(AppError::from)?;

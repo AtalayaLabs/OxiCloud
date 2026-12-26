@@ -179,6 +179,26 @@ impl TrashService {
     }
 }
 
+/// The error a failed move-to-trash reports. A lost compare-and-swap is
+/// the caller's answer (412), and a row already gone is a 404 — two clients
+/// deleting the same item at once must see one success and one 404, not a
+/// 500. Both pass through unwrapped; anything else is a server fault.
+fn trash_failure(e: DomainError, entity: &'static str, item_id: &str) -> DomainError {
+    match e.kind {
+        ErrorKind::PreconditionFailed | ErrorKind::NotFound => e,
+        _ => DomainError::new(
+            ErrorKind::InternalError,
+            entity,
+            format!(
+                "Error moving {} {} to trash: {}",
+                entity.to_lowercase(),
+                item_id,
+                e
+            ),
+        ),
+    }
+}
+
 impl TrashUseCase for TrashService {
     #[instrument(skip(self))]
     async fn get_trash_items(&self, user_id: Uuid) -> Result<Vec<TrashedItemDto>> {
@@ -227,16 +247,9 @@ impl TrashUseCase for TrashService {
             Ok(_) => {
                 debug!("File physically moved to trash successfully: {}", item_id);
             }
-            // A lost compare-and-swap is the caller's answer (412), not
-            // a server fault: pass it through unwrapped.
-            Err(e) if e.kind == ErrorKind::PreconditionFailed => return Err(e),
             Err(e) => {
                 error!("Error physically moving file to trash: {} - {}", item_id, e);
-                return Err(DomainError::new(
-                    ErrorKind::InternalError,
-                    "File",
-                    format!("Error moving file {} to trash: {}", item_id, e),
-                ));
+                return Err(trash_failure(e, "File", item_id));
             }
         }
 
@@ -292,15 +305,7 @@ impl TrashUseCase for TrashService {
         self.folder_storage_port
             .move_to_trash(item_id, user_id, expected_tree_etag)
             .await
-            .map_err(|e| match e.kind {
-                // A lost compare-and-swap is the caller's answer (412).
-                ErrorKind::PreconditionFailed => e,
-                _ => DomainError::new(
-                    ErrorKind::InternalError,
-                    "Folder",
-                    format!("Error moving folder {} to trash: {}", item_id, e),
-                ),
-            })?;
+            .map_err(|e| trash_failure(e, "Folder", item_id))?;
 
         debug!("Folder moved to trash: {}", item_id);
 
@@ -1150,5 +1155,27 @@ fn row_to_item_dto(row: TrashResourceRow) -> TrashResourceItemDto {
             drive_id: row.drive_id,
             resource: ResourceContentDto::File(dto),
         }
+    }
+}
+
+#[cfg(test)]
+mod trash_failure_tests {
+    use super::*;
+
+    // Regression pin (review of #989): a conditional NextCloud DELETE that
+    // lost the race to a concurrent delete answered 500, because the
+    // repository's new `NotFound` miss classification was wrapped as
+    // `InternalError` here; only `PreconditionFailed` passed through.
+    #[test]
+    fn a_vanished_row_and_a_lost_cas_keep_their_kind() {
+        for kind in [ErrorKind::NotFound, ErrorKind::PreconditionFailed] {
+            let e = DomainError::new(kind, "File", "x");
+            assert_eq!(trash_failure(e, "File", "id").kind, kind);
+        }
+        let e = DomainError::new(ErrorKind::DatabaseError, "File", "x");
+        assert_eq!(
+            trash_failure(e, "File", "id").kind,
+            ErrorKind::InternalError
+        );
     }
 }
