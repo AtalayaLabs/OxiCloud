@@ -3324,7 +3324,7 @@ impl BlobHandler {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>, DomainError>
     {
         match self.manifest_cached(hash).await? {
-            Some(m) => Ok(self.stream_chunks(m)),
+            Some(m) => first_chunk_or_err(self.stream_chunks(m)).await,
             // Legacy whole-file blob
             None => self.backend.get_blob_stream(hash).await,
         }
@@ -3479,7 +3479,7 @@ impl BlobHandler {
                 .buffered(prefetch)
                 .try_flatten();
 
-            Ok(Box::pin(chunk_stream))
+            first_chunk_or_err(Box::pin(chunk_stream)).await
         } else {
             // Legacy whole-file blob
             self.backend.get_blob_range_stream(hash, start, end).await
@@ -4788,9 +4788,48 @@ impl crate::infrastructure::scheduler::JobHandler for BlobHandler {
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
+/// Pull the first item before the caller sends headers. A chunk stream is
+/// lazy, so an unreadable first chunk became `200` with an empty body (#918).
+async fn first_chunk_or_err(
+    mut s: crate::application::ports::blob_storage_ports::BlobStream,
+) -> Result<crate::application::ports::blob_storage_ports::BlobStream, DomainError> {
+    match s.next().await {
+        Some(Err(e)) => Err(DomainError::internal_error(
+            "Dedup",
+            format!("Failed to read blob: {e}"),
+        )),
+        Some(Ok(first)) => Ok(Box::pin(stream::once(async move { Ok(first) }).chain(s))),
+        None => Ok(s),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #918: a chunked file whose chunk is unreadable returned `Ok(stream)`;
+    /// the error surfaced only after the handler had sent `200` + headers.
+    #[tokio::test]
+    async fn unreadable_chunk_fails_before_the_stream_is_returned() {
+        let svc = BlobHandler::new_stub();
+        let hash = "918".repeat(21);
+        let manifest = ChunkManifest {
+            chunk_hashes: vec!["ee".repeat(32)],
+            chunk_sizes: vec![21],
+            total_size: 21,
+        };
+        svc.manifest_cache
+            .insert(hash.clone(), Arc::new(manifest))
+            .await;
+
+        assert!(svc.read_blob_stream(&hash).await.is_err(), "full read");
+        assert!(
+            svc.read_blob_range_stream(&hash, 0, Some(10))
+                .await
+                .is_err(),
+            "range read"
+        );
+    }
 
     /// Golden test for the statement `garbage_collect` runs against production
     /// data. It is assembled from the registered reference sources rather than
