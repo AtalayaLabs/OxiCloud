@@ -13,6 +13,7 @@ use quick_xml::{
  * It handles parsing WebDAV request XML and generating WebDAV response XML according to RFC 4918.
  */
 use std::io::{BufReader, Read, Write};
+use std::sync::Arc;
 
 /// Result type for WebDAV operations
 pub type Result<T> = std::result::Result<T, WebDavError>;
@@ -50,12 +51,12 @@ impl std::fmt::Display for WebDavError {
 /// Qualified name with namespace and local name
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub struct QualifiedName {
-    pub namespace: String,
+    pub namespace: Arc<str>,
     pub name: String,
 }
 
 impl QualifiedName {
-    pub fn new<S: Into<String>>(namespace: S, name: S) -> Self {
+    pub fn new(namespace: impl Into<Arc<str>>, name: impl Into<String>) -> Self {
         Self {
             namespace: namespace.into(),
             name: name.into(),
@@ -78,7 +79,7 @@ impl std::fmt::Display for QualifiedName {
 /// live property; DeadPropertyStore has no business holding a value that
 /// PROPFIND / REPORT already emit from live server state).
 pub fn is_protected_property(qn: &QualifiedName) -> bool {
-    match qn.namespace.as_str() {
+    match &*qn.namespace {
         // RFC 4918 §15 — the DAV: namespace is server-owned in its
         // entirety. Any PROPPATCH into it either forges a live
         // property (dual-emission) or accumulates unread garbage
@@ -144,7 +145,7 @@ impl PropFindRequest {
         match &self.prop_find_type {
             PropFindType::AllProp | PropFindType::PropName => true,
             PropFindType::Prop(props) => props.iter().any(|p| {
-                p.namespace == "DAV:"
+                &*p.namespace == "DAV:"
                     && matches!(
                         p.name.as_str(),
                         "quota-used-bytes" | "quota-available-bytes"
@@ -274,6 +275,108 @@ impl NextcloudPropContext {
 /// A rejected element yields 400 Bad Request via the ParseError path.
 pub const MAX_ATTRIBUTES_PER_ELEMENT: usize = 100;
 
+/// Longest accepted `xmlns` URI. Real ones are well under 100 bytes.
+const MAX_NAMESPACE_BYTES: usize = 1024;
+/// Properties one request may name. The largest real client list is ~50.
+const MAX_REQUEST_PROPS: usize = 256;
+const MAX_ELEMENT_DEPTH: usize = 64;
+/// Total size of the requested names. A multistatus repeats all of them for
+/// every resource, so this is what bounds the amplification.
+const MAX_ECHOED_NAME_BYTES: usize = 16 * 1024;
+
+/// Namespace scope and size limits of one DAV request body, shared by the
+/// WebDAV, CalDAV, CardDAV and NextCloud parsers. Every limit is a
+/// `ParseError`, which the handlers answer with 400.
+#[derive(Default)]
+pub struct NsScope {
+    uris: std::collections::HashMap<String, Arc<str>>,
+    depth: usize,
+    props: usize,
+    echoed: usize,
+}
+
+impl NsScope {
+    /// Enter a start tag.
+    pub fn open(&mut self, e: &BytesStart) -> Result<()> {
+        self.depth += 1;
+        if self.depth > MAX_ELEMENT_DEPTH {
+            return Err(WebDavError::ParseError(format!(
+                "XML nested deeper than {MAX_ELEMENT_DEPTH} elements"
+            )));
+        }
+        self.declare(e)
+    }
+
+    /// Leave an element entered with [`Self::open`].
+    pub fn close(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    /// Record the `xmlns` declarations of an element, e.g. `xmlns:D="DAV:"`
+    /// maps prefix `"D"` to `"DAV:"`; the default namespace has prefix `""`.
+    pub fn declare(&mut self, e: &BytesStart) -> Result<()> {
+        WebDavAdapter::check_attribute_cap(e)?;
+        for attr in e.attributes().flatten() {
+            let key = std::str::from_utf8(attr.key.as_ref()).unwrap_or("");
+            let prefix = match key.strip_prefix("xmlns:") {
+                Some(prefix) => prefix,
+                None if key == "xmlns" => "",
+                None => continue,
+            };
+            let uri = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .unwrap_or_default();
+            if uri.len() > MAX_NAMESPACE_BYTES {
+                return Err(WebDavError::ParseError(format!(
+                    "Namespace URI longer than {MAX_NAMESPACE_BYTES} bytes"
+                )));
+            }
+            self.uris.insert(prefix.to_string(), Arc::from(&*uri));
+        }
+        Ok(())
+    }
+
+    /// Resolve a prefixed element name (e.g. `D:resourcetype`) to a
+    /// `QualifiedName`, charging it against the request's limits.
+    pub fn resolve(&mut self, name_str: &str) -> Result<QualifiedName> {
+        let prefixed = name_str
+            .split_once(':')
+            .and_then(|(prefix, local)| Some((self.uris.get(prefix)?, local)));
+        let qname = if let Some((uri, local)) = prefixed {
+            QualifiedName::new(uri.clone(), local)
+        } else if let Some(default_ns) = self.uris.get("") {
+            // An empty string means xmlns="" — null namespace override, which is valid.
+            QualifiedName::new(default_ns.clone(), name_str)
+        } else {
+            // Fallback: no prefix or unknown prefix → use legacy extraction
+            QualifiedName::new(
+                WebDavAdapter::extract_namespace(name_str),
+                WebDavAdapter::extract_local_name(name_str),
+            )
+        };
+
+        self.props += 1;
+        self.echoed += qname.namespace.len() + qname.name.len();
+        if self.props > MAX_REQUEST_PROPS || self.echoed > MAX_ECHOED_NAME_BYTES {
+            return Err(WebDavError::ParseError(format!(
+                "Request names more than {MAX_REQUEST_PROPS} properties or \
+                 {MAX_ECHOED_NAME_BYTES} bytes of property names"
+            )));
+        }
+        Ok(qname)
+    }
+
+    /// Add a property to a `<prop>` selection. Repeats are dropped: each one
+    /// would write the property (`calendar-data`: a whole object) once more.
+    pub fn select(&mut self, name_str: &str, props: &mut Vec<QualifiedName>) -> Result<()> {
+        let qname = self.resolve(name_str)?;
+        if !props.contains(&qname) {
+            props.push(qname);
+        }
+        Ok(())
+    }
+}
+
 /// WebDAV adapter for converting between XML and domain objects
 pub struct WebDavAdapter;
 
@@ -298,31 +401,6 @@ impl WebDavAdapter {
         Ok(())
     }
 
-    /// Collect namespace prefix → URI mappings from element attributes.
-    /// E.g. `xmlns:D="DAV:"` maps prefix `"D"` to `"DAV:"`.
-    pub fn collect_ns_decls(
-        e: &BytesStart,
-        ns_map: &mut std::collections::HashMap<String, String>,
-    ) {
-        for attr in e.attributes().flatten() {
-            let key = std::str::from_utf8(attr.key.as_ref()).unwrap_or("");
-            if let Some(prefix) = key.strip_prefix("xmlns:") {
-                let uri = attr
-                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                    .unwrap_or_default()
-                    .to_string();
-                ns_map.insert(prefix.to_string(), uri);
-            } else if key == "xmlns" {
-                // Default namespace declaration: xmlns="uri"
-                let uri = attr
-                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                    .unwrap_or_default()
-                    .to_string();
-                ns_map.insert(String::new(), uri);
-            }
-        }
-    }
-
     /// Reject `xmlns:prefix=""` declarations — binding a prefix to an empty URI
     /// is forbidden by the XML Namespaces 1.0 spec (RFC 4918 §8.1 requires 400).
     fn check_ns_decls_valid(e: &BytesStart) -> Result<()> {
@@ -342,31 +420,6 @@ impl WebDavAdapter {
         Ok(())
     }
 
-    /// Resolve a prefixed element name (e.g. `D:resourcetype`) to a
-    /// `QualifiedName` using the accumulated namespace declarations.
-    pub fn resolve_name(
-        name_str: &str,
-        ns_map: &std::collections::HashMap<String, String>,
-    ) -> QualifiedName {
-        if let Some(idx) = name_str.find(':') {
-            let prefix = &name_str[..idx];
-            let local = &name_str[idx + 1..];
-            if let Some(uri) = ns_map.get(prefix) {
-                return QualifiedName::new(uri.clone(), local.to_string());
-            }
-        }
-        // No prefix: check for a default namespace (xmlns="...").
-        // An empty string means xmlns="" — null namespace override, which is valid.
-        if let Some(default_ns) = ns_map.get("") {
-            return QualifiedName::new(default_ns.clone(), name_str.to_string());
-        }
-        // Fallback: no prefix or unknown prefix → use legacy extraction
-        QualifiedName::new(
-            Self::extract_namespace(name_str),
-            Self::extract_local_name(name_str),
-        )
-    }
-
     /// Parse a PROPFIND XML request
     pub fn parse_propfind<R: Read>(reader: R) -> Result<PropFindRequest> {
         let mut xml_reader = Reader::from_reader(BufReader::new(reader));
@@ -379,13 +432,12 @@ impl WebDavAdapter {
         let mut in_allprop = false;
         let mut in_propname = false;
         let mut props = Vec::new();
-        let mut ns_map = std::collections::HashMap::<String, String>::new();
+        let mut ns = NsScope::default();
 
         loop {
             match xml_reader.read_event_into(&mut buffer) {
                 Ok(Event::Start(ref e)) => {
-                    Self::check_attribute_cap(e)?;
-                    Self::collect_ns_decls(e, &mut ns_map);
+                    ns.open(e)?;
                     Self::check_ns_decls_valid(e)?;
                     let name = e.name();
                     let name_str = std::str::from_utf8(name.as_ref()).unwrap_or("");
@@ -403,11 +455,11 @@ impl WebDavAdapter {
                     {
                         in_propname = true;
                     } else if in_prop {
-                        let qname = Self::resolve_name(name_str, &ns_map);
-                        props.push(qname);
+                        ns.select(name_str, &mut props)?;
                     }
                 }
                 Ok(Event::End(ref e)) => {
+                    ns.close();
                     let name = e.name();
                     let name_str = std::str::from_utf8(name.as_ref()).unwrap_or("");
 
@@ -423,8 +475,7 @@ impl WebDavAdapter {
                     }
                 }
                 Ok(Event::Empty(ref e)) => {
-                    Self::check_attribute_cap(e)?;
-                    Self::collect_ns_decls(e, &mut ns_map);
+                    ns.declare(e)?;
                     Self::check_ns_decls_valid(e)?;
                     let name = e.name();
                     let name_str = std::str::from_utf8(name.as_ref()).unwrap_or("");
@@ -436,8 +487,7 @@ impl WebDavAdapter {
                     {
                         in_propname = true;
                     } else if in_prop {
-                        let qname = Self::resolve_name(name_str, &ns_map);
-                        props.push(qname);
+                        ns.select(name_str, &mut props)?;
                     }
                 }
                 Ok(Event::Eof) => break,
@@ -480,7 +530,7 @@ impl WebDavAdapter {
     /// `quota-used-bytes` known but `quota-available-bytes` unknown (see
     /// `resolve_quota` in `webdav_handler.rs`).
     fn folder_prop_is_known(prop: &QualifiedName, quota: Option<(i64, Option<i64>)>) -> bool {
-        if prop.namespace != "DAV:" {
+        if &*prop.namespace != "DAV:" {
             return false;
         }
         match prop.name.as_str() {
@@ -514,13 +564,12 @@ impl WebDavAdapter {
         let mut props = Vec::new();
         let mut sync_token = String::new();
         let mut sync_level: Option<String> = None;
-        let mut ns_map = std::collections::HashMap::<String, String>::new();
+        let mut ns = NsScope::default();
 
         loop {
             match xml_reader.read_event_into(&mut buffer) {
                 Ok(Event::Start(ref e)) => {
-                    Self::check_attribute_cap(e)?;
-                    Self::collect_ns_decls(e, &mut ns_map);
+                    ns.open(e)?;
                     let name = e.name();
                     let name_str = std::str::from_utf8(name.as_ref()).unwrap_or("");
 
@@ -536,8 +585,7 @@ impl WebDavAdapter {
                     } else if name_str == "propname" || name_str.ends_with(":propname") {
                         in_propname = true;
                     } else if in_prop {
-                        let qname = Self::resolve_name(name_str, &ns_map);
-                        props.push(qname);
+                        ns.select(name_str, &mut props)?;
                     }
                 }
                 Ok(Event::Text(e)) if in_sync_token => {
@@ -549,6 +597,7 @@ impl WebDavAdapter {
                     }
                 }
                 Ok(Event::End(ref e)) => {
+                    ns.close();
                     let name = e.name();
                     let name_str = std::str::from_utf8(name.as_ref()).unwrap_or("");
 
@@ -565,8 +614,7 @@ impl WebDavAdapter {
                     }
                 }
                 Ok(Event::Empty(ref e)) => {
-                    Self::check_attribute_cap(e)?;
-                    Self::collect_ns_decls(e, &mut ns_map);
+                    ns.declare(e)?;
                     let name = e.name();
                     let name_str = std::str::from_utf8(name.as_ref()).unwrap_or("");
 
@@ -575,8 +623,7 @@ impl WebDavAdapter {
                     } else if name_str == "propname" || name_str.ends_with(":propname") {
                         in_propname = true;
                     } else if in_prop {
-                        let qname = Self::resolve_name(name_str, &ns_map);
-                        props.push(qname);
+                        ns.select(name_str, &mut props)?;
                     }
                 }
                 Ok(Event::Eof) => break,
@@ -606,7 +653,7 @@ impl WebDavAdapter {
     }
 
     fn file_prop_is_known(prop: &QualifiedName) -> bool {
-        prop.namespace == "DAV:"
+        &*prop.namespace == "DAV:"
             && matches!(
                 prop.name.as_str(),
                 "resourcetype"
@@ -626,12 +673,12 @@ impl WebDavAdapter {
     fn write_qname_empty<W: Write>(xml_writer: &mut Writer<W>, prop: &QualifiedName) -> Result<()> {
         if prop.namespace.is_empty() {
             xml_writer.write_event(Event::Empty(BytesStart::new(prop.name.as_str())))?;
-        } else if prop.namespace == "DAV:" {
+        } else if &*prop.namespace == "DAV:" {
             xml_writer.write_event(Event::Empty(BytesStart::new(format!("D:{}", prop.name))))?;
         } else {
             let tag = format!("X:{}", prop.name);
             let mut start = BytesStart::new(tag.as_str());
-            start.push_attribute(("xmlns:X", prop.namespace.as_str()));
+            start.push_attribute(("xmlns:X", &*prop.namespace));
             xml_writer.write_event(Event::Empty(start))?;
         }
         Ok(())
@@ -684,7 +731,7 @@ impl WebDavAdapter {
             };
             let mut start = BytesStart::new(tag.as_str());
             if !name.namespace.is_empty() {
-                start.push_attribute(("xmlns:X", name.namespace.as_str()));
+                start.push_attribute(("xmlns:X", &*name.namespace));
             }
             match value {
                 Some(v) if !v.is_empty() => {
@@ -1122,7 +1169,7 @@ impl WebDavAdapter {
         quota: Option<(i64, Option<i64>)>,
     ) -> Result<()> {
         for prop in props {
-            if prop.namespace == "DAV:" {
+            if &*prop.namespace == "DAV:" {
                 match prop.name.as_str() {
                     "resourcetype" => {
                         xml_writer.write_event(Event::Start(BytesStart::new("D:resourcetype")))?;
@@ -1205,7 +1252,7 @@ impl WebDavAdapter {
         props: &[QualifiedName],
     ) -> Result<()> {
         for prop in props {
-            if prop.namespace == "DAV:" {
+            if &*prop.namespace == "DAV:" {
                 match prop.name.as_str() {
                     "resourcetype" => {
                         xml_writer.write_event(Event::Empty(BytesStart::new("D:resourcetype")))?;
@@ -1260,13 +1307,12 @@ impl WebDavAdapter {
         let mut current_prop: Option<QualifiedName> = None;
         let mut ops: Vec<PropPatchOp> = Vec::new();
         let mut current_text = String::new();
-        let mut ns_map = std::collections::HashMap::<String, String>::new();
+        let mut ns = NsScope::default();
 
         loop {
             match xml_reader.read_event_into(&mut buffer) {
                 Ok(Event::Start(ref e)) => {
-                    Self::check_attribute_cap(e)?;
-                    Self::collect_ns_decls(e, &mut ns_map);
+                    ns.open(e)?;
                     let name = e.name();
                     let name_str = std::str::from_utf8(name.as_ref()).unwrap_or("");
 
@@ -1284,7 +1330,7 @@ impl WebDavAdapter {
                             in_prop = true
                         }
                         _ if in_prop => {
-                            current_prop = Some(Self::resolve_name(name_str, &ns_map));
+                            current_prop = Some(ns.resolve(name_str)?);
                             current_text.clear();
                         }
                         _ => (),
@@ -1317,6 +1363,7 @@ impl WebDavAdapter {
                     }
                 }
                 Ok(Event::End(ref e)) => {
+                    ns.close();
                     let name = e.name();
                     let name_str = std::str::from_utf8(name.as_ref()).unwrap_or("");
 
@@ -1348,13 +1395,12 @@ impl WebDavAdapter {
                     }
                 }
                 Ok(Event::Empty(ref e)) => {
-                    Self::check_attribute_cap(e)?;
-                    Self::collect_ns_decls(e, &mut ns_map);
+                    ns.declare(e)?;
                     let name = e.name();
                     let name_str = std::str::from_utf8(name.as_ref()).unwrap_or("");
 
                     if in_prop {
-                        let qname = Self::resolve_name(name_str, &ns_map);
+                        let qname = ns.resolve(name_str)?;
 
                         if in_set {
                             ops.push(PropPatchOp::Set(PropValue {
@@ -1767,6 +1813,118 @@ impl WebDavAdapter {
 
         xml_writer.write_event(Event::End(BytesEnd::new("D:multistatus")))?;
         Ok(())
+    }
+}
+
+/// A 1 MiB PROPFIND naming thousands of properties under one long namespace
+/// URI was echoed in full for every resource: gigabytes from one request.
+#[cfg(test)]
+mod request_limit_tests {
+    use super::*;
+    use crate::application::adapters::caldav_adapter::CalDavAdapter;
+    use crate::application::adapters::carddav_adapter::CardDavAdapter;
+
+    /// `Ok(number of properties)` for each parser that echoes request names.
+    fn parse_all(props: &str, xmlns: &str) -> [(&'static str, Result<usize>); 5] {
+        let body = |root: &str| {
+            format!(r#"<D:{root} xmlns:D="DAV:" {xmlns}><D:prop>{props}</D:prop></D:{root}>"#)
+        };
+        let count = |t: PropFindType| match t {
+            PropFindType::Prop(p) => p.len(),
+            other => panic!("expected a prop list, got {other:?}"),
+        };
+        use crate::application::adapters::caldav_adapter::CalDavReportType as Cal;
+        use crate::application::adapters::carddav_adapter::CardDavReportType as Card;
+        let sync = body("sync-collection");
+        let patch = format!(
+            r#"<D:propertyupdate xmlns:D="DAV:" {xmlns}><D:set><D:prop>{props}</D:prop></D:set></D:propertyupdate>"#
+        );
+        [
+            (
+                "propfind",
+                WebDavAdapter::parse_propfind(body("propfind").as_bytes())
+                    .map(|r| count(r.prop_find_type)),
+            ),
+            (
+                "sync-collection",
+                WebDavAdapter::parse_sync_collection(sync.as_bytes())
+                    .map(|r| count(r.request.prop_find_type)),
+            ),
+            (
+                "proppatch",
+                WebDavAdapter::parse_proppatch(patch.as_bytes()).map(|ops| ops.len()),
+            ),
+            (
+                "caldav",
+                CalDavAdapter::parse_report(sync.as_bytes()).map(|r| match r {
+                    Cal::SyncCollection { props, .. } => props.len(),
+                    other => panic!("{other:?}"),
+                }),
+            ),
+            (
+                "carddav",
+                CardDavAdapter::parse_report(sync.as_bytes()).map(|r| match r {
+                    Card::SyncCollection { props, .. } => props.len(),
+                    other => panic!("{other:?}"),
+                }),
+            ),
+        ]
+    }
+
+    fn assert_all_refused(props: &str, xmlns: &str) {
+        for (parser, result) in parse_all(props, xmlns) {
+            assert!(
+                matches!(result, Err(WebDavError::ParseError(_))),
+                "{parser} accepted it: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_requests_are_refused_by_every_parser() {
+        let names = |n: usize| (0..n).map(|i| format!("<X:p{i}/>")).collect::<String>();
+        let xmlns = |len: usize| format!(r#"xmlns:X="{}""#, "u".repeat(len));
+
+        // One namespace URI over the limit.
+        assert_all_refused(&names(1), &xmlns(MAX_NAMESPACE_BYTES + 1));
+        // Too many properties.
+        assert_all_refused(&names(MAX_REQUEST_PROPS + 1), &xmlns(5));
+        // Each part within its own limit, but too much to echo per resource.
+        assert_all_refused(&names(32), &xmlns(MAX_NAMESPACE_BYTES));
+        // Nesting.
+        let deep = format!("{}{}", "<X:a>".repeat(100), "</X:a>".repeat(100));
+        assert_all_refused(&deep, &xmlns(5));
+    }
+
+    #[test]
+    fn a_request_larger_than_any_real_client_sends_is_accepted() {
+        // NextCloud's own clients name ~40 properties over three namespaces.
+        let props: String = (0..120)
+            .map(|i| format!("<X:some-longer-property-name-{i}/>"))
+            .collect();
+        for (parser, result) in parse_all(
+            &props,
+            r#"xmlns:X="http://open-collaboration-services.org/ns""#,
+        ) {
+            assert_eq!(result.unwrap(), 120, "{parser}");
+        }
+    }
+
+    /// `<calendar-data/>` repeated wrote every object that many times.
+    #[test]
+    fn repeated_properties_are_selected_once_but_patched_in_order() {
+        for (parser, result) in parse_all("<X:a/><X:b/><X:a/>", r#"xmlns:X="u""#) {
+            let want = if parser == "proppatch" { 3 } else { 2 };
+            assert_eq!(result.unwrap(), want, "{parser}");
+        }
+    }
+
+    #[test]
+    fn sibling_elements_do_not_add_up_to_depth() {
+        let props: String = (0..200).map(|i| format!("<X:p{i}></X:p{i}>")).collect();
+        for (parser, result) in parse_all(&props, r#"xmlns:X="u""#) {
+            assert_eq!(result.unwrap(), 200, "{parser}");
+        }
     }
 }
 
