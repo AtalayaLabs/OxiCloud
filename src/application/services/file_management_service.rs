@@ -510,6 +510,12 @@ impl FileManagementUseCase for FileManagementService {
             .await?;
         self.require_target_folder_perm(folder_id.as_deref(), Permission::Create, caller_id)
             .await?;
+        // A file without a folder shows up in no listing.
+        if folder_id.is_none() {
+            return Err(DomainError::validation_error(
+                "a target folder is required to move a file",
+            ));
+        }
 
         // D5 `forbid_cross_drive_move` + D6 `resource.moved_between_drives` audit
         // share the same src/dst drive_id lookup: the gate refuses
@@ -645,6 +651,15 @@ impl FileManagementUseCase for FileManagementService {
         // Copy = Read on the source file + Create on the target folder.
         self.require_file_perm(file_id, Permission::Read, caller_id)
             .await?;
+        // No target means "next to the source", which is a write there too.
+        let target_folder_id = match (target_folder_id, &self.file_read) {
+            (None, Some(file_read)) => file_read
+                .get_file(file_id)
+                .await?
+                .folder_id()
+                .map(str::to_owned),
+            (target, _) => target,
+        };
         self.require_target_folder_perm(target_folder_id.as_deref(), Permission::Create, caller_id)
             .await?;
 
@@ -845,6 +860,12 @@ impl FileManagementUseCase for FileManagementService {
             .await?;
         self.require_target_folder_perm(target_parent_id.as_deref(), Permission::Create, caller_id)
             .await?;
+        // The database refuses a second top-level folder in a drive.
+        if target_parent_id.is_none() {
+            return Err(DomainError::validation_error(
+                "a target folder is required to copy a folder",
+            ));
+        }
 
         // Destination drive quota: sum the subtree's non-trashed files
         // and refuse if the destination couldn't hold them. Skipped

@@ -232,10 +232,8 @@ jsonpath "$.error_type" == "NotFound"
 
 
 # ─────────────────────────────────────────────────────────────
-# Step 13 – Bob moves his file to folder_id: null (his root
-#            namespace). storage.files.folder_id IS NULL is a
-#            legitimate state — verify_target_folder_owner
-#            short-circuits to Ok(()) when target is None.
+# Step 13 – A file needs a folder: without one it shows up in
+#            no listing, so the move is refused.
 # ─────────────────────────────────────────────────────────────
 PUT {{base_url}}/api/files/{{bob_file_id}}/move
 Authorization: Bearer {{bob_token}}
@@ -244,10 +242,7 @@ Content-Type: application/json
   "folder_id": null
 }
 
-HTTP 200
-[Asserts]
-jsonpath "$.id" == {{bob_file_id}}
-jsonpath "$.folder_id" == null
+HTTP 400
 
 
 # ─────────────────────────────────────────────────────────────
