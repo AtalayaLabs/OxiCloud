@@ -417,6 +417,7 @@ pub async fn update_group(
         (status = 401, description = "Unauthorized", body = crate::interfaces::errors::ApiErrorBody),
         (status = 403, description = "Admin required, or group is virtual", body = crate::interfaces::errors::ApiErrorBody),
         (status = 404, description = "Group not found", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 409, description = "The group is the last owner of a shared drive; the message names the drives", body = crate::interfaces::errors::ApiErrorBody),
     ),
     tag = "groups",
     operation_id = "subject_group_delete"

@@ -1432,6 +1432,227 @@ impl PgAclEngine {
         Ok(Some((subject, resource, granter)))
     }
 
+    async fn upsert_role_row(
+        exec: impl sqlx::PgExecutor<'_>,
+        granted_by: Uuid,
+        subject: Subject,
+        role: Role,
+        resource: Resource,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Grant, DomainError> {
+        let row = sqlx::query_as(
+            r#"
+            INSERT INTO storage.role_grants
+                (subject_type, subject_id, resource_type, resource_id,
+                 role, granted_by, expires_at)
+            VALUES ($1, $2, $3, $4, $5::storage.grant_role, $6, $7)
+            ON CONFLICT (subject_type, subject_id, resource_type, resource_id)
+            DO UPDATE SET role       = EXCLUDED.role,
+                          expires_at = EXCLUDED.expires_at,
+                          granted_by = EXCLUDED.granted_by
+            RETURNING id, subject_type, subject_id, resource_type, resource_id,
+                      role::text, granted_by, granted_at, expires_at
+            "#,
+        )
+        .bind(subject.type_str())
+        .bind(subject.id())
+        .bind(resource.type_str())
+        .bind(resource.id())
+        .bind(role.as_str())
+        .bind(granted_by)
+        .bind(expires_at)
+        .fetch_one(exec)
+        .await
+        .map_err(|e| DomainError::internal_error("PgAcl", format!("set_role: {e}")))?;
+        Self::row_to_grant(row)
+    }
+
+    async fn delete_role_row(
+        exec: impl sqlx::PgExecutor<'_>,
+        subject: Subject,
+        resource: Resource,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "DELETE FROM storage.role_grants \
+             WHERE subject_type = $1 AND subject_id = $2 \
+               AND resource_type = $3 AND resource_id = $4",
+        )
+        .bind(subject.type_str())
+        .bind(subject.id())
+        .bind(resource.type_str())
+        .bind(resource.id())
+        .execute(exec)
+        .await
+        .map_err(|e| DomainError::internal_error("PgAcl", format!("clear_role: {e}")))?;
+        Ok(())
+    }
+
+    /// Opens a transaction holding the drive's live Owner grants, or `None`
+    /// when the drive needs `subject` as its owner. The row locks make two
+    /// concurrent removals of the last two owners queue instead of both passing.
+    async fn begin_unless_sole_owner(
+        &self,
+        drive_id: Uuid,
+        subject: Subject,
+    ) -> Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>, DomainError> {
+        let err =
+            |e: sqlx::Error| DomainError::internal_error("PgAcl", format!("owner guard: {e}"));
+        let mut tx = self.pool.begin().await.map_err(err)?;
+        let lost = Self::ownerless_without(&mut tx, &[drive_id], subject, false).await?;
+        Ok(lost.is_empty().then_some(tx))
+    }
+
+    /// Names of the shared drives nobody could manage any more once `subject`, a
+    /// user or a group, is deleted. Locks the owner grants until `tx` ends.
+    pub async fn drives_losing_their_owner(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        subject: Subject,
+    ) -> Result<Vec<String>, DomainError> {
+        let err =
+            |e: sqlx::Error| DomainError::internal_error("PgAcl", format!("owner guard: {e}"));
+        let drives: Vec<Uuid> = sqlx::query_scalar(
+            "WITH RECURSIVE above(id) AS ( \
+                 SELECT $1::uuid \
+                 UNION \
+                 SELECT m.group_id FROM auth.subject_group_members m \
+                   JOIN above a ON a.id IN (m.member_user_id, m.member_group_id) \
+             ) \
+             SELECT g.resource_id FROM storage.role_grants g \
+               JOIN storage.drives d ON d.id = g.resource_id AND d.kind = 'shared' \
+              WHERE g.resource_type = 'drive' AND g.role = 'owner' \
+                AND g.subject_type IN ('user', 'group') \
+                AND g.subject_id IN (SELECT id FROM above)",
+        )
+        .bind(subject.id())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(err)?;
+        if drives.is_empty() {
+            return Ok(Vec::new());
+        }
+        Self::ownerless_without(tx, &drives, subject, true).await
+    }
+
+    /// Those of `drives` that have an owner now and none without the grant of
+    /// `subject`, or without `subject` itself when it is `deleted`. An owner
+    /// counts when a user stands behind the grant, and one whose grant ends
+    /// does not replace one without an end. Deactivated accounts count.
+    async fn ownerless_without(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        drives: &[Uuid],
+        subject: Subject,
+        deleted: bool,
+    ) -> Result<Vec<String>, DomainError> {
+        let err =
+            |e: sqlx::Error| DomainError::internal_error("PgAcl", format!("owner guard: {e}"));
+        sqlx::query(
+            "SELECT id FROM storage.role_grants \
+              WHERE resource_type = 'drive' AND resource_id = ANY($1) AND role = 'owner' \
+              ORDER BY id FOR UPDATE",
+        )
+        .bind(drives)
+        .execute(&mut **tx)
+        .await
+        .map_err(err)?;
+        // `remains`: still reachable without the subject.
+        sqlx::query_scalar(
+            "WITH RECURSIVE owners AS ( \
+                 SELECT resource_id, subject_type, subject_id, expires_at IS NULL AS permanent \
+                   FROM storage.role_grants \
+                  WHERE resource_type = 'drive' AND resource_id = ANY($1) AND role = 'owner' \
+                    AND (expires_at IS NULL OR expires_at > now()) \
+             ), below(owner, id, remains) AS ( \
+                 SELECT subject_id, subject_id, subject_id <> $2 FROM owners \
+                  WHERE subject_type = 'group' \
+                 UNION \
+                 SELECT b.owner, m.member_group_id, b.remains AND NOT ($3 AND m.member_group_id = $2) \
+                   FROM below b JOIN auth.subject_group_members m ON m.group_id = b.id \
+                  WHERE m.member_group_id IS NOT NULL \
+             ), able AS ( \
+                 SELECT o.resource_id, o.permanent, u.id <> $2 AS remains \
+                   FROM owners o JOIN auth.users u ON u.id = o.subject_id \
+                  WHERE o.subject_type = 'user' \
+                 UNION ALL \
+                 SELECT o.resource_id, o.permanent, b.remains AND NOT ($3 AND m.member_user_id = $2) \
+                   FROM owners o \
+                   JOIN below b ON b.owner = o.subject_id \
+                   JOIN auth.subject_group_members m ON m.group_id = b.id \
+                  WHERE o.subject_type = 'group' AND m.member_user_id IS NOT NULL \
+                 UNION ALL \
+                 SELECT o.resource_id, o.permanent, o.subject_id <> $2 \
+                   FROM owners o WHERE o.subject_type = 'group' AND o.subject_id = $4 \
+             ) \
+             SELECT coalesce(f.name, a.resource_id::text) AS name FROM able a \
+               LEFT JOIN storage.drives d ON d.id = a.resource_id \
+               LEFT JOIN storage.folders f ON f.id = d.root_folder_id \
+              GROUP BY a.resource_id, f.name \
+             HAVING NOT bool_or(a.remains) \
+                 OR (bool_or(a.permanent) AND NOT bool_or(a.permanent AND a.remains)) \
+              ORDER BY 1",
+        )
+        .bind(drives)
+        .bind(subject.id())
+        .bind(deleted)
+        // Its members are implicit, there are no rows for them. Only as the owner
+        // itself: groups above it pass nothing on to its members.
+        .bind(INTERNAL_GROUP_ID)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(err)
+    }
+
+    /// `clear_role` for a drive member; `false` = refused, last owner.
+    /// The caller flushes the drive caches.
+    pub async fn clear_drive_role_keeping_owner(
+        &self,
+        drive_id: Uuid,
+        subject: Subject,
+    ) -> Result<bool, DomainError> {
+        let Some(mut tx) = self.begin_unless_sole_owner(drive_id, subject).await? else {
+            return Ok(false);
+        };
+        Self::delete_role_row(&mut *tx, subject, Resource::Drive(drive_id)).await?;
+        tx.commit()
+            .await
+            .map_err(|e| DomainError::internal_error("PgAcl", format!("clear_role: {e}")))?;
+        Ok(true)
+    }
+
+    /// `set_role` for a drive member; `None` = refused because it would demote
+    /// (or put an expiry on) the last owner. The caller flushes the caches.
+    pub async fn set_drive_role_keeping_owner(
+        &self,
+        granted_by: Uuid,
+        drive_id: Uuid,
+        subject: Subject,
+        role: Role,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Option<Grant>, DomainError> {
+        let resource = Resource::Drive(drive_id);
+        if role == Role::Owner && expires_at.is_none() {
+            return Self::upsert_role_row(
+                self.pool.as_ref(),
+                granted_by,
+                subject,
+                role,
+                resource,
+                None,
+            )
+            .await
+            .map(Some);
+        }
+        let Some(mut tx) = self.begin_unless_sole_owner(drive_id, subject).await? else {
+            return Ok(None);
+        };
+        let grant =
+            Self::upsert_role_row(&mut *tx, granted_by, subject, role, resource, expires_at)
+                .await?;
+        tx.commit()
+            .await
+            .map_err(|e| DomainError::internal_error("PgAcl", format!("set_role: {e}")))?;
+        Ok(Some(grant))
+    }
+
     /// Row type for `storage.role_grants` SELECTs:
     /// (id, subject_type, subject_id, resource_type, resource_id, role, granted_by, granted_at, expires_at).
     ///
@@ -2967,43 +3188,15 @@ impl AuthorizationEngine for PgAclEngine {
         resource: Resource,
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Grant, DomainError> {
-        let row = sqlx::query_as::<
-            _,
-            (
-                Uuid,
-                String,
-                Uuid,
-                String,
-                Uuid,
-                String,
-                Uuid,
-                chrono::DateTime<chrono::Utc>,
-                Option<chrono::DateTime<chrono::Utc>>,
-            ),
-        >(
-            r#"
-            INSERT INTO storage.role_grants
-                (subject_type, subject_id, resource_type, resource_id,
-                 role, granted_by, expires_at)
-            VALUES ($1, $2, $3, $4, $5::storage.grant_role, $6, $7)
-            ON CONFLICT (subject_type, subject_id, resource_type, resource_id)
-            DO UPDATE SET role       = EXCLUDED.role,
-                          expires_at = EXCLUDED.expires_at,
-                          granted_by = EXCLUDED.granted_by
-            RETURNING id, subject_type, subject_id, resource_type, resource_id,
-                      role::text, granted_by, granted_at, expires_at
-            "#,
+        let grant = Self::upsert_role_row(
+            self.pool.as_ref(),
+            granted_by,
+            subject,
+            role,
+            resource,
+            expires_at,
         )
-        .bind(subject.type_str())
-        .bind(subject.id())
-        .bind(resource.type_str())
-        .bind(resource.id())
-        .bind(role.as_str())
-        .bind(granted_by)
-        .bind(expires_at)
-        .fetch_one(self.pool.as_ref())
-        .await
-        .map_err(|e| DomainError::internal_error("PgAcl", format!("set_role: {e}")))?;
+        .await?;
 
         // Membership write on a drive — drop every cached
         // `(subject, drive_id)` entry pointing at this drive so the next
@@ -3025,22 +3218,11 @@ impl AuthorizationEngine for PgAclEngine {
             self.direct_grant_cache.invalidate_all();
         }
 
-        Self::row_to_grant(row)
+        Ok(grant)
     }
 
     async fn clear_role(&self, subject: Subject, resource: Resource) -> Result<(), DomainError> {
-        sqlx::query(
-            "DELETE FROM storage.role_grants \
-             WHERE subject_type = $1 AND subject_id = $2 \
-               AND resource_type = $3 AND resource_id = $4",
-        )
-        .bind(subject.type_str())
-        .bind(subject.id())
-        .bind(resource.type_str())
-        .bind(resource.id())
-        .execute(self.pool.as_ref())
-        .await
-        .map_err(|e| DomainError::internal_error("PgAcl", format!("clear_role: {e}")))?;
+        Self::delete_role_row(self.pool.as_ref(), subject, resource).await?;
 
         // Symmetric with `set_role` — drop cached drive-role entries on
         // membership revocation so a viewer who just got removed doesn't
@@ -3175,5 +3357,134 @@ impl CollabAuthzGate for PgAclEngine {
             Resource::File(file_id),
         )
         .await
+    }
+}
+
+#[cfg(all(test, feature = "integration_tests"))]
+#[allow(dead_code)]
+mod owner_guard_integration_tests {
+    use super::*;
+    use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
+
+    /// Only a user who exists counts as an owner.
+    async fn user(pool: &sqlx::PgPool) -> Subject {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO auth.users (id, username, email, password_hash, role) \
+             VALUES ($1, $2, $2 || '@example.invalid', 'x', 'user')",
+        )
+        .bind(id)
+        .bind(format!("owner-guard-{}", id.simple()))
+        .execute(pool)
+        .await
+        .unwrap();
+        Subject::User(id)
+    }
+
+    async fn remove(pool: &sqlx::PgPool, users: [Subject; 2]) {
+        sqlx::query("DELETE FROM auth.users WHERE id = ANY($1)")
+            .bind(users.map(|u| u.id()).to_vec())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// Two owners removed (or demoted) at the same moment: each request used
+    /// to count two owners and both went through, orphaning the drive.
+    #[tokio::test]
+    async fn concurrent_owner_removals_leave_one_owner() {
+        let pool = Arc::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(4)
+                .connect(&test_db_url())
+                .await
+                .expect("connect to test DB"),
+        );
+        ensure_clean_test_db(&pool).await;
+        let mut engine = PgAclEngine::new_stub();
+        engine.pool = pool.clone();
+
+        for round in 0..20 {
+            let (drive, granter) = (Uuid::new_v4(), Uuid::new_v4());
+            let (a, b) = (user(&pool).await, user(&pool).await);
+            for s in [a, b] {
+                engine
+                    .set_drive_role_keeping_owner(granter, drive, s, Role::Owner, None)
+                    .await
+                    .unwrap()
+                    .expect("adding an owner is always allowed");
+            }
+            let (removed, demoted) = tokio::join!(
+                engine.clear_drive_role_keeping_owner(drive, a),
+                engine.set_drive_role_keeping_owner(granter, drive, b, Role::Editor, None),
+            );
+            let applied = [removed.unwrap(), demoted.unwrap().is_some()];
+            let owners: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM storage.role_grants \
+                  WHERE resource_type = 'drive' AND resource_id = $1 AND role = 'owner'",
+            )
+            .bind(drive)
+            .fetch_one(pool.as_ref())
+            .await
+            .unwrap();
+            sqlx::query("DELETE FROM storage.role_grants WHERE resource_id = $1")
+                .bind(drive)
+                .execute(pool.as_ref())
+                .await
+                .unwrap();
+            remove(&pool, [a, b]).await;
+            assert_eq!(owners, 1, "round {round}: drive must keep one owner");
+            assert_eq!(applied.iter().filter(|x| **x).count(), 1, "round {round}");
+        }
+    }
+
+    /// An owner whose grant ends does not keep the drive: once it has ended
+    /// nobody could manage the drive any more.
+    #[tokio::test]
+    async fn a_temporary_owner_does_not_count_as_the_remaining_one() {
+        let pool = Arc::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(4)
+                .connect(&test_db_url())
+                .await
+                .expect("connect to test DB"),
+        );
+        ensure_clean_test_db(&pool).await;
+        let mut engine = PgAclEngine::new_stub();
+        engine.pool = pool.clone();
+
+        let (drive, granter) = (Uuid::new_v4(), Uuid::new_v4());
+        let (permanent, temporary) = (user(&pool).await, user(&pool).await);
+        let end = Some(chrono::Utc::now() + chrono::Duration::days(1));
+        let set = async |subject, role, end| {
+            engine
+                .set_drive_role_keeping_owner(granter, drive, subject, role, end)
+                .await
+                .unwrap()
+                .is_some()
+        };
+        assert!(set(permanent, Role::Owner, None).await);
+        assert!(set(temporary, Role::Owner, end).await);
+
+        let removed = engine
+            .clear_drive_role_keeping_owner(drive, permanent)
+            .await
+            .unwrap();
+        let demoted = set(permanent, Role::Editor, None).await;
+        let limited = set(permanent, Role::Owner, end).await;
+        let other_member = set(Subject::User(Uuid::new_v4()), Role::Viewer, None).await;
+        let temporary_removed = engine
+            .clear_drive_role_keeping_owner(drive, temporary)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM storage.role_grants WHERE resource_id = $1")
+            .bind(drive)
+            .execute(pool.as_ref())
+            .await
+            .unwrap();
+
+        remove(&pool, [permanent, temporary]).await;
+        assert_eq!((removed, demoted, limited), (false, false, false));
+        assert_eq!((other_member, temporary_removed), (true, true));
     }
 }

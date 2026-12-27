@@ -286,6 +286,124 @@ HTTP 201
 [Captures]
 final_share_id: jsonpath "$.id"
 
+
+# ─────────────────────────────────────────────────────────────
+# Step 8b — `require_public_link_password` + `max_public_link_days` bind
+#           every write to a link, not only its creation. Granting the
+#           link's token through /api/grants, or editing the link, used to
+#           skip both. The link above predates the rules: no password.
+# ─────────────────────────────────────────────────────────────
+PATCH {{base_url}}/api/drives/{{personal_drive_id}}/policies
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "require_public_link_password": true, "max_public_link_days": 7 }
+
+HTTP 200
+
+
+# No password on the link → its token cannot be granted anew.
+POST {{base_url}}/api/grants
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "token", "id": "{{final_share_id}}" },
+  "resource": { "type": "file",  "id": "{{file_id}}" },
+  "role":     "viewer"
+}
+
+HTTP 405
+[Asserts]
+jsonpath "$.message" contains "password"
+
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "token", "id": "{{final_share_id}}" },
+  "resource": { "type": "file",  "id": "{{file_id}}" },
+  "role":     "viewer"
+}
+
+HTTP 405
+[Asserts]
+jsonpath "$.message" contains "password"
+
+
+# Setting a password is what the rule asks for; clearing it again is not.
+PUT {{base_url}}/api/shares/{{final_share_id}}
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{ "password": "LinkPass123!" }
+
+HTTP 200
+
+PUT {{base_url}}/api/shares/{{final_share_id}}
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{ "password": "" }
+
+HTTP 405
+
+
+# With a password only the expiry cap is left to refuse.
+PUT {{base_url}}/api/shares/{{final_share_id}}
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{ "expires_at": "2099-01-01T00:00:00Z" }
+
+HTTP 405
+
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":    { "type": "token", "id": "{{final_share_id}}" },
+  "resource":   { "type": "file",  "id": "{{file_id}}" },
+  "role":       "viewer",
+  "expires_at": "2099-01-01T00:00:00Z"
+}
+
+HTTP 405
+[Asserts]
+jsonpath "$.message" contains "7 days"
+
+
+# Within a (wide) cap the same writes pass.
+PATCH {{base_url}}/api/drives/{{personal_drive_id}}/policies
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "max_public_link_days": 36500 }
+
+HTTP 200
+
+PUT {{base_url}}/api/shares/{{final_share_id}}
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{ "expires_at": "2099-01-01T00:00:00Z" }
+
+HTTP 200
+
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":    { "type": "token", "id": "{{final_share_id}}" },
+  "resource":   { "type": "file",  "id": "{{file_id}}" },
+  "role":       "viewer",
+  "expires_at": "2099-01-01T00:00:00Z"
+}
+
+HTTP 200
+
+
+# Reset so the steps below start clean.
+PATCH {{base_url}}/api/drives/{{personal_drive_id}}/policies
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "require_public_link_password": false, "max_public_link_days": null }
+
+HTTP 200
+
 DELETE {{base_url}}/api/shares/{{final_share_id}}
 Authorization: Bearer {{owner_token}}
 
@@ -372,6 +490,20 @@ Content-Type: application/json
 HTTP 405
 
 
+# Same write through the silent role endpoint. It is an upsert that ran no
+# policy at all, so it handed out what POST had just refused.
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user", "id": "{{bob_user_id}}" },
+  "resource": { "type": "folder", "id": "{{ext_folder_id}}" },
+  "role":     "editor"
+}
+
+HTTP 405
+
+
 # Flip the policy back off — same subject now succeeds, proving
 # the refusal was policy-driven and not a permanent block.
 PATCH {{base_url}}/api/drives/{{personal_drive_id}}/policies
@@ -448,6 +580,18 @@ Content-Type: application/json
 HTTP 405
 
 
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user", "id": "{{bob_user_id}}" },
+  "resource": { "type": "folder", "id": "{{ext_folder_id}}" },
+  "role":     "viewer"
+}
+
+HTTP 405
+
+
 # Flip the policy off — the same folder-grant now succeeds, proving
 # refusal was policy-driven.
 PATCH {{base_url}}/api/drives/{{personal_drive_id}}/policies
@@ -455,6 +599,17 @@ Authorization: Bearer {{admin_token}}
 Content-Type: application/json
 {
   "forbid_sharing": false
+}
+
+HTTP 200
+
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user", "id": "{{bob_user_id}}" },
+  "resource": { "type": "folder", "id": "{{ext_folder_id}}" },
+  "role":     "viewer"
 }
 
 HTTP 200
@@ -540,7 +695,7 @@ jsonpath "$.forbid_public_links" == false
 # grant_handler path (File/Folder grants in dp_owner's personal
 # drive). The drive-membership route bypasses grant_handler and
 # calls `DriveManagementService::set_member_role` directly —
-# `refuse_if_forbid_external_sharing` enforces the same gate at
+# `refuse_grant_by_policy` enforces the same gate at
 # the service layer (`docs/plan/drive.md` §8). This step proves
 # the route is gated.
 #
@@ -579,7 +734,7 @@ jsonpath "$.forbid_external_sharing" == true
 
 # Adding bob (existing external user from Step 9) as a Viewer
 # via the drive-membership route is refused by
-# `set_member_role`'s `refuse_if_forbid_external_sharing` —
+# `set_member_role`'s `refuse_grant_by_policy` —
 # `grant.rejected reason=forbid_external_sharing stage=drive_member`.
 POST {{base_url}}/api/drives/{{shared_drive_id}}/members
 Authorization: Bearer {{owner_token}}

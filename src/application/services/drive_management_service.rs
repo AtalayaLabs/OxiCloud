@@ -23,12 +23,18 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::application::ports::authorization_ports::AuthorizationEngine;
-use crate::common::errors::DomainError;
-use crate::domain::entities::drive::DriveKind;
+use crate::application::ports::share_ports::ShareStoragePort;
+use crate::common::errors::{DomainError, ErrorKind};
+use crate::domain::entities::drive::{
+    DriveKind, ExternalSharingGateContext, PublicLinkGateContext, SharingGateContext,
+};
+use crate::domain::entities::subject_group::INTERNAL_GROUP_ID;
 use crate::domain::repositories::drive_repository::{DriveRepository, DriveRepositoryError};
 use crate::domain::repositories::subject_group_repository::SubjectGroupRepository;
+use crate::domain::repositories::user_repository::UserRepositoryError;
 use crate::domain::services::authorization::{Grant, Permission, Resource, Role, Subject};
 use crate::infrastructure::repositories::pg::DrivePgRepository;
+use crate::infrastructure::repositories::pg::SharePgRepository;
 use crate::infrastructure::repositories::pg::SubjectGroupPgRepository;
 use crate::infrastructure::repositories::pg::UserPgRepository;
 use crate::infrastructure::services::pg_acl_engine::PgAclEngine;
@@ -41,11 +47,10 @@ pub struct DriveManagementService {
     /// constructing an orphan-owned drive (the "drive must always have
     /// ≥1 effective Owner-user" invariant from day one).
     group_repo: Arc<SubjectGroupPgRepository>,
-    /// D5: `set_member_role` reads `users.is_external` to enforce
-    /// `forbid_external_sharing` on the drive — closes the gap that the
-    /// `POST /api/drives/{id}/members` route would otherwise open
-    /// (the grant_handler check only catches `POST /api/grants`).
+    /// `users.is_external`, for `forbid_external_sharing`.
     user_repo: Arc<UserPgRepository>,
+    /// Whether a link has a password, for `require_public_link_password`.
+    share_repo: Arc<SharePgRepository>,
     /// Quota given to a shared drive created without one; `0` keeps such
     /// drives unlimited. Env: `OXICLOUD_DEFAULT_SHARED_DRIVE_QUOTA_BYTES`.
     default_shared_drive_quota: i64,
@@ -57,12 +62,14 @@ impl DriveManagementService {
         authz: Arc<PgAclEngine>,
         group_repo: Arc<SubjectGroupPgRepository>,
         user_repo: Arc<UserPgRepository>,
+        share_repo: Arc<SharePgRepository>,
     ) -> Self {
         Self {
             drive_repo,
             authz,
             group_repo,
             user_repo,
+            share_repo,
             default_shared_drive_quota: 0,
         }
     }
@@ -113,44 +120,8 @@ impl DriveManagementService {
             ));
         }
 
-        // Token subjects are share-link identities, not entities that can
-        // own things. Refuse at the service edge.
-        if matches!(owner_subject, Subject::Token(_)) {
-            tracing::info!(
-                target: "audit",
-                event = "drive_create.rejected",
-                reason = "invalid_owner_kind",
-                caller_id = %caller_id,
-                owner_type = "token",
-                "👮🏻‍♂️ refused shared-drive create: owner cannot be a Token subject",
-            );
-            return Err(DomainError::validation_error(
-                "Drive owner must be a user or a group, not a token.",
-            ));
-        }
-
-        // Group owners must be non-empty — otherwise the drive is created
-        // with no transitive Owner-user from day one. Per Ed's invariant:
-        // "a drive must always remain with at least one Owner-user". User
-        // owners trivially satisfy this.
-        if let Subject::Group(gid) = owner_subject {
-            let n = self.group_repo.count_members(gid).await.map_err(|e| {
-                DomainError::internal_error("Drive", format!("group lookup failed: {e:?}"))
-            })?;
-            if n < 1 {
-                tracing::info!(
-                    target: "audit",
-                    event = "drive_create.rejected",
-                    reason = "owner_group_empty",
-                    caller_id = %caller_id,
-                    owner_group_id = %gid,
-                    "👮🏻‍♂️ refused shared-drive create: owner group has no members",
-                );
-                return Err(DomainError::validation_error(
-                    "Owner group has no members — the drive would have no effective Owner.",
-                ));
-            }
-        }
+        self.refuse_powerless_owner(caller_id, owner_subject, "drive_create.rejected")
+            .await?;
 
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -226,15 +197,15 @@ impl DriveManagementService {
         }
 
         self.refuse_if_personal(drive_id, "set_member_role").await?;
+        // Internal has users without rows to count, and may be added as an owner.
+        if role == Role::Owner && subject != Subject::Group(INTERNAL_GROUP_ID) {
+            self.refuse_powerless_owner(caller_id, subject, "drive_membership.rejected")
+                .await?;
+        }
 
-        // D5: `forbid_external_sharing` on a shared drive — refuses
-        // grant writes whose User subject is `is_external = true`.
-        // Closes the `POST /api/drives/{id}/members` gap that
-        // grant_handler's same-shaped check (covering `POST /api/grants`
-        // only) doesn't reach. Group/Token subjects can't be external
-        // by construction, so the lookup runs only for User subjects.
-        // See `docs/plan/drive.md` §8.
-        self.refuse_if_forbid_external_sharing(drive_id, subject, caller_id)
+        // Here rather than in the grant handlers, so the member routes
+        // are held to the same policies. See `docs/plan/drive.md` §8.
+        self.refuse_grant_by_policy(caller_id, resource, Some(subject), expires_at)
             .await?;
 
         // D5: `forbid_owner_role_change` — locks the Owner roster
@@ -251,21 +222,14 @@ impl DriveManagementService {
         )
         .await?;
 
-        // Demotion of the last owner = last-owner protection trips. A fresh
-        // owner-role write or any non-owner subject is fine; only the case
-        // "this subject is currently the only owner AND the new role is not
-        // owner" is refused. Applies to admin-bypass too: orphaning a
-        // shared drive is the same category error regardless of who fires
-        // the request.
-        if !matches!(role, Role::Owner) {
-            self.refuse_if_last_owner_change(drive_id, subject, caller_id)
-                .await?;
-        }
-
+        // Last-owner protection, checked and written in one transaction. An
+        // expiry on the last owner counts too: it orphans the drive later.
+        // Applies to admin-bypass as well.
         let grant = self
             .authz
-            .set_role(caller_id, subject, role, resource, expires_at)
-            .await?;
+            .set_drive_role_keeping_owner(caller_id, drive_id, subject, role, expires_at)
+            .await?
+            .ok_or_else(|| last_owner_refused(drive_id, subject, caller_id))?;
 
         // Drop the entire drive-role cache for this drive so the new
         // grant is visible on the very next `check` — without this, a
@@ -345,10 +309,13 @@ impl DriveManagementService {
         )
         .await?;
 
-        self.refuse_if_last_owner_change(drive_id, subject, caller_id)
-            .await?;
-
-        self.authz.clear_role(subject, resource).await?;
+        if !self
+            .authz
+            .clear_drive_role_keeping_owner(drive_id, subject)
+            .await?
+        {
+            return Err(last_owner_refused(drive_id, subject, caller_id));
+        }
 
         // Mirror of `set_member_role`'s cache invalidation: after
         // clearing a role we MUST drop the `drive_role_cache` entries
@@ -666,51 +633,179 @@ impl DriveManagementService {
         Ok(persisted)
     }
 
-    /// D5 `forbid_external_sharing` for `set_member_role`. Fetches the
-    /// data this surface has but grant_handler doesn't (drive policies +
-    /// user flags), then defers the decision + audit + canonical error
-    /// to `DrivePolicies::refuse_external_sharing` — the same gate
-    /// `grant_handler::create_grant` runs for File/Folder resources. One
-    /// rejection shape across both entry points.
+    /// Every drive policy that bears on a grant write, for create and update
+    /// alike: `POST /api/grants`, `PUT /api/grants/role` and all drive-member
+    /// routes go through here. A policy tightened after a grant exists leaves
+    /// that grant working, but any later write to it is held to the policy.
     ///
-    /// Group / Token subjects can't be external by construction, so the
-    /// user lookup is skipped (the gate handles those branches too, but
-    /// returning early avoids a wasted SELECT on the drive row).
-    async fn refuse_if_forbid_external_sharing(
+    /// `subject` is `None` for an email recipient not resolved yet, so the
+    /// refusal comes before an external account is provisioned for it.
+    pub async fn refuse_grant_by_policy(
         &self,
-        drive_id: Uuid,
-        subject: Subject,
         caller_id: Uuid,
+        resource: Resource,
+        subject: Option<Subject>,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<(), DomainError> {
-        let Subject::User(uid) = subject else {
-            return Ok(());
-        };
-        let drive = self.drive_repo.get_by_id(drive_id).await.map_err(|e| {
-            DomainError::internal_error("Drive", format!("Failed to fetch drive: {e:?}"))
-        })?;
-        let policies = drive.drive.typed_policies();
-        if !policies.forbid_external_sharing {
-            return Ok(());
+        let policies = match resource {
+            Resource::File(id) => self.drive_repo.get_policies_for_file(id).await,
+            Resource::Folder(id) => self.drive_repo.get_policies_for_folder(id).await,
+            Resource::Drive(id) => self
+                .drive_repo
+                .get_by_id(id)
+                .await
+                .map(|d| d.drive.typed_policies()),
+            // Top-level per user, outside any drive: no policy applies.
+            Resource::Calendar(_) | Resource::AddressBook(_) | Resource::Playlist(_) => {
+                if let Some(Subject::Token(share_id)) = subject {
+                    self.refuse_foreign_link(caller_id, share_id).await?;
+                }
+                return Ok(());
+            }
         }
-        let flags = self
-            .user_repo
-            .get_user_flags(uid)
-            .await
-            .map_err(|e| DomainError::internal_error("User", format!("flags lookup: {e:?}")))?;
-        policies.refuse_external_sharing(
-            subject,
-            flags.is_external,
-            crate::domain::entities::drive::ExternalSharingGateContext {
+        .map_err(|e| DomainError::internal_error("Drive", format!("policy lookup: {e:?}")))?;
+        let is_drive = matches!(resource, Resource::Drive(_));
+
+        // Drive membership is what `forbid_sharing` leaves open.
+        if !is_drive {
+            policies.refuse_sharing(SharingGateContext {
                 caller_id,
-                stage: "drive_member",
-                drive_id: Some(drive_id),
-                resource_type: None,
-                resource_id: None,
-            },
-        )
+                resource_type: resource.type_str(),
+                resource_id: resource.id(),
+            })?;
+        }
+
+        match subject {
+            // A grant to a link's token IS a public link.
+            Some(Subject::Token(share_id)) => {
+                let ctx = PublicLinkGateContext {
+                    caller_id,
+                    item_type: resource.type_str(),
+                    item_id: resource.id(),
+                };
+                policies.refuse_public_links(ctx)?;
+                self.refuse_foreign_link(caller_id, share_id).await?;
+                if policies.require_public_link_password {
+                    let has_password = self.share_repo.has_password(share_id).await?;
+                    policies.refuse_passwordless_link(ctx, has_password)?;
+                }
+                policies.refuse_link_expiry(ctx, expires_at)
+            }
+            Some(Subject::User(uid)) if policies.forbid_external_sharing => {
+                let flags = self.user_repo.get_user_flags(uid).await.map_err(|e| {
+                    DomainError::internal_error("User", format!("flags lookup: {e:?}"))
+                })?;
+                policies.refuse_external_sharing(
+                    Subject::User(uid),
+                    flags.is_external,
+                    ExternalSharingGateContext {
+                        caller_id,
+                        stage: if is_drive {
+                            "drive_member"
+                        } else {
+                            "late_user"
+                        },
+                        drive_id: is_drive.then_some(resource.id()),
+                        resource_type: (!is_drive).then_some(resource.type_str()),
+                        resource_id: (!is_drive).then_some(resource.id()),
+                    },
+                )
+            }
+            None if policies.forbid_external_sharing => {
+                tracing::info!(
+                    target: "audit",
+                    event = "grant.rejected",
+                    reason = "forbid_external_sharing",
+                    stage = "early_email",
+                    caller_id = %caller_id,
+                    resource_type = resource.type_str(),
+                    resource_id = %resource.id(),
+                    "👮🏻‍♂️ email-grant refused: drive policy forbid_external_sharing",
+                );
+                Err(DomainError::operation_not_supported(
+                    "Grant",
+                    "This drive does not allow external sharing.",
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 
     // ── Business rules ──────────────────────────────────────────────────────
+
+    /// Only its creator may let a link open more. The end date and the drive
+    /// rules of every grant bind the whole link, so anybody could end it, and
+    /// its id is in the public answer.
+    async fn refuse_foreign_link(
+        &self,
+        caller_id: Uuid,
+        share_id: Uuid,
+    ) -> Result<(), DomainError> {
+        let own = self
+            .share_repo
+            .find_share_by_id_for_user(share_id, caller_id)
+            .await;
+        if matches!(&own, Err(e) if e.kind == ErrorKind::NotFound) {
+            tracing::info!(
+                target: "audit",
+                event = "grant.rejected",
+                reason = "foreign_link",
+                caller_id = %caller_id,
+                share_id = %share_id,
+                "👮🏻‍♂️ grant refused: the link belongs to somebody else or does not exist",
+            );
+        }
+        own.map(drop)
+    }
+
+    /// A drive needs an owner who can act: an existing user, or a group with at
+    /// least one user in it.
+    async fn refuse_powerless_owner(
+        &self,
+        caller_id: Uuid,
+        owner: Subject,
+        event: &'static str,
+    ) -> Result<(), DomainError> {
+        let (reason, message) = match owner {
+            Subject::Token(_) => (
+                "invalid_owner_kind",
+                "Drive owner must be a user or a group, not a token.",
+            ),
+            Subject::User(id) => match self.user_repo.get_user_flags(id).await {
+                Ok(_) => return Ok(()),
+                Err(UserRepositoryError::NotFound(_)) => {
+                    ("owner_unknown", "Drive owner must be an existing user.")
+                }
+                Err(e) => return Err(e.into()),
+            },
+            Subject::Group(id) => {
+                let users = self
+                    .group_repo
+                    .list_transitive_users(id)
+                    .await
+                    .map_err(|e| {
+                        DomainError::internal_error("Drive", format!("group lookup failed: {e:?}"))
+                    })?;
+                if !users.is_empty() {
+                    return Ok(());
+                }
+                (
+                    "owner_group_empty",
+                    "Owner group has no members — the drive would have no effective Owner.",
+                )
+            }
+        };
+        tracing::info!(
+            target: "audit",
+            event = event,
+            reason = reason,
+            caller_id = %caller_id,
+            owner_type = owner.type_str(),
+            owner_id = %owner.id(),
+            "👮🏻‍♂️ refused drive owner: {message}",
+        );
+        Err(DomainError::validation_error(message))
+    }
 
     /// Personal drives are single-user single-owner; any member mutation is
     /// a category error (§2). Returns `Forbidden` with an audit line.
@@ -801,48 +896,23 @@ impl DriveManagementService {
             },
         )
     }
+}
 
-    /// Refuse the change if `subject` is currently the sole `Owner` on the
-    /// drive and the operation would remove or demote them. A shared drive
-    /// must always have at least one Owner — otherwise it becomes orphaned
-    /// (no one can ever grant permissions again).
-    async fn refuse_if_last_owner_change(
-        &self,
-        drive_id: Uuid,
-        subject: Subject,
-        caller_id: Uuid,
-    ) -> Result<(), DomainError> {
-        let resource = Resource::Drive(drive_id);
-        let grants = self.authz.list_grants_on_resource(resource).await?;
-
-        // `subject` must currently BE an owner — otherwise no demotion risk.
-        let subject_is_owner = grants
-            .iter()
-            .any(|g| g.subject == subject && matches!(g.role, Role::Owner));
-        if !subject_is_owner {
-            return Ok(());
-        }
-
-        let owner_count = grants
-            .iter()
-            .filter(|g| matches!(g.role, Role::Owner))
-            .count();
-        if owner_count <= 1 {
-            tracing::info!(
-                target: "audit",
-                event = "drive_membership.rejected",
-                reason = "last_owner",
-                drive_id = %drive_id,
-                caller_id = %caller_id,
-                subject_type = subject.type_str(),
-                subject_id = %subject.id(),
-                "👮🏻‍♂️ refused last-owner removal on drive {drive_id}",
-            );
-            return Err(DomainError::validation_error(
-                "A shared drive must keep at least one Owner — promote another \
-                 member to Owner first, or delete the drive.",
-            ));
-        }
-        Ok(())
-    }
+/// Audit + error for a change that would leave a shared drive without an
+/// Owner (no one could ever grant permissions again).
+fn last_owner_refused(drive_id: Uuid, subject: Subject, caller_id: Uuid) -> DomainError {
+    tracing::info!(
+        target: "audit",
+        event = "drive_membership.rejected",
+        reason = "last_owner",
+        drive_id = %drive_id,
+        caller_id = %caller_id,
+        subject_type = subject.type_str(),
+        subject_id = %subject.id(),
+        "👮🏻‍♂️ refused last-owner removal on drive {drive_id}",
+    );
+    DomainError::validation_error(
+        "A shared drive must keep at least one Owner — promote another \
+         member to Owner first, or delete the drive.",
+    )
 }

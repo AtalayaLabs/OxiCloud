@@ -301,7 +301,7 @@ Content-Type: application/json
 HTTP 200
 
 
-# 2027-01-01 — comfortably inside a 3650-day cap.
+# 2035-01-01 — comfortably inside a 3650-day cap.
 POST {{base_url}}/api/shares
 Authorization: Bearer {{admin_token}}
 Content-Type: application/json
@@ -309,7 +309,7 @@ Content-Type: application/json
   "item_id":    "{{overrider_root}}",
   "item_type":  "folder",
   "item_name":  "dpd_within_cap",
-  "expires_at": 1798761600
+  "expires_at": 2051222400
 }
 
 HTTP 201
@@ -336,7 +336,7 @@ Content-Type: application/json
   "item_id":    "{{overrider_root}}",
   "item_type":  "folder",
   "item_name":  "dpd_now_over_cap",
-  "expires_at": 1798761600
+  "expires_at": 2051222400
 }
 
 HTTP 405
@@ -501,7 +501,7 @@ HTTP 200
 jsonpath "$.max_public_link_days" == 3650
 
 
-# 2027-01-01, inside a 3650-day cap → allowed.
+# 2035-01-01, inside a 3650-day cap → allowed.
 POST {{base_url}}/api/shares
 Authorization: Bearer {{admin_token}}
 Content-Type: application/json
@@ -509,7 +509,7 @@ Content-Type: application/json
   "item_id":    "{{overrider_root}}",
   "item_type":  "folder",
   "item_name":  "dpd_cap_ok",
-  "expires_at": 1798761600
+  "expires_at": 2051222400
 }
 
 HTTP 201
@@ -538,7 +538,7 @@ Content-Type: application/json
 HTTP 405
 
 
-# Tighten to 1 day — the same 2027 request is now over.
+# Tighten to 1 day — the same 2035 request is now over.
 PATCH {{base_url}}/api/drives/{{overrider_id}}/policies
 Authorization: Bearer {{admin_token}}
 Content-Type: application/json
@@ -554,7 +554,7 @@ Content-Type: application/json
   "item_id":    "{{overrider_root}}",
   "item_type":  "folder",
   "item_name":  "dpd_cap_exceeded",
-  "expires_at": 1798761600
+  "expires_at": 2051222400
 }
 
 HTTP 405
@@ -578,7 +578,7 @@ Content-Type: application/json
   "item_id":    "{{overrider_root}}",
   "item_type":  "folder",
   "item_name":  "dpd_cap_cleared",
-  "expires_at": 1798761600
+  "expires_at": 2051222400
 }
 
 HTTP 201
@@ -590,6 +590,154 @@ DELETE {{base_url}}/api/shares/{{cap_cleared_share_id}}
 Authorization: Bearer {{admin_token}}
 
 HTTP 204
+
+
+# ── Both rules bind EDITS too (#912) ─────────────────────────
+# They used to run at creation only, so `PUT /api/shares/{id}`
+# stripped the password and set any expiry. This link predates
+# the rules.
+POST {{base_url}}/api/shares
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "item_id":   "{{overrider_root}}",
+  "item_type": "folder",
+  "item_name": "dpd_edited"
+}
+
+HTTP 201
+[Captures]
+edited_share_id: jsonpath "$.id"
+
+
+PATCH {{base_url}}/api/drives/{{overrider_id}}/policies
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "require_public_link_password": true, "max_public_link_days": 7 }
+
+HTTP 200
+
+
+# An edit that touches neither field passes: a tightened policy
+# does not lock the owner out of an older link.
+PUT {{base_url}}/api/shares/{{edited_share_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "max_downloads": 5 }
+
+HTTP 200
+[Asserts]
+jsonpath "$.has_password" == false
+
+
+PUT {{base_url}}/api/shares/{{edited_share_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "password": "LinkPwd1!" }
+
+HTTP 200
+[Asserts]
+jsonpath "$.has_password" == true
+
+
+PUT {{base_url}}/api/shares/{{edited_share_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "password": "" }
+
+HTTP 405
+[Asserts]
+jsonpath "$.message" contains "password"
+
+
+# 2099-01-01.
+PUT {{base_url}}/api/shares/{{edited_share_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "expires_at": 4070908800 }
+
+HTTP 405
+[Asserts]
+jsonpath "$.message" contains "7 days"
+
+
+# Refused means unchanged.
+GET {{base_url}}/api/shares/{{edited_share_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.has_password" == true
+jsonpath "$.expires_at" not exists
+
+
+# The same edit inside a wide cap passes.
+PATCH {{base_url}}/api/drives/{{overrider_id}}/policies
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "max_public_link_days": 36500 }
+
+HTTP 200
+
+
+PUT {{base_url}}/api/shares/{{edited_share_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "expires_at": 4070908800 }
+
+HTTP 200
+
+
+# A drive that forbids public links keeps the old ones, but an
+# edit may only tighten them.
+PATCH {{base_url}}/api/drives/{{overrider_id}}/policies
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "forbid_public_links": true }
+
+HTTP 200
+
+
+# 2100-01-01, a year later than now set.
+PUT {{base_url}}/api/shares/{{edited_share_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "expires_at": 4102444800 }
+
+HTTP 405
+[Asserts]
+jsonpath "$.message" contains "public links"
+
+
+PUT {{base_url}}/api/shares/{{edited_share_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "max_downloads": 6 }
+
+HTTP 405
+
+
+# 2098-01-01 and fewer downloads: tighter, so allowed.
+PUT {{base_url}}/api/shares/{{edited_share_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "expires_at": 4039372800, "max_downloads": 4 }
+
+HTTP 200
+
+
+DELETE {{base_url}}/api/shares/{{edited_share_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 204
+
+
+PATCH {{base_url}}/api/drives/{{overrider_id}}/policies
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "require_public_link_password": false, "max_public_link_days": null, "forbid_public_links": false }
+
+HTTP 200
 
 
 # ─────────────────────────────────────────────────────────────
@@ -797,7 +945,7 @@ Content-Type: application/json
 HTTP 201
 
 
-# CONTROL: password set, expiry 2027 — compliant with everything
+# CONTROL: password set, expiry 2035 — compliant with everything
 # Step 13 is about to turn on. Its absence from the findings is
 # what proves the scan discriminates.
 POST {{base_url}}/api/shares
@@ -808,7 +956,7 @@ Content-Type: application/json
   "item_type":  "folder",
   "item_name":  "dpd_scan_good",
   "password":   "ScanPwd1!",
-  "expires_at": 1798761600
+  "expires_at": 2051222400
 }
 
 HTTP 201

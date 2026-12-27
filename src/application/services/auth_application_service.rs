@@ -16,12 +16,14 @@ use crate::domain::entities::magic_link_token::{MagicLinkResourceKind, MagicLink
 use crate::domain::entities::session::Session;
 use crate::domain::entities::user::{User, UserFlags, UserRole};
 use crate::domain::repositories::magic_link_token_repository::MagicLinkTokenRepository;
+use crate::domain::services::authorization::Subject;
 use crate::infrastructure::repositories::pg::SessionPgRepository;
 use crate::infrastructure::repositories::pg::UserPgRepository;
 use crate::infrastructure::services::jwt_service::JwtTokenService;
 use crate::infrastructure::services::last_seen_tracker::LastSeenTracker;
 use crate::infrastructure::services::oidc_service::OidcService;
 use crate::infrastructure::services::password_hasher::Argon2PasswordHasher;
+use crate::infrastructure::services::pg_acl_engine::PgAclEngine;
 use moka::sync::Cache;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -5394,6 +5396,31 @@ impl AuthApplicationService {
             .begin()
             .await
             .map_err(|e| DomainError::internal_error("Auth", format!("begin tx: {}", e)))?;
+
+        // docs/plan/drive.md §6: a shared drive must not lose its last owner,
+        // the admin transfers it first. Personal drives go with their user.
+        let orphaned =
+            PgAclEngine::drives_losing_their_owner(&mut tx, Subject::User(user_id)).await?;
+        if !orphaned.is_empty() {
+            tracing::info!(
+                target: "audit",
+                event = "user.delete_rejected",
+                reason = "sole_drive_owner",
+                caller_id = %caller_id,
+                user_id = %user_id,
+                drives = ?orphaned,
+                "👮🏻‍♂️ delete refused: last Owner of a shared drive",
+            );
+            return Err(DomainError::new(
+                ErrorKind::Conflict,
+                "User",
+                format!(
+                    "Without this user these shared drives have no owner: {}. \
+                     Add another owner first or delete the drives.",
+                    orphaned.join(", ")
+                ),
+            ));
+        }
 
         // Hooks run inside the tx, BEFORE the user DELETE. They see the
         // row still present and can write cleanup queries against the

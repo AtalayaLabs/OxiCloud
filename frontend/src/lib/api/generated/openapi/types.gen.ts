@@ -9717,6 +9717,10 @@ export type DeleteUserErrors = {
      * Admin required
      */
     403: ApiErrorBody;
+    /**
+     * The user is the last owner of a shared drive; the message names the drives
+     */
+    409: ApiErrorBody;
 };
 
 export type DeleteUserError = DeleteUserErrors[keyof DeleteUserErrors];
@@ -13722,7 +13726,7 @@ export type CreateGrantErrors = {
      */
     404: ApiErrorBody;
     /**
-     * Drive resource: personal drives have immutable membership
+     * Refused by a drive policy, or drive resource: personal drives have immutable membership
      */
     405: ApiErrorBody;
 };
@@ -13869,7 +13873,7 @@ export type SetRoleErrors = {
      */
     404: ApiErrorBody;
     /**
-     * Drive resource: personal drives have immutable membership
+     * Refused by a drive policy, or drive resource: personal drives have immutable membership
      */
     405: ApiErrorBody;
 };
@@ -13899,9 +13903,21 @@ export type RevokeGrantData = {
 
 export type RevokeGrantErrors = {
     /**
+     * Drive resource: last owner cannot be removed
+     */
+    400: ApiErrorBody;
+    /**
+     * Caller can read the resource but may not revoke grants on it
+     */
+    403: ApiErrorBody;
+    /**
      * Caller lacks Share permission on the underlying resource
      */
     404: ApiErrorBody;
+    /**
+     * Drive resource: personal drives have immutable membership
+     */
+    405: ApiErrorBody;
 };
 
 export type RevokeGrantError = RevokeGrantErrors[keyof RevokeGrantErrors];
@@ -14083,6 +14099,10 @@ export type SubjectGroupDeleteErrors = {
      * Group not found
      */
     404: ApiErrorBody;
+    /**
+     * The group is the last owner of a shared drive; the message names the drives
+     */
+    409: ApiErrorBody;
 };
 
 export type SubjectGroupDeleteError = SubjectGroupDeleteErrors[keyof SubjectGroupDeleteErrors];
@@ -15856,6 +15876,10 @@ export type UpdateSharedLinkErrors = {
      * Share not found
      */
     404: ApiErrorBody;
+    /**
+     * Refused by the drive's public-link policy
+     */
+    405: ApiErrorBody;
 };
 
 export type UpdateSharedLinkError = UpdateSharedLinkErrors[keyof UpdateSharedLinkErrors];

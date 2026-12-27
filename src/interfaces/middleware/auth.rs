@@ -416,15 +416,30 @@ pub async fn auth_middleware(
     //
     // A malformed, expired or foreign-signed ring is simply absent — the
     // caller cannot act on the distinction, and an unreadable cookie must
-    // never break an otherwise valid user request.
-    if let Some(ring) = request
-        .headers()
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(share_ring::extract_from_cookie_header)
-        .and_then(|jwt| share_ring::verify(&state.core.config.auth.jwt_secret, jwt))
+    // never break an otherwise valid user request. One that names links whose
+    // password changed since is refused below, once no user credential is
+    // left to try.
+    let mut ring_refusal: Option<RingRefusal> = None;
+    if let Some(shares) = &state.share_service
+        && let Some(jwt) = request
+            .headers()
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(share_ring::extract_from_cookie_header)
     {
-        request.extensions_mut().insert(ShareRing(ring));
+        match shares.live_ring(jwt).await {
+            Ok(Some(ring)) if ring.shares.is_empty() => {
+                ring_refusal = Some(RingRefusal::Stale(ring.visitor_id));
+            }
+            Ok(Some(ring)) => {
+                request.extensions_mut().insert(ShareRing(ring));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "share ring: could not read link passwords");
+                ring_refusal = Some(RingRefusal::Unreadable);
+            }
+        }
     }
 
     // Borrow the Authorization header straight from the request instead of
@@ -934,7 +949,30 @@ pub async fn auth_middleware(
         return Ok(next.run(request).await);
     }
 
+    match ring_refusal {
+        // Not a 401: the visitor may well still be entitled, so ask for a
+        // retry rather than for the password.
+        Some(RingRefusal::Unreadable) => {
+            return Err(AuthError::LiveRoleIndeterminate { retryable: true });
+        }
+        Some(RingRefusal::Stale(visitor_id)) => tracing::info!(
+            target: "audit",
+            event = "share.session_rejected",
+            reason = "password_changed",
+            visitor_id = %visitor_id,
+            "👮🏻‍♂️ public link session refused: every link in it was unlocked under an old password",
+        ),
+        None => {}
+    }
     Err(AuthError::TokenNotProvided)
+}
+
+/// Why a well-signed share ring yields no session.
+enum RingRefusal {
+    /// Every entry predates its link's current password.
+    Stale(Uuid),
+    /// The current passwords could not be read.
+    Unreadable,
 }
 
 /// DAV protocol surfaces (WebDAV, CalDAV, CardDAV) authenticate over HTTP Basic.

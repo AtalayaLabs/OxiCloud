@@ -109,6 +109,18 @@ ADMIN_USER_ID=$(echo "$USERS_JSON" \
 OTHER_USER_IDS=$(echo "$USERS_JSON" \
     | jq -r --arg admin_id "$ADMIN_USER_ID" '.users[] | select(.user.id != $admin_id) | .user.id')
 
+# A user who is the last owner of a shared drive cannot be deleted, so the
+# admin takes over all of them first.
+SHARED_DRIVE_IDS=$(curl -sf -H "$AUTH" "$base_url/api/admin/drives" \
+    | jq -r '.[] | select(.kind == "shared") | .id')
+while IFS= read -r drive_id; do
+    [[ -z "$drive_id" ]] && continue
+    curl -sf -X POST -H "$AUTH" -H "Content-Type: application/json" \
+        -d "{\"subject\":{\"type\":\"user\",\"id\":\"$ADMIN_USER_ID\"},\"role\":\"owner\"}" \
+        "$base_url/api/admin/drives/$drive_id/members" >/dev/null \
+        || fail "could not grant admin Owner on shared drive $drive_id"
+done <<< "$SHARED_DRIVE_IDS"
+
 OTHER_USER_COUNT=0
 while IFS= read -r uid; do
     [[ -z "$uid" ]] && continue

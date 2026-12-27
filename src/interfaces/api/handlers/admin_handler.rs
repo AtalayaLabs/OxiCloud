@@ -1887,6 +1887,7 @@ pub async fn get_user(
         (status = 400, description = "Cannot delete own account", body = crate::interfaces::errors::ApiErrorBody),
         (status = 403, description = "Caller does not outrank the target", body = crate::interfaces::errors::ApiErrorBody),
         (status = 401, description = "Unauthorized", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 409, description = "The user is the last owner of a shared drive; the message names the drives", body = crate::interfaces::errors::ApiErrorBody),
         (status = 403, description = "Admin required", body = crate::interfaces::errors::ApiErrorBody)
     ),
     tag = "admin"

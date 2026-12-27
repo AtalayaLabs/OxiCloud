@@ -54,6 +54,8 @@
 #      NO ring; the right password does.
 #   7. The ring APPENDS — after unlocking a second share the
 #      first still works.
+#   7b. Changing a link's password locks out whoever unlocked it
+#      with the old one, on every route, until they give the new one.
 #   8. Revoking the shares kills access even though the ring
 #      still names them: authority lives in the grant, not the
 #      cookie.
@@ -768,6 +770,181 @@ HTTP 200
 GET {{base_url}}/api/files/{{inside_file_id}}/thumbnail/preview
 
 HTTP 200
+
+
+# ─────────────────────────────────────────────────────────────
+# 7b — Changing a link's password locks out whoever unlocked it
+#      with the old one (#912). Two cookies vouched for the old
+#      password: the ring, and the per-link unlock cookie, which
+#      could mint a fresh ring entry by itself.
+#
+#      The link is on the file OUTSIDE the shared folder, so no
+#      other entry in this ring can open it.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "{{username}}", "password": "{{password}}" }
+
+HTTP 200
+[Captures]
+admin_token: jsonpath "$.access_token"
+
+
+POST {{base_url}}/api/shares
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "item_id":   "{{outside_file_id}}",
+  "item_type": "file",
+  "password":  "OldPass-123!"
+}
+
+HTTP 201
+[Captures]
+rot_share_id:    jsonpath "$.id"
+rot_share_token: jsonpath "$.token"
+
+
+POST {{base_url}}/api/auth/logout
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+
+
+# CANARY — a visitor, not the admin.
+GET {{base_url}}/api/auth/me
+
+HTTP 403
+
+
+POST {{base_url}}/api/s/{{rot_share_token}}/verify
+Content-Type: application/json
+{ "password": "OldPass-123!" }
+
+HTTP 200
+
+
+GET {{base_url}}/api/files/{{outside_file_id}}
+
+HTTP 200
+
+
+GET {{base_url}}/api/files/{{outside_file_id}}/thumbnail/preview
+
+HTTP 200
+
+
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "{{username}}", "password": "{{password}}" }
+
+HTTP 200
+[Captures]
+admin_token: jsonpath "$.access_token"
+
+
+PUT {{base_url}}/api/shares/{{rot_share_id}}
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "password": "NewPass-456!" }
+
+HTTP 200
+
+
+POST {{base_url}}/api/auth/logout
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+
+
+# CANARY — a visitor, not the admin.
+GET {{base_url}}/api/auth/me
+
+HTTP 403
+
+
+# The unlock cookie still names the old password.
+GET {{base_url}}/api/s/{{rot_share_token}}
+
+HTTP 401
+[Asserts]
+jsonpath "$.requiresPassword" == true
+
+
+# Opening another link re-signs the ring; it must not renew this entry.
+GET {{base_url}}/api/s/{{open_share_token}}
+
+HTTP 200
+
+
+# 404, not 401: the ring's other links still make this a visitor.
+GET {{base_url}}/api/files/{{outside_file_id}}
+
+HTTP 404
+
+
+# The thumbnail decision was cached a moment ago.
+GET {{base_url}}/api/files/{{outside_file_id}}/thumbnail/preview
+
+HTTP 404
+
+
+# Only the changed link is affected.
+GET {{base_url}}/api/files/{{inside_file_id}}
+
+HTTP 200
+
+
+POST {{base_url}}/api/s/{{rot_share_token}}/verify
+Content-Type: application/json
+{ "password": "OldPass-123!" }
+
+HTTP 401
+
+
+# CONTROL: the new password opens it again.
+POST {{base_url}}/api/s/{{rot_share_token}}/verify
+Content-Type: application/json
+{ "password": "NewPass-456!" }
+
+HTTP 200
+
+
+GET {{base_url}}/api/files/{{outside_file_id}}
+
+HTTP 200
+
+
+GET {{base_url}}/api/files/{{outside_file_id}}/thumbnail/preview
+
+HTTP 200
+
+
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "{{username}}", "password": "{{password}}" }
+
+HTTP 200
+[Captures]
+admin_token: jsonpath "$.access_token"
+
+
+DELETE {{base_url}}/api/shares/{{rot_share_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 204
+
+
+POST {{base_url}}/api/auth/logout
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+
+
+# CANARY — a visitor, not the admin.
+GET {{base_url}}/api/auth/me
+
+HTTP 403
 
 
 # ─────────────────────────────────────────────────────────────

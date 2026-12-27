@@ -3,7 +3,7 @@ use uuid::Uuid;
 use crate::{
     application::dtos::{
         pagination::PaginatedResponseDto,
-        share_dto::{CreateShareDto, ShareDto, UpdateShareDto},
+        share_dto::{CreateShareDto, ShareDto, UnlockedShare, UpdateShareDto},
     },
     common::errors::DomainError,
     domain::entities::share::ShareItemType,
@@ -51,13 +51,13 @@ pub trait ShareUseCase: Send + Sync + 'static {
     ) -> Result<PaginatedResponseDto<ShareDto>, DomainError>;
 
     /// Verify a password for a password-protected shared link.
-    /// On success, returns the full share metadata (`ShareDto`).
+    /// On success, returns the share and the password version it was opened under.
     /// On failure (wrong password), returns `AccessDenied`.
     async fn verify_shared_link_password(
         &self,
         token: &str,
         password: &str,
-    ) -> Result<ShareDto, DomainError>;
+    ) -> Result<UnlockedShare, DomainError>;
 
     /// Register an access to a shared link
     async fn register_shared_link_access(&self, token: &str) -> Result<(), DomainError>;

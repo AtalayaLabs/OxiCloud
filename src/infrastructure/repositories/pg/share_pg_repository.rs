@@ -23,6 +23,31 @@ impl SharePgRepository {
         Self { db_pool }
     }
 
+    /// Password hashes of the given links. An unknown id has no row.
+    pub async fn password_hashes(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, Option<String>)>, DomainError> {
+        sqlx::query_as("SELECT id, password_hash FROM storage.shares WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_all(&*self.db_pool)
+            .await
+            .map_err(|e| DomainError::internal_error("Share", format!("password lookup: {e}")))
+    }
+
+    /// Whether the link behind a `Subject::Token` has a password. `false`
+    /// for an unknown id, so a rule requiring one fails closed.
+    pub async fn has_password(&self, share_id: Uuid) -> Result<bool, DomainError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM storage.shares
+              WHERE id = $1 AND password_hash IS NOT NULL)",
+        )
+        .bind(share_id)
+        .fetch_one(&*self.db_pool)
+        .await
+        .map_err(|e| DomainError::internal_error("Share", format!("password lookup: {e}")))
+    }
+
     /// Creates a stub instance for testing — never hits PG.
     #[cfg(test)]
     pub fn new_stub() -> Self {
