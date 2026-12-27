@@ -746,6 +746,7 @@ HURL_FILES=( \
   "$API_DIR/chunked_upload_source_mtime.hurl" \
   "$API_DIR/webdav_drive_root.hurl" \
   "$API_DIR/webdav_permissions.hurl" \
+  "$API_DIR/webdav_lock_isolation.hurl" \
   "$API_DIR/webdav_nested_move_cascade.hurl" \
   "$API_DIR/webdav_move_copy_overwrite_regression.hurl" \
   "$API_DIR/nfc_normalization.hurl" \

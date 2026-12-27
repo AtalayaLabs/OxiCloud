@@ -474,6 +474,7 @@ impl FileUploadService {
                 source_modified_at,
                 caller_id,
                 expected_hash,
+                None,
             )
             .await?;
         // The file maps to a different blob now — stale cached content must
@@ -895,6 +896,10 @@ impl FileUploadUseCase for FileUploadService {
             StreamingTarget::Overwrite(file) => {
                 let old_size = file.size();
                 let file_id = file.id().to_string();
+                let refreshed_mime_type = (old_size == 0
+                    && !crate::common::mime_detect::is_generic_mime(content_type)
+                    && content_type != file.mime_type())
+                .then_some(content_type);
                 let (new_hash, updated_at) = self
                     .file_write
                     .update_file_content_with_blob(
@@ -904,6 +909,7 @@ impl FileUploadUseCase for FileUploadService {
                         modified_at,
                         caller_id,
                         expected_hash,
+                        refreshed_mime_type,
                     )
                     .await?;
                 // Invalidate content cache — file content has changed.
@@ -915,12 +921,15 @@ impl FileUploadUseCase for FileUploadService {
                 // what we already know, at one extra round-trip per overwrite
                 // (WebDAV sync clients overwrite constantly).
                 let parts = file.into_parts();
+                let effective_mime_type = refreshed_mime_type
+                    .map(str::to_string)
+                    .unwrap_or(parts.mime_type);
                 let updated = crate::domain::entities::file::File::with_timestamps_and_blob_hash(
                     parts.id,
                     parts.name,
                     parts.storage_path,
                     blob.size,
-                    parts.mime_type,
+                    effective_mime_type,
                     parts.folder_id,
                     parts.created_at,
                     updated_at as u64,

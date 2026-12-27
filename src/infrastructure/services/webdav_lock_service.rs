@@ -7,8 +7,8 @@
 //! leave thousands of orphaned timers pinned in the runtime. Two caches are
 //! maintained:
 //!
-//! - `by_path`  : path → `LockEntry`  (source of truth; precise per-lock TTL)
-//! - `by_token` : token → path        (reverse index for UNLOCK / refresh)
+//! - `by_path`  : `(drive_id, path)` → `LockEntry`  (source of truth; precise per-lock TTL)
+//! - `by_token` : token → `(drive_id, path)`        (reverse index for UNLOCK / refresh)
 //!
 //! `by_path` carries the exact per-lock TTL via `Expiry`; `by_token` keeps a
 //! 24 h backstop TTL. A reverse-index entry that outlives its lock is
@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use subtle::ConstantTimeEq;
+use uuid::Uuid;
 
 use crate::application::adapters::webdav_adapter::{LockInfo, LockScope};
 
@@ -45,10 +46,32 @@ const DEFAULT_LOCK_TIMEOUT_SECS: u64 = 1800; // 30 minutes
 /// Absolute maximum TTL a client may request.
 const MAX_LOCK_TIMEOUT_SECS: u64 = 86_400; // 24 hours
 
+/// Composite key scoping a WebDAV lock to one drive and its drive-relative
+/// DB path.
+///
+/// Every user's personal drive shares the same relative path prefix (e.g.
+/// `"Personal/notes.md"`), so keying by path alone lets one user's lock
+/// block writes to the same path in every other user's drive (#915).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LockKey {
+    pub drive_id: Uuid,
+    pub path: String,
+}
+
+impl LockKey {
+    pub fn new(drive_id: Uuid, path: impl Into<String>) -> Self {
+        Self {
+            drive_id,
+            path: path.into(),
+        }
+    }
+}
+
 /// A stored lock entry.
 #[derive(Clone, Debug)]
 pub struct LockEntry {
     pub info: LockInfo,
+    pub drive_id: Uuid,
     pub path: String,
     /// The user who acquired the lock. `None` for entries seeded by
     /// unit tests or refresh paths that don't carry a caller (the
@@ -57,7 +80,25 @@ pub struct LockEntry {
     /// §9.11's "MUST be requested by the owner" rule for UNLOCK is
     /// enforced by comparing this against the caller in
     /// `handle_unlock`.
-    pub caller_user_id: Option<uuid::Uuid>,
+    pub caller_user_id: Option<Uuid>,
+}
+
+impl LockEntry {
+    /// Returns `true` if this lock covers `(drive_id, path)` — either
+    /// directly or via a `Depth: infinity` collection lock on an ancestor
+    /// within the same drive (RFC 4918 §6.1 / §9.10.2).
+    pub fn covers(&self, drive_id: Uuid, path: &str) -> bool {
+        if self.drive_id != drive_id {
+            return false;
+        }
+        if self.path == path {
+            return true;
+        }
+        self.info.depth.eq_ignore_ascii_case("infinity")
+            && path
+                .strip_prefix(&self.path)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
 }
 
 /// Per-entry expiration policy for the `by_path` cache.
@@ -69,10 +110,10 @@ pub struct LockEntry {
 /// duration untouched).
 struct LockExpiry;
 
-impl moka::Expiry<String, LockEntry> for LockExpiry {
+impl moka::Expiry<LockKey, LockEntry> for LockExpiry {
     fn expire_after_create(
         &self,
-        _path: &String,
+        _key: &LockKey,
         entry: &LockEntry,
         _created_at: Instant,
     ) -> Option<Duration> {
@@ -83,7 +124,7 @@ impl moka::Expiry<String, LockEntry> for LockExpiry {
 
     fn expire_after_update(
         &self,
-        _path: &String,
+        _key: &LockKey,
         entry: &LockEntry,
         _updated_at: Instant,
         _remaining: Option<Duration>,
@@ -99,10 +140,10 @@ impl moka::Expiry<String, LockEntry> for LockExpiry {
 /// Uses Moka's `sync::Cache` — lock-free (sharded) reads, bounded size,
 /// and per-entry TTL via `policy::Expiry`.
 pub struct WebDavLockStore {
-    /// path → `LockEntry`
-    by_path: moka::sync::Cache<String, LockEntry>,
-    /// token → path (reverse index)
-    by_token: moka::sync::Cache<String, String>,
+    /// `(drive_id, path)` → `LockEntry`
+    by_path: moka::sync::Cache<LockKey, LockEntry>,
+    /// token → `(drive_id, path)` (reverse index)
+    by_token: moka::sync::Cache<String, LockKey>,
 }
 
 impl WebDavLockStore {
@@ -130,19 +171,23 @@ impl WebDavLockStore {
 
     // ── Public API ──────────────────────────────────────────────
 
-    /// Attempt to acquire a lock on `path`.
+    /// Attempt to acquire a lock on `(drive_id, path)`.
     ///
     /// Returns `Ok(LockEntry)` on success, or `Err(existing)` when:
-    /// - The existing lock is exclusive (blocks any new lock), or
-    /// - The new lock is exclusive and any lock already exists (RFC 4918 §7.8).
+    /// - The existing lock on `(drive_id, path)` or a `Depth: infinity`
+    ///   ancestor in the same drive is exclusive (blocks any new lock), or
+    /// - The new lock is exclusive and any conflicting lock already exists
+    ///   (RFC 4918 §6.1 / §7.8).
     #[allow(clippy::result_large_err)]
     pub fn acquire(
         &self,
+        drive_id: Uuid,
         path: &str,
         info: LockInfo,
-        caller_user_id: Option<uuid::Uuid>,
+        caller_user_id: Option<Uuid>,
     ) -> Result<LockEntry, LockEntry> {
-        if let Some(existing) = self.by_path.get(path) {
+        let key = LockKey::new(drive_id, path);
+        if let Some(existing) = self.by_path.get(&key) {
             // Exclusive existing lock → blocks everything.
             // New exclusive lock → blocked by any existing lock (shared or exclusive).
             if existing.info.scope == LockScope::Exclusive || info.scope == LockScope::Exclusive {
@@ -153,25 +198,33 @@ impl WebDavLockStore {
             // Register the new token only in the reverse index so UNLOCK works.
             let entry = LockEntry {
                 info,
+                drive_id,
                 path: path.to_owned(),
                 caller_user_id,
             };
-            self.by_token
-                .insert(entry.info.token.clone(), path.to_owned());
+            self.by_token.insert(entry.info.token.clone(), key);
             return Ok(entry);
+        }
+
+        // RFC 4918 §6.1: a Depth: infinity lock on an ancestor collection
+        // within the same drive covers descendant members too.
+        if let Some(ancestor) = self.find_ancestor_infinity_lock(drive_id, path)
+            && (ancestor.info.scope == LockScope::Exclusive || info.scope == LockScope::Exclusive)
+        {
+            return Err(ancestor);
         }
 
         let entry = LockEntry {
             info,
+            drive_id,
             path: path.to_owned(),
             caller_user_id,
         };
 
         // `LockExpiry` derives the TTL from `entry.info.timeout` on insert —
         // no spawned timer needed.
-        self.by_path.insert(path.to_owned(), entry.clone());
-        self.by_token
-            .insert(entry.info.token.clone(), path.to_owned());
+        self.by_path.insert(key.clone(), entry.clone());
+        self.by_token.insert(entry.info.token.clone(), key);
 
         Ok(entry)
     }
@@ -181,8 +234,8 @@ impl WebDavLockStore {
     /// Returns `Some(LockEntry)` with updated timeout, or `None` if the token
     /// is unknown (expired or never existed).
     pub fn refresh(&self, token: &str, new_timeout: Option<&str>) -> Option<LockEntry> {
-        let path = self.by_token.get(token)?;
-        let mut entry = self.by_path.get(&path)?;
+        let key = self.by_token.get(token)?;
+        let mut entry = self.by_path.get(&key)?;
 
         if !ct_str_eq(&entry.info.token, token) {
             return None; // token mismatch — lock was replaced
@@ -193,8 +246,8 @@ impl WebDavLockStore {
         // from it on re-insert (Moka fires `expire_after_update`).
         entry.info.timeout = Some(format!("Second-{}", ttl.as_secs()));
 
-        self.by_path.insert(path.clone(), entry.clone());
-        self.by_token.insert(token.to_owned(), path.clone());
+        self.by_path.insert(key.clone(), entry.clone());
+        self.by_token.insert(token.to_owned(), key);
 
         Some(entry)
     }
@@ -203,12 +256,12 @@ impl WebDavLockStore {
     ///
     /// Returns `true` if the lock existed and was removed.
     pub fn release(&self, token: &str) -> bool {
-        if let Some(path) = self.by_token.get(token) {
+        if let Some(key) = self.by_token.get(token) {
             // Only remove from by_path if the token still matches
-            if let Some(entry) = self.by_path.get(&path)
+            if let Some(entry) = self.by_path.get(&key)
                 && ct_str_eq(&entry.info.token, token)
             {
-                self.by_path.invalidate(&path);
+                self.by_path.invalidate(&key);
             }
             self.by_token.invalidate(token);
             true
@@ -217,15 +270,41 @@ impl WebDavLockStore {
         }
     }
 
-    /// Look up a lock by resource path.
-    pub fn get_by_path(&self, path: &str) -> Option<LockEntry> {
-        self.by_path.get(path)
+    /// Look up a lock by exact `(drive_id, path)`.
+    pub fn get_by_path(&self, drive_id: Uuid, path: &str) -> Option<LockEntry> {
+        self.by_path.get(&LockKey::new(drive_id, path))
+    }
+
+    /// Walk up parent collections within `drive_id` looking for a
+    /// `Depth: infinity` lock (RFC 4918 §6.1).
+    pub fn find_ancestor_infinity_lock(&self, drive_id: Uuid, path: &str) -> Option<LockEntry> {
+        let mut p = path;
+        loop {
+            let idx = p.rfind('/')?;
+            p = &p[..idx];
+            if p.is_empty() {
+                return None;
+            }
+            if let Some(e) = self.get_by_path(drive_id, p)
+                && e.info.depth.eq_ignore_ascii_case("infinity")
+            {
+                return Some(e);
+            }
+        }
+    }
+
+    /// Look up the effective lock covering `(drive_id, path)`: either an
+    /// exact lock on the resource itself or a `Depth: infinity` lock on an
+    /// ancestor collection within the same drive.
+    pub fn get_effective_lock(&self, drive_id: Uuid, path: &str) -> Option<LockEntry> {
+        self.get_by_path(drive_id, path)
+            .or_else(|| self.find_ancestor_infinity_lock(drive_id, path))
     }
 
     /// Look up a lock by token.
     pub fn get_by_token(&self, token: &str) -> Option<LockEntry> {
-        let path = self.by_token.get(token)?;
-        self.by_path.get(&path)
+        let key = self.by_token.get(token)?;
+        self.by_path.get(&key)
     }
 
     // ── Helpers ─────────────────────────────────────────────────
@@ -272,21 +351,31 @@ mod tests {
     use crate::application::adapters::webdav_adapter::LockType;
     use moka::Expiry;
 
-    fn lock_info(token: &str, timeout: Option<&str>, scope: LockScope) -> LockInfo {
+    fn lock_info_with_depth(
+        token: &str,
+        timeout: Option<&str>,
+        scope: LockScope,
+        depth: &str,
+    ) -> LockInfo {
         LockInfo {
             token: token.to_owned(),
             owner: Some("tester".to_owned()),
-            depth: "0".to_owned(),
+            depth: depth.to_owned(),
             timeout: timeout.map(str::to_owned),
             scope,
             type_: LockType::Write,
         }
     }
 
-    fn entry(token: &str, timeout: Option<&str>) -> LockEntry {
+    fn lock_info(token: &str, timeout: Option<&str>, scope: LockScope) -> LockInfo {
+        lock_info_with_depth(token, timeout, scope, "0")
+    }
+
+    fn entry(drive_id: Uuid, token: &str, timeout: Option<&str>) -> LockEntry {
         LockEntry {
             info: lock_info(token, timeout, LockScope::Exclusive),
-            path: "/file.txt".to_owned(),
+            drive_id,
+            path: "Personal/file.txt".to_owned(),
             caller_user_id: None,
         }
     }
@@ -294,10 +383,11 @@ mod tests {
     #[test]
     fn expiry_uses_per_entry_timeout() {
         let now = Instant::now();
-        let key = "/file.txt".to_owned();
+        let drive_id = Uuid::new_v4();
+        let key = LockKey::new(drive_id, "Personal/file.txt");
 
         // Explicit Second-NNN → that exact duration.
-        let e = entry("t", Some("Second-300"));
+        let e = entry(drive_id, "t", Some("Second-300"));
         assert_eq!(
             LockExpiry.expire_after_create(&key, &e, now),
             Some(Duration::from_secs(300))
@@ -312,22 +402,23 @@ mod tests {
     #[test]
     fn expiry_clamps_infinite_and_defaults_none() {
         let now = Instant::now();
-        let key = "/file.txt".to_owned();
+        let drive_id = Uuid::new_v4();
+        let key = LockKey::new(drive_id, "Personal/file.txt");
 
-        let infinite = entry("t", Some("Infinite"));
+        let infinite = entry(drive_id, "t", Some("Infinite"));
         assert_eq!(
             LockExpiry.expire_after_create(&key, &infinite, now),
             Some(Duration::from_secs(MAX_LOCK_TIMEOUT_SECS))
         );
 
-        let none = entry("t", None);
+        let none = entry(drive_id, "t", None);
         assert_eq!(
             LockExpiry.expire_after_create(&key, &none, now),
             Some(Duration::from_secs(DEFAULT_LOCK_TIMEOUT_SECS))
         );
 
         // Over-large requests are clamped to the maximum.
-        let huge = entry("t", Some("Second-999999999"));
+        let huge = entry(drive_id, "t", Some("Second-999999999"));
         assert_eq!(
             LockExpiry.expire_after_create(&key, &huge, now),
             Some(Duration::from_secs(MAX_LOCK_TIMEOUT_SECS))
@@ -337,23 +428,29 @@ mod tests {
     #[test]
     fn acquire_get_release_roundtrip() {
         let store = WebDavLockStore::new(16);
+        let drive_id = Uuid::new_v4();
         let info = lock_info("urn:token-1", Some("Second-600"), LockScope::Exclusive);
 
-        let acquired = store.acquire("/a.txt", info, None).expect("acquire");
+        let acquired = store
+            .acquire(drive_id, "Personal/a.txt", info, None)
+            .expect("acquire");
         assert_eq!(acquired.info.token, "urn:token-1");
+        assert_eq!(acquired.drive_id, drive_id);
 
         // Resolvable by both indexes.
         assert_eq!(
-            store.get_by_path("/a.txt").map(|e| e.info.token.clone()),
+            store
+                .get_by_path(drive_id, "Personal/a.txt")
+                .map(|e| e.info.token.clone()),
             Some("urn:token-1".to_owned())
         );
         assert_eq!(
             store.get_by_token("urn:token-1").map(|e| e.path.clone()),
-            Some("/a.txt".to_owned())
+            Some("Personal/a.txt".to_owned())
         );
 
         assert!(store.release("urn:token-1"));
-        assert!(store.get_by_path("/a.txt").is_none());
+        assert!(store.get_by_path(drive_id, "Personal/a.txt").is_none());
         assert!(store.get_by_token("urn:token-1").is_none());
         // Releasing an unknown token reports nothing removed.
         assert!(!store.release("urn:token-1"));
@@ -362,16 +459,19 @@ mod tests {
     #[test]
     fn exclusive_lock_conflicts() {
         let store = WebDavLockStore::new(16);
+        let drive_id = Uuid::new_v4();
         store
             .acquire(
-                "/a.txt",
+                drive_id,
+                "Personal/a.txt",
                 lock_info("urn:token-1", Some("Second-600"), LockScope::Exclusive),
                 None,
             )
             .expect("first acquire");
 
         let conflict = store.acquire(
-            "/a.txt",
+            drive_id,
+            "Personal/a.txt",
             lock_info("urn:token-2", Some("Second-600"), LockScope::Exclusive),
             None,
         );
@@ -383,9 +483,11 @@ mod tests {
     #[test]
     fn refresh_normalizes_timeout_and_keeps_lock() {
         let store = WebDavLockStore::new(16);
+        let drive_id = Uuid::new_v4();
         store
             .acquire(
-                "/a.txt",
+                drive_id,
+                "Personal/a.txt",
                 lock_info("urn:token-1", Some("Infinite"), LockScope::Exclusive),
                 None,
             )
@@ -400,5 +502,147 @@ mod tests {
 
         // Refreshing an unknown token yields None.
         assert!(store.refresh("urn:unknown", Some("Second-120")).is_none());
+    }
+
+    // #915: Locks used to be keyed by bare DB path (`"Personal/lk.txt"`),
+    // which repeats across every user's personal drive so one user locking a
+    // file blocked writes to the same relative path in every other user's
+    // drive. Pin that identical paths in different drives stay independent.
+    #[test]
+    fn same_path_in_different_drives_is_isolated() {
+        let store = WebDavLockStore::new(16);
+        let drive_a = Uuid::new_v4();
+        let drive_b = Uuid::new_v4();
+
+        store
+            .acquire(
+                drive_a,
+                "Personal/lk.txt",
+                lock_info("urn:token-a", Some("Second-600"), LockScope::Exclusive),
+                None,
+            )
+            .expect("drive A acquires");
+
+        // Drive B sees no lock on its own "Personal/lk.txt" and can lock it too.
+        assert!(
+            store
+                .get_effective_lock(drive_b, "Personal/lk.txt")
+                .is_none()
+        );
+        store
+            .acquire(
+                drive_b,
+                "Personal/lk.txt",
+                lock_info("urn:token-b", Some("Second-600"), LockScope::Exclusive),
+                None,
+            )
+            .expect("drive B acquires independently");
+
+        assert_eq!(
+            store
+                .get_by_path(drive_a, "Personal/lk.txt")
+                .map(|e| e.info.token),
+            Some("urn:token-a".to_owned())
+        );
+        assert_eq!(
+            store
+                .get_by_path(drive_b, "Personal/lk.txt")
+                .map(|e| e.info.token),
+            Some("urn:token-b".to_owned())
+        );
+
+        // Releasing drive A's lock must not touch drive B's lock.
+        assert!(store.release("urn:token-a"));
+        assert!(store.get_by_path(drive_a, "Personal/lk.txt").is_none());
+        assert_eq!(
+            store
+                .get_by_path(drive_b, "Personal/lk.txt")
+                .map(|e| e.info.token),
+            Some("urn:token-b".to_owned())
+        );
+    }
+
+    // #915: Depth: infinity collection locks (including drive-root locks on
+    // `"Personal"`) must cover descendants in the same drive and never bleed
+    // into another drive with the same folder prefix.
+    #[test]
+    fn ancestor_infinity_lock_is_scoped_to_its_drive() {
+        let store = WebDavLockStore::new(16);
+        let drive_a = Uuid::new_v4();
+        let drive_b = Uuid::new_v4();
+
+        store
+            .acquire(
+                drive_a,
+                "Personal",
+                lock_info_with_depth(
+                    "urn:root-a",
+                    Some("Second-600"),
+                    LockScope::Exclusive,
+                    "infinity",
+                ),
+                None,
+            )
+            .expect("drive A root lock");
+
+        // Descendant in drive A is covered and conflicts with a new exclusive lock.
+        assert_eq!(
+            store
+                .get_effective_lock(drive_a, "Personal/docs/notes.md")
+                .map(|e| e.info.token),
+            Some("urn:root-a".to_owned())
+        );
+        assert!(
+            store
+                .acquire(
+                    drive_a,
+                    "Personal/docs/notes.md",
+                    lock_info("urn:child-a", Some("Second-600"), LockScope::Exclusive),
+                    None,
+                )
+                .is_err()
+        );
+
+        // Descendant in drive B is completely unaffected.
+        assert!(
+            store
+                .get_effective_lock(drive_b, "Personal/docs/notes.md")
+                .is_none()
+        );
+        store
+            .acquire(
+                drive_b,
+                "Personal/docs/notes.md",
+                lock_info("urn:child-b", Some("Second-600"), LockScope::Exclusive),
+                None,
+            )
+            .expect("drive B descendant acquires");
+    }
+
+    #[test]
+    fn lock_entry_covers_checks_drive_and_segment_boundary() {
+        let drive_a = Uuid::new_v4();
+        let drive_b = Uuid::new_v4();
+
+        let inf_entry = LockEntry {
+            info: lock_info_with_depth("urn:inf", None, LockScope::Exclusive, "infinity"),
+            drive_id: drive_a,
+            path: "Personal/dir".to_owned(),
+            caller_user_id: None,
+        };
+        assert!(inf_entry.covers(drive_a, "Personal/dir"));
+        assert!(inf_entry.covers(drive_a, "Personal/dir/sub.txt"));
+        assert!(!inf_entry.covers(drive_a, "Personal/dir2/sub.txt"));
+        assert!(!inf_entry.covers(drive_b, "Personal/dir"));
+        assert!(!inf_entry.covers(drive_b, "Personal/dir/sub.txt"));
+
+        let depth0_entry = LockEntry {
+            info: lock_info_with_depth("urn:d0", None, LockScope::Exclusive, "0"),
+            drive_id: drive_a,
+            path: "Personal/dir".to_owned(),
+            caller_user_id: None,
+        };
+        assert!(depth0_entry.covers(drive_a, "Personal/dir"));
+        assert!(!depth0_entry.covers(drive_a, "Personal/dir/sub.txt"));
     }
 }

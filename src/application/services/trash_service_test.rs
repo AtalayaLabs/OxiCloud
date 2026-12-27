@@ -569,6 +569,7 @@ impl FileWritePort for MockFileRepository {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn update_file_content_with_blob(
         &self,
         _file_id: &str,
@@ -577,6 +578,7 @@ impl FileWritePort for MockFileRepository {
         _modified_at: Option<i64>,
         _caller_id: Uuid,
         _expected_hash: Option<&str>,
+        _new_mime_type: Option<&str>,
     ) -> std::result::Result<(String, i64), DomainError> {
         Ok((String::new(), 0))
     }
