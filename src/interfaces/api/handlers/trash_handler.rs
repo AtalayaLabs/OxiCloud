@@ -320,13 +320,18 @@ pub async fn empty_trash(
     let result = trash_service.empty_trash(auth_user.id).await;
 
     match result {
-        Ok(_) => {
-            debug!("Trash emptied successfully");
+        Ok(skipped_drives) => {
+            debug!("Trash emptied, {skipped_drives} read-only drive(s) skipped");
             (
                 StatusCode::OK,
                 Json(json!({
                     "success": true,
-                    "message": "Trash emptied successfully"
+                    "message": if skipped_drives == 0 {
+                        "Trash emptied successfully"
+                    } else {
+                        "Trash emptied, except in read-only drives"
+                    },
+                    "skipped_drives": skipped_drives
                 })),
             )
                 .into_response()

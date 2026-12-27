@@ -298,12 +298,13 @@ where
         }
     }
 
-    async fn empty_trash(&self, user_id: Uuid) -> Result<()> {
+    async fn empty_trash(&self, user_id: Uuid) -> Result<usize> {
         // Test mock — treats `user_id` as a stand-in for the single accessible
         // drive (the mock storage is single-user / single-drive). The
         // production `TrashService::empty_trash` resolves the real drive set
         // via `drive_repo.list_for_subjects` + role-bundle filter.
-        self.trash_repository.clear_trash(&[user_id]).await
+        self.trash_repository.clear_trash(&[user_id]).await?;
+        Ok(0)
     }
 
     async fn empty_trash_for_drive(&self, _user_id: Uuid, drive_id: Uuid) -> Result<()> {

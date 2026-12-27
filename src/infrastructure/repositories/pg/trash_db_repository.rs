@@ -216,21 +216,32 @@ impl TrashRepository for TrashDbRepository {
         if drive_ids.is_empty() {
             return Ok(());
         }
-        // Delete all trashed files in the given drives.
-        sqlx::query("DELETE FROM storage.files WHERE drive_id = ANY($1) AND is_trashed = TRUE")
-            .bind(drive_ids)
-            .execute(self.pool.as_ref())
-            .await
-            .map_err(|e| DomainError::internal_error("TrashDb", format!("clear files: {e}")))?;
+        // Delete all trashed files in the given drives. The freeze is asked for
+        // again here because it may land after the caller's check.
+        sqlx::query(
+            "DELETE FROM storage.files
+              WHERE drive_id = ANY($1) AND is_trashed = TRUE
+                AND drive_id NOT IN (SELECT id FROM storage.drives_effective
+                                      WHERE (effective_policies->>'read_only')::boolean)",
+        )
+        .bind(drive_ids)
+        .execute(self.pool.as_ref())
+        .await
+        .map_err(|e| DomainError::internal_error("TrashDb", format!("clear files: {e}")))?;
 
         // Delete all trashed folders in the given drives. FK ON DELETE CASCADE
         // sweeps descendant rows; the `trg_files_decrement_blob_ref` trigger
         // handles blob refcount drops automatically.
-        sqlx::query("DELETE FROM storage.folders WHERE drive_id = ANY($1) AND is_trashed = TRUE")
-            .bind(drive_ids)
-            .execute(self.pool.as_ref())
-            .await
-            .map_err(|e| DomainError::internal_error("TrashDb", format!("clear folders: {e}")))?;
+        sqlx::query(
+            "DELETE FROM storage.folders
+              WHERE drive_id = ANY($1) AND is_trashed = TRUE
+                AND drive_id NOT IN (SELECT id FROM storage.drives_effective
+                                      WHERE (effective_policies->>'read_only')::boolean)",
+        )
+        .bind(drive_ids)
+        .execute(self.pool.as_ref())
+        .await
+        .map_err(|e| DomainError::internal_error("TrashDb", format!("clear folders: {e}")))?;
 
         Ok(())
     }
@@ -240,7 +251,10 @@ impl TrashRepository for TrashDbRepository {
             return Ok(Vec::new());
         }
         let rows = sqlx::query_scalar::<_, String>(
-            "SELECT id::text FROM storage.files WHERE drive_id = ANY($1) AND is_trashed = TRUE",
+            "SELECT id::text FROM storage.files
+              WHERE drive_id = ANY($1) AND is_trashed = TRUE
+                AND drive_id NOT IN (SELECT id FROM storage.drives_effective
+                                      WHERE (effective_policies->>'read_only')::boolean)",
         )
         .bind(drive_ids)
         .fetch_all(self.pool.as_ref())
