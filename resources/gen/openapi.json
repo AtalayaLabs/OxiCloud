@@ -16840,6 +16840,16 @@
               }
             }
           },
+          "403": {
+            "description": "The caller may no longer share the item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Share not found",
             "content": {
