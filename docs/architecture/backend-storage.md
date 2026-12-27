@@ -167,14 +167,14 @@ extensible without a magic-byte rewrite.
 
 Deployments that predate the key-rotation implementation have blobs
 on disk with no `OXCPT` header — the pipeline calls these `Legacy`
-format. Reads try to
-decrypt with each pair-list key; if all fail, a last-resort branch
-computes `BLAKE3(raw_bytes)` and returns the bytes as plaintext iff
-the digest matches the expected hash. Zero-false-positive by
-construction (content-addressable proof). Emits
+format. Reads compute `BLAKE3(raw_bytes)` first and return the bytes as
+plaintext iff the digest matches the expected hash; otherwise they try
+every key in the pair-list, whatever the head is. Zero-false-positive by
+construction (content-addressable proof). Blobs written up to v0.5 are
+named by their SHA-256, which is accepted last. Emits
 `encryption.legacy_plaintext_rescued` audit lines so operators can
 spot which blobs still need re-writing. See
-`encrypted_blob_backend.rs::read_dispatch` last branch.
+`encrypted_blob_backend.rs::read_dispatch`.
 
 The rescue is transparent — downloads, thumbnails, consistency
 checks, and rotation all benefit. The first time `backend_rotate`

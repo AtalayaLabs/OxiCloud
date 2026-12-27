@@ -44,9 +44,9 @@
 //! Reads check the first 5 bytes:
 //!
 //! * `"OXCPT"` → v1 path (version + key_fp lookup + AEAD or raw).
-//! * anything else → **legacy path** — try `head_cipher` (if any)
-//!   as an AES-GCM decode over the pre-v1 shape
-//!   `[nonce][ciphertext][tag]`; otherwise return raw bytes.
+//! * anything else → **legacy path** — the content itself if it matches
+//!   the hash, else the pre-v1 AES-GCM shape `[nonce][ciphertext][tag]`
+//!   under any configured key, else an error.
 //!
 //! Collision probability: 2⁻⁴⁰ per blob for random legacy bytes to
 //! start with `"OXCPT"`. If it happens, subsequent version / key_fp
@@ -87,6 +87,7 @@ use std::pin::Pin;
 use aes_gcm::aead::{AeadInPlace, KeyInit, OsRng};
 use aes_gcm::{AeadCore, Aes256Gcm, Nonce};
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::fs;
 
@@ -307,19 +308,10 @@ impl EncryptedBlobBackend {
         let format = BlobFormat::classify(&raw);
         let pairs = self.pairs.clone();
         let fp_ciphers = self.fp_ciphers.clone();
-        let head_cipher = self.head_cipher.clone();
-        let head_key_fp = self.head_key_fp;
         let hash_owned = hash.to_string();
         let len = raw.len();
         let plaintext = offload_crypto(len, move || {
-            read_dispatch(
-                &pairs,
-                &fp_ciphers,
-                head_cipher.as_deref(),
-                head_key_fp,
-                &hash_owned,
-                raw,
-            )
+            read_dispatch(&pairs, &fp_ciphers, &hash_owned, raw)
         })
         .await?;
         Ok((plaintext, format))
@@ -482,117 +474,64 @@ fn write_plaintext_v1(data: &[u8]) -> Bytes {
 ///   * else `key_fp` lookup in `fp_ciphers` → AEAD decrypt over
 ///     the post-header body.
 /// * anything else → **legacy path**:
-///   * `head_cipher = Some` → AES-GCM decrypt attempts, head-first,
-///     then every OTHER real-cipher pair in the wrapper's list.
-///     Head-first is the fast path (pre-v1 world used exactly one
-///     key which becomes head on upgrade, so it's the correct key
-///     for legacy blobs the first time you rotate). The extra
-///     fallbacks cover post-rotation scenarios where an operator
-///     restores a pre-v1 backup encrypted under a now-non-head
-///     pair — that blob was encrypted with K1 but head is now K2;
-///     without the fallback the read would fail with tag error
-///     even though K1 is still in the pair-list. Each failed tag
-///     check is microseconds — bounded by the pair count (1-3 in
-///     practice).
-///   * `head_cipher = None` → return raw bytes (pre-K2 plaintext
-///     deployment).
+///   the content itself if it matches the hash, else whatever a configured
+///   key opens, head first, whichever cipher the head has. The other keys
+///   cover a restored pre-v1 backup.
 ///
 /// Never falls through silently: every failure returns a distinct
 /// typed error (`UnsupportedBlobVersion`, `NoKeyForBlob`, AEAD tag
 /// failure). Random legacy bytes matching `OXCPT` (2⁻⁴⁰) fail the
 /// subsequent version/key_fp check with a hard error, not silent
-/// garbage.
+/// garbage. Bytes that are neither the content nor openable are an error:
+/// served as content, a rotate or migration would store them as such.
 fn read_dispatch(
     pairs: &[KeyPair],
     fp_ciphers: &HashMap<[u8; KEY_FP_SIZE], Arc<Aes256Gcm>>,
-    head_cipher: Option<&Aes256Gcm>,
-    head_key_fp: [u8; KEY_FP_SIZE],
     expected_hash: &str,
-    encrypted: Vec<u8>,
+    stored: Vec<u8>,
 ) -> Result<Bytes, DomainError> {
-    if encrypted.len() >= 5 && &encrypted[..5] == OXCPT_MAGIC {
-        return read_v1(fp_ciphers, encrypted);
+    if stored.starts_with(OXCPT_MAGIC) {
+        return read_v1(fp_ciphers, stored);
     }
-    match head_cipher {
-        Some(head) => {
-            // Fast path: try the head pair first. This is the
-            // pre-v1-upgrade case (single key = head; correct by
-            // construction) and the most common case even
-            // post-rotation (head was head just before the operator
-            // rotated it to a new pair).
-            if let Ok(pt) = decrypt_aead_in_place(head, encrypted.clone()) {
-                return Ok(pt);
-            }
-            // Fallback: try every other real-cipher pair in
-            // list order — oldest → newest. Legacy blobs are OLD
-            // by definition (pre-K2, no header), so an older pair
-            // is more likely to have encrypted them than a newer
-            // one. Head is skipped (already tried above). Each
-            // failed AEAD tag check is µs; the loop is bounded by
-            // the pair count (1-3 in practice).
-            //
-            // `Vec<KeyPair>` ordering is stable (env-declaration
-            // order), unlike `HashMap` iteration which is randomised.
-            //
-            // Clone per attempt because `decrypt_in_place_detached`
-            // leaves the buffer in an undefined state on tag failure
-            // — retrying against another key needs a fresh copy.
-            for pair in pairs {
-                if !pair.cipher.needs_key() {
-                    continue; // `none` pair — no cipher to try
-                }
-                let fp = pair.key_fp();
-                if fp == head_key_fp {
-                    continue; // already tried above
-                }
-                if let Some(cipher) = fp_ciphers.get(&fp)
-                    && let Ok(pt) = decrypt_aead_in_place(cipher, encrypted.clone())
-                {
-                    return Ok(pt);
-                }
-            }
-            // ── BLAKE3 rescue (last safety net) ─────────────────
-            // If every configured key failed AND the raw bytes
-            // BLAKE3 to the expected hash, those bytes ARE the
-            // plaintext — the blob was written pre-encryption
-            // (pre-K2 legacy plaintext) or via a migration that
-            // silently retained plaintext blobs (see the K1.2
-            // skip-check bug — historical residue).
-            //
-            // Zero-false-positive because we're recomputing the
-            // content-addressable hash: matching bytes = matching
-            // content, period. Cheap (BLAKE3 ~2 GB/s) and only
-            // runs on the pathological path where AES already
-            // failed. Emits an audit line so operators can spot
-            // pre-encryption blobs and decide whether to re-write
-            // them under the head via rotate.
-            if hex_matches_blake3(expected_hash, &encrypted) {
-                tracing::info!(
-                    target: "audit",
-                    event = "encryption.legacy_plaintext_rescued",
-                    hash = %expected_hash,
-                    size = encrypted.len(),
-                    "🩹 legacy plaintext blob served via BLAKE3 rescue — no configured key \
-                     decrypted it, but content hash matched. Run backend_rotate to re-write \
-                     under the current head."
-                );
-                return Ok(Bytes::from(encrypted));
-            }
-            Err(DomainError::internal_error(
-                "Encryption",
-                "legacy blob failed to decrypt under any configured key — \
-                 wrong key removed from pair-list, or blob is corrupt",
-            ))
+    if hex_matches_blake3(expected_hash, &stored) {
+        if pairs.last().is_some_and(|head| head.cipher.needs_key()) {
+            tracing::info!(
+                target: "audit",
+                event = "encryption.legacy_plaintext_rescued",
+                hash = %expected_hash,
+                size = stored.len(),
+                "🩹 unframed plaintext blob served via BLAKE3 match. Run backend_rotate to \
+                 re-write it under the current head."
+            );
         }
-        None => Ok(Bytes::from(encrypted)),
+        return Ok(Bytes::from(stored));
     }
+    // A failed in-place attempt leaves the buffer undefined, hence the clones.
+    for cipher in pairs
+        .iter()
+        .rev()
+        .filter(|pair| pair.cipher.needs_key())
+        .filter_map(|pair| fp_ciphers.get(&pair.key_fp()))
+    {
+        if let Ok(plaintext) = decrypt_aead_in_place(cipher, stored.clone()) {
+            return Ok(plaintext);
+        }
+    }
+    // Up to v0.5 blobs were named by their SHA-256.
+    if hex::encode(Sha256::digest(&stored)).eq_ignore_ascii_case(expected_hash) {
+        return Ok(Bytes::from(stored));
+    }
+    Err(DomainError::internal_error(
+        "Encryption",
+        "legacy blob matches neither its hash nor any configured key — \
+         wrong key removed from pair-list, or blob is corrupt",
+    ))
 }
 
 /// Return true iff `expected_hex` is a valid 32-byte BLAKE3 hex
 /// digest AND matches `blake3(bytes)`. Case-insensitive on hex.
 ///
-/// Kept out of the hot path — only called from the legacy-fallback
-/// last-resort branch when every AES key already failed.
+/// Only runs for blobs without a header.
 fn hex_matches_blake3(expected_hex: &str, bytes: &[u8]) -> bool {
     if expected_hex.len() != 64 {
         return false;
@@ -805,8 +744,6 @@ impl BlobStorageBackend for EncryptedBlobBackend {
         let hash = hash.to_string();
         let pairs = self.pairs.clone();
         let fp_ciphers = self.fp_ciphers.clone();
-        let head_cipher = self.head_cipher.clone();
-        let head_key_fp = self.head_key_fp;
         Box::pin(async move {
             // Collect the full blob, dispatch on magic bytes off the
             // runtime, then stream zero-copy plaintext slices.
@@ -815,14 +752,7 @@ impl BlobStorageBackend for EncryptedBlobBackend {
             let len = encrypted.len();
             let hash_for_dispatch = hash.clone();
             let plaintext = offload_crypto(len, move || {
-                read_dispatch(
-                    &pairs,
-                    &fp_ciphers,
-                    head_cipher.as_deref(),
-                    head_key_fp,
-                    &hash_for_dispatch,
-                    encrypted,
-                )
+                read_dispatch(&pairs, &fp_ciphers, &hash_for_dispatch, encrypted)
             })
             .await?;
             Ok(plaintext_stream(plaintext))
@@ -840,8 +770,6 @@ impl BlobStorageBackend for EncryptedBlobBackend {
         let hash = hash.to_string();
         let pairs = self.pairs.clone();
         let fp_ciphers = self.fp_ciphers.clone();
-        let head_cipher = self.head_cipher.clone();
-        let head_key_fp = self.head_key_fp;
         Box::pin(async move {
             // Decrypt (or unwrap) the full blob, then slice the plaintext
             // range without copying. For CDC chunks (every blob written
@@ -852,14 +780,7 @@ impl BlobStorageBackend for EncryptedBlobBackend {
             let len = encrypted.len();
             let hash_for_dispatch = hash.clone();
             let plaintext = offload_crypto(len, move || {
-                read_dispatch(
-                    &pairs,
-                    &fp_ciphers,
-                    head_cipher.as_deref(),
-                    head_key_fp,
-                    &hash_for_dispatch,
-                    encrypted,
-                )
+                read_dispatch(&pairs, &fp_ciphers, &hash_for_dispatch, encrypted)
             })
             .await?;
 
@@ -1418,18 +1339,23 @@ mod tests {
 
         let backend = EncryptedBlobBackend::new(local.clone(), vec![]);
 
-        let hash = "4444444444444444444444444444444444444444444444444444444444444444";
         let raw = b"just some bytes, no header";
-        // Bypass the wrapper — write raw plaintext directly.
-        local
-            .put_blob_from_bytes(hash, Bytes::from_static(raw))
-            .await
-            .unwrap();
-
-        // No magic → legacy path → head is None → return bytes as-is.
-        let stream = backend.get_blob_stream(hash).await.unwrap();
-        let got = collect_stream(stream).await.unwrap();
-        assert_eq!(got, raw);
+        // Up to v0.5 the name was the SHA-256; it must survive a new key too.
+        let encrypting = EncryptedBlobBackend::new_single_aes(local.clone(), &[0x44u8; 32]);
+        for hash in [
+            blake3::hash(raw).to_hex().to_string(),
+            hex::encode(Sha256::digest(raw)),
+        ] {
+            // Bypass the wrapper — write raw plaintext directly.
+            local
+                .put_blob_from_bytes(&hash, Bytes::from_static(raw))
+                .await
+                .unwrap();
+            for reader in [&backend, &encrypting] {
+                let stream = reader.get_blob_stream(&hash).await.unwrap();
+                assert_eq!(collect_stream(stream).await.unwrap(), raw);
+            }
+        }
     }
 
     /// Pair-list key rotation: write under pair[0]'s key, add
@@ -1611,6 +1537,53 @@ mod tests {
         // Confirms the rotate decision: current != head_format →
         // rewrite (key rotation case).
         assert_ne!(current, reader.head_format());
+    }
+
+    // `aes:K,none:` returned header-less AES blobs as they were: ciphertext was
+    // served as content, rotate stored it as plaintext, and dropping K lost it.
+    #[tokio::test]
+    async fn none_head_decrypts_headerless_blobs_before_the_key_is_dropped() {
+        let tmp = TempDir::new().unwrap();
+        let local = Arc::new(LocalBlobBackend::new(tmp.path()));
+        local.initialize().await.unwrap();
+        let key = [0x11u8; 32];
+        let content = b"written before the frame existed";
+        let hash = blake3::hash(content).to_hex().to_string();
+        let framed = encrypt_v1(
+            &Aes256Gcm::new_from_slice(&key).unwrap(),
+            [0; KEY_FP_SIZE],
+            content,
+        )
+        .unwrap();
+        // The old shape is the same bytes without the header.
+        local
+            .put_blob_from_bytes(&hash, framed.slice(HEADER_SIZE..))
+            .await
+            .unwrap();
+        let read = async |backend: &EncryptedBlobBackend| {
+            collect_stream(backend.get_blob_stream(&hash).await.unwrap())
+                .await
+                .unwrap()
+        };
+
+        let pairs = vec![KeyPair::new_aes_gcm(key), KeyPair::new_none()];
+        let decrypting = EncryptedBlobBackend::new(local.clone(), pairs);
+        assert_eq!(read(&decrypting).await, content);
+
+        // K dropped too early: neither a download, a migration (both read the
+        // stream) nor a rotate may take the ciphertext for the content.
+        let without_key = EncryptedBlobBackend::new(local.clone(), vec![KeyPair::new_none()]);
+        assert!(without_key.get_blob_stream(&hash).await.is_err());
+        assert!(without_key.read_and_classify(&hash).await.is_err());
+
+        // What backend_rotate does, then K leaves the list.
+        let (bytes, format) = decrypting.read_and_classify(&hash).await.unwrap();
+        assert_eq!(format, BlobFormat::Legacy);
+        decrypting
+            .put_blob_from_bytes_replace(&hash, bytes)
+            .await
+            .unwrap();
+        assert_eq!(read(&without_key).await, content);
     }
 
     /// Legacy blob (no OXCPT header) encrypted under a NON-head pair
