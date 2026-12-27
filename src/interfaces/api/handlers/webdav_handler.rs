@@ -1826,8 +1826,10 @@ pub(crate) fn enforce_native_lock(
     // Check the exact (drive_id, path), then walk up parent collections
     // within the SAME drive for depth-infinity locks (RFC 4918 §6.1: a
     // lock on a collection with Depth: infinity also covers all
-    // descendant members, scoped to its drive — #915).
-    let entry = lock_store.get_effective_lock(drive_id, path);
+    // descendant members, scoped to its drive — #915). NFC-normalize the
+    // path so locks acquired via NFD or NFC URLs match consistently.
+    let normalized = normalize_storage_name(path);
+    let entry = lock_store.get_effective_lock(drive_id, &normalized);
 
     let active_lock_token = entry.as_ref().map(|e| e.info.token.as_str());
     let locked = entry.is_some();
@@ -3472,13 +3474,19 @@ async fn handle_lock(
     // drive-listing pseudo-root in Mode A.
     let scope = resolve_webdav_scope_or_405(&state, user.id, &path).await?;
     let drive_id = scope.drive_id;
-    let path = scope.db_path;
+    // NFC-normalize before DB lookups and lock keying: stored folder/file
+    // rows are always NFC, so an NFD URL (e.g. macOS `a\u{0300}`) must
+    // match an existing NFC folder/file instead of looking unmapped.
+    let path = normalize_storage_name(&scope.db_path);
 
     // Determine collection-vs-file for href shape, whether the target is
     // currently unmapped (RFC 4918 §9.10.4), and enforce AuthZ:
     //   * Existing folder / file → `Update` on the resource (status 200).
-    //   * Unmapped URL → `Create` on the parent folder (or drive root);
+    //   * Unmapped URL (only when BOTH folder and file lookups return
+    //     `NotFound`) → `Create` on the parent folder (or drive root);
     //     acquiring a new lock creates an empty resource and returns 201.
+    // Non-`NotFound` lookup errors are propagated rather than treated as
+    // unmapped so transient DB or permission failures never create files.
     // Denial routes through `NotFound` (anti-enum), matching the rest of
     // the WebDAV surface.
     enum LockTarget {
@@ -3487,75 +3495,92 @@ async fn handle_lock(
         Unmapped { parent_folder_id: Option<String> },
     }
 
-    let target = if let Ok(folder) = state
+    let target = match state
         .applications
         .folder_service
         .get_folder_by_path(&path, drive_id)
         .await
     {
-        let uuid = Uuid::parse_str(&folder.id)
-            .map_err(|e| AppError::internal_error(format!("Folder id is not a UUID: {e}")))?;
-        state
-            .authorization
-            .require(
-                Subject::User(user.id),
-                Permission::Update,
-                Resource::Folder(uuid),
-            )
-            .await?;
-        LockTarget::ExistingFolder
-    } else if let Ok(file) = state
-        .applications
-        .file_retrieval_service
-        .get_file_by_path(&path, drive_id)
-        .await
-    {
-        let uuid = Uuid::parse_str(&file.id)
-            .map_err(|e| AppError::internal_error(format!("File id is not a UUID: {e}")))?;
-        state
-            .authorization
-            .require(
-                Subject::User(user.id),
-                Permission::Update,
-                Resource::File(uuid),
-            )
-            .await?;
-        LockTarget::ExistingFile
-    } else {
-        // Unmapped URL (RFC 4918 §9.10.4): parent collection MUST exist
-        // (409 Conflict otherwise) and caller MUST have Create permission.
-        let parent_path = path.rfind('/').map(|i| &path[..i]).unwrap_or("");
-        let parent_folder_id = if !parent_path.is_empty() {
-            let parent = state
+        Ok(folder) => {
+            let uuid = Uuid::parse_str(&folder.id)
+                .map_err(|e| AppError::internal_error(format!("Folder id is not a UUID: {e}")))?;
+            state
+                .authorization
+                .require(
+                    Subject::User(user.id),
+                    Permission::Update,
+                    Resource::Folder(uuid),
+                )
+                .await?;
+            LockTarget::ExistingFolder
+        }
+        Err(e) if e.kind == crate::domain::errors::ErrorKind::NotFound => {
+            match state
                 .applications
-                .folder_service
-                .get_folder_by_path(parent_path, drive_id)
+                .file_retrieval_service
+                .get_file_by_path(&path, drive_id)
                 .await
-                .map_err(|_| AppError::conflict("Parent folder not found for LOCK"))?;
-            let parent_uuid = Uuid::parse_str(&parent.id).map_err(|e| {
-                AppError::internal_error(format!("Parent folder id is not a UUID: {e}"))
-            })?;
-            state
-                .authorization
-                .require(
-                    Subject::User(user.id),
-                    Permission::Create,
-                    Resource::Folder(parent_uuid),
-                )
-                .await?;
-            Some(parent.id)
-        } else {
-            state
-                .authorization
-                .require(
-                    Subject::User(user.id),
-                    Permission::Create,
-                    Resource::Drive(drive_id),
-                )
-                .await?;
-            None
-        };
-        LockTarget::Unmapped { parent_folder_id }
+            {
+                Ok(file) => {
+                    let uuid = Uuid::parse_str(&file.id).map_err(|e| {
+                        AppError::internal_error(format!("File id is not a UUID: {e}"))
+                    })?;
+                    state
+                        .authorization
+                        .require(
+                            Subject::User(user.id),
+                            Permission::Update,
+                            Resource::File(uuid),
+                        )
+                        .await?;
+                    LockTarget::ExistingFile
+                }
+                Err(e) if e.kind == crate::domain::errors::ErrorKind::NotFound => {
+                    // Unmapped URL (RFC 4918 §9.10.4): parent collection MUST exist
+                    // (409 Conflict otherwise) and caller MUST have Create permission.
+                    let parent_path = path.rfind('/').map(|i| &path[..i]).unwrap_or("");
+                    let parent_folder_id = if !parent_path.is_empty() {
+                        let parent = state
+                            .applications
+                            .folder_service
+                            .get_folder_by_path(parent_path, drive_id)
+                            .await
+                            .map_err(|err| {
+                                if err.kind == crate::domain::errors::ErrorKind::NotFound {
+                                    AppError::conflict("Parent folder not found for LOCK")
+                                } else {
+                                    AppError::from(err)
+                                }
+                            })?;
+                        let parent_uuid = Uuid::parse_str(&parent.id).map_err(|e| {
+                            AppError::internal_error(format!("Parent folder id is not a UUID: {e}"))
+                        })?;
+                        state
+                            .authorization
+                            .require(
+                                Subject::User(user.id),
+                                Permission::Create,
+                                Resource::Folder(parent_uuid),
+                            )
+                            .await?;
+                        Some(parent.id)
+                    } else {
+                        state
+                            .authorization
+                            .require(
+                                Subject::User(user.id),
+                                Permission::Create,
+                                Resource::Drive(drive_id),
+                            )
+                            .await?;
+                        None
+                    };
+                    LockTarget::Unmapped { parent_folder_id }
+                }
+                Err(e) => return Err(AppError::from(e)),
+            }
+        }
+        Err(e) => return Err(AppError::from(e)),
     };
 
     let is_collection = matches!(target, LockTarget::ExistingFolder);
@@ -3817,7 +3842,7 @@ async fn handle_unlock(
     {
         let scope = resolve_webdav_scope_or_405(&state, user.id, &path).await?;
         let drive_id = scope.drive_id;
-        let db_path = scope.db_path;
+        let db_path = normalize_storage_name(&scope.db_path);
         if let Some(resource) = match resolve_or_legacy(&state, &db_path, drive_id).await {
             Some(ResolvedResource::Folder(f)) => Uuid::parse_str(&f.id).ok().map(Resource::Folder),
             Some(ResolvedResource::File(f)) => Uuid::parse_str(&f.id).ok().map(Resource::File),
@@ -4281,6 +4306,38 @@ mod tests {
 
         let blocked = enforce_native_lock(&store, None, drive_bob, "Personal/lk.txt", None)
             .expect("bob's descendant must be covered by bob's root Depth: infinity lock");
+        assert_eq!(blocked.status(), StatusCode::LOCKED);
+    }
+
+    #[test]
+    fn enforce_native_lock_matches_nfd_and_nfc_paths() {
+        use crate::application::adapters::webdav_adapter::{LockScope, LockType};
+        use crate::infrastructure::services::webdav_lock_service::WebDavLockStore;
+
+        let store = WebDavLockStore::new(16);
+        let drive = Uuid::new_v4();
+
+        // Store lock under NFC `à` (U+00E0) as `handle_lock` now does.
+        store
+            .acquire(
+                drive,
+                "Personal/\u{00e0}",
+                LockInfo {
+                    token: "opaquelocktoken:nfc-folder".to_owned(),
+                    owner: Some("alice".to_owned()),
+                    depth: "infinity".to_owned(),
+                    timeout: Some("Second-600".to_owned()),
+                    scope: LockScope::Exclusive,
+                    type_: LockType::Write,
+                },
+                None,
+            )
+            .expect("acquire NFC lock");
+
+        // An NFD URL (`a` + U+0300) for the same folder or a child inside it
+        // must hit the NFC lock entry.
+        let blocked = enforce_native_lock(&store, None, drive, "Personal/a\u{0300}/doc.txt", None)
+            .expect("NFD path must match NFC ancestor lock");
         assert_eq!(blocked.status(), StatusCode::LOCKED);
     }
 }

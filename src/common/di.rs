@@ -5166,6 +5166,7 @@ impl crate::application::ports::collab_ports::DocContentWriter for FileBlobDocCo
                 None,
                 caller_id,
                 expected_blob_hash.as_deref(),
+                None,
             )
             .await?;
 

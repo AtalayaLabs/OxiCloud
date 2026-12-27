@@ -276,6 +276,88 @@ HTTP 204
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 5b — Extensionless unmapped LOCK followed by PNG PUT must
+#           refresh mime_type from application/octet-stream to
+#           image/png (rather than freezing the empty placeholder's
+#           fallback type).
+# ─────────────────────────────────────────────────────────────
+LOCK {{base_url}}/webdav/lk-scan
+Authorization: Bearer {{admin_token}}
+Content-Type: application/xml; charset=utf-8
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+  <D:owner>admin</D:owner>
+</D:lockinfo>
+```
+
+HTTP 201
+[Captures]
+scan_lock: xpath "string(//*[local-name()='locktoken']/*[local-name()='href'])"
+
+
+PUT {{base_url}}/webdav/lk-scan
+Authorization: Bearer {{admin_token}}
+If: (<{{scan_lock}}>)
+Content-Type: image/png
+file,fixtures/green-image.png;
+
+HTTP 204
+
+
+HEAD {{base_url}}/webdav/lk-scan
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+header "Content-Type" contains "image/png"
+
+
+UNLOCK {{base_url}}/webdav/lk-scan
+Authorization: Bearer {{admin_token}}
+Lock-Token: <{{scan_lock}}>
+
+HTTP 204
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 5c — LOCK on an existing NFC folder via its NFD URL must
+#           match the folder (200 OK, collection href) instead of
+#           treating it as unmapped and creating an empty file.
+# ─────────────────────────────────────────────────────────────
+MKCOL {{base_url}}/webdav/lk-%C3%A0
+Authorization: Bearer {{admin_token}}
+
+HTTP 201
+
+
+LOCK {{base_url}}/webdav/lk-a%CC%80
+Authorization: Bearer {{admin_token}}
+Content-Type: application/xml; charset=utf-8
+```
+<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+  <D:owner>admin</D:owner>
+</D:lockinfo>
+```
+
+HTTP 200
+[Captures]
+nfd_folder_lock: xpath "string(//*[local-name()='locktoken']/*[local-name()='href'])"
+
+
+UNLOCK {{base_url}}/webdav/lk-a%CC%80
+Authorization: Bearer {{admin_token}}
+Lock-Token: <{{nfd_folder_lock}}>
+
+HTTP 204
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 6 — Cleanup
 # ─────────────────────────────────────────────────────────────
 DELETE {{base_url}}/webdav/lk-root-check.txt
@@ -285,6 +367,18 @@ HTTP 204
 
 
 DELETE {{base_url}}/webdav/lk-unmapped.txt
+Authorization: Bearer {{admin_token}}
+
+HTTP 204
+
+
+DELETE {{base_url}}/webdav/lk-scan
+Authorization: Bearer {{admin_token}}
+
+HTTP 204
+
+
+DELETE {{base_url}}/webdav/lk-%C3%A0
 Authorization: Bearer {{admin_token}}
 
 HTTP 204

@@ -362,6 +362,12 @@ pub trait FileWritePort: Send + Sync + 'static {
     /// to land in). A mismatch returns `ErrorKind::PreconditionFailed`
     /// and leaves the row untouched. `None` keeps the previous
     /// blind-overwrite behaviour (PUT/WOPI/chunked-upload finalize).
+    /// `new_mime_type`: when `Some(mime)` and the row is currently empty
+    /// (`size = 0`), atomically refreshes `mime_type` (and `category_order`)
+    /// alongside the blob swap — used when populating a 0-byte placeholder
+    /// created by an unmapped WebDAV `LOCK` whose content type could not be
+    /// inferred before bytes arrived.
+    #[allow(clippy::too_many_arguments)]
     async fn update_file_content_with_blob(
         &self,
         file_id: &str,
@@ -370,6 +376,7 @@ pub trait FileWritePort: Send + Sync + 'static {
         modified_at: Option<i64>,
         caller_id: Uuid,
         expected_hash: Option<&str>,
+        new_mime_type: Option<&str>,
     ) -> Result<(String, i64), DomainError>;
 
     /// Registers file metadata WITHOUT writing content to disk (write-behind).

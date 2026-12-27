@@ -275,6 +275,7 @@ impl FileBlobWriteRepository {
     /// overwriting a sibling PATCH's content. `None` preserves the old
     /// blind-overwrite behaviour for PUT/WOPI/chunked-upload finalize,
     /// where last-write-wins is the intended HTTP semantics.
+    #[allow(clippy::too_many_arguments)]
     async fn swap_blob_hash(
         &self,
         file_id: &str,
@@ -283,6 +284,7 @@ impl FileBlobWriteRepository {
         modified_at: Option<i64>,
         caller_id: Uuid,
         expected_hash: Option<&str>,
+        new_mime_type: Option<&str>,
     ) -> Result<(String, i64), DomainError> {
         // Atomic CTE: capture old hash then conditionally update in one
         // round-trip, no TOCTOU. The CASE arms make the SET a no-op when
@@ -312,12 +314,12 @@ impl FileBlobWriteRepository {
         // can carry their reasoning inline without putting `--` comments in
         // the SQL itself; it is still one `&'static str` at compile time, as
         // in `pg_job_store::RUN_SUMMARY_SELECT_LIST`.
-        let (old_hash, content_modified_at, matched) =
+        let (old_hash, content_modified_at, matched, name, mime_type, mime_updated) =
             match retry_on_deadlock("files.swap_blob_hash", || {
-                sqlx::query_as::<_, (String, i64, bool)>(concat!(
+                sqlx::query_as::<_, (String, i64, bool, String, String, bool)>(concat!(
                     r#"
                 WITH old AS (
-                    SELECT id, blob_hash FROM storage.files WHERE id = $3::uuid FOR UPDATE
+                    SELECT id, blob_hash, size FROM storage.files WHERE id = $3::uuid FOR UPDATE
                 ),
                 upd AS (
                 UPDATE storage.files f
@@ -325,6 +327,10 @@ impl FileBlobWriteRepository {
                                         THEN $1 ELSE f.blob_hash END,
                        size = CASE WHEN $6::text IS NULL OR old.blob_hash = $6
                                    THEN $2 ELSE f.size END,
+                       mime_type = CASE WHEN ($6::text IS NULL OR old.blob_hash = $6)
+                                             AND $7::text IS NOT NULL
+                                             AND old.size = 0
+                                        THEN $7 ELSE f.mime_type END,
                        updated_at = CASE WHEN $6::text IS NULL OR old.blob_hash = $6
                                          THEN NOW() ELSE f.updated_at END,
                        content_modified_at = CASE WHEN $6::text IS NULL OR old.blob_hash = $6
@@ -344,7 +350,12 @@ impl FileBlobWriteRepository {
                 RETURNING f.id AS file_id,
                           old.blob_hash AS old_hash,
                           f.content_modified_at,
-                          ($6::text IS NULL OR old.blob_hash = $6) AS matched
+                          ($6::text IS NULL OR old.blob_hash = $6) AS matched,
+                          f.name,
+                          f.mime_type,
+                          (($6::text IS NULL OR old.blob_hash = $6)
+                            AND $7::text IS NOT NULL
+                            AND old.size = 0) AS mime_updated
                 ),
 "#,
                     // `WHERE matched` is what makes a failed compare-and-swap
@@ -376,7 +387,10 @@ impl FileBlobWriteRepository {
                 )
                 SELECT old_hash,
                        EXTRACT(EPOCH FROM content_modified_at)::bigint,
-                       matched
+                       matched,
+                       name,
+                       mime_type,
+                       mime_updated
                   FROM upd
                 "#
                 ))
@@ -386,6 +400,7 @@ impl FileBlobWriteRepository {
                 .bind(modified_at.map(|t| t as f64))
                 .bind(caller_id)
                 .bind(expected_hash)
+                .bind(new_mime_type)
                 .fetch_optional(self.pool.as_ref())
             })
             .await
@@ -453,6 +468,22 @@ impl FileBlobWriteRepository {
                 &old_hash[..12],
                 e
             );
+        }
+
+        if mime_updated {
+            let want_category = category_order_for(&name, &mime_type);
+            if let Err(e) = sqlx::query(
+                "UPDATE storage.files
+                    SET category_order = $2
+                  WHERE id = $1::uuid AND category_order IS DISTINCT FROM $2",
+            )
+            .bind(file_id)
+            .bind(want_category)
+            .execute(self.pool.as_ref())
+            .await
+            {
+                tracing::warn!("swap_blob_hash: failed to sync category_order for {file_id}: {e}");
+            }
         }
 
         Ok((new_hash.to_string(), content_modified_at))
@@ -1339,6 +1370,7 @@ impl FileWritePort for FileBlobWriteRepository {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn update_file_content_with_blob(
         &self,
         file_id: &str,
@@ -1347,6 +1379,7 @@ impl FileWritePort for FileBlobWriteRepository {
         modified_at: Option<i64>,
         caller_id: Uuid,
         expected_hash: Option<&str>,
+        new_mime_type: Option<&str>,
     ) -> Result<(String, i64), DomainError> {
         // The content was already ingested into the chunk store by the
         // upload-ingest layer; swap_blob_hash consumes its reference and
@@ -1359,6 +1392,7 @@ impl FileWritePort for FileBlobWriteRepository {
                 modified_at,
                 caller_id,
                 expected_hash,
+                new_mime_type,
             )
             .await?;
         // The file now maps to a different blob — drop the read-side cache
@@ -1824,7 +1858,7 @@ mod content_provenance_tests {
         let file = file_authored_by(&pool, &scope, folder, drive, alice, "file.txt").await;
 
         repo(pool.clone())
-            .swap_blob_hash(&file.to_string(), HASH_B, 9, None, bob, None)
+            .swap_blob_hash(&file.to_string(), HASH_B, 9, None, bob, None, None)
             .await
             .expect("swap");
 
@@ -1849,10 +1883,10 @@ mod content_provenance_tests {
         let first = lanes(&pool, file).await[0].1;
 
         let r = repo(pool.clone());
-        r.swap_blob_hash(&file.to_string(), HASH_B, 9, None, alice, None)
+        r.swap_blob_hash(&file.to_string(), HASH_B, 9, None, alice, None, None)
             .await
             .expect("swap");
-        r.swap_blob_hash(&file.to_string(), HASH_A, 9, None, alice, None)
+        r.swap_blob_hash(&file.to_string(), HASH_A, 9, None, alice, None, None)
             .await
             .expect("swap again");
 
@@ -1884,6 +1918,7 @@ mod content_provenance_tests {
                 None,
                 bob,
                 Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+                None,
             )
             .await
             .expect_err("a lost compare-and-swap must not report success");
@@ -1911,6 +1946,79 @@ mod content_provenance_tests {
             vec![alice],
             "the losing racer must not claim a lane"
         );
+    }
+
+    /// Overwriting a 0-byte placeholder (such as one created by an unmapped
+    /// WebDAV `LOCK` on an extensionless path) refreshes `mime_type` and
+    /// `category_order`, whereas overwriting an already-populated file leaves
+    /// its stored `mime_type` intact.
+    #[tokio::test]
+    async fn overwriting_empty_file_refreshes_mime_type_and_category() {
+        let (pool, scope) = test_pool("mime").await;
+        let (folder, drive) = seeded_root(&pool).await;
+        let alice = user(&pool, &scope, "alice").await;
+        let empty_file: Uuid = sqlx::query_scalar(
+            "INSERT INTO storage.files
+                 (name, folder_id, drive_id, blob_hash, size, mime_type,
+                  created_by, updated_by, content_modified_by)
+             VALUES ($1, $2, $3, $4, 0, 'application/octet-stream', $5, $5, $5)
+             RETURNING id",
+        )
+        .bind(format!("{scope}scan"))
+        .bind(folder)
+        .bind(drive)
+        .bind(HASH_A)
+        .bind(alice)
+        .fetch_one(pool.as_ref())
+        .await
+        .expect("seed empty file");
+
+        let r = repo(pool.clone());
+        r.swap_blob_hash(
+            &empty_file.to_string(),
+            HASH_B,
+            42,
+            None,
+            alice,
+            None,
+            Some("image/png"),
+        )
+        .await
+        .expect("populate empty file");
+
+        let (mime, cat): (String, i16) =
+            sqlx::query_as("SELECT mime_type, category_order FROM storage.files WHERE id = $1")
+                .bind(empty_file)
+                .fetch_one(pool.as_ref())
+                .await
+                .expect("read mime_type and category_order");
+        assert_eq!(mime, "image/png");
+        assert_eq!(
+            cat,
+            category_order_for(&format!("{scope}scan"), "image/png")
+        );
+
+        // A subsequent overwrite of the now non-empty file must not clobber
+        // `mime_type` even if a caller passes a new hint.
+        r.swap_blob_hash(
+            &empty_file.to_string(),
+            HASH_A,
+            99,
+            None,
+            alice,
+            None,
+            Some("application/pdf"),
+        )
+        .await
+        .expect("overwrite populated file");
+
+        let mime_after: String =
+            sqlx::query_scalar("SELECT mime_type FROM storage.files WHERE id = $1")
+                .bind(empty_file)
+                .fetch_one(pool.as_ref())
+                .await
+                .expect("read mime_type after second overwrite");
+        assert_eq!(mime_after, "image/png");
     }
 
     /// A copy PRESERVES the content clock and its principal, and inherits the
