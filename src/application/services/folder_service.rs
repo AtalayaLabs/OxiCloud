@@ -989,6 +989,11 @@ impl FolderUseCase for FolderService {
                 )
                 .await?;
             // TODO: full descendant-cycle check (moving a folder into one of its own descendants)
+        } else {
+            // The database refuses a second top-level folder in a drive.
+            return Err(DomainError::validation_error(
+                "a target folder is required to move a folder",
+            ));
         }
 
         // D5 `forbid_cross_drive_move` + D6 `resource.moved_between_drives`
