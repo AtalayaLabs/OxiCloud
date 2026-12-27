@@ -80,6 +80,10 @@ https://your-oxicloud-server/caldav/calendars/your-calendar-id
 
 Use Login with URL and username, then point the base URL at `https://your-oxicloud-server/caldav`.
 
+### [Deckloud Calendar](https://deckloud.com/calendar/)
+
+Available on iPhone, iPad, Android, Mac, Windows and Linux. Enter `https://your-oxicloud-server/caldav`, your OxiCloud username and an app password.
+
 ### Outlook on Windows
 
 Use a CalDAV plugin such as CalDAV Synchronizer and register the calendar endpoint explicitly.
