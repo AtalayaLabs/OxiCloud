@@ -36,15 +36,30 @@ pub struct DbPools {
 /// the scheme, leaving the real credentials in the log line.
 fn redact_db_url(raw: &str) -> String {
     match url::Url::parse(raw) {
-        Ok(mut parsed) => {
+        // `me:secret@db` parses with `me` as the scheme. A bare `#`, `/` or `?`
+        // in a password that starts with digits makes `me:12` the host.
+        Ok(mut parsed)
+            if matches!(parsed.scheme(), "postgres" | "postgresql")
+                && parsed.fragment().is_none()
+                && !(parsed.username().is_empty()
+                    && parsed.port().is_some()
+                    && raw.contains('@')) =>
+        {
             if parsed.password().is_some() {
                 // Cannot fail: a password was parsed, so the URL has an
                 // authority.
                 let _ = parsed.set_password(Some("redacted"));
             }
+            // `?password=` is accepted as well, and there is `sslpassword`.
+            if parsed
+                .query_pairs()
+                .any(|(key, _)| key.ends_with("password"))
+            {
+                parsed.set_query(Some("redacted"));
+            }
             parsed.to_string()
         }
-        Err(_) => "[unparseable database URL]".to_string(),
+        _ => "[unparseable database URL]".to_string(),
     }
 }
 
@@ -313,6 +328,19 @@ mod redact_tests {
         );
     }
 
+    /// The query was logged as it is.
+    #[test]
+    fn redacts_a_password_in_the_query() {
+        for key in ["password", "pass%77ord", "sslpassword"] {
+            assert_eq!(
+                redact_db_url(&format!(
+                    "postgres://me@host/db?sslmode=require&{key}=s3cr3t"
+                )),
+                "postgres://me@host/db?redacted"
+            );
+        }
+    }
+
     #[test]
     fn at_sign_in_query_does_not_confuse_redaction() {
         assert_eq!(
@@ -332,5 +360,13 @@ mod redact_tests {
             "[unparseable database URL]"
         );
         assert_eq!(redact_db_url("not a url"), "[unparseable database URL]");
+        for leaked in [
+            "me:s3cr3t@db",
+            "postgres://me:12#s3cr3t@host/db",
+            "postgres://me:12/s3cr3t@host/db",
+            "postgres://me:12?s3cr3t@host/db",
+        ] {
+            assert_eq!(redact_db_url(leaked), "[unparseable database URL]");
+        }
     }
 }
