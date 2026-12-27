@@ -16,6 +16,7 @@ use crate::application::ports::message_bus_ports::{MessageBus, MessageBusEvent, 
 use crate::application::ports::storage_ports::FileWritePort;
 use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::application::ports::trash_ports::TrashUseCase;
+use crate::application::services::folder_service::refuse_drive_root_delete;
 use crate::application::services::storage_usage_service::StorageUsageService;
 use crate::common::errors::{DomainError, ErrorKind, Result};
 use crate::domain::entities::file::File;
@@ -272,18 +273,13 @@ impl TrashUseCase for TrashService {
                 // `is_trashed`, keeps the parent_id). We need parent_id
                 // to publish `FolderDeleted` on `Topic::Folder(parent)`
                 // after commit, so subscribers of the folder view refresh.
-                // If the bus isn't wired, skip the read to save a query.
-                let parent_snapshot = if self.bus.is_some() {
-                    match self.folder_storage_port.get_folder(item_id).await {
-                        Ok(folder) => folder.parent_id().and_then(|s| Uuid::parse_str(s).ok()),
-                        Err(e) => {
-                            debug!("trash-folder parent lookup failed: {}", e);
-                            None
-                        }
-                    }
-                } else {
-                    None
+                let folder = match self.folder_storage_port.get_folder(item_id).await {
+                    // Already in the trash, a repeated delete.
+                    Err(e) if e.kind == ErrorKind::NotFound => return Ok(()),
+                    folder => folder?,
                 };
+                refuse_drive_root_delete(&folder, user_id)?;
+                let parent_snapshot = folder.parent_id().and_then(|s| Uuid::parse_str(s).ok());
                 debug!(
                     "trash-folder parent snapshot for {}: {:?}",
                     item_id, parent_snapshot

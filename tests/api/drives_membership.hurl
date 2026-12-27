@@ -882,6 +882,76 @@ Authorization: Bearer {{dave_token}}
 HTTP 404
 
 
+# 29e — The drive's ROOT folder cannot be deleted, not even by the Owner: that
+#       took every file from every member, past the trash. All doors.
+DELETE {{base_url}}/webdav/@drive/{{team_drive_id}}/
+Authorization: Bearer {{alice_token}}
+
+HTTP 405
+
+DELETE {{base_url}}/api/folders/{{team_root_folder_id}}
+Authorization: Bearer {{alice_token}}
+
+HTTP 405
+
+DELETE {{base_url}}/api/trash/folders/{{team_root_folder_id}}
+Authorization: Bearer {{alice_token}}
+
+HTTP 405
+
+POST {{base_url}}/api/batch/folders/delete
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{ "folder_ids": ["{{team_root_folder_id}}"], "recursive": true }
+
+HTTP 405
+
+POST {{base_url}}/api/batch/trash
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{ "file_ids": [], "folder_ids": ["{{team_root_folder_id}}"] }
+
+HTTP 405
+
+POST {{base_url}}/api/auth/app-passwords
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{ "label": "drive-root-delete" }
+
+HTTP 200
+[Captures]
+alice_nc_pw: jsonpath "$.password"
+
+DELETE {{base_url}}/remote.php/dav/files/{{alice_nc_user}}/
+[Options]
+variable: alice_nc_user=mbr_alice~{{team_root_folder_id}}
+[BasicAuth]
+{{alice_nc_user}}: {{alice_nc_pw}}
+
+HTTP 405
+
+# Neither can a COPY replace it.
+MKCOL {{base_url}}/webdav/replaces-a-root/
+Authorization: Bearer {{alice_token}}
+
+HTTP 201
+
+COPY {{base_url}}/webdav/replaces-a-root/
+Authorization: Bearer {{alice_token}}
+Destination: {{base_url}}/webdav/@drive/{{team_drive_id}}/
+Overwrite: T
+
+HTTP *
+[Asserts]
+status >= 400
+status < 500
+
+GET {{base_url}}/api/files/{{bob_editor_upload_id}}
+Authorization: Bearer {{alice_token}}
+
+HTTP 200
+
+
 # ─────────────────────────────────────────────────────────────
 # Step 30 — Drive delete (D3b).
 #           - Non-Owner → 403 (Bob is Viewer post-Step 28, has Read).

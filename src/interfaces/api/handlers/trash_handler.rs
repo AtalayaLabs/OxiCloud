@@ -153,6 +153,7 @@ pub async fn move_file_to_trash(
     params(("id" = String, Path, description = "Folder ID")),
     responses(
         (status = 200, body = Object, description = "Folder moved to trash"),
+        (status = 405, description = "The root folder of a drive", body = crate::interfaces::errors::ApiErrorBody),
         (status = 501, description = "Trash feature not enabled", body = crate::interfaces::errors::ApiErrorBody)
     ),
     tag = "trash"

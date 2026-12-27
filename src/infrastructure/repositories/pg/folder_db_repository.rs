@@ -2493,6 +2493,79 @@ mod tree_etag_immediate_bump_tests {
             .expect("read tree_modified_at")
     }
 
+    /// A drive root in the trash took the drive along when it was purged. The
+    /// one-time restore, in a transaction that is rolled back. Everything here
+    /// is past its retention: the next cleanup would delete it.
+    #[tokio::test]
+    async fn trashed_drive_roots_come_back_without_older_trash() {
+        let pool = test_pool().await;
+        let (user, drive, root) = seed_user(&pool).await;
+        let tag = format!("rust-test-rootback-{}", &Uuid::new_v4().to_string()[..8]);
+        let mut tx = pool.begin().await.expect("begin");
+        // `old`: trashed on its own before the root, `sub` with the root.
+        sqlx::query(
+            "WITH dirs AS (
+                 INSERT INTO storage.folders (name, parent_id, drive_id, created_by, updated_by,
+                                              is_trashed, trashed_at, original_parent_id)
+                 SELECT $1 || n, $2, $3, $4, $4, true,
+                        now() - CASE n WHEN 'old' THEN interval '90 days' ELSE interval '60 days' END,
+                        CASE n WHEN 'old' THEN $2 END
+                   FROM UNNEST(ARRAY['old', 'sub']) n
+                 RETURNING id, trashed_at)
+             INSERT INTO storage.files (name, folder_id, drive_id, blob_hash, size, mime_type,
+                                        created_by, updated_by, is_trashed, trashed_at)
+             SELECT $1 || 'f', id, $3, repeat('0', 64), 0, 'text/plain', $4, $4, true, trashed_at
+               FROM dirs",
+        )
+        .bind(&tag)
+        .bind(root)
+        .bind(drive)
+        .bind(user)
+        .execute(&mut *tx)
+        .await
+        .expect("seed");
+        sqlx::query(
+            "UPDATE storage.folders SET is_trashed = true, trashed_at = now() - interval '60 days' WHERE id = $1",
+        )
+        .bind(root)
+        .execute(&mut *tx)
+        .await
+        .expect("trash the root");
+
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261227130000_restore_trashed_drive_roots.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .expect("migration");
+
+        let rows: Vec<(String, bool, bool)> = sqlx::query_as(
+            "SELECT fo.name, fo.is_trashed, fi.is_trashed
+               FROM storage.files fi JOIN storage.folders fo ON fo.id = fi.folder_id
+              WHERE fo.name LIKE $1 || '%' ORDER BY 1",
+        )
+        .bind(&tag)
+        .fetch_all(&mut *tx)
+        .await
+        .expect("rows");
+        let root_trashed: bool =
+            sqlx::query_scalar("SELECT is_trashed FROM storage.folders WHERE id = $1")
+                .bind(root)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("root");
+        tx.rollback().await.expect("rollback");
+
+        assert!(!root_trashed);
+        assert_eq!(
+            rows,
+            [
+                (format!("{tag}old"), true, true),
+                (format!("{tag}sub"), false, false)
+            ]
+        );
+    }
+
     /// A folder move must bump the source chain and the destination chain
     /// in the moving statement itself.
     #[tokio::test]
