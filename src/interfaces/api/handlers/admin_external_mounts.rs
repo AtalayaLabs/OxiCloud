@@ -2,7 +2,8 @@
 //!
 //! Creating a mount: validate the backend config, create a mount-root folder
 //! under the selected drive, insert the `external_mounts` row, then hot-reload
-//! the in-memory registry. Deleting: remove the row + the folder and reload.
+//! the in-memory registry. Deleting: remove the row + the folder (kept while
+//! native files are below it) and reload.
 //! Every endpoint is admin-gated.
 
 use std::sync::Arc;
@@ -191,21 +192,15 @@ pub async fn delete_external_mount(
     let (admin_id, _role) = require_admin(&state, &headers).await?;
 
     let repo = ExternalMountPgRepository::new(pool(&state)?);
-    let removed = repo
-        .delete(id)
-        .await
-        .map_err(|e| AppError::internal_error(format!("delete mount row: {e}")))?;
-    if !removed {
+    // Host content is left intact.
+    let Some(folder_kept) = repo.delete(id).await? else {
         return Err(AppError::not_found("Mount not found"));
-    }
-
-    // Remove the mount-root folder row (host content is left intact).
+    };
+    // Its public links went with it, past the engine that caches them.
     state
-        .repositories
-        .folder_repository
-        .delete_folder(&id.to_string())
-        .await
-        .map_err(AppError::from)?;
+        .authorization
+        .invalidate_cascade_grant_cache_all()
+        .await;
 
     let factory = DefaultMountProviderFactory::new();
     state.mount_router.registry().reload(&repo, &factory).await;
@@ -215,6 +210,7 @@ pub async fn delete_external_mount(
         event = "external_mount.config",
         action = "delete",
         mount_id = %id,
+        folder_kept,
         caller_id = %admin_id,
         reason = "external_mount_admin",
         "👮🏻‍♂️ external mount deleted",

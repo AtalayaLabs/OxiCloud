@@ -330,6 +330,82 @@ jsonpath "$.message" == "No extracted metadata available"
 
 
 # ─────────────────────────────────────────────────────────────
+# #919 — an existing file is never replaced. Upload, rename and move
+# answered 201/200 and destroyed the file on the operator's disk, for
+# which a mount has no trash.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{token}}
+[MultipartFormData]
+folder_id: {{sub_id}}
+file: file,fixtures/hello.txt; text/plain
+
+HTTP 409
+
+
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{token}}
+[MultipartFormData]
+folder_id: {{mount_id}}
+file: file,fixtures/hello.txt; text/plain
+
+HTTP 201
+[Captures]
+root_file_id: jsonpath "$.id"
+
+
+# Same name in the subfolder.
+PUT {{base_url}}/api/files/{{root_file_id}}/move
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "folder_id": "{{sub_id}}" }
+
+HTTP 409
+
+
+PUT {{base_url}}/api/files/{{root_file_id}}/rename
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "{{mount_mtime_file}}" }
+
+HTTP 409
+
+
+PUT {{base_url}}/api/files/{{root_file_id}}/rename
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "hurl-919.txt" }
+
+HTTP 200
+[Captures]
+root_file_id: jsonpath "$.id"
+
+
+# Doors that store native rows: refused at the mount root, a real UUID.
+POST {{base_url}}/api/uploads
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "filename": "c.bin", "folder_id": "{{mount_id}}", "total_size": 10485760 }
+
+HTTP 405
+
+
+GET {{base_url}}/api/folders/{{mount_id}}/resources
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.items[?(@.resource.name=='hurl-919.txt')].resource.size" == 32
+jsonpath "$.items[?(@.resource.name=='{{mount_mtime_file}}')].resource.modified_at" == "2021-01-01T12:00:00Z"
+
+
+DELETE {{base_url}}/api/files/{{root_file_id}}
+Authorization: Bearer {{token}}
+
+HTTP 204
+
+
+# ─────────────────────────────────────────────────────────────
 # Stranger: every one of the calls above is a 404 (anti-enum).
 # ─────────────────────────────────────────────────────────────
 POST {{base_url}}/api/auth/register

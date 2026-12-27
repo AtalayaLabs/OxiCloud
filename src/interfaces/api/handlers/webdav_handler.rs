@@ -14,7 +14,7 @@ use axum::{
 };
 use bytes::{Buf, Bytes};
 use chrono::Utc;
-use futures::stream::{self, Stream};
+use futures::stream::{self, Stream, StreamExt};
 use quick_xml::Writer;
 use std::pin::Pin;
 use uuid::Uuid;
@@ -25,7 +25,9 @@ use crate::application::adapters::webdav_adapter::{
 use crate::application::dtos::display_helpers::ResourceCategory;
 use crate::application::dtos::file_dto::FileDto;
 use crate::application::dtos::folder_dto::FolderDto;
+use crate::application::dtos::timestamp_helpers::datetime_to_etag_seconds;
 use crate::application::ports::authorization_ports::AuthorizationEngine;
+use crate::application::ports::external_mount_ports::{MountStat, MountWrite};
 use crate::application::ports::file_ports::FileRetrievalUseCase;
 use crate::application::ports::file_ports::{FileManagementUseCase, FileUploadUseCase};
 use crate::application::ports::folder_ports::FolderUseCase;
@@ -33,9 +35,13 @@ use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::application::services::file_retrieval_service::FileRetrievalService;
 use crate::application::services::file_upload_service::FileUploadService;
 use crate::application::services::folder_service::FolderService;
+use crate::application::services::mount_dto::{mount_file_dto, mount_parent_id};
+use crate::application::services::mount_registry::MountConfig;
 use crate::common::di::AppState;
+use crate::domain::errors::ErrorKind;
 use crate::domain::repositories::drive_repository::DriveRepository;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
+use crate::domain::services::external_mount_id::NodeId;
 use crate::domain::services::path_service::normalize_storage_name;
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
 use crate::infrastructure::services::webdav_dead_property_store::{DeadPropertyStore, ResourceRef};
@@ -47,6 +53,7 @@ use crate::interfaces::upload_ingest::{IngestedBlob, RangeSegment, discard_inges
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use subtle::ConstantTimeEq;
 
 /// Characters that MUST NOT be percent-encoded inside a URI path segment.
@@ -1407,7 +1414,7 @@ async fn handle_head(
 /// scope by that. Callsites in the fallback additionally run
 /// `authz.require(Permission::…, Resource::…)` per operation, matching
 /// the modern AuthZ path.
-async fn resolve_or_legacy(
+pub(crate) async fn resolve_or_legacy(
     state: &Arc<AppState>,
     path: &str,
     drive_id: Uuid,
@@ -1416,7 +1423,9 @@ async fn resolve_or_legacy(
     // `resolve_webdav_scope`) so the fallback probes stay consistent
     // with the primary resolver — cross-drive URLs no longer silently
     // fall back to the caller's default drive.
-    if let Some(resolver) = &state.path_resolver
+    let below_mount = state.mount_router.find_below(drive_id, path).is_some();
+    if !below_mount
+        && let Some(resolver) = &state.path_resolver
         && let Ok(r) = resolver.resolve_path_in_drive(path, drive_id).await
     {
         return Some(r);
@@ -1431,6 +1440,197 @@ async fn resolve_or_legacy(
         return Some(ResolvedResource::File(file));
     }
     None
+}
+
+/// Where a DAV write below an external mount lands.
+pub(crate) struct MountTarget {
+    cfg: Arc<MountConfig>,
+    parent: NodeId,
+    name: String,
+    /// The file already at the target.
+    pub(crate) existing: Option<FileDto>,
+}
+
+/// Resolve the target of a PUT below an external mount; `None` for a native
+/// path. A missing parent is 409, a directory at the target 400.
+pub(crate) async fn mount_put_target(
+    state: &Arc<AppState>,
+    path: &str,
+    drive_id: Uuid,
+    caller_id: Uuid,
+) -> Result<Option<MountTarget>, AppError> {
+    let Some((cfg, relpath)) = state.mount_router.find_below(drive_id, path) else {
+        return Ok(None);
+    };
+    let (parent, name) = mount_destination(state, &cfg, &relpath, caller_id).await?;
+    let existing = match cfg
+        .provider
+        .stat(&cfg.provider.resolve_path(&relpath))
+        .await
+    {
+        Ok(stat) if stat.is_dir => {
+            return Err(AppError::bad_request("Cannot PUT to a directory"));
+        }
+        Ok(stat) => {
+            let parent_id = mount_parent_id(&cfg, stat.node_id.as_str());
+            Some(mount_file_dto(&cfg, &parent_id, &stat))
+        }
+        Err(e) if e.kind == ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    Ok(Some(MountTarget {
+        cfg,
+        parent,
+        name,
+        existing,
+    }))
+}
+
+/// Split `relpath` into parent node and name. The caller must be able to read
+/// the mount, and the parent must be a directory (409 otherwise).
+async fn mount_destination(
+    state: &Arc<AppState>,
+    cfg: &MountConfig,
+    relpath: &str,
+    caller_id: Uuid,
+) -> Result<(NodeId, String), AppError> {
+    state
+        .authorization
+        .require(
+            Subject::User(caller_id),
+            Permission::Read,
+            Resource::Folder(cfg.mount_id),
+        )
+        .await?;
+    let (parent, name) = relpath.rsplit_once('/').unwrap_or(("", relpath));
+    let parent_node = cfg.provider.resolve_path(parent);
+    match cfg.provider.stat(&parent_node).await {
+        Ok(stat) if stat.is_dir => Ok((parent_node, name.to_string())),
+        Err(e) if e.kind != ErrorKind::NotFound => Err(e.into()),
+        _ => Err(AppError::conflict(format!(
+            "Parent folder not found: {parent}"
+        ))),
+    }
+}
+
+/// Write a PUT body to the mount provider. The caller evaluated its
+/// preconditions against `target.existing`, so a file that appeared since is
+/// a 409, not an overwrite, and with a specific `if_match` one that changed a 412.
+pub(crate) async fn write_mount_file<S, E>(
+    state: &Arc<AppState>,
+    target: MountTarget,
+    source: S,
+    max_bytes: usize,
+    if_match: Option<&str>,
+    caller_id: Uuid,
+) -> Result<FileDto, AppError>
+where
+    S: Stream<Item = Result<Bytes, E>> + Send,
+    E: std::fmt::Display,
+{
+    let mode = match &target.existing {
+        None => MountWrite::Create,
+        Some(file) if if_match.is_some_and(|value| value != "*") => MountWrite::ReplaceVersion {
+            size: file.size,
+            modified_at: datetime_to_etag_seconds(file.modified_at),
+        },
+        Some(_) => MountWrite::Replace,
+    };
+    let too_large = AtomicBool::new(false);
+    let mut total = 0usize;
+    let body = source.map(|chunk| {
+        let bytes = chunk.map_err(|e| std::io::Error::other(e.to_string()))?;
+        total = total.saturating_add(bytes.len());
+        if total > max_bytes {
+            too_large.store(true, Ordering::Relaxed);
+            return Err(std::io::Error::other("upload too large"));
+        }
+        Ok(bytes)
+    });
+    let written = state
+        .applications
+        .external_upload_service
+        .write_file(
+            &target.cfg,
+            &target.parent,
+            &target.name,
+            Box::pin(body),
+            mode,
+            caller_id,
+        )
+        .await;
+    if too_large.load(Ordering::Relaxed) {
+        return Err(AppError::payload_too_large(format!(
+            "Upload exceeds the maximum of {max_bytes} bytes"
+        )));
+    }
+    written.map_err(AppError::from)
+}
+
+/// MOVE with a mount on either side; `None` when both are native. Within one
+/// mount it is a single provider step, so an `Overwrite: T` destination is
+/// never deleted ahead of a move that then fails (mounts have no trash).
+/// Returns the new stat and whether a file was replaced.
+pub(crate) async fn move_in_mount(
+    state: &Arc<AppState>,
+    source: &ResolvedResource,
+    destination_path: &str,
+    dst_drive_id: Uuid,
+    overwrite: bool,
+    caller_id: Uuid,
+) -> Result<Option<(MountStat, bool)>, AppError> {
+    if !touches_mount(state, source, destination_path, dst_drive_id) {
+        return Ok(None);
+    }
+    let (Some((cfg, node)), Some((dst_cfg, relpath))) = (
+        state.mount_router.mount_child(resource_id(source)),
+        state
+            .mount_router
+            .find_below(dst_drive_id, destination_path),
+    ) else {
+        return Err(mount_boundary_error());
+    };
+    if cfg.mount_id != dst_cfg.mount_id {
+        return Err(mount_boundary_error());
+    }
+    let (parent, name) = mount_destination(state, &cfg, &relpath, caller_id).await?;
+    match state
+        .applications
+        .external_upload_service
+        .move_entry(&cfg, &node, &parent, &name, overwrite, caller_id)
+        .await
+    {
+        Err(e) if !overwrite && e.kind == ErrorKind::AlreadyExists => Err(
+            AppError::precondition_failed("Destination already exists and Overwrite is F"),
+        ),
+        moved => Ok(Some(moved?)),
+    }
+}
+
+fn resource_id(resource: &ResolvedResource) -> &str {
+    match resource {
+        ResolvedResource::Folder(f) => &f.id,
+        ResolvedResource::File(f) => &f.id,
+    }
+}
+
+/// Is the source in a mount, or the destination a mount root or below one?
+fn touches_mount(
+    state: &Arc<AppState>,
+    source: &ResolvedResource,
+    destination_path: &str,
+    dst_drive_id: Uuid,
+) -> bool {
+    let mounts = &state.mount_router;
+    !mounts.is_empty()
+        && (mounts.is_mount_id(resource_id(source))
+            || mounts.find_path(dst_drive_id, destination_path).is_some())
+}
+
+fn mount_boundary_error() -> AppError {
+    AppError::method_not_allowed(
+        "Moving or copying between external mounts and other storage is not supported",
+    )
 }
 
 /// Serve a GET for a file that lives inside an external mount: the bytes
@@ -1975,7 +2175,11 @@ async fn handle_put(
     // defence-in-depth existence-proof (see project_webdav_authz_second_audit).
     let mut file_existed = false;
     let mut current_etag: Option<String> = None;
-    if let Some(resolver) = &state.path_resolver {
+    let mount_target = mount_put_target(&state, &path, drive_id, user.id).await?;
+    if let Some(target) = &mount_target {
+        file_existed = target.existing.is_some();
+        current_etag = target.existing.as_ref().map(|f| f.etag.clone());
+    } else if let Some(resolver) = &state.path_resolver {
         match resolver.resolve_path_in_drive(&path, drive_id).await {
             Ok(ResolvedResource::File(f)) => {
                 let file_uuid = Uuid::parse_str(&f.id)
@@ -2065,6 +2269,30 @@ async fn handle_put(
         && if_match_precondition_fails(value, current_etag.as_deref())
     {
         return Err(AppError::precondition_failed("If-Match — ETag mismatch"));
+    }
+
+    // External mount: the bytes go to the provider, never into the blob store.
+    if let Some(target) = mount_target {
+        let body = req.into_body().into_data_stream();
+        let file = write_mount_file(
+            &state,
+            target,
+            body,
+            max_upload,
+            if_match.as_deref(),
+            user.id,
+        )
+        .await?;
+        let status = if file_existed {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::CREATED
+        };
+        return Ok(Response::builder()
+            .status(status)
+            .header(header::ETAG, format!("\"{}\"", file.etag))
+            .body(Body::empty())
+            .unwrap());
     }
 
     // ── Streaming ingest ──────────────────────────────────────────────
@@ -2422,6 +2650,11 @@ async fn handle_patch(
     let path = scope.db_path;
 
     // ── Existence check ───────────────────────────────────────────────
+    if state.mount_router.find_below(drive_id, &path).is_some() {
+        return Err(AppError::method_not_allowed(
+            "PATCH is not supported on external mounts",
+        ));
+    }
     // Unlike PUT, PATCH requires an existing file — a partial update of
     // nothing isn't meaningful. Resolver is drive-scoped, not
     // owner-scoped (see `handle_put`'s identical comment), so the
@@ -2631,11 +2864,18 @@ async fn handle_mkcol(
         return Err(AppError::conflict("Root folder already exists"));
     }
 
+    // The resolver only knows DB rows; below a mount use the mount-aware
+    // lookups of the fallback branches.
+    let resolver = state
+        .path_resolver
+        .as_ref()
+        .filter(|_| state.mount_router.find_below(drive_id, &path).is_none());
+
     // Check whether the target itself already exists (file or folder → 405).
     // `exists_in_drive` is an existence-only probe (returns a bool), so no
     // per-resource authz is applicable here — the create call below is
     // authorised via `Permission::Create` on the parent.
-    if let Some(resolver) = &state.path_resolver {
+    if let Some(resolver) = resolver {
         if resolver
             .exists_in_drive(&path, drive_id)
             .await
@@ -2674,7 +2914,7 @@ async fn handle_mkcol(
         // drive-scoped so we explicitly `authz.require(Read, Folder)` on the
         // returned parent — the actual create then runs under
         // `Permission::Create` on the same folder inside `create_folder_with_perms`.
-        if let Some(resolver) = &state.path_resolver {
+        if let Some(resolver) = resolver {
             match resolver.resolve_path_in_drive(&parent_path, drive_id).await {
                 Ok(ResolvedResource::Folder(f)) => {
                     let folder_uuid = Uuid::parse_str(&f.id).map_err(|_| {
@@ -3002,6 +3242,27 @@ async fn handle_move(
         .await
         .ok_or_else(|| AppError::not_found(format!("Resource not found: {}", source_path)))?;
 
+    if let Some((_, replaced)) = move_in_mount(
+        &state,
+        &resolved,
+        &destination_path,
+        dst_drive_id,
+        overwrite,
+        user.id,
+    )
+    .await?
+    {
+        let status = if replaced {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::CREATED
+        };
+        return Ok(Response::builder()
+            .status(status)
+            .body(Body::empty())
+            .unwrap());
+    }
+
     // Probe destination existence for Overwrite semantics and 201 vs 204.
     let dest_existed = if let Some(resolver) = &state.path_resolver {
         resolver
@@ -3303,6 +3564,12 @@ async fn handle_copy(
         .await
         .ok_or_else(|| AppError::not_found(format!("Resource not found: {}", source_path)))?;
 
+    // Refused before the Overwrite delete below, which would run first and
+    // leave the destination gone.
+    if touches_mount(&state, &resolved, &destination_path, dst_drive_id) {
+        return Err(mount_boundary_error());
+    }
+
     // Probe destination existence for Overwrite semantics and 201 vs 204.
     let dest_existed = if let Some(resolver) = &state.path_resolver {
         resolver
@@ -3496,6 +3763,24 @@ async fn handle_lock(
     // rest of the WebDAV surface.
     let (is_collection, lockable_resource) = if path.is_empty() {
         (true, None)
+    } else if let Some((cfg, relpath)) = state.mount_router.find_below(drive_id, &path) {
+        // Its entries have no id to parse, and the mount root's grant counts.
+        mount_destination(&state, &cfg, &relpath, user.id).await?;
+        let node = cfg.provider.resolve_path(&relpath);
+        let (permission, is_collection) = match cfg.provider.stat(&node).await {
+            Ok(stat) => (Permission::Update, stat.is_dir),
+            Err(e) if e.kind == ErrorKind::NotFound => (Permission::Create, false),
+            Err(e) => return Err(e.into()),
+        };
+        state
+            .authorization
+            .require(
+                Subject::User(user.id),
+                permission,
+                Resource::Folder(cfg.mount_id),
+            )
+            .await?;
+        (is_collection, None)
     } else if let Ok(folder) = state
         .applications
         .folder_service

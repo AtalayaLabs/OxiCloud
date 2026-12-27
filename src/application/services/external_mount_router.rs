@@ -131,6 +131,20 @@ impl MountRouter {
     ) -> Option<(Arc<MountConfig>, String)> {
         self.registry.find_mount_for_path(drive_id, internal_path)
     }
+
+    /// [`Self::find_path`] for paths strictly inside a mount: `None` for the
+    /// mount root itself, which is a native folder row.
+    pub fn find_below(
+        &self,
+        drive_id: uuid::Uuid,
+        internal_path: &str,
+    ) -> Option<(Arc<MountConfig>, String)> {
+        if self.is_empty() {
+            return None;
+        }
+        self.find_path(drive_id, internal_path)
+            .filter(|(_, relpath)| !relpath.is_empty())
+    }
 }
 
 #[cfg(test)]

@@ -528,7 +528,11 @@ impl FolderRepository for FolderDbRepository {
         // provenance flows through `created_by` / `updated_by` (§14).
         let drive_id: Uuid = if let Some(ref pid) = parent_id {
             sqlx::query_scalar::<_, Uuid>(
-                "SELECT drive_id FROM storage.folders WHERE id = $1::uuid",
+                "SELECT drive_id FROM storage.folders fo WHERE id = $1::uuid
+                    -- Folders of an external mount live on its provider; a row
+                    -- here would be a hiding place for uploads (#919).
+                    AND NOT EXISTS (SELECT 1 FROM storage.external_mounts m
+                                     WHERE m.mount_folder_id = fo.id)",
             )
             .bind(pid)
             .fetch_optional(self.pool())
@@ -627,7 +631,9 @@ impl FolderRepository for FolderDbRepository {
                 let parent_uuid = Uuid::parse_str(pid)
                     .map_err(|_| DomainError::not_found("Folder", pid.as_str()))?;
                 let drive_id: Uuid = sqlx::query_scalar::<_, Uuid>(
-                    "SELECT drive_id FROM storage.folders WHERE id = $1 AND NOT is_trashed",
+                    "SELECT drive_id FROM storage.folders fo WHERE id = $1 AND NOT is_trashed
+                        AND NOT EXISTS (SELECT 1 FROM storage.external_mounts m
+                                         WHERE m.mount_folder_id = fo.id)",
                 )
                 .bind(parent_uuid)
                 .fetch_optional(self.pool())
@@ -1122,6 +1128,8 @@ impl FolderRepository for FolderDbRepository {
                        updated_at = NOW(),
                        updated_by = $3
                  WHERE f.id = $2::uuid AND NOT f.is_trashed
+                   AND NOT EXISTS (SELECT 1 FROM storage.external_mounts m
+                                    WHERE m.mount_folder_id = $1::uuid)
                 RETURNING f.id, f.name, f.path, f.parent_id, f.drive_id,
                           EXTRACT(EPOCH FROM f.created_at)::bigint,
                           EXTRACT(EPOCH FROM f.content_modified_at)::bigint,

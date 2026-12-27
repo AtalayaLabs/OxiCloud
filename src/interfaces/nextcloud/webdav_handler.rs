@@ -27,14 +27,15 @@ use crate::application::ports::trash_ports::TrashUseCase;
 use crate::common::di::AppState;
 use crate::common::mime_detect::filename_from_path;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
+use crate::domain::services::external_mount_id::virtual_file_etag;
 use crate::domain::services::path_service::normalize_storage_name;
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
 use crate::infrastructure::services::webdav_dead_property_store::ResourceRef;
 use crate::interfaces::api::handlers::webdav_handler::{
     PROPFIND_BATCH_SIZE, cas_write_patch, dead_props_for, enforce_native_lock, file_dead_props,
     files_dead_props_map, folder_dead_props, folders_dead_props_map, if_match_precondition_fails,
-    if_none_match_precondition_fails, mount_file_get_response, parse_update_range,
-    splice_patch_streams,
+    if_none_match_precondition_fails, mount_file_get_response, mount_put_target, move_in_mount,
+    parse_update_range, resolve_or_legacy, splice_patch_streams, write_mount_file,
 };
 use crate::interfaces::errors::AppError;
 use crate::interfaces::range_requests::{not_modified_response, range_response};
@@ -479,25 +480,7 @@ pub(crate) async fn nc_resolve_or_fallback(
     internal_path: &str,
     drive_id: Uuid,
 ) -> Option<ResolvedResource> {
-    if let Some(resolver) = &state.path_resolver
-        && let Ok(r) = resolver
-            .resolve_path_in_drive(internal_path, drive_id)
-            .await
-    {
-        return Some(r);
-    }
-    let folder_service = &state.applications.folder_service;
-    if let Ok(folder) = folder_service
-        .get_folder_by_path(internal_path, drive_id)
-        .await
-    {
-        return Some(ResolvedResource::Folder(folder));
-    }
-    let file_service = &state.applications.file_retrieval_service;
-    if let Ok(file) = file_service.get_file_by_path(internal_path, drive_id).await {
-        return Some(ResolvedResource::File(file));
-    }
-    None
+    resolve_or_legacy(state, internal_path, drive_id).await
 }
 
 // ──────────────────── GET ────────────────────
@@ -914,10 +897,12 @@ async fn handle_put(
     {
         return Ok(precondition_failed_response());
     }
-    if let Some(value) = req
+    let if_match = req
         .headers()
         .get(header::IF_MATCH)
         .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    if let Some(value) = &if_match
         && if_match_precondition_fails(value, current_etag)
     {
         return Ok(precondition_failed_response());
@@ -974,6 +959,41 @@ async fn handle_put(
     // multi-GB body through a single PUT is a footgun: a connection drop
     // at 95 % loses everything.
     let max_upload = state.core.config.storage.direct_put_max_bytes;
+
+    // External mount: the bytes go to the provider, never into the blob store.
+    if let Some(target) =
+        mount_put_target(&state, &internal_path, chroot.drive_id, session.user.id).await?
+    {
+        // Same answer the preconditions above were evaluated against, or the
+        // file changed in between.
+        if target.existing.as_ref().map(|f| f.etag.as_str()) != current_etag {
+            return Ok(precondition_failed_response());
+        }
+        let status = if target.existing.is_some() {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::CREATED
+        };
+        let body = req.into_body().into_data_stream();
+        let stored = write_mount_file(
+            &state,
+            target,
+            body,
+            max_upload,
+            if_match.as_deref(),
+            session.user.id,
+        )
+        .await?;
+        return Ok(with_nc_write_headers(
+            Response::builder().status(status),
+            &stored,
+            oc_mtime,
+            state.nextcloud.as_ref().map(|n| &n.file_ids),
+        )
+        .await
+        .body(Body::empty())
+        .unwrap());
+    }
 
     // Stream the body straight into the CDC chunk store — never buffer the
     // full upload in RAM and never spool it to disk. Chunking, hashing,
@@ -1535,11 +1555,30 @@ async fn handle_move(
     ) {
         return Err(err);
     }
-    if nc_resolve_or_fallback(&state, &src_internal, chroot.drive_id)
+    let source = nc_resolve_or_fallback(&state, &src_internal, chroot.drive_id)
         .await
-        .is_none()
+        .ok_or_else(|| AppError::not_found("Resource not found"))?;
+
+    if let Some((stat, replaced)) = move_in_mount(
+        &state,
+        &source,
+        &dest_internal_precheck,
+        chroot.drive_id,
+        !overwrite_forbidden,
+        user.id,
+    )
+    .await?
     {
-        return Err(AppError::not_found("Resource not found"));
+        let mut builder = Response::builder().status(if replaced {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::CREATED
+        });
+        if !stat.is_dir {
+            let etag = format!("\"{}\"", virtual_file_etag(stat.size, stat.modified_at));
+            builder = builder.header(header::ETAG, &etag).header("oc-etag", &etag);
+        }
+        return Ok(builder.body(Body::empty()).unwrap());
     }
 
     let dest_existing =

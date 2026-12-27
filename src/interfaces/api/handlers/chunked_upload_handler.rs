@@ -217,6 +217,16 @@ impl ChunkedUploadHandler {
             return AppError::from(err).into_response();
         }
 
+        // Chunks are assembled into the blob store, which a mount does not use.
+        if let Some(ref fid) = request.folder_id
+            && state.mount_router.is_mount_id(fid)
+        {
+            return AppError::method_not_allowed(
+                "Chunked upload is not supported on external mounts",
+            )
+            .into_response();
+        }
+
         // ── Quota enforcement ────────────────────────────────────
         if let Some(storage_svc) = state.storage_usage_service.as_ref()
             && let Err(err) = storage_svc

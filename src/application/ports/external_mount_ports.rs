@@ -82,6 +82,20 @@ pub struct MountCaps {
     pub stable_ids: bool,
 }
 
+/// What an upload may do with a file that already has the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountWrite {
+    /// A taken name is `AlreadyExists`.
+    Create,
+    Replace,
+    /// Replace only this version (`MountStat` values), also if it changes while
+    /// the body arrives; otherwise `PreconditionFailed`.
+    ReplaceVersion {
+        size: u64,
+        modified_at: u64,
+    },
+}
+
 /// Pluggable I/O surface for one mount's backend, bound to its root location.
 ///
 /// Implementations: `LocalFsMountProvider` (v1). All node ids are
@@ -123,24 +137,36 @@ pub trait ExternalMountProvider: Send + Sync + 'static {
     async fn create_dir(&self, parent: &NodeId, name: &str) -> Result<MountStat, DomainError>;
 
     /// Stream-write a child file `name` under `parent`. Returns the new file's stat.
+    ///
+    /// An existing `name` is `AlreadyExists` unless `mode` allows replacing. The file only
+    /// appears (or is replaced) once the whole body arrived; on any error the
+    /// previous content stays.
     async fn write_stream(
         &self,
         parent: &NodeId,
         name: &str,
         body: MountByteStream<'_>,
+        mode: MountWrite,
     ) -> Result<MountStat, DomainError>;
 
-    /// Rename an entry in place (same parent). Returns the renamed entry's stat.
+    /// Rename an entry in place (same parent). Returns the renamed entry's
+    /// stat; an existing `new_name` is `AlreadyExists`.
     async fn rename(&self, node_id: &NodeId, new_name: &str) -> Result<MountStat, DomainError>;
 
     /// Delete an entry (recursively for directories). Permanent — no trash.
     async fn delete(&self, node_id: &NodeId) -> Result<(), DomainError>;
 
-    /// Move an entry into `dest_parent`, keeping its name. Returns the new stat.
+    /// Move an entry into `dest_parent` as `new_name`, or under its own name.
+    /// Returns the new stat.
+    ///
+    /// An existing destination is `AlreadyExists`; `overwrite` replaces it in
+    /// one step, and only a file by a file.
     async fn move_within(
         &self,
         node_id: &NodeId,
         dest_parent: &NodeId,
+        new_name: Option<&str>,
+        overwrite: bool,
     ) -> Result<MountStat, DomainError>;
 }
 
@@ -200,9 +226,12 @@ pub trait ExternalMountRepositoryPort: Send + Sync {
         ))
     }
 
-    /// Delete a mount row by its mount-root folder id. Returns `true` when a
-    /// row was removed. Default errors (see `create`).
-    async fn delete(&self, _mount_folder_id: Uuid) -> Result<bool, DomainError> {
+    /// Delete a mount row by its mount-root folder id, and the folder with it
+    /// unless native files or folders are below: the mount hid them, and
+    /// deleting them would lose data nobody has seen (#919). Returns whether
+    /// the folder stayed, `None` for an unknown mount. Default errors (see
+    /// `create`).
+    async fn delete(&self, _mount_folder_id: Uuid) -> Result<Option<bool>, DomainError> {
         Err(DomainError::operation_not_supported(
             "ExternalMount",
             "delete is not supported by this repository",
