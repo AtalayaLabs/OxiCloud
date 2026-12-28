@@ -113,6 +113,14 @@ fn extract_pdf(bytes: &[u8], max_text_bytes: usize) -> Result<String, String> {
     }
 }
 
+/// Most compressed bytes read from one document. Several entries may point at
+/// the same data, so the size of the file is no limit.
+const MAX_ZIP_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Most slides read from one presentation. Empty entries cost no input bytes,
+/// so the limit above does not see them.
+const MAX_SLIDES: usize = 10_000;
+
 enum ZipSource {
     /// One well-known entry (docx body, xlsx shared strings, ODF content).
     Fixed(&'static str),
@@ -138,7 +146,7 @@ fn extract_zipped_xml(
     max_text_bytes: usize,
 ) -> Result<String, String> {
     match catch_unwind(AssertUnwindSafe(|| {
-        extract_zipped_xml_inner(bytes, source, max_text_bytes)
+        extract_zipped_xml_inner(bytes, source, max_text_bytes, MAX_ZIP_INPUT_BYTES)
     })) {
         Ok(result) => result,
         Err(_) => Err("zip: extractor panicked".to_owned()),
@@ -149,6 +157,7 @@ fn extract_zipped_xml_inner(
     bytes: &[u8],
     source: ZipSource,
     max_text_bytes: usize,
+    mut input_budget: u64,
 ) -> Result<String, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("zip: {e}"))?;
 
@@ -165,6 +174,7 @@ fn extract_zipped_xml_inner(
                 .filter_map(|r| r.ok())
                 .filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml"))
                 .map(|n| n.into_owned())
+                .take(MAX_SLIDES)
                 .collect();
             slides.sort();
             slides
@@ -177,6 +187,13 @@ fn extract_zipped_xml_inner(
             // Tolerated: e.g. an xlsx with no shared strings table.
             continue;
         };
+        let Some(left) = input_budget.checked_sub(file.compressed_size()) else {
+            if text.trim().is_empty() {
+                return Err("zip: document is larger than its size limit".to_owned());
+            }
+            break;
+        };
+        input_budget = left;
         collect_xml_text(BufReader::new(file), &mut text, max_text_bytes)
             .map_err(|e| format!("{entry}: {e}"))?;
         if text.len() >= max_text_bytes {
@@ -273,6 +290,58 @@ mod tests {
             ExtractedText::Text(t) => t,
             other => panic!("expected Text, got {other:?}"),
         }
+    }
+
+    /// Entries may share their compressed data, so reading them is limited: the
+    /// first slide yields no text and still uses up the limit.
+    #[test]
+    fn compressed_input_is_limited_over_all_entries() {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, content) in [
+            ("ppt/slides/slide1.xml", "<a></a>".repeat(200)),
+            ("ppt/slides/slide2.xml", "<p>second</p>".to_owned()),
+        ] {
+            writer.start_file(name, stored).unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+
+        let read = |limit| extract_zipped_xml_inner(&bytes, ZipSource::Slides, 1024, limit);
+        assert_eq!(read(4000).unwrap(), "second");
+        assert!(read(1000).is_err(), "{:?}", read(1000));
+    }
+
+    /// The input limit counts the declared size, so an entry must never yield
+    /// more than it declares.
+    #[test]
+    fn an_entry_declared_empty_is_not_read() {
+        let mut bytes = build_zip(&[("ppt/slides/slide1.xml", "<p>hidden</p>")]);
+        let read = |b: &[u8]| extract_zipped_xml(b, ZipSource::Slides, 1024);
+        assert_eq!(read(&bytes).unwrap(), "hidden");
+
+        // Compressed size in the local header and in the central directory.
+        for (signature, offset) in [(b"PK\x03\x04", 18), (b"PK\x01\x02", 20)] {
+            let at = bytes.windows(4).position(|w| w == signature).unwrap() + offset;
+            bytes[at..at + 4].fill(0);
+        }
+        let out = read(&bytes);
+        assert!(!out.as_ref().is_ok_and(|t| t.contains("hidden")), "{out:?}");
+    }
+
+    /// Without a limit, millions of empty slides are listed and sorted first.
+    #[test]
+    fn slides_beyond_the_limit_are_not_read() {
+        let names: Vec<String> = (0..MAX_SLIDES)
+            .map(|i| format!("ppt/slides/slide{i}.xml"))
+            .collect();
+        let mut entries: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "")).collect();
+        entries.push(("ppt/slides/slide_last.xml", "<p>late</p>"));
+
+        let read = |e| extract_zipped_xml(&build_zip(e), ZipSource::Slides, 1024).unwrap();
+        assert_eq!(read(&entries[1..]), "late");
+        assert_eq!(read(&entries), "");
     }
 
     #[test]
