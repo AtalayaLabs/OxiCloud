@@ -549,6 +549,7 @@ mod tests {
                     body.len(),
                     body
                 );
+                crate::common::test_http::read_request(&mut stream).await;
                 let _ = stream.write_all(res.as_bytes()).await;
                 let _ = stream.flush().await;
             }

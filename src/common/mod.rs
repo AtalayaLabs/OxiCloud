@@ -9,6 +9,8 @@ pub mod mime_detect;
 pub mod runtime;
 pub mod spec_tag;
 pub mod stubs;
+#[cfg(test)]
+pub(crate) mod test_http;
 pub mod text;
 pub mod tls_posture;
 pub mod username_migration;
