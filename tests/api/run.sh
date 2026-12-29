@@ -819,6 +819,7 @@ hurl --variables-file "$API_DIR/test.env" --file-root "$REPO_ROOT/tests" --test 
   --variable "mount_rest_root=$MOUNT_FIXTURE_ROOT/rest" \
   --variable "mount_webdav_root=$MOUNT_FIXTURE_ROOT/webdav" \
   --variable "mount_mtime_file=$MOUNT_FIXTURE_MTIME_FILE" \
+  --variable "expiry_in_a_year=$(( $(date +%s) + 365 * 86400 ))" \
   "${SELECTED_HURL[@]}"
 
 #bash "$API_DIR/dedup_bulk_upload.sh"
