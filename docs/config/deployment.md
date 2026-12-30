@@ -686,6 +686,29 @@ your schedule and point `OXICLOUD_GEOIP_DATABASE_PATH` at the result —
 will fight yours. The About dialog credits whichever vendor is actually
 loaded.
 
+### Using IP2Location LITE instead
+
+The IP2Location LITE DB1 MMDB is a country database that needs no account
+to download. It reports the database type `GeoLite2-Country` and uses the
+same `country.iso_code` field, so the reader resolves IPv4 and IPv6
+addresses from it unchanged. It was checked with the project's own
+`GEOIP_TEST_DATABASE` test.
+
+The file is published as a ZIP archive, so download and extract it, then
+point `OXICLOUD_GEOIP_DATABASE_PATH` at the extracted `.mmdb` file:
+
+```sh
+curl -LO https://download.ip2location.com/lite/ip2location/db1/IP2LOCATION-LITE-DB1.MMDB.ZIP
+unzip -o IP2LOCATION-LITE-DB1.MMDB.ZIP IP2LOCATION-LITE-DB1.MMDB
+```
+
+`oxicloud geoip update` downloads DB-IP Lite, so refresh this file by
+repeating the download instead. A new release is published on the 1st and
+15th of each month. IP2Location LITE is licensed under CC BY-SA 4.0. The
+About dialog shows the database type of the loaded file, so if you use this
+database, credit it as: OxiCloud uses the IP2Location LITE database for IP
+geolocation (https://www.ip2location.com).
+
 ## Persistent themes
 
 Slate and Basalt are shipped as editable CSS files under `/app/resources/themes` in the Docker
