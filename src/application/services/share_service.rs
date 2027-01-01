@@ -337,7 +337,9 @@ impl ShareUseCase for ShareService {
             .into());
         }
 
-        let item_type = ShareItemType::try_from(dto.item_type.as_str())
+        let item_type = dto
+            .item_type
+            .parse::<ShareItemType>()
             .map_err(|e| ShareServiceError::InvalidItemType(e.to_string()))?;
 
         self.verify_item_exists(&dto.item_id, &item_type).await?;
@@ -825,7 +827,9 @@ mod tests {
             user_id: Uuid,
             dto: CreateShareDto,
         ) -> Result<ShareDto, DomainError> {
-            let item_type = ShareItemType::try_from(dto.item_type.as_str())
+            let item_type = dto
+                .item_type
+                .parse::<ShareItemType>()
                 .map_err(|e| ShareServiceError::InvalidItemType(e.to_string()))?;
             self.verify_item_exists(&dto.item_id, &item_type).await?;
             let password_hash = match dto.password {

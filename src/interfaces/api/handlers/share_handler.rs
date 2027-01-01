@@ -163,7 +163,7 @@ pub async fn get_user_shares(
 
     // If both item_id and item_type are provided, return shares for that specific item
     if let (Some(item_id), Some(item_type_str)) = (&query.item_id, &query.item_type) {
-        let item_type = match ShareItemType::try_from(item_type_str.as_str()) {
+        let item_type = match item_type_str.parse::<ShareItemType>() {
             Ok(t) => t,
             Err(_) => {
                 return AppError::bad_request(format!("Invalid item_type: {}", item_type_str))

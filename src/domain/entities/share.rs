@@ -204,10 +204,10 @@ impl std::fmt::Display for ShareItemType {
     }
 }
 
-impl TryFrom<&str> for ShareItemType {
-    type Error = ShareError;
+impl std::str::FromStr for ShareItemType {
+    type Err = ShareError;
 
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         // ASCII case-insensitive compare against the two literals instead of a
         // throwaway Unicode `to_lowercase()` String — byte-identical acceptance
         // for the ASCII targets "file"/"folder" (1 → 0 allocs/call).
@@ -258,18 +258,18 @@ mod tests {
         assert_eq!(ShareItemType::Folder.to_string(), "folder");
 
         assert_eq!(
-            ShareItemType::try_from("file").unwrap(),
+            "file".parse::<ShareItemType>().unwrap(),
             ShareItemType::File
         );
         assert_eq!(
-            ShareItemType::try_from("folder").unwrap(),
+            "folder".parse::<ShareItemType>().unwrap(),
             ShareItemType::Folder
         );
         assert_eq!(
-            ShareItemType::try_from("FILE").unwrap(),
+            "FILE".parse::<ShareItemType>().unwrap(),
             ShareItemType::File
         );
-        assert!(ShareItemType::try_from("invalid").is_err());
+        assert!("invalid".parse::<ShareItemType>().is_err());
     }
 
     #[test]

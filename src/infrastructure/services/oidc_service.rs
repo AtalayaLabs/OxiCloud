@@ -1066,6 +1066,7 @@ mod tests {
         );
         tokio::spawn(async move {
             if let Ok((mut stream, _)) = listener.accept().await {
+                crate::common::test_http::read_request(&mut stream).await;
                 let _ = stream.write_all(raw.as_bytes()).await;
             }
         });
@@ -1089,6 +1090,7 @@ mod tests {
                     break;
                 };
                 hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::common::test_http::read_request(&mut stream).await;
                 let _ = stream.write_all(raw.as_bytes()).await;
             }
         });

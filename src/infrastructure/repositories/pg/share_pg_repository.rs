@@ -66,8 +66,9 @@ impl SharePgRepository {
         let max_downloads: Option<i64> = row.try_get("max_downloads").unwrap_or(None);
         let download_count: i64 = row.try_get("download_count").unwrap_or(0);
 
-        let item_type =
-            ShareItemType::try_from(item_type_str.as_str()).unwrap_or(ShareItemType::File);
+        let item_type = item_type_str
+            .parse::<ShareItemType>()
+            .unwrap_or(ShareItemType::File);
 
         Ok(Share::from_raw(
             id,
