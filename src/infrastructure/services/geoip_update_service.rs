@@ -357,7 +357,13 @@ impl JobHandler for GeoipUpdateJob {
     }
 
     async fn run(&self, _args: &JobRunArgs) -> JobOutcome {
-        match run(&self.path, None, None, true, Utc::now()).await {
+        self.run_at(Utc::now()).await
+    }
+}
+
+impl GeoipUpdateJob {
+    async fn run_at(&self, now: DateTime<Utc>) -> JobOutcome {
+        match run(&self.path, None, None, true, now).await {
             Ok(Outcome::Installed(installed)) => JobOutcome::ok_with(
                 1,
                 serde_json::json!({
@@ -423,12 +429,12 @@ mod tests {
     /// about the key and nothing else checks it.
     #[tokio::test]
     async fn a_skipped_run_reports_skipped_not_reason() {
-        use crate::infrastructure::scheduler::{JobHandler, JobRunArgs};
-
-        // The committed fixture declares 2026-12-01, so any clock in that
-        // month takes the already-current-release path with no network.
-        let job = GeoipUpdateJob::new(PathBuf::from("tests/fixtures/geoip-country-test.mmdb"));
-        let outcome = job.run(&JobRunArgs::new(Default::default())).await;
+        // On the wall clock this downloaded DB-IP over the committed fixture
+        // from 2027-01-01 on, so it runs on a copy at a December clock.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("geoip.mmdb");
+        std::fs::copy("tests/fixtures/geoip-country-test.mmdb", &path).expect("copy fixture");
+        let outcome = GeoipUpdateJob::new(path).run_at(at(2026, 12, 15)).await;
 
         let extra = serde_json::to_value(&outcome).expect("outcome serialises");
         let extra = extra
@@ -441,6 +447,7 @@ mod tests {
             extra.get("reason").is_none(),
             "`reason` is reserved for pauses; found {extra}"
         );
+        assert_eq!(extra["skipped"], "already_current_release", "{extra}");
     }
 
     #[test]
