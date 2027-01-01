@@ -429,12 +429,33 @@ mod tests {
     /// about the key and nothing else checks it.
     #[tokio::test]
     async fn a_skipped_run_reports_skipped_not_reason() {
-        // On the wall clock this downloaded DB-IP over the committed fixture
-        // from 2027-01-01 on, so it runs on a copy at a December clock.
+        // Two separate guards, because this test reached the NETWORK and
+        // overwrote the committed fixture with a real DB-IP database from
+        // 2027-01-01 on, which failed three other tests that read it.
+        //
+        // 1. A COPY, in a tempdir. Even if the clock logic is wrong again, the
+        //    committed fixture cannot be touched — the blast radius is gone
+        //    rather than merely avoided.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("geoip.mmdb");
         std::fs::copy("tests/fixtures/geoip-country-test.mmdb", &path).expect("copy fixture");
-        let outcome = GeoipUpdateJob::new(path).run_at(at(2026, 12, 15)).await;
+
+        // 2. The clock DERIVED from the fixture, never named. A database is
+        //    by definition the current release at its own build date, so this
+        //    cannot expire and a regenerated fixture needs no edit here.
+        //
+        //    A named date such as `at(2026, 12, 15)` is correct today, but it
+        //    is tied to nothing: regenerate this fixture with a later build
+        //    date and the month comparison fires again, the job fetches what
+        //    it believes is a newer release, and the committed database is
+        //    overwritten — the same failure, by the same mechanism, reached by
+        //    a different trigger and just as silent.
+        let built = IpGeoLocationService::open(&path)
+            .expect("the fixture opens")
+            .build_epoch();
+        let now = DateTime::from_timestamp(built as i64, 0).expect("fixture build date is a time");
+
+        let outcome = GeoipUpdateJob::new(path).run_at(now).await;
 
         let extra = serde_json::to_value(&outcome).expect("outcome serialises");
         let extra = extra
