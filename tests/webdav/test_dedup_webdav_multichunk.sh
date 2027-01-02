@@ -24,7 +24,6 @@
 #
 # Prerequisites:
 #   - Server running at base_url with credentials from test.env
-#   - OXICLOUD_ENABLE_AUTH=true
 #   - jq in PATH
 #
 # Run (from repo root):

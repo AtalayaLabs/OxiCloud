@@ -555,7 +555,7 @@ If one surface works and another fails against the same internal CA, the gap is 
 | Feature | Requires DB | Requires Auth | Feature Flag |
 |---|---|---|---|
 | File storage | Yes | No | Always on |
-| Authentication | Yes | — | `OXICLOUD_ENABLE_AUTH` |
+| Authentication | Yes | — | Always on |
 | OIDC / SSO | Yes | Yes | `OXICLOUD_OIDC_ENABLED` |
 | File sharing | Yes | Yes | `OXICLOUD_ENABLE_FILE_SHARING` |
 | Trash | Yes | No | `OXICLOUD_ENABLE_TRASH` |

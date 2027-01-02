@@ -30,7 +30,6 @@
 #
 # Prerequisites:
 #   - Server running at base_url
-#   - OXICLOUD_ENABLE_AUTH=true (NC surface is auth-only)
 #   - jq, curl, xmllint in PATH
 #
 # Run (from repo root):
