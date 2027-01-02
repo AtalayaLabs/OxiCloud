@@ -190,13 +190,17 @@ and sync one drive at a time. When you add your account, it
 connects to your **Personal drive** by default. Adding the account
 in the app "just works" without any extra configuration.
 
-To sync a **Shared drive** from a Nextcloud client, add a **second
-account** in the app pointing at OxiCloud. At sign-in, pick the
-drive you want that account to sync. Each drive you want to keep in
-sync becomes one Nextcloud account entry.
+How Shared drives reach a Nextcloud client depends on
+`OXICLOUD_LINKS_MODE`:
 
-This is the same pattern Nextcloud itself uses for multi-location
-setups — the client stays simple, each drive stays self-contained.
+- `off` (default): add a **second account** in the app pointing at
+  OxiCloud. At sign-in, pick the drive you want that account to
+  sync. Each drive you want to keep in sync becomes one Nextcloud
+  account entry.
+- `auto`: there is no drive choice. The Shared drives you are a
+  member of, and shares you receive, appear as folders under
+  `Shares/` in your Personal drive and sync with it. Accounts added
+  for another drive (`user~<drive>`) stop signing in.
 
 ## Quick recipes
 
@@ -250,6 +254,7 @@ Connect to `.../webdav/@drive/`. The drives you can reach appear as
 folders; pick one and go.
 
 **Sync a Shared drive with the Nextcloud desktop app.**
-Add a second account in the app, pointing at the same OxiCloud
-server. At sign-in, pick the Shared drive. The app treats each
-drive-account pair as a separate sync.
+With `OXICLOUD_LINKS_MODE=off`, add a second account in the app,
+pointing at the same OxiCloud server, and pick the Shared drive at
+sign-in. With `auto`, the Shared drive appears under `Shares/` in
+your Personal drive and syncs with the account.
