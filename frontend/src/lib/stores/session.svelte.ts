@@ -14,6 +14,7 @@ import { seedNonceFromCookie } from '$lib/auth/dpop-proof';
 import { drives } from '$lib/stores/drives.svelte';
 import type { PublicUser, SelfUser } from '$lib/api/types';
 import { ensureActiveUser } from '$lib/utils/localStoragePrefs';
+import { dropUserState, userEpoch } from '$lib/utils/userScope';
 
 // Dedicated logger — silent by default; operators enable in devtools
 // with `oxi.setLogLevel('oxi:session', 'debug')` to trace the probe /
@@ -58,6 +59,9 @@ class SessionStore {
 	 * resolve blocks future callers via the fast path above.
 	 */
 	#inflight: Promise<SelfUser | null> | null = null;
+	/** False until this page has had a user or a logout: the first login has
+	 *  no previous user's state to drop. */
+	#used = false;
 
 	/** Public-identity shorthand — same fields any authenticated caller
 	 * can see. Every legacy `session.user.foo` read (username, email, id,
@@ -128,11 +132,13 @@ class SessionStore {
 			this.loaded = true;
 			return null;
 		}
+		const epoch = userEpoch();
 		try {
 			let me = await fetchMe();
 			if (!me && (await tryRefresh())) {
 				me = await fetchMe();
 			}
+			if (epoch !== userEpoch()) return this.me;
 			if (me) {
 				this.setUser(me);
 				// Post-redirect DPoP bind — catches OIDC / magic-link
@@ -164,7 +170,7 @@ class SessionStore {
 	 * tab observes the wipe.
 	 */
 	setUser(me: SelfUser): void {
-		this.me = me;
+		this.#adopt(me);
 		ensureActiveUser(me.full.user.id);
 		// Any successful login clears the session-teardown gate. Without
 		// this, a logout → login within the same SPA session leaves the
@@ -189,9 +195,10 @@ class SessionStore {
 	 * failure leaves the current user untouched (never logs the UI out).
 	 */
 	async refresh(): Promise<void> {
+		const epoch = userEpoch();
 		try {
 			const me = await fetchMe();
-			if (me) this.me = me;
+			if (me && epoch === userEpoch()) this.#adopt(me);
 		} catch {
 			/* keep the existing user on a transient /api/auth/me failure */
 		}
@@ -217,13 +224,32 @@ class SessionStore {
 		return this.homeFolderId;
 	}
 
-	reset(): void {
-		this.me = null;
+	/**
+	 * Take `me` as the current user, dropping per-user state when the account
+	 * changed. `reset()` alone is not enough: between logout and login the
+	 * page left on screen can re-run its loads against a dead session, and the
+	 * failures get cached (#969, an empty drive list = "No home folder").
+	 */
+	#adopt(me: SelfUser): void {
+		const next = me.full.user;
+		const prev = this.me?.full.user;
+		// Upgrading a guest keeps the id but changes what it can reach.
+		const same = next?.id === prev?.id && next?.is_external === prev?.is_external;
+		if (this.#used && !same) this.#dropUser();
+		this.#used = true;
+		this.me = me;
+	}
+
+	#dropUser(): void {
 		this.homeFolderId = null;
 		this.homeFolderName = null;
-		// The drives cache is per-user; keeping it would make the next login
-		// in this tab resolve its home from the previous user's drives.
-		drives.reset();
+		dropUserState();
+	}
+
+	reset(): void {
+		this.#used = true;
+		this.me = null;
+		this.#dropUser();
 		// Mark the store as `loaded` so any subsequent `session.load()` —
 		// notably the login page's existing-session probe and the root
 		// layout's post-nav mount — short-circuits to `null` instead of

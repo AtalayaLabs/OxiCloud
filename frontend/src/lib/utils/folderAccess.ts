@@ -15,6 +15,7 @@
  * populated before the user right-clicks anything.
  */
 import { getFolder } from '$lib/api/endpoints/folders';
+import { onUserSwitch, userEpoch } from '$lib/utils/userScope';
 
 const MAX_ENTRIES = 200;
 
@@ -27,6 +28,11 @@ const cache = new Map<string, boolean>();
 // first request settles, they share the same Promise. Cleared once the
 // promise resolves.
 const inflight = new Map<string, Promise<boolean>>();
+
+onUserSwitch(() => {
+	cache.clear();
+	inflight.clear();
+});
 
 function bump(id: string, value: boolean): void {
 	cache.delete(id);
@@ -59,13 +65,14 @@ export async function probeFolderAccess(id: string): Promise<boolean> {
 	if (cached !== undefined) return cached;
 	const running = inflight.get(id);
 	if (running) return running;
+	const epoch = userEpoch();
 	const p = (async () => {
 		try {
 			await getFolder(id);
-			bump(id, true);
+			if (epoch === userEpoch()) bump(id, true);
 			return true;
 		} catch {
-			bump(id, false);
+			if (epoch === userEpoch()) bump(id, false);
 			return false;
 		} finally {
 			inflight.delete(id);

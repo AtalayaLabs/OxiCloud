@@ -4,6 +4,8 @@
  * entry (so uploads, errors and successes accumulate in the bell). Component-local
  * state is preferred; only state that must cross component boundaries lives here.
  */
+import { onUserSwitch } from '$lib/utils/userScope';
+
 export type ToastKind = 'info' | 'success' | 'error' | 'warning';
 
 export interface ToastAction {
@@ -220,3 +222,5 @@ class UiStore {
 }
 
 export const ui = new UiStore();
+// The history names files and people; it belongs to whoever caused it.
+onUserSwitch(() => ui.clearNotifications());

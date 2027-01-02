@@ -1,5 +1,6 @@
 import { untrack } from 'svelte';
 import type { DroppedEntry } from '$lib/utils/droppedEntries';
+import { onUserSwitch } from '$lib/utils/userScope';
 
 /**
  * One OS file drop, extracted and waiting for `/files` to perform it.
@@ -89,3 +90,5 @@ export const pendingUpload = {
 		});
 	}
 };
+
+onUserSwitch(() => pendingUpload.discard());

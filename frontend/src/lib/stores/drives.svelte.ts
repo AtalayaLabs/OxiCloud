@@ -7,6 +7,7 @@
  */
 import { listDrives } from '$lib/api/endpoints/drives';
 import type { Drive } from '$lib/api/types';
+import { onUserSwitch } from '$lib/utils/userScope';
 
 class DrivesStore {
 	drives = $state<Drive[]>([]);
@@ -56,7 +57,7 @@ class DrivesStore {
 	}
 
 	/**
-	 * Drop the cached list. Called on logout so the next user in the same
+	 * Drop the cached list. Runs on every account switch so the next user in the same
 	 * tab never sees (or resolves their home from) the previous user's drives.
 	 */
 	reset(): void {
@@ -85,6 +86,7 @@ class DrivesStore {
 }
 
 export const drives = new DrivesStore();
+onUserSwitch(() => drives.reset());
 
 /**
  * Picker / breadcrumb icon for a drive:

@@ -3,6 +3,7 @@ import { apiErrorFromResponse, apiFetch, apiJson } from '$lib/api/client';
 import { getCsrfHeaders } from '$lib/api/csrf';
 import { withBase } from '$lib/utils/appPath';
 import { rememberFolderName } from '$lib/utils/folderCache';
+import { onUserSwitch } from '$lib/utils/userScope';
 import type { FileItem, FolderAncestorsResponse, FolderItem, ItemType } from '$lib/api/types';
 import type {
 	ConflictPolicy,
@@ -67,6 +68,12 @@ export function getFolder(id: string): Promise<FolderItem> {
 // leaf into one round-trip. Response also seeds `folderNames` for every
 // ancestor, so subsequent `getFolderName(id)` lookups are cache-free.
 const ancestorsInflight = new Map<string, Promise<FolderAncestorsResponse>>();
+
+// Access differs per user: never join a request the previous one started.
+onUserSwitch(() => {
+	folderInflight.clear();
+	ancestorsInflight.clear();
+});
 
 export function getFolderAncestors(id: string): Promise<FolderAncestorsResponse> {
 	const inflight = ancestorsInflight.get(id);

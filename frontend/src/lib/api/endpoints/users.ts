@@ -9,6 +9,7 @@
  * profile resolves to `null` so callers fall back to whatever label they have.
  */
 import { apiFetch } from '$lib/api/client';
+import { onUserSwitch } from '$lib/utils/userScope';
 
 export interface ResolvedUser {
 	id: string;
@@ -38,6 +39,7 @@ interface PublicUserShape {
 // id → in-flight/resolved lookup (the Promise is cached so concurrent callers
 // for the same id share one request, and a `null` result isn't re-fetched).
 const cache = new Map<string, Promise<ResolvedUser | null>>();
+onUserSwitch(() => cache.clear());
 
 export function resolveUser(id: string): Promise<ResolvedUser | null> {
 	const hit = cache.get(id);
