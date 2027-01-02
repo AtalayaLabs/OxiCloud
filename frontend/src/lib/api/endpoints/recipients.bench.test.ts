@@ -9,8 +9,7 @@ import { describe, expect, it } from 'vitest';
  * grant row / lane header on /shared, and the page re-renders on every
  * infinite-scroll page and role change. Cost per frame: O(rows × directory
  * size) — ~150k comparisons for 30 rows in a 5 000-user org. The fix builds
- * a `Map<id, Contact>` once per cache identity (exactly like the existing
- * `groupCache`) and looks up O(1).
+ * a `Map<id, Contact>` once per directory load and looks up O(1).
  *
  * Gates: (1) labels identical to the linear scan for present AND absent
  * ids; (2) comparison count collapses from rows×C to ~C (one index build);
@@ -51,7 +50,7 @@ function makeBefore(cache: Contact[], counter: { cmp: number }) {
 	};
 }
 
-/** AFTER — the shipped shape: identity-memoized Map index, O(1) get. */
+/** AFTER — the shipped cost: one Map index per loaded directory, O(1) get. */
 function makeAfter(cache: Contact[], counter: { cmp: number }) {
 	let contactById: Map<string, Contact> | null = null;
 	let source: Contact[] | null = null;

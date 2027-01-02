@@ -65,6 +65,60 @@ describe('resolving the caller', () => {
 	});
 });
 
+// #968: the group cache was assigned before its request resolved, so a second
+// caller got an empty map, and a failed first load left raw UUIDs until reload.
+describe('ensureResolvers loading', () => {
+	const ok = (rows: unknown[]) => ({ ok: true, status: 200, json: async () => rows });
+	const groupCalls = () => f.mock.calls.filter((c) => String(c[0]).includes('/groups/')).length;
+
+	/** Fresh module whose groups requests are answered by `groups`. */
+	async function fresh(groups: () => Promise<unknown>) {
+		vi.resetModules();
+		vi.clearAllMocks();
+		f.mockImplementation((url: string) =>
+			url.includes('/groups/') ? groups() : Promise.resolve(ok([]))
+		);
+		return import('./recipients');
+	}
+
+	it('makes a concurrent caller wait for the names', async () => {
+		let answer!: (v: unknown) => void;
+		const mod = await fresh(() => new Promise((r) => (answer = r)));
+		void mod.ensureResolvers();
+		let secondDone = false;
+		const second = mod.ensureResolvers().then(() => (secondDone = true));
+		await new Promise((r) => setTimeout(r));
+		expect(secondDone).toBe(false);
+		answer(ok([{ id: 'g1', name: 'Team' }]));
+		await second;
+		expect(mod.resolveLabel('group', 'g1')).toBe('Team');
+		expect(groupCalls()).toBe(1);
+	});
+
+	it.each([
+		['network error', () => Promise.reject(new Error('offline'))],
+		['503', () => Promise.resolve({ ok: false, status: 503 })]
+	])('retries after a %s', async (_name, fail) => {
+		const groups = vi
+			.fn<() => Promise<unknown>>()
+			.mockImplementationOnce(fail)
+			.mockResolvedValue(ok([{ id: 'g1', name: 'Team' }]));
+		const mod = await fresh(groups);
+		await mod.ensureResolvers();
+		expect(mod.resolveLabel('group', 'g1')).toBe('g1');
+		await mod.ensureResolvers();
+		expect(mod.resolveLabel('group', 'g1')).toBe('Team');
+	});
+
+	// External users always get 403 here; retrying would refill the audit log.
+	it('does not repeat a refused request', async () => {
+		const mod = await fresh(() => Promise.resolve({ ok: false, status: 403 }));
+		await mod.ensureResolvers();
+		await mod.ensureResolvers();
+		expect(groupCalls()).toBe(1);
+	});
+});
+
 // ── Where the matching happens ────────────────────────────────────────
 //
 // THE bug (Ed, 2026-11-14): a lookup by username found nobody, and anyone

@@ -5,6 +5,7 @@
  * shareModal recipient autocomplete (addressBook.searchContacts + _searchGroups
  * + _looksLikeEmail).
  */
+import { SvelteMap } from 'svelte/reactivity';
 import { apiFetch } from '$lib/api/client';
 import { session } from '$lib/stores/session.svelte';
 import type { SubjectType } from './grants';
@@ -41,49 +42,35 @@ function looksLikeEmail(q: string): boolean {
 	return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(q);
 }
 
-// The system book lists all users; we filter client-side (matches the original).
-// Two caches because the backend response differs (default excludes the caller,
-// `?include_self=1` returns them). Keying by flag avoids one variant overwriting
-// the other.
-let contactCache: Contact[] | null = null;
-let contactCacheWithSelf: Contact[] | null = null;
+// id → name indexes behind `resolveLabel` / `resolveRecipient`. Reactive, so a
+// row rendered before its name arrives updates in place (#968).
+const contactById = new SvelteMap<string, Contact>();
+const groupNames = new SvelteMap<string, string>();
 /** `false` once we confirm the system address book is unavailable. */
 let directoryAvailable: boolean | null = null;
 
-async function systemContacts(includeSelf = false): Promise<Contact[]> {
-	const cached = includeSelf ? contactCacheWithSelf : contactCache;
-	if (cached) return cached;
-	try {
-		// `?include_self=true` (not `=1`) — Axum's `Query` extractor uses
-		// `serde_urlencoded`, which only deserialises `"true"`/`"false"`
-		// for `bool`. Sending `=1` would 400 before the handler runs.
-		const url = includeSelf
-			? '/api/address-books/system/contacts?include_self=true'
-			: '/api/address-books/system/contacts';
-		const res = await apiFetch(url, { credentials: 'same-origin' });
-		if (!res.ok) {
-			directoryAvailable = false;
-			if (includeSelf) {
-				contactCacheWithSelf = [];
-				return contactCacheWithSelf;
-			}
-			contactCache = [];
-			return contactCache;
+const loads = new Map<string, Promise<void>>();
+
+/**
+ * Fetch `url` once and hand its rows to `store` (`null` = unavailable).
+ * Concurrent callers share the request. A transient failure is forgotten so the
+ * next call retries; 403/404 is the server's answer and is kept.
+ */
+function loadOnce<T>(url: string, store: (rows: T[] | null) => void): Promise<void> {
+	const pending = loads.get(url);
+	if (pending) return pending;
+	const load = (async () => {
+		try {
+			const res = await apiFetch(url, { credentials: 'same-origin' });
+			if (!res.ok && res.status !== 403 && res.status !== 404) loads.delete(url);
+			store(res.ok ? ((await res.json()) as T[]) : null);
+		} catch {
+			loads.delete(url);
+			store(null);
 		}
-		directoryAvailable = true;
-		const list = (await res.json()) as Contact[];
-		if (includeSelf) contactCacheWithSelf = list;
-		else contactCache = list;
-		return list;
-	} catch {
-		directoryAvailable = false;
-		if (includeSelf) {
-			contactCacheWithSelf = [];
-			return contactCacheWithSelf;
-		}
-		contactCache = [];
-		return contactCache;
-	}
+	})();
+	loads.set(url, load);
+	return load;
 }
 
 /**
@@ -104,7 +91,7 @@ function contactLabel(c: Contact): { label: string; email: string } {
 /**
  * Ask the system address book for the users matching `q`.
  *
- * Separate from {@link systemContacts}, which caches the whole book for
+ * Separate from {@link ensureResolvers}, which caches the whole book for
  * id → label resolution on already-granted rows: that is a fixed, repeated
  * lookup, while this is a live query whose answer changes with every
  * keystroke and must not be capped at the first page of the directory.
@@ -147,70 +134,37 @@ async function searchGroups(q: string): Promise<Recipient[]> {
 }
 
 // ── Label resolution for existing grants (subject id → display name) ────────
-let groupCache: Map<string, string> | null = null;
-
-async function loadGroups(): Promise<Map<string, string>> {
-	if (groupCache) return groupCache;
-	groupCache = new Map();
-	try {
-		const res = await apiFetch('/api/groups/search?q=&limit=200', { credentials: 'same-origin' });
-		if (res.ok) {
-			for (const g of (await res.json()) as GroupResult[]) groupCache.set(g.id, g.name);
-		}
-	} catch {
-		/* leave empty */
-	}
-	return groupCache;
-}
 
 /** Preload the user + group caches so grant rows can show names. */
 export async function ensureResolvers(): Promise<void> {
 	// `include_self` because this warms the id→label index, not the share
 	// picker: a member list has to render the caller's own name, and the
-	// default directory omits them.
-	await Promise.all([systemContacts(true), loadGroups()]);
-}
-
-// O(1) id→contact index over `contactCache`, built once per cache identity.
-// `resolveLabel`/`resolveRecipient` run per rendered grant row on /shared —
-// the previous `contactCache.find(...)` linear scan made each render frame
-// O(rows × directory size).
-let contactById: Map<string, Contact> | null = null;
-let contactByIdSource: Contact[] | null = null;
-let contactByIdSourceWithSelf: Contact[] | null = null;
-
-// Indexes the union of both directory variants, so resolution doesn't depend
-// on which one a page happened to load first. Whichever is missing contributes
-// nothing; the caller only ever appears in the `include_self` variant.
-function contactIndex(): Map<string, Contact> | null {
-	if (!contactCache && !contactCacheWithSelf) return null;
-	if (
-		!contactById ||
-		contactByIdSource !== contactCache ||
-		contactByIdSourceWithSelf !== contactCacheWithSelf
-	) {
-		contactById = new Map(
-			[...(contactCache ?? []), ...(contactCacheWithSelf ?? [])].map((c) => [c.id, c])
-		);
-		contactByIdSource = contactCache;
-		contactByIdSourceWithSelf = contactCacheWithSelf;
-	}
-	return contactById;
+	// default directory omits them. `=true`, not `=1`: Axum's `Query` only
+	// deserialises "true"/"false" for `bool`.
+	await Promise.all([
+		loadOnce<Contact>('/api/address-books/system/contacts?include_self=true', (rows) => {
+			directoryAvailable = rows !== null;
+			for (const c of rows ?? []) contactById.set(c.id, c);
+		}),
+		loadOnce<GroupResult>('/api/groups/search?q=&limit=200', (rows) => {
+			for (const g of rows ?? []) groupNames.set(g.id, g.name);
+		})
+	]);
 }
 
 /** Resolve a subject id to a display label using the preloaded caches. */
 export function resolveLabel(type: 'user' | 'group', id: string): string {
-	if (type === 'group') return groupCache?.get(id) ?? id;
-	const c = contactIndex()?.get(id);
+	if (type === 'group') return groupNames.get(id) ?? id;
+	const c = contactById.get(id);
 	return c ? contactLabel(c).label : id;
 }
 
 /** Resolve a subject id to a label + sublabel (email) for member vignettes. */
 export function resolveRecipient(type: 'user' | 'group', id: string): Recipient {
 	if (type === 'group') {
-		return { type: 'group', id, label: groupCache?.get(id) ?? id };
+		return { type: 'group', id, label: groupNames.get(id) ?? id };
 	}
-	const c = contactIndex()?.get(id);
+	const c = contactById.get(id);
 	if (!c) return { type: 'user', id, label: id };
 	const { label, email } = contactLabel(c);
 	return { type: 'user', id, label, sublabel: email };
