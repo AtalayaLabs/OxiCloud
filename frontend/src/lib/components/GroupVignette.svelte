@@ -1,8 +1,34 @@
+<script module lang="ts">
+	import { listMembers, type GroupMember } from '$lib/api/endpoints/groups';
+	import { untrack } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
+
+	type MembersResult = { ok: true; members: GroupMember[] } | { ok: false };
+
+	// Module-scoped cache of in-flight requests per group. Chips render N
+	// times on a busy /shared page; the shared cache avoids N × HTTP.
+	const memberCache = new SvelteMap<string, Promise<MembersResult>>();
+
+	function loadMembers(id: string): Promise<MembersResult> {
+		let p = untrack(() => memberCache.get(id));
+		if (!p) {
+			p = listMembers(id)
+				.then(
+					(members): MembersResult => ({ ok: true, members }),
+					(): MembersResult => ({ ok: false })
+				)
+				.finally(() => memberCache.delete(id));
+			memberCache.set(id, p);
+		}
+		return p;
+	}
+</script>
+
 <script lang="ts">
 	/**
 	 * Identity chip for a group subject in share/member lists: neutral group
-	 * avatar, display name, "N member(s)" sublabel, and — on hover — the
-	 * expanded list of user members surfaced as a native `title` tooltip.
+	 * avatar, display name, and — for admins — a "N member(s)" sublabel and
+	 * native `title` tooltip listing the members.
 	 *
 	 * Mirrors <UserVignette> so the two chip shapes align across share and
 	 * membership surfaces. Uses the preloaded group name cache
@@ -10,19 +36,22 @@
 	 * so the name lands synchronously when the parent has already primed
 	 * the cache; falls back to the group id while resolving.
 	 *
-	 * Members are fetched lazily on mount via `listMembers` and cached
-	 * per-id at the module level so multiple chips for the same group
-	 * share one round-trip. Nested group members (kind === 'group') expand
-	 * one level and surface as "+ group X" lines in the tooltip; deeper
-	 * expansion isn't attempted here — the read-only summary would get
-	 * unwieldy and the AuthZ engine expands transitively at check-time.
+	 * `GET /api/groups/{id}/members` is admin-only, so non-admins render
+	 * only the group name and never call it. For admins, members are fetched
+	 * lazily on mount via `listMembers` and cached per-id at the module
+	 * level so multiple chips for the same group share one round-trip; a
+	 * failed fetch surfaces "Members unavailable" instead of "0 members".
+	 * Nested group members (kind === 'group') expand one level and surface
+	 * as "+ group X" lines in the tooltip; deeper expansion isn't attempted
+	 * here — the read-only summary would get unwieldy and the AuthZ engine
+	 * expands transitively at check-time.
 	 */
 	import Icon from '$lib/icons/Icon.svelte';
 	import { t } from '$lib/i18n/index.svelte';
 	import { resolveRecipient } from '$lib/api/endpoints/recipients';
 	import { resolveUser } from '$lib/api/endpoints/users';
-	import { listMembers, type GroupMember } from '$lib/api/endpoints/groups';
-	import { SvelteMap } from 'svelte/reactivity';
+	import { session } from '$lib/stores/session.svelte';
+	import { isAtLeastAdmin } from '$lib/utils/roles';
 
 	interface Props {
 		groupId: string;
@@ -30,36 +59,32 @@
 	let { groupId }: Props = $props();
 
 	const label = $derived(resolveRecipient('group', groupId).label);
-
-	// Module-scoped cache of resolved members per group. Chips render N
-	// times on a busy /shared page; the shared cache avoids N × HTTP.
-	const memberCache = new SvelteMap<string, Promise<GroupMember[]>>();
-	function loadMembers(id: string): Promise<GroupMember[]> {
-		let p = memberCache.get(id);
-		if (!p) {
-			p = listMembers(id).catch(() => [] as GroupMember[]);
-			memberCache.set(id, p);
-		}
-		return p;
-	}
+	const canListMembers = $derived(isAtLeastAdmin(session.user?.role));
 
 	let members = $state<GroupMember[]>([]);
 	let memberNames = $state<string[]>([]);
 	let membersLoaded = $state(false);
+	let membersError = $state(false);
 
 	$effect(() => {
 		let alive = true;
 		members = [];
 		memberNames = [];
 		membersLoaded = false;
-		void loadMembers(groupId).then(async (list) => {
+		membersError = false;
+		if (!canListMembers) return;
+		void loadMembers(groupId).then(async (res) => {
 			if (!alive) return;
-			members = list;
+			if (!res.ok) {
+				membersError = true;
+				return;
+			}
+			members = res.members;
 			// Resolve user members to display names; group members show
 			// as `+ <group name>` via the recipient cache. All resolutions
 			// happen in parallel; each `resolveUser` is itself cached.
 			const names = await Promise.all(
-				list.map(async (m) => {
+				res.members.map(async (m) => {
 					if (m.kind === 'user') {
 						const u = await resolveUser(m.id).catch(() => null);
 						return u?.name ?? u?.email ?? m.id;
@@ -81,21 +106,25 @@
 	// Native `title` tooltip carries the member list. Cheap, works on
 	// keyboard focus, no popover machinery needed for a read-only chip.
 	const titleText = $derived(
-		!membersLoaded
-			? label
-			: memberNames.length === 0
-				? `${label} — ${t('group.members_empty', 'No members')}`
-				: `${label}\n${memberNames.join('\n')}`
+		membersError
+			? `${label} — ${t('group.members_unavailable', 'Members unavailable')}`
+			: !membersLoaded
+				? label
+				: memberNames.length === 0
+					? `${label} — ${t('group.members_empty', 'No members')}`
+					: `${label}\n${memberNames.join('\n')}`
 	);
 
 	const sublabel = $derived(
-		membersLoaded
-			? t(
-					'group.member_count',
-					{ n: memberCount },
-					memberCount === 1 ? '1 member' : `${memberCount} members`
-				)
-			: ''
+		membersError
+			? t('group.members_unavailable', 'Members unavailable')
+			: membersLoaded
+				? t(
+						'group.member_count',
+						{ n: memberCount },
+						memberCount === 1 ? '1 member' : `${memberCount} members`
+					)
+				: ''
 	);
 </script>
 
