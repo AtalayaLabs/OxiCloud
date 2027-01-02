@@ -2400,9 +2400,13 @@ mod integration_tests {
         // `UserListEntry` to `list_users_with_derived_flags`, which
         // returns `Vec<(User, UserDerivedFlags)>`. Field checks read
         // through the `User` accessors instead of struct-field access.
-        let page = UserRepository::list_users_with_derived_flags(&repo, 3, 0, true)
+        // Other tests insert concurrently at the same far-future timestamp, so only our rows are compared.
+        let page: Vec<_> = UserRepository::list_users_with_derived_flags(&repo, 50, 0, true)
             .await
-            .expect("compact projection query must decode");
+            .expect("compact projection query must decode")
+            .into_iter()
+            .filter(|(u, _)| ids.contains(&u.id()))
+            .collect();
         assert_eq!(page.iter().map(|(u, _)| u.id()).collect::<Vec<_>>(), ids);
         assert_eq!(page[0].0.username(), Some(username_a.as_str()));
         assert_eq!(page[0].0.role(), UserRole::Admin);

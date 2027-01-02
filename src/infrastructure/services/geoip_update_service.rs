@@ -357,7 +357,13 @@ impl JobHandler for GeoipUpdateJob {
     }
 
     async fn run(&self, _args: &JobRunArgs) -> JobOutcome {
-        match run(&self.path, None, None, true, Utc::now()).await {
+        self.run_at(Utc::now()).await
+    }
+}
+
+impl GeoipUpdateJob {
+    async fn run_at(&self, now: DateTime<Utc>) -> JobOutcome {
+        match run(&self.path, None, None, true, now).await {
             Ok(Outcome::Installed(installed)) => JobOutcome::ok_with(
                 1,
                 serde_json::json!({
@@ -423,12 +429,33 @@ mod tests {
     /// about the key and nothing else checks it.
     #[tokio::test]
     async fn a_skipped_run_reports_skipped_not_reason() {
-        use crate::infrastructure::scheduler::{JobHandler, JobRunArgs};
+        // Two separate guards, because this test reached the NETWORK and
+        // overwrote the committed fixture with a real DB-IP database from
+        // 2027-01-01 on, which failed three other tests that read it.
+        //
+        // 1. A COPY, in a tempdir. Even if the clock logic is wrong again, the
+        //    committed fixture cannot be touched — the blast radius is gone
+        //    rather than merely avoided.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("geoip.mmdb");
+        std::fs::copy("tests/fixtures/geoip-country-test.mmdb", &path).expect("copy fixture");
 
-        // The committed fixture declares 2026-12-01, so any clock in that
-        // month takes the already-current-release path with no network.
-        let job = GeoipUpdateJob::new(PathBuf::from("tests/fixtures/geoip-country-test.mmdb"));
-        let outcome = job.run(&JobRunArgs::new(Default::default())).await;
+        // 2. The clock DERIVED from the fixture, never named. A database is
+        //    by definition the current release at its own build date, so this
+        //    cannot expire and a regenerated fixture needs no edit here.
+        //
+        //    A named date such as `at(2026, 12, 15)` is correct today, but it
+        //    is tied to nothing: regenerate this fixture with a later build
+        //    date and the month comparison fires again, the job fetches what
+        //    it believes is a newer release, and the committed database is
+        //    overwritten — the same failure, by the same mechanism, reached by
+        //    a different trigger and just as silent.
+        let built = IpGeoLocationService::open(&path)
+            .expect("the fixture opens")
+            .build_epoch();
+        let now = DateTime::from_timestamp(built as i64, 0).expect("fixture build date is a time");
+
+        let outcome = GeoipUpdateJob::new(path).run_at(now).await;
 
         let extra = serde_json::to_value(&outcome).expect("outcome serialises");
         let extra = extra
@@ -441,6 +468,7 @@ mod tests {
             extra.get("reason").is_none(),
             "`reason` is reserved for pauses; found {extra}"
         );
+        assert_eq!(extra["skipped"], "already_current_release", "{extra}");
     }
 
     #[test]
