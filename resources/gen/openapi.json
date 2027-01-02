@@ -21540,7 +21540,8 @@
           "contacts",
           "nextcloud",
           "markdown_collab",
-          "shared_worker_bus"
+          "shared_worker_bus",
+          "wopi_view_first"
         ],
         "properties": {
           "caldav": {
@@ -21625,6 +21626,10 @@
           "webdav": {
             "type": "boolean",
             "description": "WebDAV protocol surface (`/webdav/*`). When off the router is\nnot mounted; the SPA admin dashboard reflects the state.\nSee `FeaturesConfig::enable_webdav`."
+          },
+          "wopi_view_first": {
+            "type": "boolean",
+            "description": "Office documents open in the editor's read-only view and switch to\nediting on request, rather than straight into an editing session.\nDefault `false`. See `WopiConfig::view_first`."
           }
         }
       },

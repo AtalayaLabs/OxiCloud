@@ -82,6 +82,7 @@
 	let textContent = $state('');
 	let textLoading = $state(false);
 	let wopiOpen = $state(false);
+	let wopiAction = $state<'edit' | 'view'>('edit');
 	let canEdit = $state(false);
 	/** Image zoom factor (1 = fit). */
 	let zoom = $state(1);
@@ -267,7 +268,10 @@
 		if (k === 'other' && !isImage(f)) {
 			void canEditWithWopi(f.name).then((v) => {
 				canEdit = v;
-				if (v && file === f && open) wopiOpen = true;
+				if (v && file === f && open && !readOnly) {
+					wopiAction = serverConfig.features.wopi_view_first ? 'view' : 'edit';
+					wopiOpen = true;
+				}
 			});
 		} else {
 			void canEditWithWopi(f.name).then((v) => (canEdit = v));
@@ -392,7 +396,10 @@
 							<button
 								class="btn btn-primary btn-sm"
 								data-testid="file-viewer-edit-btn"
-								onclick={() => (wopiOpen = true)}
+								onclick={() => {
+									wopiAction = 'edit';
+									wopiOpen = true;
+								}}
 							>
 								<Icon name="pen" />
 								{t('files.edit', 'Edit')}
@@ -482,7 +489,10 @@
 									<button
 										class="fv__tool"
 										data-testid="file-viewer-collab-office-btn"
-										onclick={() => (wopiOpen = true)}
+										onclick={() => {
+											wopiAction = 'edit';
+											wopiOpen = true;
+										}}
 										title={t('viewer.edit_in_office', 'Edit in Office')}
 										aria-label={t('viewer.edit_in_office', 'Edit in Office')}
 									>
@@ -565,7 +575,8 @@
 		bind:open={wopiOpen}
 		fileId={file.id}
 		fileName={file.name}
-		action="edit"
+		action={wopiAction}
+		editable={!readOnly}
 		onclose={() => {
 			onrefresh?.();
 			// If the editor was auto-opened for an Office doc, closing it should

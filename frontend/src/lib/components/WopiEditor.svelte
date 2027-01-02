@@ -9,10 +9,24 @@
 		fileId: string | null;
 		fileName: string;
 		action?: 'edit' | 'view';
+		/** Offer an Edit button while in view mode; the server still decides what the token may do. */
+		editable?: boolean;
 		onclose?: () => void;
 	}
 
-	let { open = $bindable(false), fileId, fileName, action = 'edit', onclose }: Props = $props();
+	let {
+		open = $bindable(false),
+		fileId,
+		fileName,
+		action = 'edit',
+		editable = false,
+		onclose
+	}: Props = $props();
+
+	let mode = $state<'edit' | 'view'>('edit');
+	$effect.pre(() => {
+		if (open) mode = action;
+	});
 
 	/// `/wopi/edit/{id}?access_token=…` — OUR origin. The editor
 	/// handshake (a cross-origin form POST carrying the access token) now
@@ -89,7 +103,7 @@
 		if (!open || !fileId) return;
 		loading = true;
 		hostPageUrl = '';
-		getEditorUrlWithFallback(fileId, fileName, action)
+		getEditorUrlWithFallback(fileId, fileName, mode)
 			.then((data) => {
 				// `editor_url` is still returned so we can learn the origin
 				// to trust for postMessage; we no longer post to it.
@@ -120,6 +134,16 @@
 	>
 		<header class="wopi__bar">
 			<span class="wopi__title">{fileName}</span>
+			{#if mode === 'view' && editable}
+				<button
+					class="wopi__edit"
+					data-testid="wopi-editor-edit-btn"
+					onclick={() => (mode = 'edit')}
+				>
+					<Icon name="pen" />
+					{t('files.edit', 'Edit')}
+				</button>
+			{/if}
 			<button
 				class="wopi__close"
 				data-testid="wopi-editor-close-btn"
@@ -187,6 +211,20 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+
+	.wopi__edit {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+		margin-left: auto;
+		margin-right: 0.75rem;
+		padding: 0.25rem 0.75rem;
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-sm, 4px);
+		background: var(--color-bg-surface);
+		color: var(--color-text);
+		cursor: pointer;
 	}
 
 	.wopi__close {

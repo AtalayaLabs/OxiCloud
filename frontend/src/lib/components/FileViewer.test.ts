@@ -48,7 +48,7 @@ vi.mock(
 	async () => await import('./__mocks__/CollabEditor.svelte')
 );
 import { apiFetch } from '$lib/api/client';
-import { canEditWithWopi } from '$lib/api/endpoints/wopi';
+import { canEditWithWopi, getEditorUrlWithFallback } from '$lib/api/endpoints/wopi';
 import FileViewer from './FileViewer.svelte';
 const af = apiFetch as unknown as ReturnType<typeof vi.fn>;
 const cw = canEditWithWopi as unknown as ReturnType<typeof vi.fn>;
@@ -109,6 +109,53 @@ it('shows an Edit button for a WOPI-editable document', async () => {
 	});
 	await screen.findByTestId('file-viewer-dialog');
 	await waitFor(() => expect(screen.getByTestId('file-viewer-edit-btn')).toBeTruthy());
+});
+it('opens an office document straight in the editor, but not when read-only', async () => {
+	cw.mockResolvedValue(true);
+	const odt = file({
+		name: 'a.odt',
+		mime_type: 'application/vnd.oasis.opendocument.text',
+		category: 'Other'
+	});
+	const editable = render(FileViewer, { props: { open: true, file: odt } });
+	await screen.findByTestId('wopi-editor-dialog');
+	editable.unmount();
+
+	cw.mockClear();
+	render(FileViewer, { props: { open: true, file: odt, readOnly: true } });
+	await screen.findByTestId('file-viewer-dialog');
+	await waitFor(() => expect(cw).toHaveBeenCalled());
+	await Promise.resolve();
+	expect(screen.queryByTestId('wopi-editor-dialog')).toBeNull();
+	expect(screen.getByTestId('file-viewer-download-link')).toBeTruthy();
+});
+// `wopi_view_first` lets an operator open office documents read-only; the
+// auto-open has to honour it and the editor's Edit button has to leave it,
+// or the flag either does nothing or strands the user in view mode.
+it('opens an office document read-only when the server says view first', async () => {
+	const ge = getEditorUrlWithFallback as unknown as ReturnType<typeof vi.fn>;
+	cw.mockResolvedValue(true);
+	const odt = file({
+		name: 'a.odt',
+		mime_type: 'application/vnd.oasis.opendocument.text',
+		category: 'Other'
+	});
+	const plain = render(FileViewer, { props: { open: true, file: odt } });
+	await waitFor(() => expect(ge).toHaveBeenCalledWith('i', 'a.odt', 'edit'));
+	expect(screen.queryByTestId('wopi-editor-edit-btn')).toBeNull();
+	plain.unmount();
+
+	ge.mockClear();
+	Object.assign(cfg.features, { wopi_view_first: true });
+	try {
+		render(FileViewer, { props: { open: true, file: odt } });
+		await waitFor(() => expect(ge).toHaveBeenCalledWith('i', 'a.odt', 'view'));
+		await fireEvent.click(await screen.findByTestId('wopi-editor-edit-btn'));
+		await waitFor(() => expect(ge).toHaveBeenLastCalledWith('i', 'a.odt', 'edit'));
+		expect(screen.queryByTestId('wopi-editor-edit-btn')).toBeNull();
+	} finally {
+		Object.assign(cfg.features, { wopi_view_first: false });
+	}
 });
 it('exposes download and open-in-new-tab links', async () => {
 	render(FileViewer, { props: { open: true, file: file() } });

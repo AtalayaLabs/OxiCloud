@@ -34,6 +34,9 @@ OXICLOUD_WOPI_DISCOVERY_URL="http://collabora:9980/hosting/discovery"
 | `OXICLOUD_WOPI_SECRET` | (JWT secret) | Token signing key |
 | `OXICLOUD_WOPI_TOKEN_TTL_SECS` | `86400` | Access token lifetime |
 | `OXICLOUD_WOPI_LOCK_TTL_SECS` | `1800` | Lock expiration |
+| `OXICLOUD_WOPI_VIEW_FIRST` | `false` | Open documents read-only first; the Edit button switches to editing |
+
+`OXICLOUD_WOPI_VIEW_FIRST` does not reduce editor load: a read-only view still holds a connection. Public share links never open the editor — a visitor gets the download — so anonymous traffic cannot exhaust the editor's document and connection limits (Collabora CODE: 10 documents, 20 connections).
 
 If Collabora or OnlyOffice runs on a separate hostname, `OXICLOUD_WOPI_PUBLIC_BASE_URL` should still point to OxiCloud's public URL, not the office URL. Use `OXICLOUD_WOPI_BASE_URL` when the editor reaches OxiCloud through a different callback URL (for example an internal Docker or cluster address).
 
